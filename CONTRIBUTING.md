@@ -116,7 +116,7 @@ place an app is named. They are:
 | `tests/args.bats` | The two strings in "an unknown --app names every app", a `parses_as <slug>` test, and the loop in "--mode is rejected with every app but n8n" |
 | `tests/recipe.bats` | The two strings and the loop in "render-recipe names every app", and a `renders_and_installs <slug>` test |
 | `tests/rc.bats` | A `loads_app <slug>` test, a `motd_for <slug>` test for your login hint, and the loop in "the motd points to the credentials file before any login hint" |
-| `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7) |
+| `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7), with its place in `ORDER`, `name_of` and `func_of`. When the app's main compose service is not named after the slug, map it in the domain check (check 7), as `uptime-kuma` is |
 | `tests/e2e/README.md` | The usage line, the checks table, the health pages, the default checks and a line to run the app |
 | `README.md` | The first paragraph, the `--app` and `--password-file` rows, and the app's own section (step 5) |
 
