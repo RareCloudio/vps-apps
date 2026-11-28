@@ -222,7 +222,7 @@ RareCloud sells these servers ready-made: you order one and it installs itself, 
 
 ## Contributing
 
-New apps, improvements, fixes, docs, tests and security reviews are all welcome. To propose an app, open an issue with the "Propose an app" form, or send a pull request straight away. [CONTRIBUTING.md](CONTRIBUTING.md) shows how an app is put together, the bar every app meets and how to run the same checks as CI. Found a vulnerability? Please report it privately, as [SECURITY.md](SECURITY.md) explains.
+New apps, improvements, fixes, docs, tests and security reviews are all welcome. To propose an app, open an issue with the "Propose an app" form first, so we can agree on the image and the admin account before you write code; a small fix can go straight to a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) shows how an app is put together, the bar every app meets and how to run the same checks as CI. Found a vulnerability? Please report it privately, as [SECURITY.md](SECURITY.md) explains.
 
 The quickest local test run, with Docker: `docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-test`. CI is the source of truth.
 
@@ -236,7 +236,7 @@ Sending a pull request? Add yourself here in the same pull request, one line at 
 - Your Name ([@your-handle](https://github.com/your-handle)), [Your Company](https://example.com): what you contributed, in a few words
 ```
 
-The website link is optional; leave out `, [Your Company](https://example.com)` if you do not want one.
+The website link is optional; leave out `, [Your Company](https://example.com)` if you do not want one. Add yourself once and update your line later; we may edit or remove a link that does not point to your own site or company.
 
 <!-- Contributors: one line each, in the form above, newest at the end. -->
 

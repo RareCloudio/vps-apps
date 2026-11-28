@@ -25,7 +25,7 @@ body:
     id: commit
     attributes:
       label: The commit
-      description: "`readlink /opt/vps-apps/current` on the server shows it."
+      description: "`readlink /opt/vps-apps/current` on the server shows it; on a hand install, `git rev-parse HEAD` in your clone; or write unknown."
     validations:
       required: true
   - type: textarea

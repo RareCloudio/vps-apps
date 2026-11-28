@@ -63,9 +63,9 @@ and `rc` load `apps/<slug>/app.sh` only for a slug on their allowlist.
 | File | What goes in it |
 | --- | --- |
 | `app.sh` | The hooks below. It is sourced by `install.sh` and by `rc`, never executed. Start it with a comment that explains the order that keeps the app safe, as the existing apps do |
-| `compose.yml` | The stack with `name: vps-apps-<slug>`. Each image is `${<NAME>_IMAGE:-repo:tag}`. No `ports:` and no caddy labels. Data lives in named volumes |
+| `compose.yml` | The stack with `name: vps-apps-<slug>`. Each image is `${<NAME>_IMAGE:-repo:tag}`. No caddy labels, and nothing published except on `127.0.0.1` (as Grafana does for its Prometheus). Data lives in named volumes |
 | `compose.setup.yml` | Used until the app is exposed: publishes the app's port on `127.0.0.1` only, so `app_create_admin` can reach it and nobody else can. An app with nothing to set up first can skip it (the runner apps do) |
-| `compose.expose.yml` | Used once the app is exposed: joins the external `web` network and carries the two caddy labels (below). It publishes no port |
+| `compose.expose.yml` | Used once the app is exposed: joins the external `web` network and carries the two caddy labels (below). No public port, unless `app_expose` opens it in the firewall (as Forgejo does with 2222) |
 | `env.tmpl` | The app's `.env`, with `@KEY@` placeholders that `app_prepare` fills in: the image pairs, generated secrets and `VA_SITE_ADDRS="@VA_SITE_ADDRS@"` |
 | anything else | Config files the app mounts. `app_prepare` copies them under `/opt/vps-apps-data/<slug>/` and compose mounts them read-only (see `apps/grafana/`) |
 
@@ -102,8 +102,9 @@ root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`)
 ### 4. Add the slug everywhere it is allowlisted
 
 The app list is spelled out on purpose in each entry point, so a typo can never load the wrong
-code. `git grep -n uptimekuma -- ':!apps/uptimekuma' ':!tests/app_uptimekuma.bats'` lists every
-place an app is named. They are:
+code. `git grep -n uptimekuma -- ':!apps/uptimekuma' ':!tests/app_uptimekuma.bats' ':!CONTRIBUTING.md'` lists
+every place an app is named by its slug, and `git grep -in 'uptime.kuma'` the places that use its
+display name (usage text, README prose). They are:
 
 | File | What to change |
 | --- | --- |
@@ -116,7 +117,8 @@ place an app is named. They are:
 | `tests/args.bats` | The two strings in "an unknown --app names every app", a `parses_as <slug>` test, and the loop in "--mode is rejected with every app but n8n" |
 | `tests/recipe.bats` | The two strings and the loop in "render-recipe names every app", and a `renders_and_installs <slug>` test |
 | `tests/rc.bats` | A `loads_app <slug>` test, a `motd_for <slug>` test for your login hint, and the loop in "the motd points to the credentials file before any login hint" |
-| `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7), with its place in `ORDER`, `name_of` and `func_of`. When the app's main compose service is not named after the slug, map it in the domain check (check 7), as `uptime-kuma` is |
+| `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7), with its place in `ORDER`, `name_of` and `func_of`. A new check number also needs the `--checks` number filter and its message ("takes numbers from 1 to N"). When the app's main compose service is not named after the slug, map it in the domain check (check 7), as `uptime-kuma` is; when the app refuses extra domains (an `app_domain_check` that says no, as `docker` and `wordpress` do), give it a refusal branch in `check_7_domain` like theirs |
+| `base/files/needrestart-vps-apps.conf`, `tests/needrestart.bats` | Only when the app installs a systemd unit of its own (as the runners do): give it a decision in the test's `UNITS` table, and exclude it in the conf file when a restart would hurt (it runs apt, or uses a one-time request). The inventory test fails until every `vps-apps-*.service` has a decision |
 | `tests/e2e/README.md` | The usage line, the checks table, the health pages, the default checks and a line to run the app |
 | `README.md` | The first paragraph, the `--app` and `--password-file` rows, and the app's own section (step 5) |
 
@@ -134,7 +136,7 @@ the existing sections say:
 - the image tag the app runs from and what `rc update` does with it;
 - the volumes to back up.
 
-### 6. Write the tests first
+### 6. Write the tests (alongside steps 2 and 3)
 
 Add `tests/app_<slug>.bats`. Start from `tests/app_uptimekuma.bats`: it sources the libraries and
 the app, stubs `curl` and `docker` where it needs them, and covers each hook. Write a test, watch
@@ -143,14 +145,14 @@ it fail, then write the code. Your file should cover what the other app tests co
 - the `.env` is 0600, carries the pinned image and its ref, and a rerun keeps it byte for byte;
 - the image comes from the tag you chose, never `latest`, a beta or a nightly;
 - before exposure, the app is on `127.0.0.1` only, with no caddy label and not on `web`;
-- after exposure, the labels name exactly the hosts, and no port is published;
+- after exposure, the labels name exactly the hosts, and no public port is published unless `app_expose` opens it;
 - the password is in no compose file, no `.env`, no `docker` argument and no log line;
 - the fallback password: generated when the rule fails or the app refuses yours, reused on a retry;
 - `app_expose` refuses while the app is not safe, and a failed start rolls back;
 - `app_ready_check`, `app_domain_added`, and what `rc update` does with the image.
 
-A few tests run a real `docker compose config` or `node`, and skip when the machine has neither.
-CI has both.
+A few tests run a real `docker compose config`, `node`, `python3` (the runner page) or `perl`
+(the needrestart file), and skip when the tool is missing. CI has them all.
 
 ### 7. Run the smoke test on a real server
 
@@ -194,7 +196,7 @@ These are what the existing apps do, and what review checks first.
    labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
    terminates TLS itself.
 4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
-   `rc port open`. Databases and other internal services publish nothing. An app that really needs
+   `rc port open`. Databases and other internal services publish nothing, or only on `127.0.0.1`. An app that really needs
    a public port opens it in `app_expose` through the firewall's own apply, as Forgejo does with
    2222 (`forgejo_open_ssh_port`), and its README section says so.
 5. **No secret in the repo or in a log.** Secrets are generated on the server in `app_prepare`
@@ -225,6 +227,7 @@ and the executable bits in git), `bats tests/`, `scripts/check-compose.sh`,
 On Linux, or in WSL on Windows:
 
 ```bash
+sudo apt-get update
 sudo apt-get install -y --no-install-recommends bats shellcheck jq
 scripts/lint.sh
 bats tests/
@@ -268,8 +271,10 @@ docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-
 Add yourself to the **Contributors** section of the [README](README.md#contributors) in the same
 pull request: your name, a link to your GitHub profile, a link to your company's or your own website if you
 want one, and what you contributed, in one line. Every
-kind of contribution counts: code, docs, tests, reviews and security reports. If you reported a
-security problem privately, we add you once the fix is out, if you want to be named.
+kind of contribution counts: code, docs, tests, reviews and security reports. Add yourself once, and
+update your line on later pull requests. We may edit or remove a link that does not point to your
+own site or company. If you reported a security problem privately, we add you once the fix is out,
+if you want to be named.
 
 ## License
 
