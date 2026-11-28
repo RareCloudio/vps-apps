@@ -1491,11 +1491,12 @@ owui_req() {
 # owui_ws_code <origin>: the HTTP status of a websocket handshake on Open WebUI's socket.io path
 # (backend/open_webui/socket/main.py) through the proxy, sent with that Origin: 101 when the upgrade
 # is accepted. The connection then stays open, so curl ends at its time limit; the status is what
-# counts.
+# counts. The handshake nonce is 16 random bytes in base64, as RFC 6455 asks, made for each call.
 owui_ws_code() {
-  local out
+  local out nonce
+  nonce="$(head -c 16 /dev/urandom | base64)"
   out="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 --max-time 8 -H 'Connection: Upgrade' \
-    -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+    -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $nonce" \
     -H "Origin: $1" "https://$HOST/ws/socket.io/?EIO=4&transport=websocket" 2>/dev/null)" || true
   printf '%s' "${out:0:3}"
 }
