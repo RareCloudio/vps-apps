@@ -398,7 +398,9 @@ def main(argv):
         if not 1 <= len(password) <= MAX_PASSWORD or b"\0" in password:
             print("auth.py: the password must be 1 to %d bytes without a NUL byte" % MAX_PASSWORD, file=sys.stderr)
             return 1
-        print(Crypt().hash(password))
+        hashed = Crypt().hash(password)
+        password = b""
+        print(hashed)
         return 0
     if args.cmd == "ping":
         return 0 if ask(args.socket, {"op": "ping"}, timeout=10) == {"result": "pong"} else 1

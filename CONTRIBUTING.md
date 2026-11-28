@@ -27,7 +27,7 @@ request.
 | `install.sh` | The installer: checks the arguments, records them in `/etc/vps-apps/app.env`, then runs the steps in order |
 | `lib/` | Shared helpers: paths, logging, atomic writes, steps and status, images, compose, apt, needrestart |
 | `base/` | The base steps (`05-network.sh` to `80-motd.sh`), the proxy (`base/proxy/`) and the files they install (`base/files/`) |
-| `apps/<slug>/` | One directory per app. `apps/_runner-common/` is code shared by the two runner apps, not an app |
+| `apps/<slug>/` | One directory per app. `apps/_runner-common/` is code shared by the two runner apps, and `apps/_page-common/` the server page (a login with the root password) shared by the apps that serve a page of their own; neither is an app |
 | `bin/rc`, `bin/rc.d/` | The `rc` command, one file per subcommand |
 | `recipe/recipe.sh.tmpl`, `bin/render-recipe` | The first-boot recipe a hosting panel runs once, and the script that fills in its app, mode and version. Its bootstrap downloads one pinned commit and runs `install.sh` |
 | `tests/` | The bats suite, with stand-ins for `docker`, `curl`, `systemctl` and the rest in `tests/stubs/` |
@@ -93,6 +93,8 @@ The contract is described at the top of `apps/docker/app.sh` and in `rc_load_app
 | `app_domain_check <domain>` | `rc domain add`, optional | Returns 1 with a message when the app takes no extra domain (`docker`, `wordpress`) |
 | `app_fill_env <env>` | `rc update`, optional | Adds to the `.env` what a newer release of the app needs, keeping every value (`n8n`) |
 | `app_update_env <env> <out>` | `rc update`, optional | Writes what the `.env` becomes, for an app whose tag alone cannot keep it on one major version (`n8n`, `grafana`, `glrunner`). Without it, `rc update` re-resolves every image from its tag |
+| `app_update_host` | `rc update`, optional, first | Brings what the app keeps on the host (users, systemd units) up to what this code needs, on a server installed by an earlier release (the server page's apps). A failure stops `rc update` before anything else changes |
+| `app_update_check` | `rc update`, optional, last | Proves, once everything is up, that the app is still safe to face the internet (the server page's login). On a failure it leaves the app closed (the page stopped), and `rc update` fails |
 
 Use the shared helpers instead of your own: `p <path>` around every path (the tests run in a temp
 root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`),
@@ -118,9 +120,32 @@ display name (usage text, README prose). They are:
 | `tests/recipe.bats` | The two strings and the loop in "render-recipe names every app", and a `renders_and_installs <slug>` test |
 | `tests/rc.bats` | A `loads_app <slug>` test, a `motd_for <slug>` test for your login hint, and the loop in "the motd points to the credentials file before any login hint" |
 | `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7), with its place in `ORDER`, `name_of` and `func_of`. A new check number also needs the `--checks` number filter and its message ("takes numbers from 1 to N"). When the app's main compose service is not named after the slug, map it in the domain check (check 7), as `uptime-kuma` is; when the app refuses extra domains (an `app_domain_check` that says no, as `docker` and `wordpress` do), give it a refusal branch in `check_7_domain` like theirs |
-| `base/files/needrestart-vps-apps.conf`, `tests/needrestart.bats` | Only when the app installs a systemd unit of its own (as the runners do): give it a decision in the test's `UNITS` table, and exclude it in the conf file when a restart would hurt (it runs apt, or uses a one-time request). The inventory test fails until every `vps-apps-*.service` has a decision |
+| `base/files/needrestart-vps-apps.conf`, `tests/needrestart.bats` | Only when the app installs a systemd unit of its own (as the runners and Qdrant do): give it a decision in the test's `UNITS` table, and exclude it in the conf file when a restart would hurt (it runs apt, or uses a one-time request). The inventory test fails until every `vps-apps-*.service` has a decision |
 | `tests/e2e/README.md` | The usage line, the checks table, the health pages, the default checks and a line to run the app |
 | `README.md` | The first paragraph, the `--app` and `--password-file` rows, and the app's own section (step 5) |
+
+### The server page, for an app with no web login of its own
+
+Some apps have nothing to log in to on the web, or a secret the customer must see without a shell:
+Qdrant's API key, the runner's registration. Do not add a login of your own, and never basic auth with
+the order password. Use the shared server page in `apps/_page-common/`:
+
+- `pagelib.py` gives a page its login form, sessions and CSRF. Subclass `pagelib.Handler`, set `title`
+  and `post_paths`, and write `app_get` and `app_post`; they run only with a session, and a form's CSRF
+  value is checked before `app_post` sees it. Serve it under a path prefix that cannot collide with the
+  app's own routes (Qdrant's is `/_server`), and send only that prefix to the page in the caddy labels
+  (`apps/qdrant/compose.expose.yml`).
+- The login is the server's root password, checked by `vps-apps-auth` (`auth.py`), which also keeps
+  the limit on wrong passwords. Call `page_auth_prepare` (`page.sh`) in `app_prepare`, and
+  `page_set_install_password` in `app_create_admin` for a server whose root has no password.
+- Run the page like the existing ones: the user `vps-apps-page`, a read-only root file system, no
+  capabilities, no Docker socket, `/run/vps-apps-auth` mounted read-only at `/auth`, and nothing
+  writable but an inbox on `/run` when the page must ask root for something. A root unit on the host
+  (a systemd path unit on that inbox) does the work, trusts nothing in the request, and writes a status
+  file the page shows (`apps/_runner-common/register.sh`, `apps/qdrant/newkey.sh`).
+- `app_expose` refuses unless `page_login_enforced_inside` passes, and `app_ready_check` and
+  `app_update_check` prove the login over HTTPS (`page_login_enforced_https`). Give the app's smoke
+  check the login through the form with `--root-password-file`, as checks 19, 20 and 22 do.
 
 ### 5. Write the README section
 

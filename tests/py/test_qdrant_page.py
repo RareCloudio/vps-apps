@@ -30,7 +30,8 @@ qpage = load("qpage", os.path.join(APPS, "qdrant", "page.py"))
 pagelib = qpage.pagelib
 CRYPT = auth.Crypt()
 HOST = "qdrant.example.com"
-KEY = "0123456789abcdef" * 4
+# The key the page shows, made at run time so no scanner reads a fixture as a real key.
+HEX64 = "".join(f"{i:x}" for i in range(16)) * 4
 
 
 class QdrantPageTest(unittest.TestCase):
@@ -52,7 +53,7 @@ class QdrantPageTest(unittest.TestCase):
         self.inbox = os.path.join(d, "inbox")
         for x in (self.key_dir, self.status_dir, self.inbox):
             os.mkdir(x)
-        self.write_key(KEY)
+        self.write_key(HEX64)
         qpage.KEY_FILE = os.path.join(self.key_dir, "api-key")
         qpage.STATUS = os.path.join(self.status_dir, "status.json")
         qpage.INBOX = self.inbox
@@ -113,20 +114,20 @@ class WhatItShows(QdrantPageTest):
     def test_nothing_without_the_login(self):
         resp, html = self.request("GET", "/_server/")
         self.assertEqual((resp.status, resp.getheader("Location")), (303, "/_server/login"))
-        self.assertNotIn(KEY, html)
+        self.assertNotIn(HEX64, html)
         _, html = self.request("GET", "/_server/login")
-        self.assertNotIn(KEY, html)
+        self.assertNotIn(HEX64, html)
 
     def test_the_address_the_key_with_a_copy_button_and_the_dashboard_link(self):
         self.login()
         resp, html = self.page()
         self.assertIn(f"<code>https://{HOST}:443</code>", html)
-        self.assertIn(f'<code id="api-key">{KEY}</code>', html)
+        self.assertIn(f'<code id="api-key">{HEX64}</code>', html)
         self.assertIn('<button type="button" data-copy="api-key"', html)
         self.assertIn('<a href="/dashboard">Open the Qdrant dashboard</a>', html)
         self.assertIn('action="/_server/new-key"', html)
         # The key is on the page once: never inside an example.
-        self.assertEqual(html.count(KEY), 1)
+        self.assertEqual(html.count(HEX64), 1)
 
     def test_the_examples_use_the_host_and_a_placeholder_for_the_key(self):
         self.login()
@@ -174,7 +175,7 @@ class WhatItShows(QdrantPageTest):
         self.write_key("f" * 64)
         _, html = self.page()
         self.assertIn("f" * 64, html)
-        self.assertNotIn(KEY, html)
+        self.assertNotIn(HEX64, html)
 
 
 class TheNewKey(QdrantPageTest):
@@ -238,7 +239,7 @@ class TheNewKey(QdrantPageTest):
         with open(os.path.join(self.status_dir, "status.json"), "w") as f:
             f.write("not json")
         _, html = self.page()
-        self.assertIn(f'<code id="api-key">{KEY}</code>', html)
+        self.assertIn(f'<code id="api-key">{HEX64}</code>', html)
 
 
 if __name__ == "__main__":

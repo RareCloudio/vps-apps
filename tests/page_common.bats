@@ -231,3 +231,29 @@ with_page_sh() {
   kill "$pid"
   [ "$status" -eq 0 ]
 }
+
+@test "no code path puts a password on a log line, in argv or in the environment" {
+  cd "$ROOT_DIR"
+  py=(apps/_page-common/auth.py apps/_page-common/pagelib.py apps/_runner-common/page.py apps/qdrant/page.py)
+  sh=(apps/_page-common/page.sh apps/_runner-common/runner.sh apps/qdrant/app.sh apps/qdrant/newkey.sh)
+  # Python: no log, print or write call is handed the password, by value or formatted in.
+  refute_grep -nE '(log|print|write)\(.*(\{password|[,+%] *password\b|password\))' "${py[@]}"
+  refute_grep -nE 'environ\[.*password|putenv' "${py[@]}"
+  # The page's log line is method, path and status; the service's is address and result.
+  grep -qF 'self.server.log(f"{getattr(self, '"'"'command'"'"', '"'"'-'"'"')} {path[:100]} {code}")' apps/_page-common/pagelib.py
+  grep -qF 'print(f"{address} {result}", file=sys.stderr, flush=True)' apps/_page-common/auth.py
+  # Shell: no log line expands a password, a key or a hash, and auth.py hash reads stdin only.
+  refute_grep -nE 'log "[^"]*\$\{?(pw|pwfile|password|key|gen|hash|h)\b' "${sh[@]}"
+  refute_grep -nE 'auth\.py" hash [^<]' "${sh[@]}"
+  grep -qF 'python3 -I -B "$VA_PAGE_COMMON/auth.py" hash <"$1"' apps/_page-common/page.sh
+  # The password check's unit sets no environment.
+  refute_grep -qE '^Environment' <(page_auth_service_unit_text)
+}
+
+page_auth_service_unit_text() {
+  (
+    . "$ROOT_DIR/lib/common.sh"
+    . "$ROOT_DIR/apps/_page-common/page.sh"
+    page_auth_service_unit
+  )
+}
