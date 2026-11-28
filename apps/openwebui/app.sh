@@ -57,9 +57,12 @@ VA_OWUI_VOLUME=vps-apps-openwebui_openwebui_data
 # OWUI_DB_COPY_PY: run by the container's own python3 (owui_db_copy), with the data directory and
 # the release line the copy is named after. SQLite's backup API makes a consistent copy while Open
 # WebUI keeps writing (it reads through the WAL), into a temporary file that is checked
-# (PRAGMA quick_check) and then renamed to vps-apps-backups/webui-<line>.db. Only then are the
-# copies of other lines removed, so the latest copy is the only one. Prints the copy's path.
-OWUI_DB_COPY_PY='import glob, os, sqlite3, sys
+# (PRAGMA quick_check) and then renamed to vps-apps-backups/webui-<line>.db. It stops before it
+# starts when the backup directory has less free space than webui.db and webui.db-wal together, and
+# a copy that fails for any reason removes its temporary file and that file's journal, so it leaves
+# nothing behind. Only after the rename are the copies of other lines removed, so the latest copy is
+# the only one. Prints the copy's path.
+OWUI_DB_COPY_PY='import glob, os, shutil, sqlite3, sys
 data, line = sys.argv[1], sys.argv[2]
 src = os.path.join(data, "webui.db")
 if not os.path.isfile(src):
@@ -68,18 +71,36 @@ bdir = os.path.join(data, "vps-apps-backups")
 os.makedirs(bdir, exist_ok=True)
 dst = os.path.join(bdir, "webui-" + line + ".db")
 tmp = dst + ".tmp"
-if os.path.exists(tmp):
-    os.remove(tmp)
-s = sqlite3.connect(src)
-t = sqlite3.connect(tmp)
-s.backup(t)
+def clean():
+    for f in (tmp, tmp + "-journal"):
+        if os.path.exists(f):
+            os.remove(f)
+clean()
+need = sum(os.path.getsize(f) for f in (src, src + "-wal") if os.path.isfile(f))
+free = shutil.disk_usage(bdir).free
+if free < need:
+    sys.exit("not enough free space for the copy: it needs %d bytes, %d are free" % (need, free))
+s = t = None
+try:
+    s = sqlite3.connect(src)
+    t = sqlite3.connect(tmp)
+    s.backup(t)
+    ok = t.execute("PRAGMA quick_check").fetchone()[0]
+    if ok != "ok":
+        raise RuntimeError("the copy fails its check: " + ok)
+    t.close()
+    t = None
+    os.replace(tmp, dst)
+except BaseException as e:
+    for c in (s, t):
+        try:
+            if c is not None:
+                c.close()
+        except Exception:
+            pass
+    clean()
+    sys.exit("the copy failed: %s" % e)
 s.close()
-ok = t.execute("PRAGMA quick_check").fetchone()[0]
-t.close()
-if ok != "ok":
-    os.remove(tmp)
-    sys.exit("the copy fails its check: " + ok)
-os.replace(tmp, dst)
 for f in glob.glob(os.path.join(bdir, "webui-*.db")):
     if f != dst:
         os.remove(f)
@@ -485,6 +506,16 @@ owui_db_copy() {
   fi
 }
 
+# owui_running_image: the image the running Open WebUI container was created from, as compose gave
+# it: the OPENWEBUI_IMAGE of the .env it was started with, repo@sha256:<digest>, byte for byte
+# (compose.yml takes the image from it as it is). Fails when no Open WebUI container runs.
+owui_running_image() {
+  local id
+  id="$(app_compose ps -q openwebui 2>/dev/null | head -n 1)"
+  [ -n "$id" ] || return 1
+  docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null
+}
+
 # app_update_env <env-file> <out-file>: rc update's hook. Writes to <out-file> what the app .env
 # becomes: the image re-resolved from its tag (lib/images.sh), then Open WebUI moved to the newest
 # release line of its major the registry has (owui_newest_minor), and never to another major. A tag
@@ -493,8 +524,13 @@ owui_db_copy() {
 # Before a move to another line (not for a patch inside the line), the database is copied
 # (owui_db_copy), because a new line migrates it and the migrations only go forward: the copy and
 # the old image are the way back. When the copy fails, so does the hook, and nothing changes.
+# A move starts only from the release line Open WebUI really runs: the running container must have
+# been created from the OPENWEBUI_IMAGE of <env-file>. When it was not (an earlier rc update wrote
+# the .env but did not finish, so the database is still the old line's), the line of <env-file> is
+# applied again, with no further move and no new copy, and the copy the earlier update made is
+# kept. When no Open WebUI container runs, the hook fails: it cannot tell.
 app_update_env() {
-  local ref image found new line old old_image
+  local ref image found new line old old_image running
   resolve_env_images "$1" "$2" || return 1
   ref="$(sed -n 's/^OPENWEBUI_IMAGE_REF=//p' "$2" | tail -n 1)"
   image="$(sed -n 's/^OPENWEBUI_IMAGE=//p' "$2" | tail -n 1)"
@@ -504,6 +540,14 @@ app_update_env() {
   if [ "$new" != "$ref" ]; then
     old="${ref##*:}"
     old_image="$(sed -n 's/^OPENWEBUI_IMAGE=//p' "$1" | tail -n 1)"
+    if ! running="$(owui_running_image)" || [ -z "$running" ]; then
+      echo "rc update: Open WebUI is not running, so rc update cannot tell which release line its database is on, nothing changed; start it first, then run rc update again" >&2
+      return 1
+    fi
+    if [ "$running" != "$old_image" ]; then
+      echo "rc update: an earlier rc update did not finish: Open WebUI still runs $running, not the OPENWEBUI_IMAGE in $1. The $old release line in $1 is applied again, without a move to a further line and with no new database copy; the copy that update made in vps-apps-backups in the $VA_OWUI_VOLUME volume is kept"
+      return 0
+    fi
     owui_db_copy "$old" || return 1
     echo "rc update: the Open WebUI database was copied first, to vps-apps-backups/webui-$old.db in the $VA_OWUI_VOLUME volume (/var/lib/docker/volumes/$VA_OWUI_VOLUME/_data/vps-apps-backups/webui-$old.db). The way back to $old: stop Open WebUI, put that copy back as webui.db (and remove webui.db-wal and webui.db-shm), set OPENWEBUI_IMAGE_REF=$ref and OPENWEBUI_IMAGE=$old_image in $1, and start it"
     owui_env_set "$2" OPENWEBUI_IMAGE_REF "$new" || return 1

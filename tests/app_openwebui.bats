@@ -602,9 +602,26 @@ signups() {
 
 # fake_db_copy: docker as a function that answers the database copy rc update makes through
 # "docker compose ... exec -T openwebui python3 -c <script> <data-dir> <line>" with the path the
-# script prints, or fails with O/copy_fail; every other call goes to the stub.
+# script prints, or fails with O/copy_fail. It also answers the running container: "docker compose
+# ... ps -q openwebui" prints its id (nothing with O/not_running), and "docker inspect --format
+# {{.Config.Image}} <id>" the image it was created from: O/running_image, or by default the
+# OPENWEBUI_IMAGE of the .env. Every other call goes to the stub.
 fake_db_copy() {
   docker() {
+    if [ "${1:-}" = compose ] && [[ " $* " == *" ps -q openwebui "* ]]; then
+      echo PS >>"$O/events"
+      [ -e "$O/not_running" ] || echo 0123456789ab
+      return 0
+    fi
+    if [ "${1:-}" = inspect ] && [ "$*" = 'inspect --format {{.Config.Image}} 0123456789ab' ]; then
+      echo INSPECT >>"$O/events"
+      if [ -f "$O/running_image" ]; then
+        cat "$O/running_image"
+      else
+        sed -n 's/^OPENWEBUI_IMAGE=//p' "$DATA/.env" | tail -n 1
+      fi
+      return 0
+    fi
     if [ "${1:-}" = compose ] && [[ " $* " == *" exec -T openwebui python3 -c "* ]]; then
       printf 'EXEC %s %s\n' "${*: -2:1}" "${*: -1}" >>"$O/events"
       if [ -e "$O/copy_fail" ]; then
@@ -641,6 +658,42 @@ fake_db_copy() {
   [[ "$output" == *"/var/lib/docker/volumes/vps-apps-openwebui_openwebui_data/_data/vps-apps-backups/webui-0.13.db"* ]]
   [[ "$output" == *"OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13"*"OPENWEBUI_IMAGE=$old_image"* ]]
   [[ "$output" == *"Open WebUI moves to the 0.14 release line"* ]]
+  # It first checked that the running container is the image of the .env, before the copy.
+  [ "$(grep -vE '^(PS|INSPECT|EXEC )' "$O/events" | wc -l)" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$O/events")" = "PS INSPECT EXEC /app/backend/data 0.13 " ]
+}
+
+@test "rc update after an unfinished earlier update applies the line of the .env again, keeps the copy and makes none" {
+  app_prepare
+  fake_db_copy
+  # An earlier rc update copied the 0.13 database and wrote 0.14 to the .env, then its pull failed:
+  # Open WebUI still runs the 0.13 image. The registry now has 0.15 as well.
+  sed -n 's/^OPENWEBUI_IMAGE=//p' "$DATA/.env" >"$O/running_image"
+  sed -i -e "s#^OPENWEBUI_IMAGE_REF=.*#OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.14#" \
+    -e "s#^OPENWEBUI_IMAGE=.*#OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.14")#" "$DATA/.env"
+  printf '%s' 'open-webui:0.16' >"$STUB_TMP/inspect_fail_match"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.14" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.14")" "$BATS_TEST_TMPDIR/out"
+  refute_grep -q '^EXEC ' "$O/events"
+  [[ "$output" == *"earlier rc update did not finish"*"$(cat "$O/running_image")"* ]]
+  [[ "$output" == *"0.14 release line"*"applied again"* ]]
+  [[ "$output" == *"no new database copy"* ]]
+  [[ "$output" != *"moves to"* ]]
+}
+
+@test "rc update stops, without a change or a copy, when Open WebUI is not running and the line would move" {
+  app_prepare
+  fake_db_copy
+  : >"$O/not_running"
+  printf '%s' 'open-webui:0.15' >"$STUB_TMP/inspect_fail_match"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Open WebUI is not running"*"start it first"* ]]
+  refute_grep -q '^EXEC ' "$O/events"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
 }
 
 @test "rc update makes no database copy for a newer patch inside the same release line" {
@@ -681,13 +734,26 @@ fake_db_copy() {
   python3 -c 'import sqlite3' 2>/dev/null || skip "no python3 with sqlite3 on this machine"
   d="$BATS_TEST_TMPDIR/data"
   mkdir -p "$d/vps-apps-backups"
-  python3 -c 'import sqlite3, sys
-c = sqlite3.connect(sys.argv[1]); c.execute("PRAGMA journal_mode=WAL")
+  : >"$d/vps-apps-backups/webui-0.12.db"
+  # A writer like Open WebUI stays connected without a checkpoint, so the 500 chats are only in
+  # webui.db-wal while the copy runs: the copy must read them through the WAL.
+  run python3 -c 'import os, sqlite3, subprocess, sys
+db = os.path.join(sys.argv[1], "webui.db")
+c = sqlite3.connect(db)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_autocheckpoint=0")
 c.execute("CREATE TABLE chat (id INTEGER PRIMARY KEY, title TEXT)")
 c.executemany("INSERT INTO chat (title) VALUES (?)", [("chat %d" % i,) for i in range(500)])
-c.commit()' "$d/webui.db"
-  : >"$d/vps-apps-backups/webui-0.12.db"
-  run python3 -c "$OWUI_DB_COPY_PY" "$d" 0.13
+c.commit()
+with open(db, "rb") as f:
+    assert b"chat 499" not in f.read(), "the data reached webui.db"
+with open(db + "-wal", "rb") as f:
+    assert b"chat 499" in f.read(), "the data is not in webui.db-wal"
+r = subprocess.run([sys.executable, "-c", sys.argv[2], sys.argv[1], "0.13"], capture_output=True, text=True)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+c.close()
+sys.exit(r.returncode)' "$d" "$OWUI_DB_COPY_PY"
   [ "$status" -eq 0 ]
   [ "$output" = "$d/vps-apps-backups/webui-0.13.db" ]
   [ "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM chat").fetchone()[0])' "$output")" = 500 ]
@@ -699,6 +765,46 @@ c.commit()' "$d/webui.db"
   run python3 -c "$OWUI_DB_COPY_PY" "$d" 0.13
   [ "$status" -ne 0 ]
   [ ! -e "$d/vps-apps-backups" ]
+}
+
+@test "a copy that fails leaves no temporary file behind and keeps the earlier copy" {
+  python3 -c 'import sqlite3' 2>/dev/null || skip "no python3 with sqlite3 on this machine"
+  d="$BATS_TEST_TMPDIR/data"
+  mkdir -p "$d/vps-apps-backups"
+  # Not a database: SQLite's backup fails on it.
+  head -c 8192 /dev/urandom >"$d/webui.db"
+  printf 'earlier' >"$d/vps-apps-backups/webui-0.12.db"
+  run python3 -c "$OWUI_DB_COPY_PY" "$d" 0.13
+  [ "$status" -ne 0 ]
+  [ "$(ls "$d/vps-apps-backups")" = webui-0.12.db ]
+  [ "$(cat "$d/vps-apps-backups/webui-0.12.db")" = earlier ]
+}
+
+@test "the copy stops before it starts when the backup directory has less free space than the database" {
+  python3 -c 'import sqlite3' 2>/dev/null || skip "no python3 with sqlite3 on this machine"
+  d="$BATS_TEST_TMPDIR/data"
+  mkdir -p "$d/vps-apps-backups"
+  python3 -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE chat (id INTEGER PRIMARY KEY, title TEXT)")
+c.executemany("INSERT INTO chat (title) VALUES (?)", [("chat %d" % i,) for i in range(500)])
+c.commit()' "$d/webui.db"
+  printf 'earlier' >"$d/vps-apps-backups/webui-0.12.db"
+  size="$(stat -c %s "$d/webui.db")"
+  # The script runs with shutil.disk_usage answering one byte less than the database needs.
+  run python3 -c 'import collections, shutil, sys
+need = int(sys.argv.pop(1))
+shutil.disk_usage = lambda p: collections.namedtuple("usage", "total used free")(need * 2, need + 1, need - 1)
+exec(sys.argv.pop(1))' "$size" "$OWUI_DB_COPY_PY" "$d" 0.13
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not enough free space"* ]]
+  [ "$(ls "$d/vps-apps-backups")" = webui-0.12.db ]
+  # With exactly enough, it copies.
+  run python3 -c 'import collections, shutil, sys
+need = int(sys.argv.pop(1))
+shutil.disk_usage = lambda p: collections.namedtuple("usage", "total used free")(need * 2, need, need)
+exec(sys.argv.pop(1))' "$size" "$OWUI_DB_COPY_PY" "$d" 0.13
+  [ "$status" -eq 0 ]
+  [ "$(ls "$d/vps-apps-backups")" = webui-0.13.db ]
 }
 
 @test "rc update stays on the installed release line when there is no newer one, and says nothing" {
