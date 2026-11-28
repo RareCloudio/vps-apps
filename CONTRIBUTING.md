@@ -266,7 +266,8 @@ docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-
 ## Credit
 
 Add yourself to the **Contributors** section of the [README](README.md#contributors) in the same
-pull request: your name, a link to your GitHub profile and what you contributed, in one line. Every
+pull request: your name, a link to your GitHub profile, a link to your company's or your own website if you
+want one, and what you contributed, in one line. Every
 kind of contribution counts: code, docs, tests, reviews and security reports. If you reported a
 security problem privately, we add you once the fix is out, if you want to be named.
 

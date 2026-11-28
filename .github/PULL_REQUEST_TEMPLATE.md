@@ -12,7 +12,7 @@
 - [ ] `bats tests/`, `scripts/lint.sh` and `scripts/check-compose.sh` pass
 - [ ] The README is updated for the change
 - [ ] A new or changed app: the smoke test (`tests/e2e/vps-smoke.sh`) ran on a fresh Ubuntu 24.04 server, with its result below and a row in the run log of `tests/e2e/README.md`, or it did not run, because:
-- [ ] I added myself to Contributors in the README
+- [ ] I added myself to Contributors in the README (with my company's website, if I want it linked)
 
 ## Smoke test
 

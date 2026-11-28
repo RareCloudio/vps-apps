@@ -230,11 +230,13 @@ The quickest local test run, with Docker: `docker build -f tests/Dockerfile -t v
 
 Maintained by [RareCloud](https://github.com/RareCloudio). Thank you to everyone who makes these apps better: code, docs, tests, reviews and security reports all count.
 
-Sending a pull request? Add yourself here in the same pull request, one line at the end of the list:
+Sending a pull request? Add yourself here in the same pull request, one line at the end of the list. You can link your company or your own website too:
 
 ```markdown
-- Your Name ([@your-handle](https://github.com/your-handle)): what you contributed, in a few words
+- Your Name ([@your-handle](https://github.com/your-handle)), [Your Company](https://example.com): what you contributed, in a few words
 ```
+
+The website link is optional; leave out `, [Your Company](https://example.com)` if you do not want one.
 
 <!-- Contributors: one line each, in the form above, newest at the end. -->
 
