@@ -12,6 +12,8 @@ VA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$VA_ROOT/lib/common.sh"
 # shellcheck source=lib/steps.sh
 . "$VA_ROOT/lib/steps.sh"
+# shellcheck source=lib/needrestart.sh
+. "$VA_ROOT/lib/needrestart.sh"
 
 usage_error() {
   echo "install.sh: $1" >&2
@@ -251,6 +253,12 @@ main() {
   parse_args "$@"
   require_ubuntu_2404
   log "install.sh: arguments ok (app=$VA_APP host=$VA_HOST ip=$VA_IP)"
+  # First, and on a ready server too: no package upgrade may restart the installer or the other
+  # units that must not be cut short (lib/needrestart.sh).
+  if ! needrestart_protect; then
+    log "install.sh: cannot write $(p /etc/needrestart/conf.d/vps-apps.conf)"
+    exit 1
+  fi
   if already_ready; then
     log "install.sh: already ready, nothing to do"
     return 0

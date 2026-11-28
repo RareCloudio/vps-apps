@@ -294,5 +294,32 @@ WantedBy=timers.target
 UNIT_END
 chmod 0644 "$R/etc/systemd/system/vps-apps-install.service" "$R/etc/systemd/system/vps-apps-install.timer"
 
+# needrestart runs at the end of every apt run and must never restart the installer: systemctl would
+# wait for the new run, and the new run for the dpkg lock that apt run holds. Written before the
+# timer can start the installer, through a temp name that its conf.d/*.conf never reads. The same
+# bytes as base/files/needrestart-vps-apps.conf, which install.sh and rc update write (tests check).
+(
+  umask 022
+  mkdir -p "$R/etc/needrestart/conf.d"
+)
+cat >"$R/etc/needrestart/conf.d/vps-apps.conf.tmp" <<'VPS_APPS_NEEDRESTART_END_7f3a'
+# vps-apps: the units needrestart must never restart after a package upgrade.
+# Written by vps-apps (the first-boot recipe, install.sh and rc update) and replaced whole each time.
+# needrestart evaluates every /etc/needrestart/conf.d/*.conf after needrestart.conf, so these lines
+# add keys to its override_rc defaults. A key set to 0 means: do not restart.
+#
+# The installer runs apt. A restart of this oneshot unit waits until the new run has finished, and
+# that run waits for the dpkg lock that the apt run which called needrestart still holds.
+$nrconf{override_rc}->{qr(^vps-apps-install\.service$)} = 0;
+# A runner registration uses a request the page hands over once; a restart loses it.
+$nrconf{override_rc}->{qr(^vps-apps-(ghrunner|glrunner)-register\.service$)} = 0;
+# The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
+$nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
+# vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
+# does not wait on apt, and it is how the runner picks up a patched library.
+VPS_APPS_NEEDRESTART_END_7f3a
+chmod 0644 "$R/etc/needrestart/conf.d/vps-apps.conf.tmp"
+mv -f "$R/etc/needrestart/conf.d/vps-apps.conf.tmp" "$R/etc/needrestart/conf.d/vps-apps.conf"
+
 systemctl daemon-reload
 systemctl enable --now vps-apps-install.timer
