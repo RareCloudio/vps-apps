@@ -292,6 +292,51 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
 }
 
+@test "the login limit plugin is written on every run and mounted read-only as a must-use plugin" {
+  app_prepare
+  [ "$(stat -c %a "$DATA/vps-apps-login-limit.php")" = 644 ]
+  cmp "$DATA/vps-apps-login-limit.php" "$APP_DIR/vps-apps-login-limit.php"
+  # Written again on every run, without touching the .env.
+  printf 'broken\n' >"$DATA/vps-apps-login-limit.php"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  app_prepare
+  cmp "$DATA/vps-apps-login-limit.php" "$APP_DIR/vps-apps-login-limit.php"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  # In compose.yml, so every start mounts it: setup, exposure, rc update and rc domain add alike.
+  # WordPress and WP-CLI load the same site.
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    for s in wordpress cli; do
+      [ "$(jq -r --arg s "$s" '[.services[$s].volumes[] | select(.type == "bind" and .target == "/var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php") | "\(.source) \(.read_only)"] | join(",")' <<<"$cfg")" = \
+        "/opt/vps-apps-data/wordpress/vps-apps-login-limit.php true" ]
+    done
+  done
+}
+
+@test "the login limit plugin passes its unit test" {
+  command -v php >/dev/null || skip "php is not installed"
+  run php "$ROOT_DIR/tests/php/login-limit-test.php"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "${lines[-1]}" = "all cases passed" ]
+}
+
+@test "the login limit plugin keeps to itself: no settings, no outside call, no way to turn it off from the admin" {
+  f="$APP_DIR/vps-apps-login-limit.php"
+  head -n 1 "$f" | grep -qxF '<?php'
+  grep -qE '^ \* Plugin Name: ' "$f"
+  grep -qxF ' * License: MIT' "$f"
+  grep -qxF "defined( 'ABSPATH' ) || exit;" "$f"
+  refute_grep -qE 'wp_remote_|curl_|fsockopen|file_get_contents|stream_socket|add_option|update_option|register_setting|add_menu_page|add_options_page|add_submenu_page|error_log|mail\(' "$f"
+  # The limits it documents are the ones it applies.
+  grep -qxF 'const VPS_APPS_LL_MAX_FAILS = 5;' "$f"
+  grep -qxF 'const VPS_APPS_LL_WINDOW    = 10 * MINUTE_IN_SECONDS;' "$f"
+  grep -qxF 'const VPS_APPS_LL_FIRST     = 10 * MINUTE_IN_SECONDS;' "$f"
+  grep -qxF 'const VPS_APPS_LL_CAP       = HOUR_IN_SECONDS;' "$f"
+  grep -qF "array( 'response' => 429 )" "$f"
+}
+
 @test "the compose files are base and setup, then base and expose once the marker exists" {
   app_prepare
   run app_compose_files

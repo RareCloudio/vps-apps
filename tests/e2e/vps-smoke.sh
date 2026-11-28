@@ -1328,8 +1328,25 @@ check_15_forgejo() {
     { fail "ssh-keyscan -p 2222 $HOST returned no host key"; return 1; }
 }
 
+# wp_login_out <password file> [curl args...]: a wp-login.php login as admin from this PC; prints the
+# HTTP status and the redirect address.
+wp_login_out() {
+  local pwf="$1"
+  shift
+  curl_t -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$@" \
+    -b 'wordpress_test_cookie=WP%20Cookie%20check' --data-urlencode 'log=admin' \
+    --data-urlencode "pwd@$(winpath "$pwf")" --data-urlencode 'testcookie=1' \
+    "https://$HOST/wp-login.php" 2>/dev/null || true
+}
+
+# wp_cli_cmd <wp args>: the remote command that runs WP-CLI on the exposed site, as the README shows.
+wp_cli_cmd() {
+  printf '%s' 'cd /opt/vps-apps/current/apps/wordpress && docker compose -f compose.yml -f compose.expose.yml'
+  printf ' %s' '--env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp' "$@"
+}
+
 check_16_wordpress() {
-  local pwf="$TMP/app.pw" hdrs="$TMP/wp.headers" out path
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" hdrs="$TMP/wp.headers" out path n
   [ "$APP" = wordpress ] || { fail "needs --app wordpress"; return 1; }
   ensure_ready || return 1
   app_pw_file "$pwf"
@@ -1360,6 +1377,31 @@ check_16_wordpress() {
       "https://$HOST$path" 2>/dev/null)" || out=""
     [ "$out" = 403 ] || { fail "POST $path answered HTTP '$out', expected 403"; return 1; }
   done
+  # The login limit plugin: five wrong passwords from this PC lock its address. WordPress answers a
+  # wrong password with its form again (200); the plugin then refuses with 429 before WordPress
+  # checks anything, the right password and a forged client address included. The VPS's own address
+  # is not locked. The README's way out, WP-CLI's "wp transient delete --all", lifts the lock, and the
+  # right password logs in again.
+  say "wordpress: five wrong passwords lock this PC's address with 429, the right password too, until WP-CLI clears it"
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  for n in 1 2 3 4 5; do
+    out="$(wp_login_out "$bad")"
+    [ "${out%% *}" = 200 ] || { rm -f "$bad"; fail "wrong password $n answered '$out', expected WordPress's form again (200)"; return 1; }
+  done
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 429 ] || { rm -f "$bad"; fail "a sixth wrong password answered '$out', expected 429"; return 1; }
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  [ "${out%% *}" = 429 ] || { rm -f "$bad" "$pwf"; fail "the right password from the locked address answered '$out', expected 429"; return 1; }
+  out="$(wp_login_out "$pwf" -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Real-IP: 203.0.113.9')"
+  [ "${out%% *}" = 429 ] || { rm -f "$bad" "$pwf"; fail "the right password with a forged address answered '$out', expected 429"; return 1; }
+  out="$(vcmd "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --resolve $HOST:443:127.0.0.1 --data 'log=admin&pwd=vps-smoke-wrong&testcookie=1' -b 'wordpress_test_cookie=WP%20Cookie%20check' https://$HOST/wp-login.php" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 200 ] || { rm -f "$bad" "$pwf"; fail "a wrong password from the VPS's own address answered '$out', expected 200: the lock is not per address"; return 1; }
+  vcmd_t 300 "$(wp_cli_cmd transient delete --all)" >/dev/null 2>&1 || { rm -f "$bad" "$pwf"; fail "wp transient delete --all failed"; return 1; }
+  out="$(wp_login_out "$pwf")"
+  rm -f "$bad" "$pwf"
+  [ "$out" = "302 https://$HOST/wp-admin/" ] ||
+    { fail "after wp transient delete --all the right password answered '$out', expected a 302 to https://$HOST/wp-admin/"; return 1; }
 }
 
 # uk_cmd <mode>: the remote command that runs apps/uptimekuma/admin.js <mode> https://<host> with the

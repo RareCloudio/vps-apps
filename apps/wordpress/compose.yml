@@ -63,6 +63,8 @@ services:
       - wordpress_data:/var/www/html
       # PHP's own 2M upload limit refuses a phone photo or a theme zip.
       - /opt/vps-apps-data/wordpress/php.ini:/usr/local/etc/php/conf.d/vps-apps.ini:ro
+      # The login limit, a must-use plugin (apps/wordpress/app.sh, app_prepare).
+      - /opt/vps-apps-data/wordpress/vps-apps-login-limit.php:/var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php:ro
 
   # WP-CLI, run one-off with "run --rm cli wp ...", never started by "up" (profile). It shares the
   # site files and the database network. The image runs as Alpine's www-data (uid 82); the site's
@@ -80,6 +82,7 @@ services:
       HOME: /tmp
     volumes:
       - wordpress_data:/var/www/html
+      - /opt/vps-apps-data/wordpress/vps-apps-login-limit.php:/var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php:ro
 
 volumes:
   db_data:

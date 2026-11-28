@@ -67,9 +67,16 @@ wp_secret() {
   printf '%s' "$s"
 }
 
-# app_prepare: php.ini on every run, then the .env, created once. An existing .env is kept as it is,
-# so every secret stays byte-identical on a re-run. Every image is resolved and every secret made
-# before anything is written. The host goes into PHP code (WP_HOME), so it must be a plain name.
+# app_prepare: php.ini and the login limit plugin on every run, then the .env, created once. An
+# existing .env is kept as it is, so every secret stays byte-identical on a re-run. Every image is
+# resolved and every secret made before anything is written. The host goes into PHP code (WP_HOME),
+# so it must be a plain name.
+#
+# The plugin (vps-apps-login-limit.php, in this directory) limits wrong logins, which WordPress core
+# does not. compose.yml mounts it read-only into wp-content/mu-plugins, where WordPress loads every
+# file without a way to turn it off from the admin, and every start mounts it again (rc update and
+# rc domain add included). Docker makes the mount point inside the site volume; the image copies
+# WordPress around it on its first start and leaves mu-plugins alone afterwards.
 app_prepare() {
   local data wp_image cli_image db_image line key out="" k
   if ! valid_hostname "${VA_HOST:-}"; then
@@ -79,6 +86,7 @@ app_prepare() {
   data="$(app_data_dir)"
   mkdir -p "$data"
   write_atomic "$data/php.ini" 0644 <"$VA_APP_DIR/php.ini" || return 1
+  write_atomic "$data/vps-apps-login-limit.php" 0644 <"$VA_APP_DIR/vps-apps-login-limit.php" || return 1
   [ ! -f "$data/.env" ] || return 0
 
   wp_image="$(resolve_image_digest "$VA_WORDPRESS_IMAGE_REF")" || return 1
