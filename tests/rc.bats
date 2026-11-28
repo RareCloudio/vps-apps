@@ -124,6 +124,33 @@ APP
   grep -qE "^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$" "$STUB_TMP/docker.log"
 }
 
+# A server moved to newer code runs rc update, not install.sh: rc update puts the needrestart
+# exclusion of that code in place (lib/needrestart.sh).
+@test "rc update writes the needrestart exclusion, replacing an older copy" {
+  local conf
+  conf="$(p /etc/needrestart/conf.d/vps-apps.conf)"
+  mkdir -p "$(dirname "$conf")"
+  printf '# old\n' >"$conf"
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  cmp "$BATS_TEST_DIRNAME/../base/files/needrestart-vps-apps.conf" "$conf"
+  [ "$(stat -c %a "$conf")" = 644 ]
+}
+
+@test "rc update that cannot write the needrestart exclusion says so and still updates" {
+  mkdir -p "$(p /etc/needrestart)"
+  # A file where the directory belongs: the exclusion cannot be written.
+  : >"$(p /etc/needrestart/conf.d)"
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update: could not write $(p /etc/needrestart/conf.d/vps-apps.conf)"* ]]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
 @test "rc update that cannot resolve a digest changes nothing and pulls nothing" {
   printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
   printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"

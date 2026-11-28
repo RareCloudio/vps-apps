@@ -10,11 +10,14 @@
 #      resolve_env_images: write the new content to the second file, change nothing else, fail when
 #      something cannot be resolved). Both .env files are resolved first and written only when both
 #      resolved, so a failure leaves every image as it was and nothing is pulled or restarted.
+# First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
+# runs rc update, not install.sh. A failure there is reported and does not stop the update.
 rc_update() {
   local proxy app_env tmp resolve_app=resolve_env_images
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
+  needrestart_protect || echo "rc update: could not write $(p /etc/needrestart/conf.d/vps-apps.conf)" >&2
   proxy="$(p /opt/vps-apps-data/proxy)"
   app_env="$(p "/opt/vps-apps-data/$VA_APP/.env")"
   if declare -F app_fill_env >/dev/null && ! app_fill_env "$app_env"; then
