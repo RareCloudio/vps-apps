@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-Turn a fresh Ubuntu 24.04 server into a properly set up app server, with HTTPS and an admin account, in minutes: a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma or Grafana, or a self-hosted runner for GitHub Actions or GitLab CI.
+Turn a fresh Ubuntu 24.04 server into a properly set up app server, with HTTPS and an admin account, in minutes: a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI or Qdrant, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 You get:
 
@@ -36,12 +36,12 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `ghrunner` or `glrunner` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `ghrunner` or `glrunner` |
 | `--host` | A domain name for this server. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner (your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, and the user `admin` of the runner apps' registration page. The Docker app does not use it. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, the API key of Qdrant, and the user `admin` of the runner apps' registration page. The Docker app does not use it. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
-| `--admin-email` | Optional. The n8n owner login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
+| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 
@@ -154,6 +154,30 @@ That push address is the only part of Loki on the internet. Loki's query API and
 Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
 
 Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prometheus from `v3` and node-exporter from `v1`. `rc update` moves each to the newest release of the major version it runs, and never to another major version, because their database migrations only go forward. Back up the `vps-apps-grafana_grafana_data`, `vps-apps-grafana_loki_data` and `vps-apps-grafana_prometheus_data` volumes.
+
+### openwebui
+
+Open WebUI, a chat interface for AI models, on its built-in SQLite database. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+
+Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+
+Add more domains with `rc domain add <domain>`. Open WebUI answers on every name, and the chat works on each. If you set up sign-in with another provider (OAuth), first set **WebUI URL** in **Admin Panel** > **Settings** > **General** to the address people use.
+
+Open WebUI runs from the newest release line of Open WebUI 0 at install, for example `0.13`, which follows its newest patch release. `rc update` moves it to the newest release line of the same major version, and never to another major version, because its database migrations only go forward. Back up the `vps-apps-openwebui_openwebui_data` volume: it holds the database, the uploaded files and your connection keys.
+
+### qdrant
+
+Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is your password when that is 32 to 128 printable ASCII characters without spaces (Qdrant also signs access tokens with it, and recommends at least 32). Otherwise a strong key is generated and saved to `/root/vps-apps-credentials.txt`. Send it in the `api-key` header, or paste it when the dashboard asks for it.
+
+Qdrant can only check the key against the key itself, not against a hash, so the key is also in Qdrant's settings file on the server, `/opt/vps-apps-data/qdrant/config/vps-apps.yaml`, which only root can read. It is in no other file, container setting or log.
+
+Access tokens (Qdrant's JWT RBAC) are on. Instead of giving your apps the key, give each one a token signed with the key that allows reading or writing only the collections it needs. The dashboard makes them on its **Access Tokens** page; see [Granular Access API Keys](https://qdrant.tech/documentation/security/#granular-access-api-keys). A new key makes every token invalid.
+
+Clients use the REST API on port 443. Give them the port with the address, since the clients default to 6333: in Python, `QdrantClient(url="https://<your host>:443", api_key=...)`. gRPC is not served, so leave `prefer_grpc` off. Qdrant sends no usage statistics.
+
+Add more domains with `rc domain add <domain>`: Qdrant answers on every name.
+
+Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of the line the server runs, then the next line, and it says which. Run it again until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
 
 ### ghrunner
 

@@ -41,8 +41,8 @@ open sign-up, or a way around the runner page's login or token checks.
 ## What is not
 
 The apps and tools we install are their own projects: n8n, Nextcloud, Forgejo, WordPress, Uptime
-Kuma, Grafana, Loki, Prometheus, the GitHub Actions runner, GitLab Runner, Docker, Caddy, Ubuntu and
-the rest. Please report their vulnerabilities to them.
+Kuma, Grafana, Loki, Prometheus, Open WebUI, Qdrant, the GitHub Actions runner, GitLab Runner,
+Docker, Caddy, Ubuntu and the rest. Please report their vulnerabilities to them.
 
 If an upstream problem can only be reached because of how we set the app up, for example a setting
 we turn on or a port we open, that part is ours. Tell us.
