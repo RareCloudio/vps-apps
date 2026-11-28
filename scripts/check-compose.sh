@@ -62,8 +62,8 @@ qd=apps/qdrant
 check $qd/compose.yml $qd/compose.setup.yml
 check $qd/compose.yml $qd/compose.expose.yml
 # The CI runner apps have no setup overlay: before exposure the stack is compose.yml alone. They need
-# the page's user and group and the login hash (single-quoted bcrypt in the real .env).
-export PAGE_UID=999 PAGE_GID=999 RUNNER_PAGE_AUTH_HASH=ci
+# the page's user and group.
+export PAGE_UID=999 PAGE_GID=999
 for rn in apps/ghrunner apps/glrunner; do
   check "$rn/compose.yml"
   check "$rn/compose.yml" "$rn/compose.expose.yml"

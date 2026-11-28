@@ -3,6 +3,7 @@
 # covered in tests/app_ghrunner.bats; this file covers GitLab Runner itself and what differs for
 # GitLab on the shared parts.
 load test_helper
+load page_helper
 
 # Token prefixes kept out of the fixtures' text, so the CI gitleaks step does not read a test
 # token as a real one: the fixtures that carry a prefix are built from these at run time.
@@ -35,9 +36,7 @@ setup() {
   VA_PASSWORD_FILE="$PWF"
   TOKEN="$(printf '%st1_AbCdEfGhIjKlMnOpQrStUv' "$GLRT")"
   fake_host
-  mkdir -p "$(p /opt/vps-apps-data/proxy)"
-  printf 'CADDY_IMAGE=lucaslorentz/caddy-docker-proxy@sha256:%s\n' "$(printf 'c%.0s' $(seq 64))" \
-    >"$(p /opt/vps-apps-data/proxy/.env)"
+  PAGE_HOST=r.example.com
   mkdir -p "$(p /proc)"
   printf 'MemTotal:        2014352 kB\nMemFree:          100000 kB\n' >"$(p /proc/meminfo)"
   nproc() { echo 2; }
@@ -90,10 +89,8 @@ stub_curl() {
   }
 }
 
-FAKE_HASH='$2a$14$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0'
-
-# stub_docker: a docker whose runner container is a directory, $F. "docker run" is the
-# hash-password call. "compose ... exec" is logged in docker.log and acts on $F:
+# stub_docker: a docker whose runner container is a directory, $F. "compose ... exec" is logged in
+# docker.log and acts on $F:
 #   sh -c "umask 077 && cat >config.new.toml"   stdin into $F/candidate
 #   gitlab-runner register ...                  records the CI_SERVER_TOKEN it got from its
 #                                               environment (exec -e) in $F/seen_token, appends a
@@ -111,12 +108,6 @@ FAKE_HASH='$2a$14$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0'
 # Every other call goes to the stub on PATH.
 stub_docker() {
   docker() {
-    if [ "${1:-}" = run ]; then
-      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
-      cat >"$F/hash_stdin"
-      printf '%s\n' "$FAKE_HASH"
-      return 0
-    fi
     if [[ " $* " != *" exec "* ]]; then
       command docker "$@"
       return
@@ -240,6 +231,8 @@ digest_of() {
 @test "app_prepare sets up the page user, the inbox and the register units for glrunner, and no runner user" {
   app_prepare
   grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-page' "$STUB_TMP/calls.log"
+  grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
   refute_grep -q 'ghrunner\|usermod' "$STUB_TMP/calls.log"
   [ "$(stat -c %a "$RUN/inbox")" = 700 ]
   [ "$(stat -c %a "$RUN/work")" = 700 ]
@@ -272,8 +265,9 @@ digest_of() {
   [ "$(jq -r .services.page.read_only <<<"$cfg")" = true ]
   [ "$(jq -r '.services.page.cap_drop | join(",")' <<<"$cfg")" = ALL ]
   [ "$(jq -r '.services.page.environment.RUNNER_KIND' <<<"$cfg")" = gitlab ]
-  [ "$(jq -r '.services.page.volumes[1].source' <<<"$cfg")" = /run/vps-apps-glrunner/inbox ]
-  [ "$(jq -r '.services.page.volumes[2] | "\(.source) \(.read_only)"' <<<"$cfg")" = "/opt/vps-apps-data/glrunner/status true" ]
+  [ "$(jq -r '.services.page.volumes[2].source' <<<"$cfg")" = /run/vps-apps-glrunner/inbox ]
+  [ "$(jq -r '.services.page.volumes[3] | "\(.source) \(.read_only)"' <<<"$cfg")" = "/opt/vps-apps-data/glrunner/status true" ]
+  [ "$(jq -r '.services.page.volumes[4] | "\(.source) \(.target) \(.read_only)"' <<<"$cfg")" = "/run/vps-apps-auth /auth true" ]
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
   # The page service is the same as ghrunner's but for the app's own paths and kind.
   diff <(sed -n '/^  page:/,/^volumes:/p' "$APP_DIR/compose.yml" | grep -v '^volumes:' | grep -v '^$' | sed 's/glrunner/APP/g; s/gitlab/KIND/') \
@@ -281,13 +275,12 @@ digest_of() {
   cmp "$APP_DIR/compose.expose.yml" "$ROOT_DIR/apps/ghrunner/compose.expose.yml"
 }
 
-@test "after exposure the page alone joins the proxy network behind the login; the runner stays off it" {
+@test "after exposure the page alone joins the proxy network, with its own login; the runner stays off it" {
   app_prepare
-  app_create_admin "$PWF"
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
   [ "$(jq -r '.services["gitlab-runner"].networks | keys | join(",")' <<<"$cfg")" = default ]
-  [ "$(jq -r '.services.page.labels["caddy.basic_auth.admin"] | gsub("\\$\\$"; "$")' <<<"$cfg")" = "$FAKE_HASH" ]
+  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy" ]
   [ "$(jq -r '.services.page.labels.caddy' <<<"$cfg")" = glrunner-ab12cd.example.com ]
   [ "$(jq -r '.services["gitlab-runner"].labels // {} | length' <<<"$cfg")" = 0 ]
 }
@@ -553,31 +546,33 @@ teardown() {
     kill "$PAGE_PID" 2>/dev/null || true
     wait "$PAGE_PID" 2>/dev/null || true
   fi
+  stop_auth
 }
 
+# start_page: the GitLab page and its password check, logged in with the root password; the page
+# itself in $F/page.html and the session's CSRF value in CSRF.
 start_page() {
   command -v python3 >/dev/null || skip "no python3 on this machine"
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
   PAGE_INBOX="$BATS_TEST_TMPDIR/inbox"
   PAGE_LOG="$BATS_TEST_TMPDIR/page.log"
   mkdir -p "$PAGE_INBOX"
   printf '{"state":"none","message":"Not registered yet.","url":"","updated":""}' >"$BATS_TEST_TMPDIR/status.json"
   RUNNER_KIND=gitlab RUNNER_PAGE_INBOX="$PAGE_INBOX" RUNNER_PAGE_STATUS="$BATS_TEST_TMPDIR/status.json" \
-    RUNNER_PAGE_BIND=127.0.0.1 RUNNER_PAGE_PORT=0 python3 -I "$COMMON_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
+    RUNNER_PAGE_BIND=127.0.0.1 RUNNER_PAGE_PORT=0 PAGE_AUTH_SOCKET="$(p /run/vps-apps-auth/auth.sock)" \
+    python3 -I "$COMMON_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
   PAGE_PID=$!
-  for _ in $(seq 100); do
-    port="$(sed -n 's/^listening on \([0-9]*\)$/\1/p' "$PAGE_LOG")"
-    [ -z "$port" ] || break
-    sleep 0.05
-  done
-  [ -n "$port" ]
-  PAGE_URL="http://127.0.0.1:$port"
-  real_curl -sS -D "$F/page.head" -o "$F/page.html" "$PAGE_URL/"
-  CSRF="$(sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' "$F/page.html")"
+  wait_listening "$PAGE_LOG"
+  PAGE_URL="http://127.0.0.1:$PAGE_PORT"
+  page_login "$PAGE_URL" ""
+  [ "$LOGIN_CODE" = 303 ]
+  real_curl -sS -D "$F/page.head" -o "$F/page.html" -b "$COOKIE" -H "Host: $PAGE_HOST" "$PAGE_URL/"
+  CSRF="$(csrf_of "$F/page.html")"
 }
 
 page_post() {
-  real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "rc_csrf=$CSRF" -H "Host: r.example.com" \
-    -H "Origin: https://r.example.com" --data-urlencode "csrf=$CSRF" "$@" "$PAGE_URL/"
+  real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "$COOKIE" -H "Host: $PAGE_HOST" \
+    -H "Origin: https://$PAGE_HOST" --data-urlencode "csrf=$CSRF" "$@" "$PAGE_URL/"
 }
 
 @test "the GitLab page explains where the glrt- token is, and queues a valid request with a normalized address" {

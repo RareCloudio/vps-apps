@@ -207,8 +207,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     app_get(path, session) and app_post(path, form, session) run only with a session; they answer
     through page, redirect or send and return True, or return False for a path they do not have (a
-    404). The form of app_post is ASCII only, its CSRF value already checked. script, when a page
-    sets it, is added to every logged-in page and allowed by its hash."""
+    404). post_paths names the paths, under the prefix, that take a form: a POST anywhere else is a
+    404 before anything is read. The form of app_post is ASCII only, its CSRF value already checked.
+    script, when a page sets it, is added to every logged-in page and allowed by its hash."""
 
     server_version = "vps-apps-page"
     sys_version = ""
@@ -216,6 +217,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     timeout = 15
     title = "Server page"
     script = None
+    post_paths = ()
 
     @property
     def prefix(self):
@@ -402,7 +404,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         split = urllib.parse.urlsplit(self.path)
         p = self.prefix
-        if split.query or not (split.path + "/").startswith(p + "/"):
+        known = {p + "/login", p + "/logout"} | {p + path for path in self.post_paths}
+        if split.query or split.path not in known:
             self.discard(self.content_length())
             self.text(404, "not found")
             return
@@ -494,13 +497,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return False
 
 
-def run(handler, port=8080, prefix=""):
-    """Serves the page for ever on 0.0.0.0:port, inside its container."""
+def run(handler, bind="0.0.0.0", port=8080, prefix="", auth_socket=AUTH_SOCKET):
+    """Serves the page for ever, inside its container on 0.0.0.0:8080. It prints the port it took
+    (tests pass port 0)."""
     import signal
 
     # As PID 1 in its container, Python would ignore SIGTERM without a handler of its own.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    server = make_server(handler, "0.0.0.0", port, prefix=prefix)
+    server = make_server(handler, bind, port, prefix=prefix, auth_socket=auth_socket)
     sys.stderr.write(f"listening on {server.server_address[1]}\n")
     sys.stderr.flush()
     server.serve_forever()

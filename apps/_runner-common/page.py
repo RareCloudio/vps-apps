@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """The registration page of the CI runner apps (ghrunner, glrunner).
 
-It is what https://<host>/ serves on a runner server, behind Caddy basic auth (the caddy labels in
-the app's compose.expose.yml). It runs as an unprivileged user on a read-only root filesystem, with
-no Docker socket, and does three things only:
+It is what https://<host>/ serves on a runner server. The login, the sessions and CSRF are the
+shared server page's (apps/_page-common/pagelib.py): nothing here shows without a session, and a
+session needs the server's root password, which the host's password check service verifies. The
+page runs as an unprivileged user on a read-only root filesystem, with no Docker socket, and does
+three things only:
   - it shows the registration status that the root unit on the host writes (/status/status.json,
     mounted read-only);
   - it shows one form for the GitHub or GitLab address and the token, and validates both;
@@ -16,32 +18,25 @@ The validation rules here and in runner.sh (runner_valid_url, runner_valid_token
 rules; tests/app_ghrunner.bats and tests/app_glrunner.bats check that both agree.
 """
 
-import base64
-import hashlib
-import hmac
 import html
-import http.cookies
-import http.server
 import json
 import os
 import re
-import secrets
-import signal
 import sys
 import tempfile
-import urllib.parse
+
+# The shared page library, mounted beside this file's directory (apps/_page-common), as in the repo.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_page-common"))
+import pagelib  # noqa: E402
 
 KIND = os.environ.get("RUNNER_KIND", "")
 INBOX = os.environ.get("RUNNER_PAGE_INBOX", "/inbox")
 STATUS = os.environ.get("RUNNER_PAGE_STATUS", "/status/status.json")
 BIND = os.environ.get("RUNNER_PAGE_BIND", "0.0.0.0")
 PORT = int(os.environ.get("RUNNER_PAGE_PORT", "8080"))
-# The largest form and the largest status file this page reads.
-MAX_BODY = 4096
-# One value per process, in a SameSite=Strict cookie and in the form (double submit). A restart
-# makes a form that is still open stale; reloading the page fixes it.
-CSRF = secrets.token_urlsafe(32)
-COOKIE = "rc_csrf"
+AUTH_SOCKET = os.environ.get("PAGE_AUTH_SOCKET", pagelib.AUTH_SOCKET)
+# The largest status file this page reads.
+MAX_STATUS = 4096
 
 GH_URL = re.compile(r"https://github\.com/[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?(?:/[A-Za-z0-9._-]{1,100})?")
 GH_TOKEN = re.compile(r"[A-Za-z0-9_-]{20,255}")
@@ -169,31 +164,13 @@ TEXTS = {
     },
 }
 
-STYLE = (
-    "body{font-family:system-ui,sans-serif;margin:0;background:#f4f6fb;color:#0b1120}"
-    "main{max-width:40rem;margin:0 auto;padding:1.5rem 1rem}"
-    "section{background:#fff;border-radius:8px;padding:1rem 1.25rem;margin:1rem 0}"
-    "h1{font-size:1.5rem}h2{font-size:1.1rem;margin-top:0}"
-    "label{display:block;font-weight:600;margin-top:.75rem}"
-    "input{width:100%;box-sizing:border-box;padding:.5rem;font:inherit;margin-top:.25rem}"
-    "button{margin-top:1rem;padding:.5rem 1.25rem;font:inherit;background:#8b5cf6;color:#fff;border:0;border-radius:6px}"
-    ".error{border-left:4px solid #dc2626}.state-registered{border-left:4px solid #16a34a}"
-    ".state-failed{border-left:4px solid #dc2626}.state-working,.state-queued{border-left:4px solid #8b5cf6}"
-    "code{background:#eef0f6;padding:0 .2rem}"
-)
-CSP = (
-    "default-src 'none'; style-src 'sha256-"
-    + base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()
-    + "'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-)
-
 
 def read_status():
     """The status the root unit wrote, each field a string; a placeholder when it cannot be read."""
     try:
         with open(STATUS, "rb") as f:
-            raw = f.read(MAX_BODY + 1)
-        if len(raw) > MAX_BODY:
+            raw = f.read(MAX_STATUS + 1)
+        if len(raw) > MAX_STATUS:
             raise ValueError("too large")
         status = json.loads(raw.decode("utf-8"))
         if not isinstance(status, dict):
@@ -227,7 +204,8 @@ def queue(url, token):
     return True
 
 
-def render(kind, error=None, url_value=""):
+def render(kind, session, error=None, url_value=""):
+    """The page's body for a logged-in visitor, and whether it reloads itself."""
     t = TEXTS[kind]
     status = read_status()
     state = "queued" if pending() else status["state"]
@@ -238,18 +216,7 @@ def render(kind, error=None, url_value=""):
     else:
         message = status["message"] or "Not registered yet."
     esc = html.escape
-    lines = [
-        "<!doctype html>",
-        '<html lang="en"><head><meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    ]
-    if state in ("queued", "working"):
-        lines.append('<meta http-equiv="refresh" content="5">')
-    lines += [
-        f"<title>{esc(t['title'])}</title><style>{STYLE}</style></head><body><main>",
-        f"<h1>{esc(t['title'])}</h1>",
-        f'<section class="state-{esc(state)}"><h2>Status</h2><p>{esc(message)}</p>',
-    ]
+    lines = [f'<section class="state-{esc(state)}"><h2>Status</h2><p>{esc(message)}</p>']
     if status["url"]:
         lines.append(f"<p>Registered with <code>{esc(status['url'])}</code>.</p>")
     if status["updated"]:
@@ -259,7 +226,7 @@ def render(kind, error=None, url_value=""):
         lines.append(f'<section class="error"><p>{esc(error)}</p></section>')
     lines += [
         '<section><h2>Register</h2><form method="post" action="/">',
-        f'<input type="hidden" name="csrf" value="{esc(CSRF)}">',
+        pagelib.Handler.csrf_field(session),
         f'<label for="url">{esc(t["url_label"])}</label>',
         f'<input id="url" name="url" type="url" required maxlength="255" placeholder="{esc(t["url_hint"])}" value="{esc(url_value)}">',
         f'<label for="token">{esc(t["token_label"])}</label>',
@@ -267,169 +234,43 @@ def render(kind, error=None, url_value=""):
         '<button type="submit">Register</button></form></section>',
         f"<section><h2>Where to find the token</h2>{t['help']}</section>",
         f"<section><h2>Before you register</h2><p>{esc(t['warning'])}</p></section>",
-        "</main></body></html>",
     ]
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines), state in ("queued", "working")
 
 
-class Page(http.server.BaseHTTPRequestHandler):
-    server_version = "runner-page"
-    sys_version = ""
-    # A client that stalls is dropped, so it cannot hold this one-request-at-a-time server.
-    timeout = 15
+class Page(pagelib.Handler):
+    """The registration page at /, behind the shared login."""
 
-    # The access log: method, path without its query, and status. Never a header or a body. The
-    # container's own health check every 30 seconds is left out.
-    def log_request(self, code="-", size="-"):
-        path = urllib.parse.urlsplit(self.path).path if isinstance(getattr(self, "path", None), str) else "-"
-        if path == "/healthz" and code == 200:
-            return
-        sys.stderr.write(f"{getattr(self, 'command', '-')} {path[:100]} {code}\n")
+    post_paths = ("/",)
 
-    def log_error(self, format, *args):
-        code = args[0] if args and isinstance(args[0], int) else "-"
-        sys.stderr.write(f"rejected a request ({code})\n")
+    def show(self, code, session, error=None, url_value=""):
+        body, refresh = render(KIND, session, error, url_value)
+        self.page(code, body, session, refresh)
 
-    def log_message(self, format, *args):
-        pass
-
-    def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
-        data = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        # same-origin, not no-referrer: under no-referrer browsers send "Origin: null" with the form's
-        # POST (Fetch standard, "append a request Origin header"), which same_origin() refuses.
-        # same-origin still sends nothing to another site.
-        self.send_header("Referrer-Policy", "same-origin")
-        for name, value in headers:
-            self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(data)
-
-    def page(self, code, error=None, url_value=""):
-        cookie = f"{COOKIE}={CSRF}; Path=/; Secure; HttpOnly; SameSite=Strict"
-        self.send(code, render(KIND, error, url_value), headers=[("Set-Cookie", cookie)])
-
-    def do_GET(self):
-        path = urllib.parse.urlsplit(self.path).path
-        if path == "/":
-            self.page(200)
-        elif path == "/healthz":
-            self.send(200, "ok", "text/plain; charset=utf-8")
-        else:
-            self.send(404, "not found", "text/plain; charset=utf-8")
-
-    def same_origin(self, form):
-        """The CSRF checks: the form value and the cookie both carry this process's value, and the
-        browser's own Origin and Sec-Fetch-Site headers, when sent, say the form came from here."""
-        cookies = http.cookies.SimpleCookie()
-        try:
-            for raw in self.headers.get_all("Cookie") or []:
-                cookies.load(raw)
-        except http.cookies.CookieError:
+    def app_get(self, path, session):
+        if path != "/":
             return False
-        sent = cookies[COOKIE].value if COOKIE in cookies else ""
-        want = CSRF.encode()
-        if not (hmac.compare_digest(sent.encode(), want) and hmac.compare_digest(form.get("csrf", "").encode(), want)):
+        self.show(200, session)
+        return True
+
+    def app_post(self, path, form, session):
+        if path != "/":
             return False
-        origins = self.headers.get_all("Origin") or []
-        sites = self.headers.get_all("Sec-Fetch-Site") or []
-        if len(origins) > 1 or len(sites) > 1:
-            return False
-        if origins and origins[0] != "https://" + (self.headers.get("Host") or ""):
-            return False
-        return not sites or sites[0] == "same-origin"
-
-    def discard(self, length):
-        """Reads and drops what a refused request sent, up to 64 KiB within one second, and closes
-        the connection after the answer: a socket closed with unread data resets, and the client
-        could lose the answer."""
-        self.close_connection = True
-        try:
-            self.connection.settimeout(1)
-            left = min(length, 65536) if length is not None else 65536
-            while left > 0:
-                chunk = self.rfile.read1(left)
-                if not chunk or length is None:
-                    break
-                left -= len(chunk)
-        except OSError:
-            pass
-
-    def content_length(self):
-        """The declared body length, None when there is none or it is not a plain number."""
-        length = self.headers.get("Content-Length")
-        # isascii too: isdigit takes Unicode digits ("²"), which int() then refuses.
-        if length is None or self.headers.get("Transfer-Encoding") or not (length.isascii() and length.isdigit()):
-            return None
-        return int(length)
-
-    def read_form(self):
-        """The form fields, or an HTTP status for a body that is not one small urlencoded form."""
-        length = self.content_length()
-        if length is None:
-            self.discard(None)
-            return 411
-        if length > MAX_BODY:
-            self.discard(length)
-            return 413
-        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if ctype != "application/x-www-form-urlencoded":
-            self.discard(length)
-            return 415
-        body = self.rfile.read(length)
-        try:
-            # ASCII only, also once percent-decoded: no field of this form takes anything else.
-            pairs = urllib.parse.parse_qsl(
-                body.decode("ascii"), keep_blank_values=True, strict_parsing=True, encoding="ascii",
-                errors="strict", max_num_fields=8,
-            )
-        except (UnicodeDecodeError, ValueError):
-            return 400
-        form = {}
-        for key, value in pairs:
-            if key in form:
-                return 400
-            form[key] = value
-        return form
-
-    def do_POST(self):
-        split = urllib.parse.urlsplit(self.path)
-        if split.path != "/" or split.query:
-            self.discard(self.content_length())
-            self.send(404, "not found", "text/plain; charset=utf-8")
-            return
-        form = self.read_form()
-        if isinstance(form, int):
-            self.send(form, "The form could not be read.", "text/plain; charset=utf-8")
-            return
-        if not self.same_origin(form):
-            self.page(403, "The form has expired. Reload this page and send it again.")
-            return
         url, token, error = check(KIND, form.get("url", ""), form.get("token", ""))
         if error:
-            self.page(400, error, url)
-            return
-        if not queue(url, token):
-            self.page(409, "A registration is already in progress. Wait for it to finish.", url)
-            return
-        self.send(303, "", "text/plain; charset=utf-8", headers=[("Location", "/")])
+            self.show(400, session, error, url)
+        elif not queue(url, token):
+            self.show(409, session, "A registration is already in progress. Wait for it to finish.", url)
+        else:
+            self.redirect("/")
+        return True
 
 
 def main():
     if KIND not in TEXTS:
         sys.exit("RUNNER_KIND must be github or gitlab")
-    # As PID 1 in its container, Python would ignore SIGTERM without a handler of its own.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    server = http.server.HTTPServer((BIND, PORT), Page)
-    sys.stderr.write(f"listening on {server.server_address[1]}\n")
-    sys.stderr.flush()
-    server.serve_forever()
+    Page.title = TEXTS[KIND]["title"]
+    pagelib.run(Page, BIND, PORT, auth_socket=AUTH_SOCKET)
 
 
 if __name__ == "__main__":

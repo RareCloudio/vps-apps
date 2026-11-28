@@ -45,6 +45,7 @@ class Demo(pagelib.Handler):
     """A protected page at <prefix>/ with one form, the way the runner and Qdrant pages use the library."""
 
     title = "Demo page"
+    post_paths = ("/do",)
 
     def app_get(self, path, session):
         if path != self.prefix + "/":
@@ -149,6 +150,9 @@ class TheLogin(PageTest):
         resp, html = self.request("POST", "/do", self.form(csrf="x"))
         self.assertEqual(resp.status, 303)
         self.assertEqual(self.server.done, [])
+        # A POST to a path that takes no form is a 404, logged in or not, and nothing is read.
+        self.assertEqual(self.request("POST", "/other", self.form(csrf="x"))[0].status, 404)
+        self.assertEqual(self.request("POST", "/?x=1", self.form(csrf="x"))[0].status, 404)
 
     def test_the_login_form_has_one_password_field_a_csrf_value_and_strict_headers(self):
         resp, html = self.request("GET", "/login")

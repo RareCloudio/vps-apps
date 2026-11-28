@@ -66,3 +66,168 @@ py() {
 @test "pagelib.py: a stalled client does not hold the page, and past the client limit it recovers" {
   py test_pagelib TheServer
 }
+
+# --- page.sh, the host side ------------------------------------------------------------------------
+
+# with_page_sh: page.sh sourced over the libraries, with users, ownership and systemctl faked as in
+# the app tests (every user has the test's own uid and gid).
+with_page_sh() {
+  # shellcheck source=../lib/common.sh
+  . "$ROOT_DIR/lib/common.sh"
+  # shellcheck source=../apps/_page-common/page.sh
+  . "$ROOT_DIR/apps/_page-common/page.sh"
+  USERS="$BATS_TEST_TMPDIR/users"
+  mkdir -p "$USERS"
+  useradd() {
+    printf 'useradd %s\n' "$*" >>"$STUB_TMP/calls.log"
+    : >"$USERS/${*: -1}"
+  }
+  chown() { printf 'chown %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  id() {
+    if [ "$#" -eq 2 ] && { [ "$1" = -u ] || [ "$1" = -g ]; }; then
+      [ -e "$USERS/$2" ] || return 1
+      command id "$1"
+      return 0
+    fi
+    command id "$@"
+  }
+}
+
+@test "page.sh: the socket is the page user's and root's only, made by systemd, listening at boot" {
+  with_page_sh
+  page_auth_prepare
+  sock="$(p /etc/systemd/system/vps-apps-auth.socket)"
+  grep -qxF 'ListenStream=/run/vps-apps-auth/auth.sock' "$sock"
+  grep -qxF 'SocketUser=vps-apps-auth' "$sock"
+  grep -qxF 'SocketGroup=vps-apps-page' "$sock"
+  grep -qxF 'SocketMode=0660' "$sock"
+  grep -qxF 'WantedBy=sockets.target' "$sock"
+  [ "$(stat -c %a "$(p /run/vps-apps-auth)")" = 750 ]
+  grep -qxF "chown root:vps-apps-page $(p /run/vps-apps-auth)" "$STUB_TMP/calls.log"
+  grep -qxF 'd /run/vps-apps-auth 0750 root vps-apps-page -' "$(p /etc/tmpfiles.d/vps-apps-auth.conf)"
+  [ "$(stat -c %a "$(p /etc/vps-apps/auth)")" = 750 ]
+  grep -qxF "chown root:vps-apps-auth $(p /etc/vps-apps/auth)" "$STUB_TMP/calls.log"
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  # A service already running is restarted, so it runs this code.
+  grep -qxF 'try-restart vps-apps-auth.service' "$STUB_TMP/systemctl.log"
+  grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
+}
+
+@test "page.sh: the service runs auth.py as vps-apps-auth with the shadow group, no network, no capabilities, nothing writable" {
+  with_page_sh
+  page_auth_prepare
+  svc="$(p /etc/systemd/system/vps-apps-auth.service)"
+  grep -qxF 'ExecStart=/usr/bin/python3 -I -B /opt/vps-apps/current/apps/_page-common/auth.py serve' "$svc"
+  for line in User=vps-apps-auth Group=vps-apps-auth SupplementaryGroups=shadow Requires=vps-apps-auth.socket \
+    NoNewPrivileges=yes CapabilityBoundingSet= AmbientCapabilities= PrivateNetwork=yes RestrictAddressFamilies=AF_UNIX \
+    ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes \
+    ProtectKernelModules=yes ProtectControlGroups=yes RestrictNamespaces=yes RestrictSUIDSGID=yes \
+    LockPersonality=yes MemoryDenyWriteExecute=yes SystemCallFilter=@system-service \
+    'SystemCallFilter=~@privileged @resources' MemoryMax=64M TasksMax=4 Restart=always; do
+    grep -qxF "$line" "$svc" || { echo "missing: $line"; return 1; }
+  done
+  # Nothing that would give it more: no root, no writable path, no network.
+  refute_grep -qE '^(User=root|ReadWritePaths|StateDirectory|PrivateNetwork=no|IPAddressAllow)' "$svc"
+  # The password reaches it through the socket only: nothing on its command line or in its environment.
+  refute_grep -qE '^Environment' "$svc"
+}
+
+@test "page.sh: the units pass systemd-analyze verify" {
+  command -v systemd-analyze >/dev/null || skip "no systemd-analyze on this machine"
+  with_page_sh
+  page_auth_prepare
+  d="$BATS_TEST_TMPDIR/units"
+  mkdir -p "$d"
+  cp "$(p /etc/systemd/system)"/vps-apps-auth.* "$d/"
+  # verify also checks that the ExecStart binary and the users exist where it runs, so those are
+  # pointed at ones that do; every other directive is checked as written.
+  sed -i "s#^ExecStart=.*#ExecStart=$(command -v true)#; s#^User=.*#User=nobody#; s#^Group=.*#Group=nogroup#; s#^SocketUser=.*#SocketUser=nobody#; s#^SocketGroup=.*#SocketGroup=nogroup#" "$d"/*
+  run systemd-analyze verify --man=no "$d/vps-apps-auth.socket" "$d/vps-apps-auth.service"
+  printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
+  refute_grep -qi 'unknown\|failed to parse\|ignoring' <<<"$output"
+}
+
+@test "page.sh: the install password's hash is yescrypt, root:vps-apps-auth 0640, and made from stdin only" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  page_auth_prepare
+  printf '%s' 'Install-pass-1' >"$BATS_TEST_TMPDIR/pw"
+  # Every argv python3 gets is logged: the password is on none.
+  python3() {
+    printf '%s\n' "$*" >>"$STUB_TMP/python-argv.log"
+    command python3 "$@"
+  }
+  page_set_install_password "$BATS_TEST_TMPDIR/pw"
+  f="$(p /etc/vps-apps/auth/install.hash)"
+  grep -qE '^\$y\$[./A-Za-z0-9$]+$' "$f"
+  [ "$(stat -c %a "$f")" = 640 ]
+  grep -qxF "chown root:vps-apps-auth $f" "$STUB_TMP/calls.log"
+  refute_grep -qF 'Install-pass-1' "$STUB_TMP/python-argv.log" "$f" "$STUB_TMP/calls.log" "$STUB_TMP/systemctl.log"
+  [ ! -e "$(p /var/log/vps-apps-install.log)" ] || refute_grep -qF 'Install-pass-1' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "page.sh: page_password_ok takes 1 to 1024 bytes without NUL, CR or LF" {
+  with_page_sh
+  f="$BATS_TEST_TMPDIR/pw"
+  for pw in a 'Abcdefg1' 'Zz9!@#$%^&*()_+-=[]{};:,.<>/?~ ' 'Pässwörd'; do
+    printf '%s' "$pw" >"$f"
+    page_password_ok "$f" || { echo "refused: $pw"; return 1; }
+  done
+  head -c 1024 /dev/zero | tr '\0' a >"$f"
+  page_password_ok "$f"
+  for fmt in '' 'a\nb' 'a\rb' 'a\000b' 'ab\n'; do
+    # shellcheck disable=SC2059 # the format is the fixture
+    printf "$fmt" >"$f"
+    if page_password_ok "$f"; then echo "taken: $fmt"; return 1; fi
+  done
+  head -c 1025 /dev/zero | tr '\0' a >"$f"
+  run page_password_ok "$f"
+  [ "$status" -ne 0 ]
+}
+
+@test "page.sh: only a hash of crypt's shape is written as the install hash" {
+  with_page_sh
+  mkdir -p "$(p /etc/vps-apps/auth)"
+  for bad in '' 'plain' 'x$y$z' $'$y$abc\n$y$def' '$y$ab c' '$2a$10$x;rm'; do
+    run page_write_install_hash "$bad"
+    [ "$status" -ne 0 ] || { echo "taken: $bad"; return 1; }
+  done
+  [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+  page_write_install_hash '$2a$10$mehBPkh4eStFxjoDPhBLJuNo8FQCZv34eAgAUxPFiSFsTWfU/MplG'
+  page_write_install_hash '$y$j9T$EEdjgMAkoGBVd59a5pksZ.$RAjbeOTWMiE19WPsyece8ZSAJlhnVdhZv6wgcvntfAD'
+}
+
+@test "page.sh: the closed answer is a 303 to the login, and a login form with a password field" {
+  with_page_sh
+  login='<form method="post" action="/_server/login"><input name="password" type="password"></form>'
+  page_closed_answer $'HTTP/1.1 303 See Other\r\nLocation: /_server/login\r\n\r\n' "$login" /_server
+  page_closed_answer $'HTTP/1.1 303 x\nLocation: /_server/login\n' "$login" /_server
+  run page_closed_answer $'HTTP/1.1 200 OK\r\n\r\n' "$login" /_server
+  [ "$status" -ne 0 ]
+  run page_closed_answer $'HTTP/1.1 303 x\r\nLocation: /_server/\r\n\r\n' "$login" /_server
+  [ "$status" -ne 0 ]
+  run page_closed_answer $'HTTP/1.1 303 x\r\nLocation: https://evil.example.com/_server/login\r\n\r\n' "$login" /_server
+  [ "$status" -ne 0 ]
+  run page_closed_answer $'HTTP/1.1 303 x\r\nLocation: /_server/login\r\n\r\n' '<p>no form</p>' /_server
+  [ "$status" -ne 0 ]
+  run page_closed_answer $'HTTP/2 401 \r\nwww-authenticate: Basic\r\n\r\n' "$login" /_server
+  [ "$status" -ne 0 ]
+}
+
+@test "page.sh: page_auth_answers pings the real service on the socket, and fails without it" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  run page_auth_answers
+  [ "$status" -ne 0 ]
+  mkdir -p "$(p /run/vps-apps-auth)"
+  printf 'root:!:1::::::\n' >"$BATS_TEST_TMPDIR/shadow"
+  python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" serve --listen "$(p /run/vps-apps-auth/auth.sock)" \
+    --shadow "$BATS_TEST_TMPDIR/shadow" 2>/dev/null 3>&- &
+  pid=$!
+  for _ in $(seq 100); do [ -S "$(p /run/vps-apps-auth/auth.sock)" ] && break; sleep 0.05; done
+  run page_auth_answers
+  kill "$pid"
+  [ "$status" -eq 0 ]
+}

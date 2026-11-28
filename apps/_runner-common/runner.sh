@@ -1,20 +1,21 @@
 #!/usr/bin/env bash
 # Shared by the two CI runner apps, ghrunner (GitHub Actions) and glrunner (GitLab Runner): the
-# registration page, its login, and the root unit that registers the runner. Sourced by
-# apps/<app>/app.sh, never executed. The app sets VA_APP_DIR, VA_RUNNER_APP (its slug) and
-# VA_RUNNER_KIND (github or gitlab) first, and defines runner_register (see runner_handle_request).
-# This directory is not an app: install.sh and rc load apps/<slug>/app.sh only for a slug on their
-# allowlist, and "_runner-common" can never be one.
+# registration page and the root unit that registers the runner. Sourced by apps/<app>/app.sh,
+# never executed. The app sets VA_APP_DIR, VA_RUNNER_APP (its slug) and VA_RUNNER_KIND (github or
+# gitlab) first, and defines runner_register (see runner_handle_request). This directory is not an
+# app: install.sh and rc load apps/<slug>/app.sh only for a slug on their allowlist, and
+# "_runner-common" can never be one.
 #
 # Why a page: an order cannot carry the registration token (WHMCS and Virtualizor pass no custom
 # field to the recipe), so the runner is installed unregistered and the customer registers it from
 # https://<host>/ with the token from GitHub or GitLab. In order:
-#   1. app_create_admin makes the page's login before anything is exposed: user admin, the order
-#      password bcrypt-hashed by `caddy hash-password` (the proxy's own pinned image), from stdin.
-#      The hash goes into the app .env; compose.expose.yml refuses to render without it, and
-#      app_expose refuses too. So https://<host>/ never answers without the login.
-#   2. page.py, behind Caddy basic auth, runs as the unprivileged user vps-apps-page on a read-only
-#      root filesystem, with no Docker socket. It validates the form and writes one 0600 JSON file,
+#   1. The page's login is the shared server page's (apps/_page-common): the page asks the host's
+#      password check service whether a password is the server's root password, and shows nothing
+#      without a session. app_prepare sets the service up (page_auth_prepare), app_create_admin keeps
+#      the install password's hash for a server whose root has no password, and app_expose refuses
+#      unless a request without a session gets the login and nothing else, and the service answers.
+#   2. page.py runs as the unprivileged user vps-apps-page on a read-only root filesystem, with no
+#      Docker socket. It validates the form and writes one 0600 JSON file,
 #      /run/vps-apps-<app>/inbox/request. /run is a tmpfs, so the token never reaches a disk.
 #   3. The path unit vps-apps-<app>-register.path starts vps-apps-<app>-register.service (root,
 #      register.sh), which moves the file into a root-only directory, reads it, deletes it, checks it
@@ -22,13 +23,18 @@
 #      variable. The token reaches the runner's own tool through its environment, never its argv,
 #      and no log gets it (runner_redact). The unit writes a small status file the page shows.
 
-# The page needs only Python's standard library. 3.14 is the current Python series (bugfix releases
-# until October 2027, security fixes until 2030), so rc update follows its patch releases and stays
-# on 3.14 (https://devguide.python.org/versions/).
-VA_RUNNER_PAGE_IMAGE_REF="python:3.14-alpine"
-VA_RUNNER_PAGE_USER="vps-apps-page"
-VA_RUNNER_LOGIN="admin"
+# shellcheck source=apps/_page-common/page.sh
+. "$VA_APP_DIR/../_page-common/page.sh"
+
+VA_RUNNER_PAGE_IMAGE_REF="$VA_PAGE_IMAGE_REF"
+VA_RUNNER_PAGE_USER="$VA_PAGE_USER"
 VA_RUNNER_MAX_REQUEST=4096
+# The bcrypt hash a runner server installed before the shared login kept in its .env for Caddy's
+# basic auth (RUNNER_PAGE_AUTH_HASH, single-quoted). rc update keeps it as the install password's
+# hash (app_update_host): libxcrypt's crypt checks bcrypt too.
+# shellcheck disable=SC2016 # a regular expression: the dollar signs are literal
+VA_RUNNER_HASH_RE='^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
+
 
 app_data_dir() {
   p "/opt/vps-apps-data/$VA_RUNNER_APP"
@@ -109,13 +115,9 @@ runner_render_env() {
   printf '%s' "$out"
 }
 
-# runner_ensure_user <name> [useradd args...]: a system user and its own group, made once. Nobody
-# logs in as it.
+# runner_ensure_user <name> [useradd args...]: a system user and its own group, made once.
 runner_ensure_user() {
-  local name="$1"
-  shift
-  id -u "$name" >/dev/null 2>&1 && return 0
-  useradd --system --user-group --shell /usr/sbin/nologin "$@" "$name"
+  page_ensure_user "$@"
 }
 
 # runner_prepare_host <page-uid> <page-gid>: what the host keeps for the page and the root unit.
@@ -193,134 +195,41 @@ runner_page_env_vars() {
   )
 }
 
-# runner_prepare_page: the page user and the host side (runner_prepare_host). The app writes the
-# .env itself, once.
+# runner_prepare_page: the page user, the password check (page_auth_prepare) and the host side
+# (runner_prepare_host). The app writes the .env itself, once.
 runner_prepare_page() {
   local uid gid
-  runner_ensure_user "$VA_RUNNER_PAGE_USER" --no-create-home --home-dir /nonexistent || return 1
+  page_auth_prepare || return 1
   uid="$(id -u "$VA_RUNNER_PAGE_USER")" || return 1
   gid="$(id -g "$VA_RUNNER_PAGE_USER")" || return 1
   runner_prepare_host "$uid" "$gid"
 }
 
-# runner_password_ok <file>: the login's rule, judged on the exact bytes of the file: 1 to 72
-# printable ASCII characters. 72 is bcrypt's limit (Go's bcrypt refuses a longer password). Every
-# order-form password (8 to 64 printable ASCII characters, no spaces) passes.
-runner_password_ok() {
-  local LC_ALL=C pw
-  pw="$(
-    cat "$1"
-    printf x
-  )"
-  pw="${pw%x}"
-  [[ "$pw" =~ ^[[:print:]]+$ ]] && [ "${#pw}" -le 72 ]
-}
-
-# runner_fallback_password_file <file>: write a password the login takes into <file> and keep it in
-# /root/vps-apps-credentials.txt (mode 600). A retry reuses the one already stored there.
-runner_fallback_password_file() {
-  local cred gen
-  cred="$(p /root/vps-apps-credentials.txt)"
-  if [ -f "$cred" ]; then
-    sed -n 's/^Password: //p' "$cred" | head -n1 | tr -d '\n' >"$1"
-  fi
-  if [ ! -s "$1" ]; then
-    gen="$(openssl rand -hex 16)" || return 1
-    [[ "$gen" =~ ^[0-9a-f]{32}$ ]] || return 1
-    printf 'Rc9%s' "$gen" >"$1"
-    mkdir -p "$(dirname "$cred")"
-    printf 'Runner page login, generated because the password you chose cannot be used for it\nUsername: %s\nPassword: %s\n' \
-      "$VA_RUNNER_LOGIN" "$(cat "$1")" | write_atomic "$cred" 0600
-  fi
-}
-
-# runner_caddy_image: the proxy's own Caddy image, pinned by digest in its .env (base/60-proxy.sh).
-runner_caddy_image() {
-  local img
-  img="$(runner_env_get "$(p /opt/vps-apps-data/proxy/.env)" CADDY_IMAGE 2>/dev/null)" || return 1
-  [[ "$img" =~ ^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || return 1
-  printf '%s\n' "$img"
-}
-
-# shellcheck disable=SC2016 # a regular expression: the dollar signs are literal
-VA_RUNNER_HASH_RE='^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
-
-# runner_hash_password <password-file>: the bcrypt hash Caddy's basic_auth checks, from
-# `caddy hash-password` in the proxy's own image, without network. The password goes to it on stdin
-# with one newline after it: without a terminal, hash-password reads one line and drops that newline
-# (cmdHashPassword in modules/caddyhttp/caddyauth/command.go, Caddy 2.11.4, the version in
-# caddy-docker-proxy 2.13.1; https://caddyserver.com/docs/command-line#caddy-hash-password).
-# Cost 10, as for Grafana's push credential: Caddy checks every login attempt, and its default cost
-# of 14 lets anyone without the password keep a CPU busy with wrong guesses. The order password's
-# length and character rule is what keeps online guessing impractical.
-VA_RUNNER_BCRYPT_COST=10
-runner_hash_password() {
-  local img out
-  img="$(runner_caddy_image)" || {
-    log "$VA_RUNNER_APP: no pinned Caddy image in the proxy .env"
-    return 1
-  }
-  out="$({
-    cat "$1"
-    printf '\n'
-  } | docker run --rm -i --network none --entrypoint caddy "$img" hash-password --algorithm bcrypt \
-    --bcrypt-cost "$VA_RUNNER_BCRYPT_COST")" || return 1
-  out="${out//[[:space:]]/}"
-  [[ "$out" =~ $VA_RUNNER_HASH_RE ]] || return 1
-  printf '%s\n' "$out"
-}
-
-# runner_login_ready: the .env carries a bcrypt hash for the login, single-quoted (compose reads a
-# single-quoted value literally; unquoted, it would take the $ in the hash for variables).
-runner_login_ready() {
-  local h
-  h="$(runner_env_get "$(app_data_dir)/.env" RUNNER_PAGE_AUTH_HASH)"
-  [[ "$h" == \'*\' ]] || return 1
-  h="${h#\'}"
-  h="${h%\'}"
-  [[ "$h" =~ $VA_RUNNER_HASH_RE ]]
-}
-
-# app_create_admin <password-file>: the page's login, user admin with the order password, as a
-# bcrypt hash in the app .env (RUNNER_PAGE_AUTH_HASH). A password the login cannot take is replaced
-# by a generated one in /root/vps-apps-credentials.txt; once that file exists, a retry uses it. A
-# retry hashes again (a new salt, the same password): the step can always run again.
+# app_create_admin <password-file>: the page's login is the server's root password, so there is no
+# account to make. The install password's hash is kept for a server whose root has no password
+# (page_set_install_password). A retry hashes again: a new salt, the same password.
 app_create_admin() {
-  local pwfile="$1" tmp hash="" rc=0
-  tmp="$(mktemp "$(app_data_dir)/.login-pw.XXXXXX")" || return 1
-  chmod 600 "$tmp"
-  if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
-    log "$VA_RUNNER_APP: a generated password is already in /root/vps-apps-credentials.txt, using it"
-    runner_fallback_password_file "$tmp" || rc=1
-    pwfile="$tmp"
-  elif ! runner_password_ok "$pwfile"; then
-    log "$VA_RUNNER_APP: the chosen password cannot be used for the page login, using a generated one"
-    runner_fallback_password_file "$tmp" || rc=1
-    pwfile="$tmp"
-  fi
-  if [ "$rc" -eq 0 ]; then
-    hash="$(runner_hash_password "$pwfile")" || rc=1
-  fi
-  rm -f "$tmp"
-  if [ "$rc" -ne 0 ]; then
-    log "$VA_RUNNER_APP: hashing the page login failed"
-    return 1
-  fi
-  runner_env_put "$(app_data_dir)/.env" RUNNER_PAGE_AUTH_HASH "'$hash'"
+  page_set_install_password "$1"
+}
+
+# runner_page_exec <command...>: a command in the page's container.
+runner_page_exec() {
+  app_compose exec -T page "$@"
 }
 
 # app_expose: first puts the stack back into setup state (marker removed, the page on no proxy
 # network) and starts it, which makes a retry after a failed or interrupted expose recover on its
-# own. It refuses unless the login exists, so the page is never on the internet without it. Then it
-# writes the marker and starts the stack with the caddy labels.
+# own. It refuses unless the page, asked in its own container, answers a request without a session
+# with the login and nothing else, and the password check answers. So the page is never on the
+# internet without its login. Then it writes the marker and starts the stack with the caddy labels.
 app_expose() {
   rm -f "$(app_data_dir)/exposed"
   if ! app_compose up -d; then
     log "$VA_RUNNER_APP: cannot bring the setup stack up before exposing"
     return 1
   fi
-  if ! runner_login_ready; then
-    log "$VA_RUNNER_APP: refusing to expose, the page login does not exist"
+  if ! page_retry page_login_enforced_inside runner_page_exec ""; then
+    log "$VA_RUNNER_APP: refusing to expose, the page does not enforce its login or the password check does not answer"
     return 1
   fi
   : >"$(app_data_dir)/exposed"
@@ -336,44 +245,47 @@ app_expose() {
   fi
 }
 
-# runner_basic_header <header-file>: the login as an Authorization header line, from the generated
-# password when there is one, else from the password file install.sh hands the app
-# (VA_PASSWORD_FILE). The password reaches base64 on stdin, never an argument.
-runner_basic_header() {
-  local cred pw
-  cred="$(p /root/vps-apps-credentials.txt)"
-  if [ -f "$cred" ]; then
-    pw="$(sed -n 's/^Password: //p' "$cred" | head -n1)"
-    [ -n "$pw" ] || return 1
-    printf 'Authorization: Basic %s\n' "$(printf '%s:%s' "$VA_RUNNER_LOGIN" "$pw" | base64 -w0)" >"$1"
-  else
-    [ -r "${VA_PASSWORD_FILE:-}" ] || return 1
-    printf 'Authorization: Basic %s\n' "$({
-      printf '%s:' "$VA_RUNNER_LOGIN"
-      cat "$VA_PASSWORD_FILE"
-    } | base64 -w0)" >"$1"
+# app_ready_check: over HTTPS on the server's own name, with a valid certificate, the page answers
+# /healthz, sends a visitor without a session to the login and shows the login form there, and the
+# password check answers.
+app_ready_check() {
+  local body
+  body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz")" || return 1
+  [ "$body" = ok ] || return 1
+  page_login_enforced_https ""
+}
+
+# app_update_host: rc update's first hook. A server installed when the page sat behind Caddy's basic
+# auth gets the shared login: the password check's user, units and socket (runner_prepare_page,
+# which rewrites everything else the host keeps for the page too), and, when there is no install
+# password's hash yet, the old login's bcrypt hash as that hash, so the page still opens with the
+# old password where root has no password. The old key then leaves the .env.
+app_update_host() {
+  local env_file h
+  env_file="$(app_data_dir)/.env"
+  runner_prepare_page || return 1
+  h="$(runner_env_get "$env_file" RUNNER_PAGE_AUTH_HASH)"
+  h="${h#\'}"
+  h="${h%\'}"
+  if [ ! -f "$(page_auth_dir)/install.hash" ] && [[ "$h" =~ $VA_RUNNER_HASH_RE ]]; then
+    page_write_install_hash "$h" || return 1
+    log "$VA_RUNNER_APP: the page login's old password hash is kept for a server whose root has no password"
+  fi
+  if grep -q '^RUNNER_PAGE_AUTH_HASH=' "$env_file"; then
+    grep -v '^RUNNER_PAGE_AUTH_HASH=' "$env_file" | write_atomic "$env_file" 0600 || return 1
   fi
 }
 
-# app_ready_check: over HTTPS on the server's own name, with a valid certificate, the page must ask
-# for the login (401 with a Basic challenge, so the gate is closed), and the login must open it
-# (/healthz answers ok). The credential travels in a 0600 header file (curl -H @file), never as an
-# argument. The bodies are captured first: a pipe into a reader can fail curl under pipefail.
-app_ready_check() {
-  local head body work rc=1
-  head="$(curl -sS -o /dev/null -D - --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
-  [[ "$head" =~ ^HTTP/[0-9.]+\ 401[[:space:]] ]] || return 1
-  grep -qi '^www-authenticate: *basic' <<<"$head" || return 1
-  work="$(mktemp -d "$(app_data_dir)/.ready.XXXXXX")" || return 1
-  if (
-    umask 077
-    runner_basic_header "$work/auth"
-  ) && body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" -H "@$work/auth" \
-    "https://$VA_HOST/healthz")" && [ "$body" = ok ]; then
-    rc=0
-  fi
-  rm -rf "$work"
-  return "$rc"
+# app_update_check: rc update's last hook, once the stack runs this code: the login must be proven
+# over HTTPS (app_ready_check, retried by page_retry: the proxy takes a moment to read the new
+# labels). When it cannot be proven, the page is stopped, so it stays closed, and rc update fails.
+# The page alone never opens anything: it shows nothing without a session, and a session needs the
+# password check.
+app_update_check() {
+  page_retry app_ready_check && return 0
+  log "$VA_RUNNER_APP: the page login cannot be proven after rc update, the page is stopped"
+  app_compose stop page || true
+  return 1
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains, so

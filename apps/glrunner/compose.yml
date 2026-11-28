@@ -1,7 +1,7 @@
 # GitLab Runner with the Docker executor, and its registration page. The image digests and the
 # page's user come from the .env under /opt/vps-apps-data/glrunner (compose reads it through
 # --env-file); the image defaults only keep the file valid on its own. compose.expose.yml adds the
-# proxy labels and the login to the page.
+# proxy labels to the page, which has its own login (apps/_page-common).
 name: vps-apps-glrunner
 
 services:
@@ -18,7 +18,8 @@ services:
 
   # The registration page (apps/_runner-common/page.py), as in apps/ghrunner/compose.yml: the host's
   # unprivileged user vps-apps-page, a read-only root filesystem, no capabilities and no Docker
-  # socket. Its only writable path is the inbox on the host's /run; the status is mounted read-only.
+  # socket. Its only writable path is the inbox on the host's /run; the status and the password
+  # check's socket directory are mounted read-only.
   page:
     image: ${PAGE_IMAGE:-python:3.14-alpine}
     restart: unless-stopped
@@ -33,11 +34,17 @@ services:
     environment:
       RUNNER_KIND: gitlab
     # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
-    command: ["python3", "-I", "/app/page.py"]
+    command: ["python3", "-I", "/app/_runner-common/page.py"]
     volumes:
       - type: bind
         source: ../_runner-common/page.py
-        target: /app/page.py
+        target: /app/_runner-common/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
         read_only: true
         bind:
           create_host_path: false
@@ -49,6 +56,14 @@ services:
       - type: bind
         source: /opt/vps-apps-data/glrunner/status
         target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      # The password check's socket (apps/_page-common/page.sh): the page asks it whether a password is
+      # the server's root password. Connecting needs no write access to the mount.
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
         read_only: true
         bind:
           create_host_path: false

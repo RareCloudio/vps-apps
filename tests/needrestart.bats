@@ -34,6 +34,8 @@ $nrconf{override_rc}->{qr(^vps-apps-(ghrunner|glrunner)-register\.service$)} = 0
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
 # does not wait on apt, and it is how the runner picks up a patched library.
+# vps-apps-auth.service, the server page's password check, is restarted as usual too: it picks up a
+# patched libcrypt or Python, and a restart only forgets the locks on wrong passwords.
 CONF
 }
 
@@ -46,6 +48,8 @@ UNITS=(
   "vps-apps-glrunner-register.service 0"
   "vps-apps-docker-prune.service 0"
   "vps-apps-ghrunner.service 1"
+  # The server page's password check: a restart forgets its locks and waits on nothing.
+  "vps-apps-auth.service 1"
   # Oneshots that finish in well under a second and leave no process behind. needrestart finds a
   # unit through its running processes, so it never sees them; a restart would apply the same rules
   # again.

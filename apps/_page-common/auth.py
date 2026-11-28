@@ -5,7 +5,7 @@ The page itself never sees a password hash and never has root rights. It asks th
 question over a unix socket: is this the server's root password, yes or no. This service runs on the
 host as the system user vps-apps-auth, whose only extra right is the group shadow, so it can read
 /etc/shadow (root:shadow 0640 on Ubuntu); systemd gives it no network, no capabilities and a
-read-only file system (page.sh, page_auth_units). systemd makes the socket
+read-only file system (page.sh, page_auth_service_unit). systemd makes the socket
 (/run/vps-apps-auth/auth.sock, vps-apps-auth:vps-apps-page 0660, in a root:vps-apps-page 0750
 directory) and hands it over on fd 3, so only the page's user and root can connect.
 
