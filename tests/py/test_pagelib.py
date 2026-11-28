@@ -1,0 +1,402 @@
+"""Unit tests of apps/_page-common/pagelib.py, the login, sessions and CSRF shared by the server pages.
+
+A small demo page is built on the library and served on a free loopback port, with the real password
+check service (auth.py) on a unix socket in a temp dir. Run by tests/page_common.bats.
+"""
+
+import http.client
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMMON = os.path.join(HERE, "..", "..", "apps", "_page-common")
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(COMMON, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+auth = load("auth")
+pagelib = load("pagelib")
+CRYPT = auth.Crypt()
+HOST = "page.example.com"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 5000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Demo(pagelib.Handler):
+    """A protected page at <prefix>/ with one form, the way the runner and Qdrant pages use the library."""
+
+    title = "Demo page"
+
+    def app_get(self, path, session):
+        if path != self.prefix + "/":
+            return False
+        body = (f'<section><p>secret content</p><form method="post" action="{self.prefix}/do">'
+                f'{self.csrf_field(session)}<button>Do</button></form></section>')
+        self.page(200, body, session)
+        return True
+
+    def app_post(self, path, form, session):
+        if path != self.prefix + "/do":
+            return False
+        self.server.done.append(form)
+        self.redirect(self.prefix + "/")
+        return True
+
+
+class PageTest(unittest.TestCase):
+    prefix = ""
+
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.shadow = os.path.join(d, "shadow")
+        with open(self.shadow, "w", encoding="ascii") as f:
+            f.write(f"root:{CRYPT.hash(b'Root-pass-1')}:19000:0:99999:7:::\n")
+        self.sock = os.path.join(d, "auth.sock")
+        self.auth_clock = Clock()
+        lines = []
+        self.auth_log = lines
+        self.auth_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.auth_listener.bind(self.sock)
+        self.auth_listener.listen(16)
+        svc = auth.Service(auth.Checker(CRYPT, self.shadow, os.path.join(d, "none")),
+                           auth.Limiter(self.auth_clock), self.auth_clock, lambda s: None,
+                           lambda a, r: lines.append(f"{a} {r}"))
+        threading.Thread(target=auth.serve, args=(self.auth_listener, svc), daemon=True).start()
+
+        self.clock = Clock()
+        self.server = pagelib.make_server(Demo, "127.0.0.1", 0, prefix=self.prefix, auth_socket=self.sock,
+                                          clock=self.clock)
+        self.server.done = []
+        # The page's log, kept for the tests and not printed.
+        self.server.log = lambda line: self.server.log_lines.append(line)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.cookies = {}
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.auth_listener.close()
+
+    def request(self, method, path, body=None, headers=None, origin=True, cookies=True):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = {"Host": HOST}
+        if body is not None:
+            h["Content-Type"] = "application/x-www-form-urlencoded"
+            if origin:
+                h["Origin"] = "https://" + HOST
+        if cookies and self.cookies:
+            h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        h.update(headers or {})
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        conn.request(method, path, body=body, headers=h)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8", "replace")
+        for raw in resp.headers.get_all("Set-Cookie") or []:
+            name, value = raw.split(";", 1)[0].split("=", 1)
+            if "Max-Age=0" in raw:
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = value
+        conn.close()
+        return resp, data
+
+    @staticmethod
+    def csrf_of(html):
+        m = re.search(r'name="csrf" value="([^"]*)"', html)
+        return m.group(1) if m else ""
+
+    def form(self, **fields):
+        from urllib.parse import urlencode
+
+        return urlencode(fields)
+
+    def login(self, password="Root-pass-1", **extra):
+        _, html = self.request("GET", self.prefix + "/login")
+        return self.request("POST", self.prefix + "/login", self.form(csrf=self.csrf_of(html), password=password),
+                            **extra)
+
+
+class TheLogin(PageTest):
+    def test_every_route_but_login_and_healthz_sends_a_visitor_without_a_session_to_the_login(self):
+        for path in ("/", "/do", "/anything", "/login/../", "/healthz/x"):
+            resp, html = self.request("GET", path)
+            self.assertEqual(resp.status, 303, path)
+            self.assertEqual(resp.getheader("Location"), "/login", path)
+            self.assertNotIn("secret content", html)
+        resp, html = self.request("GET", "/healthz")
+        self.assertEqual((resp.status, html), (200, "ok"))
+        resp, html = self.request("POST", "/do", self.form(csrf="x"))
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(self.server.done, [])
+
+    def test_the_login_form_has_one_password_field_a_csrf_value_and_strict_headers(self):
+        resp, html = self.request("GET", "/login")
+        self.assertEqual(resp.status, 200)
+        self.assertIn('<form method="post" action="/login">', html)
+        self.assertIn('type="password"', html)
+        self.assertIn("root password", html)
+        self.assertEqual(html.count("<form"), 1)
+        self.assertNotIn("<script", html)
+        csrf = self.csrf_of(html)
+        self.assertRegex(csrf, r"^[A-Za-z0-9_-]{43}$")
+        cookie = [c for c in resp.headers.get_all("Set-Cookie") if c.startswith("__Host-vps_csrf=")][0]
+        self.assertEqual(cookie, f"__Host-vps_csrf={csrf}; Path=/; Secure; HttpOnly; SameSite=Strict")
+        csp = resp.getheader("Content-Security-Policy")
+        self.assertTrue(csp.startswith("default-src 'none'; style-src 'sha256-"), csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("form-action 'self'", csp)
+        self.assertNotIn("script-src", csp)
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        self.assertEqual(resp.getheader("Referrer-Policy"), "same-origin")
+
+    def test_the_root_password_logs_in_with_a_strict_session_cookie_and_shows_the_page(self):
+        resp, _ = self.login()
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.getheader("Location"), "/")
+        cookie = [c for c in resp.headers.get_all("Set-Cookie") if c.startswith("__Host-vps_session=")][0]
+        self.assertRegex(cookie, r"^__Host-vps_session=[A-Za-z0-9_-]{43}; Path=/; Secure; HttpOnly; SameSite=Strict$")
+        resp, html = self.request("GET", "/")
+        self.assertEqual(resp.status, 200)
+        self.assertIn("secret content", html)
+        self.assertIn('action="/logout"', html)
+        # Logged in, the login page sends the visitor to the page.
+        resp, _ = self.request("GET", "/login")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/"))
+
+    def test_a_wrong_password_is_refused_and_opens_nothing(self):
+        resp, html = self.login("Root-pass-2")
+        self.assertEqual(resp.status, 401)
+        self.assertIn("This is not the password.", html)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+        resp, _ = self.request("GET", "/")
+        self.assertEqual(resp.status, 303)
+
+    def test_the_address_the_proxy_reports_is_the_one_counted_and_locked(self):
+        xff = {"X-Forwarded-For": "198.51.100.23"}
+        for _ in range(auth.MAX_FAILURES - 1):
+            resp, html = self.login("wrong", headers=xff)
+            self.assertEqual(resp.status, 401)
+        resp, html = self.login("wrong", headers=xff)
+        self.assertEqual(resp.status, 429)
+        self.assertIn("Too many wrong passwords from your address. Try again in 1 minute.", html)
+        resp, html = self.login(headers=xff)
+        self.assertEqual(resp.status, 429)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+        self.assertEqual(self.auth_log[-1], "198.51.100.23 locked")
+        # Another address still logs in.
+        resp, _ = self.login(headers={"X-Forwarded-For": "198.51.100.24"})
+        self.assertEqual(resp.status, 303)
+        # After the lock, the right password works again from the locked address.
+        self.cookies.clear()
+        self.auth_clock.now += 60
+        resp, _ = self.login(headers=xff)
+        self.assertEqual(resp.status, 303)
+
+    def test_the_last_forwarded_address_is_taken_and_without_one_the_peer(self):
+        self.login("wrong", headers={"X-Forwarded-For": "203.0.113.1, 198.51.100.77"})
+        self.assertEqual(self.auth_log[-1], "198.51.100.77 failed")
+        self.login("wrong")
+        self.assertEqual(self.auth_log[-1], "127.0.0.1 failed")
+
+    def test_without_the_service_the_login_is_closed(self):
+        self.auth_listener.close()
+        os.unlink(self.sock)
+        resp, html = self.login()
+        self.assertEqual(resp.status, 503)
+        self.assertIn("The password check is not available right now.", html)
+        resp, _ = self.request("GET", "/")
+        self.assertEqual(resp.status, 303)
+
+    def test_a_root_without_a_password_says_so(self):
+        with open(self.shadow, "w", encoding="ascii") as f:
+            f.write("root:!:19000:0:99999:7:::\n")
+        resp, html = self.login()
+        self.assertEqual(resp.status, 503)
+        self.assertIn("passwd", html)
+
+    def test_a_password_with_non_ascii_characters_logs_in(self):
+        with open(self.shadow, "w", encoding="ascii") as f:
+            f.write(f"root:{CRYPT.hash('Pässwörd-1'.encode())}:19000:0:99999:7:::\n")
+        resp, _ = self.login("Pässwörd-1")
+        self.assertEqual(resp.status, 303)
+
+    def test_the_password_reaches_no_log_line(self):
+        self.login("Leaky-pass-42")
+        self.login()
+        log = self.server.log_lines
+        self.assertTrue(log)
+        self.assertFalse([line for line in log + self.auth_log if "pass" in line.lower()])
+        self.assertIn("POST /login 401", log)
+
+
+class TheCsrf(PageTest):
+    def test_a_login_without_the_csrf_value_and_cookie_or_from_another_origin_is_refused(self):
+        _, html = self.request("GET", "/login")
+        csrf = self.csrf_of(html)
+        self.assertEqual(self.request("POST", "/login", self.form(password="Root-pass-1"))[0].status, 403)
+        self.assertEqual(self.request("POST", "/login", self.form(csrf="x" + csrf[1:], password="Root-pass-1"))[0].status, 403)
+        self.assertEqual(self.request("POST", "/login", self.form(csrf=csrf, password="Root-pass-1"), cookies=False)[0].status, 403)
+        for headers in ({"Origin": "https://evil.example.com"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"}):
+            resp, _ = self.request("POST", "/login", self.form(csrf=csrf, password="Root-pass-1"), headers=headers)
+            self.assertEqual(resp.status, 403, headers)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+        # None of them reached the password check.
+        self.assertEqual(self.auth_log, [])
+
+    def test_a_form_needs_the_session_csrf_value(self):
+        self.login()
+        _, html = self.request("GET", "/")
+        csrf = self.csrf_of(html)
+        self.assertEqual(self.request("POST", "/do", self.form(csrf="x"))[0].status, 403)
+        self.assertEqual(self.request("POST", "/do", self.form(csrf=csrf), headers={"Origin": "https://evil.example.com"})[0].status, 403)
+        # The login form's value is not the session's.
+        self.assertEqual(self.request("POST", "/do", self.form(csrf=self.cookies["__Host-vps_csrf"]))[0].status, 403)
+        self.assertEqual(self.server.done, [])
+        resp, _ = self.request("POST", "/do", self.form(csrf=csrf), headers={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(len(self.server.done), 1)
+
+    def test_bodies_that_are_too_large_not_a_form_or_of_unknown_length_are_refused(self):
+        _, html = self.request("GET", "/login")
+        csrf = self.csrf_of(html)
+        big = self.form(csrf=csrf, password="a" * 5000)
+        self.assertEqual(self.request("POST", "/login", big)[0].status, 413)
+        self.assertEqual(self.request("POST", "/login", "{}", headers={"Content-Type": "application/json"})[0].status, 415)
+        self.assertEqual(self.request("POST", "/login", "a=1&a=2")[0].status, 400)
+        self.assertEqual(self.request("POST", "/login", self.form(csrf=csrf, password="x", other="y"))[0].status, 400)
+        self.assertEqual(self.request("POST", "/login", "csrf=%ff")[0].status, 400)
+        self.assertEqual(self.auth_log, [])
+
+
+class TheSession(PageTest):
+    def test_a_session_ends_after_30_idle_minutes(self):
+        self.login()
+        self.clock.now += pagelib.SESSION_IDLE - 1
+        self.assertEqual(self.request("GET", "/")[0].status, 200)
+        self.clock.now += pagelib.SESSION_IDLE - 1
+        self.assertEqual(self.request("GET", "/")[0].status, 200)
+        self.clock.now += pagelib.SESSION_IDLE + 1
+        resp, _ = self.request("GET", "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/login"))
+
+    def test_a_session_ends_after_12_hours_however_busy(self):
+        self.login()
+        for _ in range(pagelib.SESSION_MAX // 600):
+            self.clock.now += 600
+            self.request("GET", "/")
+        resp, _ = self.request("GET", "/")
+        self.assertEqual(resp.status, 303)
+
+    def test_log_out_ends_the_session_and_needs_its_csrf_value(self):
+        self.login()
+        token = self.cookies["__Host-vps_session"]
+        _, html = self.request("GET", "/")
+        csrf = self.csrf_of(html)
+        self.assertEqual(self.request("POST", "/logout", self.form(csrf="x"))[0].status, 403)
+        resp, _ = self.request("POST", "/logout", self.form(csrf=csrf))
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/login"))
+        self.assertNotIn("__Host-vps_session", self.cookies)
+        self.cookies["__Host-vps_session"] = token
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
+    def test_a_made_up_session_token_opens_nothing(self):
+        self.cookies["__Host-vps_session"] = "A" * 43
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+        self.cookies["__Host-vps_session"] = ""
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
+    def test_the_number_of_sessions_is_bounded(self):
+        for _ in range(pagelib.MAX_SESSIONS + 5):
+            self.cookies.clear()
+            self.assertEqual(self.login()[0].status, 303)
+        self.assertLessEqual(len(self.server.sessions.items), pagelib.MAX_SESSIONS)
+        # The newest one still works.
+        self.assertEqual(self.request("GET", "/")[0].status, 200)
+
+    def test_a_new_login_gets_a_new_token(self):
+        self.login()
+        first = self.cookies.pop("__Host-vps_session")
+        self.login()
+        self.assertNotEqual(first, self.cookies["__Host-vps_session"])
+
+
+class UnderAPrefix(PageTest):
+    prefix = "/_server"
+
+    def test_every_route_lives_under_the_prefix(self):
+        resp, _ = self.request("GET", "/_server/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/_server/login"))
+        resp, _ = self.request("GET", "/_server")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/_server/"))
+        resp, html = self.request("GET", "/_server/healthz")
+        self.assertEqual((resp.status, html), (200, "ok"))
+        resp, html = self.request("GET", "/_server/login")
+        self.assertIn('action="/_server/login"', html)
+        resp, _ = self.login()
+        self.assertEqual(resp.getheader("Location"), "/_server/")
+        resp, html = self.request("GET", "/_server/")
+        self.assertIn("secret content", html)
+        self.assertIn('action="/_server/logout"', html)
+        # Outside the prefix there is nothing, logged in or not.
+        self.assertEqual(self.request("GET", "/")[0].status, 404)
+        self.assertEqual(self.request("GET", "/login")[0].status, 404)
+
+
+class TheServer(PageTest):
+    def test_a_client_that_stalls_does_not_hold_the_page(self):
+        s = socket.create_connection(("127.0.0.1", self.port))
+        try:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            start = time.monotonic()
+            resp, html = self.request("GET", "/healthz")
+            self.assertEqual(html, "ok")
+            self.assertLess(time.monotonic() - start, 5)
+        finally:
+            s.close()
+
+    def test_past_the_client_limit_new_connections_are_dropped_and_the_page_recovers(self):
+        held = []
+        try:
+            for _ in range(pagelib.MAX_CLIENTS):
+                s = socket.create_connection(("127.0.0.1", self.port))
+                s.sendall(b"GET / HTTP/1.1\r\n")
+                held.append(s)
+            time.sleep(0.3)
+            with self.assertRaises((ConnectionError, http.client.HTTPException, OSError)):
+                self.request("GET", "/healthz")
+        finally:
+            for s in held:
+                s.close()
+        for _ in range(50):
+            try:
+                if self.request("GET", "/healthz")[1] == "ok":
+                    break
+            except (ConnectionError, http.client.HTTPException, OSError):
+                time.sleep(0.1)
+        self.assertEqual(self.request("GET", "/healthz")[1], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

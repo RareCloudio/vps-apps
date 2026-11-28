@@ -46,3 +46,23 @@ py() {
 @test "auth.py: hash reads stdin, serve and ping work on a socket path" {
   py test_auth TheCommandLine
 }
+
+@test "pagelib.py: every route but the login and healthz needs a session; the login asks auth.py" {
+  py test_pagelib TheLogin
+}
+
+@test "pagelib.py: the login form and every logged-in form need their CSRF value and this origin" {
+  py test_pagelib TheCsrf
+}
+
+@test "pagelib.py: a session ends after 30 idle minutes, after 12 hours, or at Log out" {
+  py test_pagelib TheSession
+}
+
+@test "pagelib.py: a page under a path prefix keeps every route under it" {
+  py test_pagelib UnderAPrefix
+}
+
+@test "pagelib.py: a stalled client does not hold the page, and past the client limit it recovers" {
+  py test_pagelib TheServer
+}
