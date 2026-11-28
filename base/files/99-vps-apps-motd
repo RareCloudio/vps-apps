@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Login message of a vps-apps server, run by pam_motd as /etc/update-motd.d/99-vps-apps.
-# It reads the app, the host and the n8n owner email from the settings install.sh records (as data;
-# the bootstrap's env file on a server installed before those existed) and the install status,
-# nothing else. Every value is printed only when it has the expected shape.
+# It reads the app, the host and the owner email (the login of n8n and Open WebUI) from the settings
+# install.sh records (as data; the bootstrap's env file on a server installed before those existed)
+# and the install status, nothing else. Every value is printed only when it has the expected shape.
 # set -e is deliberately off: a login must never fail because of this message.
 R="${VPS_APPS_ROOT:-}"
 
@@ -21,7 +21,11 @@ fi
 [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || host=""
 # The rule of valid_email in lib/common.sh.
 email_re='^[a-z0-9_%+-]+(\.[a-z0-9_%+-]+)*@([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
-if [ "$app" != n8n ] || [ "${#email}" -gt 254 ] || ! [[ "$email" =~ $email_re ]]; then
+case "$app" in
+  n8n | openwebui) ;;
+  *) email="" ;;
+esac
+if [ "${#email}" -gt 254 ] || ! [[ "$email" =~ $email_re ]]; then
   email=""
 fi
 
@@ -53,6 +57,16 @@ if [ "$app" = grafana ]; then
   fi
   if [ -n "$host" ]; then
     echo "  Send logs to Loki: https://$host/loki/api/v1/push, with the login in /root/vps-apps-credentials.txt"
+  fi
+# Qdrant has no login, only its API key: the password, or a generated key on an "API key: " line.
+elif [ "$app" = qdrant ]; then
+  if grep -q '^API key: ' "$R/root/vps-apps-credentials.txt" 2>/dev/null; then
+    echo "  The password you set does not meet the rule for the API key: the generated key is in /root/vps-apps-credentials.txt"
+  else
+    echo "  API key: the password you set when you ordered this server."
+  fi
+  if [ -n "$host" ]; then
+    echo "  Dashboard: https://$host/dashboard"
   fi
 elif [ -f "$R/root/vps-apps-credentials.txt" ]; then
   echo "  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"

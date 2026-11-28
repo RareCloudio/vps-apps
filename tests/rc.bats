@@ -550,6 +550,14 @@ loads_app() {
   loads_app grafana
 }
 
+@test "rc takes APP=openwebui and loads its hooks" {
+  loads_app openwebui
+}
+
+@test "rc takes APP=qdrant and loads its hooks" {
+  loads_app qdrant
+}
+
 @test "rc takes APP=ghrunner and loads its hooks" {
   loads_app ghrunner
 }
@@ -626,6 +634,26 @@ motd_for() {
   refute_grep -qF "$(printf 'b%.0s' $(seq 16))" <<<"$output"
 }
 
+@test "the motd names the Open WebUI login, the owner email" {
+  motd_for openwebui
+  [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
+}
+
+@test "the motd names the Qdrant dashboard, and the API key: the password, or the generated one's file" {
+  motd_for qdrant
+  [[ "$output" == *"  API key: the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
+  refute_grep -q 'Login:' <<<"$output"
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  mkdir -p "$(p /root)"
+  printf 'Dashboard: https://app.example.com/dashboard\nAPI key: %s\n' "$(printf 'd%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for qdrant
+  [[ "$output" == *"  The password you set does not meet the rule for the API key: the generated key is in /root/vps-apps-credentials.txt"* ]]
+  [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
+  refute_grep -q 'API key: the password' <<<"$output"
+  refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
+}
+
 @test "the motd names the runner page login and where to register, for each runner app" {
   motd_for ghrunner
   [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
@@ -654,7 +682,7 @@ motd_for() {
   local app
   mkdir -p "$(p /root)"
   : >"$(p /root/vps-apps-credentials.txt)"
-  for app in n8n nextcloud forgejo wordpress uptimekuma ghrunner glrunner; do
+  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui ghrunner glrunner; do
     motd_for "$app"
     [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
     refute_grep -q 'Login:' <<<"$output"
