@@ -47,6 +47,28 @@ It exits 0 when the app is ready, 1 when a step failed (run it again, finished s
 
 Watch it work at `http://<server ip>/.well-known/rarecloud-app-status`. It answers from the proxy step on (a refused connection before that is normal). It says `installing`, `ready`, or `failed:<step>`. The same status and a link to your server show when you log in over SSH.
 
+### Troubleshoot an install
+
+If the status says `failed:<step>`, read the install log on the server as root:
+
+```bash
+tail -n 100 /var/log/vps-apps-install.log
+```
+
+If the proxy is not up yet, read the status file directly on the server:
+
+```bash
+cat /var/lib/vps-apps/public/.well-known/rarecloud-app-status
+```
+
+Once the app's containers have started, `rc status` shows their state and `rc logs`
+follows their logs. These are separate from the install log above.
+
+After fixing the reported problem, rerun the original `install.sh` command with the same
+release, arguments and password file. Finished steps are skipped. A `failed:ready-check`
+status means the final HTTPS health check failed; that check runs again on a retry even
+when every step has finished.
+
 ## The apps
 
 ### docker
@@ -263,6 +285,8 @@ Sending a pull request? Add yourself here in the same pull request, one line at 
 The website link is optional; leave out `, [Your Company](https://example.com)` if you do not want one. Add yourself once and update your line later; we may edit or remove a link that does not point to your own site or company.
 
 <!-- Contributors: one line each, in the form above, newest at the end. -->
+
+- George ([@SysNestor](https://github.com/SysNestor)), [NetworkWhois](https://networkwhois.com): installation troubleshooting documentation.
 
 ## License
 
