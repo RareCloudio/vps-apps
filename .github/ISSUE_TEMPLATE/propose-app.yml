@@ -1,0 +1,47 @@
+name: Propose an app
+description: Suggest an app the installer should set up
+title: "Propose an app: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks! Agreeing on the points below first saves rework later. CONTRIBUTING.md has the bar every app meets.
+  - type: input
+    id: app
+    attributes:
+      label: The app
+      description: Its name and a link to the project.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Who it is for
+      description: What people would use it for on their own server.
+    validations:
+      required: true
+  - type: textarea
+    id: image
+    attributes:
+      label: The image
+      description: The official container image, its tags, and which tag stays on one major version.
+  - type: textarea
+    id: admin
+    attributes:
+      label: The first admin account and sign-up
+      description: How the app creates its first account (an environment variable, a CLI, an API, a first-run page), and how sign-up is turned off.
+  - type: textarea
+    id: resources
+    attributes:
+      label: What it needs
+      description: Memory and CPU, the services it runs with (a database, a cache), and any port besides HTTPS.
+  - type: dropdown
+    id: building
+    attributes:
+      label: Will you build it?
+      options:
+        - Yes, I will send a pull request
+        - I would like to, with some help
+        - No, it is an idea
+    validations:
+      required: true

@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in the installer, rc or an app does not work as the README says
+title: "Bug: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security problem? Please do not use this form. Report it privately, as SECURITY.md explains.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: The app
+      description: The app, and the mode for n8n.
+      placeholder: nextcloud
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: The commit
+      description: "`readlink /opt/vps-apps/current` on the server shows it."
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Status and log
+      description: The output of `rc status`, and the end of `/var/log/vps-apps-install.log`. Remove anything you would rather not post, such as your domain or IP address.
+      render: text
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: On a fresh Ubuntu 24.04 server, if you can.
