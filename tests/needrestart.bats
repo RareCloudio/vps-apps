@@ -228,3 +228,20 @@ DRV
   [ "$status" -eq 0 ]
   [ "$(head -n 1 "$STUB_TMP/steps.log")" = 'swap conf=present' ]
 }
+
+@test "apt_safe runs apt-get with needrestart suspended, so our own apt runs restart nothing" {
+  # shellcheck source=../lib/apt.sh
+  . "$ROOT_DIR/lib/apt.sh"
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/apt-get" <<'STUB'
+#!/usr/bin/env bash
+printf 'apt-get %s NEEDRESTART_SUSPEND=%s DEBIAN_FRONTEND=%s\n' "$*" "${NEEDRESTART_SUSPEND-unset}" \
+  "${DEBIAN_FRONTEND-unset}" >>"$STUB_TMP/apt-env.log"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/apt-get"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" apt_safe install foo
+  grep -qx 'apt-get -o DPkg::Lock::Timeout=600 -y install foo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive' \
+    "$STUB_TMP/apt-env.log"
+  # Only for apt-get: the caller's environment is left as it was.
+  [ -z "${NEEDRESTART_SUSPEND+set}" ]
+}
