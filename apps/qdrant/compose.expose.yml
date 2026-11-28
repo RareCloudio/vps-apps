@@ -1,0 +1,15 @@
+# After exposure: the caddy labels serve Qdrant's REST API and dashboard on the server's own name and
+# every extra domain (VA_SITE_ADDRS in the app .env). gRPC is not served: clients use the HTTPS REST
+# address on port 443. web is the proxy's network.
+services:
+  qdrant:
+    networks:
+      - default
+      - web
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.reverse_proxy: "{{upstreams 6333}}"
+
+networks:
+  web:
+    external: true

@@ -1,0 +1,28 @@
+# Qdrant, the vector database, in one container: its REST API and web dashboard on 6333. The image
+# digest comes from the .env under /opt/vps-apps-data/qdrant (compose reads it through --env-file);
+# the default only keeps the file valid on its own. Reached through compose.setup.yml before
+# exposure and compose.expose.yml after.
+name: vps-apps-qdrant
+
+services:
+  qdrant:
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.20}
+    restart: unless-stopped
+    # The image's own command (tools/entrypoint.sh, which runs ./qdrant with these arguments), with
+    # the settings file of this app merged over Qdrant's built-in configuration: Qdrant reads
+    # --config-path after its own files and before the QDRANT__ environment (src/settings.rs).
+    # app.sh writes that file into the directory mounted here, read-only, root only on the host.
+    command: ["./entrypoint.sh", "--config-path", "/qdrant/config/vps-apps/vps-apps.yaml"]
+    environment:
+      # No usage statistics sent to Qdrant's developers
+      # (https://qdrant.tech/documentation/guides/usage-statistics/).
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      # The data and snapshot paths of the official image (https://qdrant.tech/documentation/installation/).
+      - qdrant_storage:/qdrant/storage
+      - qdrant_snapshots:/qdrant/snapshots
+      - /opt/vps-apps-data/qdrant/config:/qdrant/config/vps-apps:ro
+
+volumes:
+  qdrant_storage:
+  qdrant_snapshots:
