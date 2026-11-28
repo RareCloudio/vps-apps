@@ -1,7 +1,7 @@
-# Qdrant, the vector database, in one container: its REST API and web dashboard on 6333. The image
-# digest comes from the .env under /opt/vps-apps-data/qdrant (compose reads it through --env-file);
-# the default only keeps the file valid on its own. Reached through compose.setup.yml before
-# exposure and compose.expose.yml after.
+# Qdrant, the vector database: its REST API and web dashboard on 6333, and the server page beside it.
+# The image digests and the page's user come from the .env under /opt/vps-apps-data/qdrant (compose
+# reads it through --env-file); the defaults only keep the file valid on their own. Reached through
+# compose.setup.yml before exposure and compose.expose.yml after.
 name: vps-apps-qdrant
 
 services:
@@ -22,6 +22,67 @@ services:
       - qdrant_storage:/qdrant/storage
       - qdrant_snapshots:/qdrant/snapshots
       - /opt/vps-apps-data/qdrant/config:/qdrant/config/vps-apps:ro
+
+  # The server page (apps/qdrant/page.py, on the shared login of apps/_page-common): the host's
+  # unprivileged user vps-apps-page, a read-only root filesystem, no capabilities, no Docker socket,
+  # no published port. It reads the key's copy and the status read-only, asks the password check
+  # through its socket's directory (read-only too: connecting needs no write access to the mount),
+  # and its only writable path is the inbox on the host's /run, where it leaves a new-key request.
+  # Missing host paths fail the start instead of being created as root.
+  page:
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
+    command: ["python3", "-I", "/app/qdrant/page.py"]
+    volumes:
+      - type: bind
+        source: ./page.py
+        target: /app/qdrant/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-qdrant/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/qdrant/page-key
+        target: /key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/qdrant/page-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_server/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
 volumes:
   qdrant_storage:

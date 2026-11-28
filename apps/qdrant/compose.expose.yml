@@ -1,6 +1,15 @@
-# After exposure: the caddy labels serve Qdrant's REST API and dashboard on the server's own name and
-# every extra domain (VA_SITE_ADDRS in the app .env). gRPC is not served: clients use the HTTPS REST
-# address on port 443. web is the proxy's network.
+# After exposure: the caddy labels serve Qdrant's REST API and dashboard, and the server page, on the
+# server's own name and every extra domain (VA_SITE_ADDRS in the app .env). caddy-docker-proxy merges
+# the two containers' labels into one site block, and Caddy runs redir first, then the handle block,
+# then the catch-all reverse_proxy (https://caddyserver.com/docs/caddyfile/directives#directive-order):
+#   - a browser that opens / (a request whose Accept header holds text/html) is sent to the page,
+#     /_server/; an API client asking / for Qdrant's version (Accept */* or JSON) still gets Qdrant;
+#   - /_server* goes to the page, a path Qdrant has no route under;
+#   - everything else goes to Qdrant, as before, so the REST API and /dashboard are unchanged.
+# The header matcher's value enclosed in * is a substring match
+# (https://caddyserver.com/docs/caddyfile/matchers#header). The page's session cookie is not passed
+# to Qdrant, which has no use for it. gRPC is not served: clients use the HTTPS REST address on port
+# 443. web is the proxy's network; the page joins it alone, not Qdrant's default network.
 services:
   qdrant:
     networks:
@@ -8,7 +17,19 @@ services:
       - web
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.@vps_apps_browser.path: /
+      caddy.@vps_apps_browser.header: "Accept *text/html*"
+      caddy.redir: "@vps_apps_browser /_server/ 302"
       caddy.reverse_proxy: "{{upstreams 6333}}"
+      caddy.reverse_proxy.header_up: "-Cookie"
+
+  page:
+    networks:
+      - web
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.handle: /_server*
+      caddy.handle.reverse_proxy: "{{upstreams 8080}}"
 
 networks:
   web:

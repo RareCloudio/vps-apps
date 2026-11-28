@@ -53,8 +53,10 @@ export GRAFANA_SECRET_KEY=ci GRAFANA_ROOT_URL=https://ci.example.com/ LOKI_PUSH_
 gf=apps/grafana
 check $gf/compose.yml $gf/compose.setup.yml
 check $gf/compose.yml $gf/compose.expose.yml
-# Open WebUI: its session secret and the CORS origins. Qdrant needs only VA_SITE_ADDRS.
+# Open WebUI: its session secret and the CORS origins. Qdrant needs VA_SITE_ADDRS and its server
+# page's user and group, as the runner apps' page does.
 export OPENWEBUI_SECRET_KEY=ci OPENWEBUI_CORS_ORIGINS=https://ci.example.com
+export PAGE_UID=999 PAGE_GID=999
 ow=apps/openwebui
 check $ow/compose.yml $ow/compose.setup.yml
 check $ow/compose.yml $ow/compose.expose.yml
@@ -62,8 +64,7 @@ qd=apps/qdrant
 check $qd/compose.yml $qd/compose.setup.yml
 check $qd/compose.yml $qd/compose.expose.yml
 # The CI runner apps have no setup overlay: before exposure the stack is compose.yml alone. They need
-# the page's user and group.
-export PAGE_UID=999 PAGE_GID=999
+# the page's user and group, set above.
 for rn in apps/ghrunner apps/glrunner; do
   check "$rn/compose.yml"
   check "$rn/compose.yml" "$rn/compose.expose.yml"

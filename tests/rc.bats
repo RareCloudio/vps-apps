@@ -415,7 +415,8 @@ APP
   run "$MOTD_SRC"
   [ "$status" -eq 0 ]
   refute_grep -qF 'S3cretMarker' <<<"$output"
-  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v 'password you set')
+  # The text may name the password you set and the server's root password, never read one.
+  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v "password you set\|server's root password")
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {
@@ -675,43 +676,44 @@ motd_for() {
   [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
 }
 
-@test "the motd names the Qdrant dashboard, and always points to the credentials file for the generated API key" {
-  local hint="  API key: generated on this server, in /root/vps-apps-credentials.txt"
+@test "the motd names the Qdrant server page and dashboard, and always points to the credentials file for the generated API key" {
+  local hint="  API key: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
+  [[ "$output" == *"  Server page: https://app.example.com/_server/, log in with the server's root password"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
   refute_grep -q 'Login:' <<<"$output"
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
   refute_grep -qF 'owner@example.org' <<<"$output"
   mkdir -p "$(p /root)"
   printf 'Dashboard: https://app.example.com/dashboard\nAPI key: %s\n' "$(printf 'd%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
 }
 
-@test "the motd names the runner page login and where to register, for each runner app" {
+@test "the motd names the runner page login, the root password, and where to register, for each runner app" {
   motd_for ghrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner registration token from GitHub."* ]]
   refute_grep -qF 'owner@example.org' <<<"$output"
   motd_for glrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner authentication token (glrt-) from GitLab."* ]]
   refute_grep -q 'GitHub' <<<"$output"
 }
 
-@test "the motd keeps the runner's register line when the page login is a generated one" {
+@test "on a runner server the motd names the root password even when an earlier release left a generated login" {
   local app
   mkdir -p "$(p /root)"
   printf 'Username: admin\nPassword: %s\n' "$(printf 'c%.0s' $(seq 35))" >"$(p /root/vps-apps-credentials.txt)"
   for app in ghrunner glrunner; do
     motd_for "$app"
-    [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
+    [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
     [[ "$output" == *"  Register the runner: https://app.example.com/, with a"* ]]
-    refute_grep -q 'Login:' <<<"$output"
+    refute_grep -q 'does not meet' <<<"$output"
     refute_grep -qF "$(printf 'c%.0s' $(seq 35))" <<<"$output"
   done
 }
@@ -720,7 +722,7 @@ motd_for() {
   local app
   mkdir -p "$(p /root)"
   : >"$(p /root/vps-apps-credentials.txt)"
-  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui ghrunner glrunner; do
+  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui; do
     motd_for "$app"
     [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
     refute_grep -q 'Login:' <<<"$output"

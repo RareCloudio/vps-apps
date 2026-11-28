@@ -44,11 +44,26 @@
 # at a time (app_update_env): first to the newest patch of the line the .env names, and only once
 # Qdrant itself reports that it runs that line and is ready, to the next line. It never moves to
 # another major.
+#
+# The server page: https://<host>/_server/ (apps/qdrant/page.py, on the shared login of
+# apps/_page-common) shows the key, the REST address and examples after a login with the server's
+# root password, so a customer who never opens a shell has the key. It reads a copy of the key alone,
+# /opt/vps-apps-data/qdrant/page-key/api-key (root:vps-apps-page 0440, in a root:vps-apps-page 0750
+# directory), never the credentials file or the settings file. "Make a new API key" drops an empty
+# request into /run/vps-apps-qdrant/inbox; the path unit vps-apps-qdrant-newkey.path starts the root
+# service that makes the new key, puts it in force and proves it (qdrant_newkey_request). The proxy
+# sends /_server* to the page and everything else to Qdrant, and sends a browser that opens / to the
+# page; an API client asking / gets Qdrant's answer as before (compose.expose.yml).
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=apps/_page-common/page.sh
+. "$VA_APP_DIR/../_page-common/page.sh"
 # The release line this code takes at least; app_prepare installs the newest v1.x line.
 VA_QDRANT_IMAGE_REF="qdrant/qdrant:v1.20"
 VA_QDRANT_URL="http://127.0.0.1:6333"
+VA_QDRANT_PAGE_PREFIX="/_server"
+# The largest request file the page may leave; it writes an empty one.
+VA_QDRANT_MAX_REQUEST=64
 
 app_data_dir() {
   p /opt/vps-apps-data/qdrant
@@ -71,6 +86,118 @@ app_compose() {
 # qdrant_config_file: Qdrant's settings file from this app, mounted at /qdrant/config/vps-apps.
 qdrant_config_file() {
   printf '%s/config/vps-apps.yaml' "$(app_data_dir)"
+}
+
+# The page's paths on the host: the inbox (the page's) and the work directory (root's) on /run, the
+# key's copy, and the status the page shows.
+qdrant_run_dir() {
+  p /run/vps-apps-qdrant
+}
+
+qdrant_page_key_file() {
+  printf '%s/page-key/api-key' "$(app_data_dir)"
+}
+
+qdrant_status_file() {
+  printf '%s/page-status/status.json' "$(app_data_dir)"
+}
+
+# qdrant_write_status <state> <message>: the status the page shows, replaced atomically, mode 0644.
+# state is none, working, done or failed. Never carries a key.
+qdrant_write_status() {
+  local f
+  f="$(qdrant_status_file)"
+  mkdir -p "$(dirname "$f")"
+  jq -n --arg s "$1" --arg m "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{state: $s, message: $m, updated: $t}' | write_atomic "$f" 0644
+}
+
+# qdrant_prepare_page: what the host keeps for the page: the page's user and the password check
+# (page_auth_prepare); /run/vps-apps-qdrant/inbox (the page user's, 0700) and work (root's, 0700),
+# now and at every boot; the key's directory (root:vps-apps-page 0750); the status directory (0755);
+# and the path unit with the root service that makes a new key, enabled. Rewritten whole on every
+# run; an existing status is kept. Every step checks its result, since callers run it inside a
+# condition, where errexit is off.
+qdrant_prepare_page() {
+  local uid gid run keydir status_dir unit_dir tmpfiles
+  page_auth_prepare || return 1
+  uid="$(id -u "$VA_PAGE_USER")" || return 1
+  gid="$(id -g "$VA_PAGE_USER")" || return 1
+  run="$(qdrant_run_dir)"
+  keydir="$(dirname "$(qdrant_page_key_file)")"
+  status_dir="$(dirname "$(qdrant_status_file)")"
+  if ! { mkdir -p "$run/inbox" "$run/work" "$keydir" "$status_dir" && chmod 0755 "$run" "$status_dir" &&
+    chown "$uid:$gid" "$run/inbox" && chmod 0700 "$run/inbox" "$run/work" &&
+    chown "root:$VA_PAGE_USER" "$keydir" && chmod 0750 "$keydir"; }; then
+    log "qdrant: cannot make the page's directories"
+    return 1
+  fi
+  if [ ! -f "$(qdrant_status_file)" ]; then
+    qdrant_write_status none "" || return 1
+  fi
+  tmpfiles="$(p /etc/tmpfiles.d)"
+  unit_dir="$(p /etc/systemd/system)"
+  mkdir -p "$tmpfiles" "$unit_dir" || return 1
+  write_atomic "$tmpfiles/vps-apps-qdrant.conf" 0644 <<CONF || return 1
+# vps-apps qdrant: the server page's inbox and the root unit's work directory (tmpfs).
+d /run/vps-apps-qdrant 0755 root root -
+d /run/vps-apps-qdrant/inbox 0700 $VA_PAGE_USER $VA_PAGE_USER -
+d /run/vps-apps-qdrant/work 0700 root root -
+CONF
+  write_atomic "$unit_dir/vps-apps-qdrant-newkey.path" 0644 <<UNIT || return 1
+[Unit]
+Description=vps-apps: a new Qdrant API key asked for from the server page
+
+[Path]
+PathExists=/run/vps-apps-qdrant/inbox/request
+Unit=vps-apps-qdrant-newkey.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  # Root on purpose (no User=): it writes Qdrant's root-only settings and recreates Qdrant. TMPDIR
+  # keeps anything bash or a tool writes on the tmpfs.
+  write_atomic "$unit_dir/vps-apps-qdrant-newkey.service" 0644 <<UNIT || return 1
+[Unit]
+Description=vps-apps: make a new Qdrant API key, put it in force and prove it
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/vps-apps/current/apps/qdrant/newkey.sh
+Environment=TMPDIR=/run/vps-apps-qdrant/work
+UMask=0077
+TimeoutStartSec=10min
+UNIT
+  systemctl daemon-reload || return 1
+  systemctl enable --now vps-apps-qdrant-newkey.path
+}
+
+# qdrant_publish_key <key-file>: the key's copy the page reads, root:vps-apps-page 0440, replaced
+# atomically. Only a key of the generated shape is published.
+qdrant_publish_key() {
+  local key f
+  key="$(cat "$1")" || return 1
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+  f="$(qdrant_page_key_file)"
+  mkdir -p "$(dirname "$f")" || return 1
+  printf '%s\n' "$key" | write_atomic "$f" 0440 || return 1
+  chown "root:$VA_PAGE_USER" "$f"
+}
+
+# qdrant_write_credentials <key-file>: /root/vps-apps-credentials.txt with the key, where the page
+# and the dashboard are, mode 0600, replaced whole and atomically.
+qdrant_write_credentials() {
+  local key cred
+  key="$(cat "$1")" || return 1
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+  cred="$(p /root/vps-apps-credentials.txt)"
+  (
+    umask 077
+    mkdir -p "$(dirname "$cred")"
+    printf 'Qdrant API key, generated on this server\nServer page: https://%s/_server/ (log in with the server'"'"'s root password)\nDashboard: https://%s/dashboard\nAPI key: %s\n' \
+      "$VA_HOST" "$VA_HOST" "$key" | write_atomic "$cred" 0600
+  )
 }
 
 # app_site_addrs: the server's own name first, then every valid extra domain from
@@ -149,17 +276,22 @@ qdrant_write_config() {
 # keeps it as it is), then the .env, created once, mode 0600. An existing .env is kept, so the pinned
 # digest stays on a re-run. The image is resolved before the .env is written.
 app_prepare() {
-  local data found line out="" key
+  local data found line out="" key page_image uid gid
   data="$(app_data_dir)"
   mkdir -p "$data"
   if [ ! -f "$(qdrant_config_file)" ]; then
     qdrant_write_config || return 1
   fi
+  qdrant_prepare_page || return 1
   [ ! -f "$data/.env" ] || return 0
 
   found="$(qdrant_newest_line "$VA_QDRANT_IMAGE_REF")" || return 1
+  page_image="$(resolve_image_digest "$VA_PAGE_IMAGE_REF")" || return 1
+  uid="$(id -u "$VA_PAGE_USER")" || return 1
+  gid="$(id -g "$VA_PAGE_USER")" || return 1
   local -A vars=(
     [QDRANT_IMAGE]="${found#* }" [QDRANT_IMAGE_REF]="${found%% *}"
+    [PAGE_IMAGE]="$page_image" [PAGE_IMAGE_REF]="$VA_PAGE_IMAGE_REF" [PAGE_UID]="$uid" [PAGE_GID]="$gid"
     [VA_SITE_ADDRS]="$(app_site_addrs)"
   )
   while IFS= read -r line || [ -n "$line" ]; do
@@ -216,13 +348,8 @@ qdrant_key_file() {
   if [ -z "$gen" ]; then
     gen="$(openssl rand -hex 32)" || return 1
     [[ "$gen" =~ ^[0-9a-f]{64}$ ]] || return 1
-    cred="$(p /root/vps-apps-credentials.txt)"
-    (
-      umask 077
-      mkdir -p "$(dirname "$cred")"
-      printf 'Qdrant API key, generated on this server at install\nDashboard: https://%s/dashboard\nAPI key: %s\n' \
-        "$VA_HOST" "$gen" | write_atomic "$cred" 0600
-    ) || return 1
+    printf '%s' "$gen" >"$1"
+    qdrant_write_credentials "$1" || return 1
   fi
   printf '%s' "$gen" >"$1"
 }
@@ -283,14 +410,16 @@ qdrant_set_key() {
     return 1
   fi
   qdrant_wait_for_api || return 1
-  qdrant_key_in_force "$work" "$keyfile"
+  qdrant_key_in_force "$work" "$keyfile" || return 1
+  qdrant_publish_key "$keyfile"
 }
 
-# app_create_admin <password-file>: the API key, generated (the password file is taken, as every
-# app's hook takes it, and never read), written to the root-only settings file, loaded by a restart
-# and proven on loopback, on every run, so a retry repairs whatever an earlier one left. The work
-# files (the key, the header, answers) live in a 0700 directory removed at the end; one a killed run
-# left is removed first.
+# app_create_admin <password-file>: the API key, generated (never the password), written to the
+# root-only settings file, loaded by a restart and proven on loopback, then copied for the server
+# page, on every run, so a retry repairs whatever an earlier one left. The work files (the key, the
+# header, answers) live in a 0700 directory removed at the end; one a killed run left is removed
+# first. The password file is read for one thing only: the page login's fallback, the install
+# password's hash, for a server whose root has no password (page_set_install_password).
 app_create_admin() {
   local work rc=0
   rm -rf "$(app_data_dir)"/.admin.*
@@ -301,22 +430,32 @@ app_create_admin() {
   ) || rc=$?
   rm -rf "$work"
   [ "$rc" -eq 0 ] || return 1
+  page_set_install_password "$1"
 }
 
 # qdrant_exposable <work-dir>: Qdrant may face the internet: its settings file holds a key, and on
-# loopback a request without it is refused and one with it answered.
+# loopback a request without it is refused and one with it answered. The page's copy of the key is
+# written again from the settings file, so it always shows the key in force.
 qdrant_exposable() {
   if ! qdrant_config_key "$1/key"; then
     log "qdrant: the settings file holds no API key"
     return 1
   fi
-  qdrant_key_in_force "$1" "$1/key"
+  qdrant_key_in_force "$1" "$1/key" || return 1
+  qdrant_publish_key "$1/key"
+}
+
+# qdrant_page_exec <command...>: a command in the page's container.
+qdrant_page_exec() {
+  app_compose exec -T page "$@"
 }
 
 # app_expose: first puts the stack back into setup state (marker removed, Qdrant on the loopback port
-# only) and waits for it. That makes a retry after a failed or interrupted expose recover on its own,
-# and it is where the checks can be made. Then it refuses unless qdrant_exposable holds, so a Qdrant
-# that answers without its key is never put on the internet.
+# only, the page on no proxy network) and waits for it. That makes a retry after a failed or
+# interrupted expose recover on its own, and it is where the checks can be made. Then it refuses
+# unless qdrant_exposable holds, so a Qdrant that answers without its key is never put on the
+# internet, and unless the page, asked in its own container, answers a request without a session
+# with the login and nothing else, and the password check answers.
 app_expose() {
   local work rc=0
   rm -f "$(app_data_dir)/exposed"
@@ -336,6 +475,10 @@ app_expose() {
     log "qdrant: refusing to expose, the API key is not in force or cannot be checked"
     return 1
   fi
+  if ! page_retry page_login_enforced_inside qdrant_page_exec "$VA_QDRANT_PAGE_PREFIX"; then
+    log "qdrant: refusing to expose, the server page does not enforce its login or the password check does not answer"
+    return 1
+  fi
   : >"$(app_data_dir)/exposed"
   set_site_mode app
   if ! app_compose up -d; then
@@ -349,17 +492,35 @@ app_expose() {
   fi
 }
 
-# Qdrant's /healthz must answer over HTTPS on the server's own name with a valid certificate; it
-# needs no key. And the collection list, asked there without a key, must be refused (401, or 403),
-# so a Qdrant that started without its settings file, and so without its key, is never reported
-# ready. The body is captured first: a pipe into a reader can fail curl with error 23 under pipefail.
+# qdrant_page_check: over HTTPS on the server's own name, the server page sends a visitor without a
+# session to its login and the password check answers (page_login_enforced_https), and a browser
+# that opens / is sent to the page: a 302 to /_server/ for a request that accepts text/html. None of
+# it needs Qdrant itself.
+qdrant_page_check() {
+  local head
+  page_login_enforced_https "$VA_QDRANT_PAGE_PREFIX" || return 1
+  head="$(curl -sS -o /dev/null -D - --max-time 10 -H 'Accept: text/html,application/xhtml+xml' \
+    --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
+  [[ "$head" =~ ^HTTP/[0-9.]+\ 302[[:space:]] ]] || return 1
+  grep -qi "^location: $VA_QDRANT_PAGE_PREFIX/"$'\r'"\?$" <<<"$head"
+}
+
+# app_ready_check: Qdrant's /healthz must answer over HTTPS on the server's own name with a valid
+# certificate; it needs no key. The collection list, asked there without a key, must be refused (401,
+# or 403), so a Qdrant that started without its settings file, and so without its key, is never
+# reported ready. GET / without text/html is still Qdrant's own answer (its version), which API
+# clients read, and the server page answers as qdrant_page_check says. The bodies are captured first:
+# a pipe into a reader can fail curl with error 23 under pipefail.
 app_ready_check() {
   local body code
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz")" || return 1
   [[ "$body" == *"healthz check passed"* ]] || return 1
   code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --resolve "$VA_HOST:443:127.0.0.1" \
     "https://$VA_HOST/collections")" || return 1
-  [ "$code" = 401 ] || [ "$code" = 403 ]
+  [ "$code" = 401 ] || [ "$code" = 403 ] || return 1
+  body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
+  jq -e '.version | strings | length > 0' <<<"$body" >/dev/null 2>&1 || return 1
+  qdrant_page_check
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains, so
@@ -450,4 +611,208 @@ app_update_env() {
   qdrant_env_set "$2" QDRANT_IMAGE_REF "$next" || return 1
   qdrant_env_set "$2" QDRANT_IMAGE "$found" || return 1
   echo "rc update: Qdrant moves to the v$major.$((minor + 1)) release line. Qdrant upgrades one release line at a time: wait until Qdrant answers, then run rc update again to check for the next one"
+}
+
+# --- rc update on a server installed before the server page ------------------------------------
+
+# app_update_host: rc update's first hook. The server page's host side (qdrant_prepare_page, which
+# also sets up the password check), and the page's copy of the key from the settings file. A server
+# installed before the page has no install password's hash (its password file is long gone), so its
+# page takes the server's root password only.
+app_update_host() {
+  local work rc=0
+  qdrant_prepare_page || return 1
+  work="$(mktemp -d "$(qdrant_run_dir)/work/update.XXXXXX")" || return 1
+  if qdrant_config_key "$work/key"; then
+    qdrant_publish_key "$work/key" || rc=1
+  fi
+  rm -rf "$work"
+  return "$rc"
+}
+
+# app_fill_env <env-file>: the page's keys a .env from before the server page lacks: its image tag
+# (rc update then resolves PAGE_IMAGE from it, as for every image) and its user. Every other line is
+# kept; a key already there is never changed.
+app_fill_env() {
+  local add="" uid gid
+  uid="$(id -u "$VA_PAGE_USER")" || return 1
+  gid="$(id -g "$VA_PAGE_USER")" || return 1
+  grep -q '^PAGE_IMAGE_REF=' "$1" || add+="PAGE_IMAGE_REF=$VA_PAGE_IMAGE_REF"$'\n'
+  grep -q '^PAGE_UID=' "$1" || add+="PAGE_UID=$uid"$'\n'
+  grep -q '^PAGE_GID=' "$1" || add+="PAGE_GID=$gid"$'\n'
+  [ -n "$add" ] || return 0
+  { cat "$1" && printf '%s' "$add"; } | write_atomic "$1" 0600
+}
+
+# app_update_check: rc update's last hook: the server page must be proven over HTTPS
+# (qdrant_page_check, retried by page_retry while the proxy reads the new labels). When it cannot be
+# proven, the page is stopped, so it stays closed, and rc update fails. Qdrant itself keeps serving
+# with its key either way.
+app_update_check() {
+  page_retry qdrant_page_check && return 0
+  log "qdrant: the server page's login cannot be proven after rc update, the page is stopped"
+  app_compose stop page || true
+  return 1
+}
+
+# --- A new API key (the root unit, newkey.sh) --------------------------------------------------
+
+# qdrant_say <message>: one line on stdout, which the unit's journal keeps.
+qdrant_say() {
+  printf 'qdrant: %s\n' "$*"
+}
+
+# qdrant_take_request: the page's request, moved out of the inbox into the root-only work directory
+# (a rename, so the page cannot change it afterwards), checked to be what the page writes (a regular
+# file of the page user, one link, at most VA_QDRANT_MAX_REQUEST bytes) and deleted. Its content is
+# never read: the request carries nothing. 1 when there is none; 2 when there was one that is not
+# what the page writes (it is deleted all the same). A symlink or a hard link is never followed.
+qdrant_take_request() {
+  local inbox work req info uid type owner links size
+  inbox="$(qdrant_run_dir)/inbox/request"
+  work="$(qdrant_run_dir)/work"
+  req="$work/request"
+  [ -e "$inbox" ] || [ -L "$inbox" ] || return 1
+  if ! { mkdir -p "$work" && chmod 0700 "$work"; }; then
+    return 2
+  fi
+  rm -rf -- "$req"
+  if ! mv -fT -- "$inbox" "$req" 2>/dev/null; then
+    rm -rf -- "$inbox"
+    return 2
+  fi
+  uid="$(id -u "$VA_PAGE_USER" 2>/dev/null)" || uid=""
+  info="$(stat -c '%F|%u|%h|%s' -- "$req" 2>/dev/null)" || info=""
+  IFS='|' read -r type owner links size <<<"$info"
+  rm -rf -- "$req"
+  if [[ "$type" != "regular file" && "$type" != "regular empty file" ]] || [ -z "$uid" ] || [ "$owner" != "$uid" ] ||
+    [ "$links" != 1 ] || ! [[ "$size" =~ ^[0-9]+$ ]] || [ "$size" -gt "$VA_QDRANT_MAX_REQUEST" ]; then
+    return 2
+  fi
+}
+
+# qdrant_https_code <path> [header-file]: the HTTP status of one GET over HTTPS on the server's own
+# name, through the proxy, with the api-key header line from the file when one is given; 000 when
+# nothing answered.
+qdrant_https_code() {
+  local code
+  local -a extra=()
+  [ -z "${2:-}" ] || extra+=(-H "@$2")
+  code="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' "${extra[@]}" --resolve "$VA_HOST:443:127.0.0.1" \
+    "https://$VA_HOST$1" 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+# qdrant_wait_https: wait, bounded by VA_QDRANT_WAIT (300 seconds), until Qdrant's /healthz answers
+# over HTTPS.
+qdrant_wait_https() {
+  local deadline body
+  deadline=$((SECONDS + ${VA_QDRANT_WAIT:-300}))
+  while :; do
+    body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz" 2>/dev/null)" || body=""
+    [[ "$body" != *"healthz check passed"* ]] || return 0
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep "${VA_QDRANT_INTERVAL:-3}"
+  done
+}
+
+# qdrant_key_proven <work-dir> <new-key-file> <old-key-file>: over HTTPS, the collection list is
+# answered with the new key and refused (401) with the old one.
+qdrant_key_proven() {
+  printf 'api-key: %s\n' "$(cat "$2")" >"$1/new.header"
+  printf 'api-key: %s\n' "$(cat "$3")" >"$1/old.header"
+  [ "$(qdrant_https_code /collections "$1/new.header")" = 200 ] &&
+    [ "$(qdrant_https_code /collections "$1/old.header")" = 401 ]
+}
+
+# qdrant_use_key <key-file>: the key in Qdrant's settings, in the credentials file and in the page's
+# copy, then Qdrant recreated with it and waited for.
+qdrant_use_key() {
+  qdrant_write_config "$1" && qdrant_write_credentials "$1" && qdrant_publish_key "$1" &&
+    app_compose up -d --force-recreate qdrant && qdrant_wait_https
+}
+
+# qdrant_rotate <work-dir>: the new key in force, or the old one back. Sets QDRANT_RESULT, the
+# message the page shows.
+qdrant_rotate() {
+  local work="$1" gen
+  if ! qdrant_config_key "$work/old"; then
+    QDRANT_RESULT="The current API key cannot be read, so nothing changed. Details: journalctl -u vps-apps-qdrant-newkey"
+    return 1
+  fi
+  if ! gen="$(openssl rand -hex 32)" || ! [[ "$gen" =~ ^[0-9a-f]{64}$ ]]; then
+    QDRANT_RESULT="A new API key could not be made, so nothing changed."
+    return 1
+  fi
+  printf '%s' "$gen" >"$work/new"
+  gen=""
+  if qdrant_use_key "$work/new" && qdrant_key_proven "$work" "$work/new" "$work/old"; then
+    QDRANT_RESULT="A new API key is in force. The old key, and every access token made with it, no longer work."
+    return 0
+  fi
+  qdrant_say "the new key could not be proven; putting the old one back"
+  if qdrant_use_key "$work/old"; then
+    QDRANT_RESULT="Qdrant did not take the new key, so it keeps the old one. Details: journalctl -u vps-apps-qdrant-newkey"
+  else
+    QDRANT_RESULT="Qdrant did not take the new key, and does not answer yet with the old one. Details: journalctl -u vps-apps-qdrant-newkey"
+  fi
+  return 1
+}
+
+# qdrant_newkey_request: one run of the newkey unit. Takes the request (qdrant_take_request), makes
+# the new key, puts it in force and proves it (qdrant_rotate), and writes the status the page shows.
+# One run at a time (flock on fd 8, open only for the call), however the unit was started. The keys
+# live in a 0700 work directory on the tmpfs, removed at the end, and reach no log or argv.
+qdrant_newkey_request() {
+  local work
+  work="$(qdrant_run_dir)/work"
+  if ! { mkdir -p "$work" && chmod 0700 "$work"; }; then
+    return 1
+  fi
+  qdrant_newkey_locked 8>"$work/.lock"
+}
+
+qdrant_newkey_locked() {
+  local rc=0 tmp
+  flock -w 300 8 || return 1
+  qdrant_take_request || rc=$?
+  case "$rc" in
+    1) return 0 ;;
+    2)
+      qdrant_say "a request that is not an empty file of the page user was dropped"
+      qdrant_write_status failed "The request could not be read. Try again."
+      return 1
+      ;;
+  esac
+  qdrant_write_status working "Qdrant restarts with a new API key."
+  qdrant_say "making a new API key"
+  tmp="$(mktemp -d "$(qdrant_run_dir)/work/newkey.XXXXXX")" || return 1
+  QDRANT_RESULT=""
+  (
+    umask 077
+    qdrant_rotate "$tmp"
+    rc=$?
+    printf '%s' "$QDRANT_RESULT" >"$tmp/result"
+    exit "$rc"
+  ) || rc=$?
+  QDRANT_RESULT="$(cat "$tmp/result" 2>/dev/null)"
+  rm -rf "$tmp"
+  if [ "$rc" -eq 0 ]; then
+    qdrant_say "a new API key is in force"
+    qdrant_write_status "done" "${QDRANT_RESULT:-A new API key is in force.}"
+    return 0
+  fi
+  qdrant_say "the new API key failed"
+  qdrant_write_status failed "${QDRANT_RESULT:-The new API key failed.}"
+  return 1
+}
+
+# qdrant_newkey_interrupted: newkey.sh's exit trap. A run that died while the status said "working"
+# says so, so the page does not wait for ever. Making a new key again puts everything in line.
+qdrant_newkey_interrupted() {
+  local state
+  state="$(jq -r '.state // ""' "$(qdrant_status_file)" 2>/dev/null)" || return 0
+  if [ "$state" = working ]; then
+    qdrant_write_status failed "Making the new key was interrupted. Make a new API key again."
+  fi
 }
