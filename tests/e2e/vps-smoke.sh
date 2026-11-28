@@ -51,7 +51,8 @@ checks:
   19 ghrunner       the registration page: login, CSRF, token checks, host side, the runner installed (ghrunner only)
   20 glrunner       the registration page: login, CSRF, token checks, host side, GitLab Runner running (glrunner only)
   21 openwebui      admin login through the proxy, sign-up closed, the websocket on its own origin only (openwebui only)
-  22 qdrant         no key refused, the key works (a test collection made and dropped), 6333 and 6334 closed (qdrant only)
+  22 qdrant         no key, a wrong key or the install password refused, the generated key works (a test
+                   collection made and dropped), 6333 and 6334 closed (qdrant only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, ghrunner and glrunner 1 2 3, their own
 check (14 to 22), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by itself, so it
@@ -1568,26 +1569,27 @@ qd_req() {
 }
 
 check_22_qdrant() {
-  local keyhdr="$TMP/qd.hdr" bad="$TMP/qd-bad.hdr" key code out p a
+  local keyhdr="$TMP/qd.hdr" bad="$TMP/qd-bad.hdr" pwhdr="$TMP/qd-pw.hdr" key code out p a
   [ "$APP" = qdrant ] || { fail "needs --app qdrant"; return 1; }
   ensure_ready || return 1
-  # The key is the install password, or the generated one from /root/vps-apps-credentials.txt when
-  # the password did not meet the rule. It goes to curl from a header file in the private temp dir.
+  # The key is always the generated one from /root/vps-apps-credentials.txt (64 hex characters): the
+  # install password must not open Qdrant. It goes to curl from a header file in the private temp dir.
   key="$(vcmd 'sed -n "s/^API key: //p" /root/vps-apps-credentials.txt 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n')" || key=""
-  if [ -n "$key" ]; then
-    NOTE="the install password did not meet the rule for the key: used the generated one from /root/vps-apps-credentials.txt"
-  else
-    key="$PW"
-  fi
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { fail "no generated API key (64 hex characters) in /root/vps-apps-credentials.txt"; return 1; }
+  [ "$key" != "$PW" ] || { fail "the API key is the install password"; return 1; }
   printf 'api-key: %s\n' "$key" >"$keyhdr"
   key=""
   printf 'api-key: wrong-%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
-  say "qdrant: the API refuses a request without the key, or with a wrong one"
+  printf 'api-key: %s\n' "$PW" >"$pwhdr"
+  say "qdrant: the API refuses a request without the key, with a wrong one, or with the install password"
   code="$(qd_req GET /collections)"
   [ "$code" = 401 ] || { fail "GET /collections without a key answered HTTP $code, expected 401"; return 1; }
   code="$(qd_req GET /collections "$bad")"
   rm -f "$bad"
   [ "$code" = 401 ] || { fail "GET /collections with a wrong key answered HTTP $code, expected 401"; return 1; }
+  code="$(qd_req GET /collections "$pwhdr")"
+  rm -f "$pwhdr"
+  [ "$code" = 401 ] || { fail "GET /collections with the install password as the key answered HTTP $code, expected 401"; return 1; }
   say "qdrant: with the key, a test collection is made, read and dropped"
   code="$(qd_req GET /collections "$keyhdr")"
   { [ "$code" = 200 ] && jq -e '.status == "ok"' "$BODY" >/dev/null 2>&1; } ||

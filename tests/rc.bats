@@ -639,18 +639,20 @@ motd_for() {
   [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
 }
 
-@test "the motd names the Qdrant dashboard, and the API key: the password, or the generated one's file" {
+@test "the motd names the Qdrant dashboard, and always points to the credentials file for the generated API key" {
+  local hint="  API key: generated on this server, in /root/vps-apps-credentials.txt"
   motd_for qdrant
-  [[ "$output" == *"  API key: the password you set when you ordered this server."* ]]
+  [[ "$output" == *"$hint"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
   refute_grep -q 'Login:' <<<"$output"
+  refute_grep -q 'password' <<<"$output"
   refute_grep -qF 'owner@example.org' <<<"$output"
   mkdir -p "$(p /root)"
   printf 'Dashboard: https://app.example.com/dashboard\nAPI key: %s\n' "$(printf 'd%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for qdrant
-  [[ "$output" == *"  The password you set does not meet the rule for the API key: the generated key is in /root/vps-apps-credentials.txt"* ]]
+  [[ "$output" == *"$hint"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
-  refute_grep -q 'API key: the password' <<<"$output"
+  refute_grep -q 'password' <<<"$output"
   refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
 }
 

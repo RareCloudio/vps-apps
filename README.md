@@ -39,7 +39,7 @@ Arguments:
 | `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `ghrunner` or `glrunner` |
 | `--host` | A domain name for this server. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, the API key of Qdrant, and the user `admin` of the runner apps' registration page. The Docker app does not use it. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, and the user `admin` of the runner apps' registration page. The Docker and Qdrant apps do not use it: Qdrant's API key is generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -167,7 +167,7 @@ Open WebUI runs from the newest release line of Open WebUI 0 at install, for exa
 
 ### qdrant
 
-Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is your password when that is 32 to 128 printable ASCII characters without spaces (Qdrant also signs access tokens with it, and recommends at least 32). Otherwise a strong key is generated and saved to `/root/vps-apps-credentials.txt`. Send it in the `api-key` header, or paste it when the dashboard asks for it.
+Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is always generated on the server, 64 random hex characters, and saved to `/root/vps-apps-credentials.txt`, which only root can read: read it once over SSH (`cat /root/vps-apps-credentials.txt`) and keep it in your password manager. The password you set when you ordered the server is not used by Qdrant: an API key ends up in client configs and signs access tokens, and the server's root password must not travel with it. Send the key in the `api-key` header, or paste it when the dashboard asks for it.
 
 Qdrant can only check the key against the key itself, not against a hash, so the key is also in Qdrant's settings file on the server, `/opt/vps-apps-data/qdrant/config/vps-apps.yaml`, which only root can read. It is in no other file, container setting or log.
 

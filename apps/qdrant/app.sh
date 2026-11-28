@@ -11,18 +11,21 @@
 # (the caddy labels, no published port), and it makes the same two checks first. Nobody else can
 # reach Qdrant before the key is in force.
 #
-# The key: it is the password from the password file when that meets the rule (qdrant_key_ok),
-# else a generated one, kept in /root/vps-apps-credentials.txt and used again on a retry. Qdrant
-# compares the key it was given in plain text and cannot take a hash of it, so the key is written,
-# once, in plain text into /opt/vps-apps-data/qdrant/config/vps-apps.yaml: mode 0600 in a 0700
-# directory, both root's, which the container mounts read-only and reads with --config-path. It is
-# in no compose file, env file, container environment (QDRANT__SERVICE__API_KEY would show in docker
-# inspect), command line or log line; the checks send it from a 0600 header file (curl -H @file).
+# The key: always generated on this server, 32 random bytes in hex, kept in
+# /root/vps-apps-credentials.txt (mode 0600) and used again on a retry. The password file is not
+# used: it holds the server's root password, while an API key ends up in client configs and signs
+# JWT tokens, so the two must never be the same. app_create_admin still takes the password file
+# argument, as every app's does, and never reads it. Qdrant compares the key it was given in plain
+# text and cannot take a hash of it, so the key is written, once, in plain text into
+# /opt/vps-apps-data/qdrant/config/vps-apps.yaml: mode 0600 in a 0700 directory, both root's, which
+# the container mounts read-only and reads with --config-path. It is in no compose file, env file,
+# container environment (QDRANT__SERVICE__API_KEY would show in docker inspect), command line or log
+# line; the checks send it from a 0600 header file (curl -H @file).
 #
 # JWT RBAC is on (service.jwt_rbac): the customer can sign tokens with the key that give an app read
 # or write access to single collections, instead of handing out the key itself. Qdrant signs and
 # checks those tokens with the key (HS256), and recommends a key of at least 32 bytes for that
-# (src/settings.rs, validate_and_warn), so the rule asks for 32 characters.
+# (src/settings.rs, validate_and_warn); the generated key has 64 characters.
 #
 # What Qdrant 1.20.2 does, from its source (https://github.com/qdrant/qdrant, tag v1.20.2) and
 # https://qdrant.tech/documentation/security/:
@@ -113,8 +116,8 @@ qdrant_newest_line() {
 
 # qdrant_config_body [<key-file>]: the settings file's content. Without a key file: the settings
 # before the admin step (no key). With one: the key and JWT RBAC under service. The key goes in a
-# YAML single-quoted scalar, where only a single quote needs escaping (doubled); qdrant_key_ok keeps
-# it to printable ASCII without spaces. printf is a builtin: the key is on no command line.
+# YAML single-quoted scalar, where only a single quote needs escaping (doubled); the generated key
+# is hex, so that never happens. printf is a builtin: the key is on no command line.
 qdrant_config_body() {
   local key q="'"
   printf '%s\n' "# Qdrant settings from vps-apps (apps/qdrant/app.sh), loaded with --config-path. Root only:" \
@@ -192,32 +195,21 @@ qdrant_wait_for_api() {
   done
 }
 
-# qdrant_key_ok <file>: the rule for the API key, judged on the exact bytes of the file: 32 to 128
-# printable ASCII characters without spaces. 32 is the length Qdrant recommends for the key that
-# signs its JWT tokens; printable ASCII without spaces is safe in an HTTP header and easy to paste.
-qdrant_key_ok() {
-  local LC_ALL=C key
-  key="$(
-    cat "$1"
-    printf x
-  )"
-  key="${key%x}"
-  [[ "$key" =~ ^[[:graph:]]+$ ]] || return 1
-  [ "${#key}" -ge 32 ] && [ "${#key}" -le 128 ]
-}
-
-# qdrant_cred_key: the generated key in /root/vps-apps-credentials.txt, empty without one.
+# qdrant_cred_key: the generated key in /root/vps-apps-credentials.txt, empty without one or when
+# the line there is not a key of the generated shape (64 hex characters).
 qdrant_cred_key() {
-  local f
+  local f key
   f="$(p /root/vps-apps-credentials.txt)"
   [ -f "$f" ] || return 0
-  sed -n 's/^API key: //p' "$f" | head -n 1 | tr -d '\n'
+  key="$(sed -n 's/^API key: //p' "$f" | head -n 1 | tr -d '\n')"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 0
+  printf '%s' "$key"
 }
 
-# qdrant_fallback_key_file <file>: write a generated key into <file>: the one already in the
-# credentials file (a retry), or a new one of 32 random bytes in hex, then kept there with the
-# dashboard address, mode 0600.
-qdrant_fallback_key_file() {
+# qdrant_key_file <file>: write the API key into <file>: the one already in the credentials file (a
+# retry), or a new one of 32 random bytes in hex, then kept there with the dashboard address, mode
+# 0600.
+qdrant_key_file() {
   local gen cred
   gen="$(qdrant_cred_key)"
   if [ -z "$gen" ]; then
@@ -227,7 +219,7 @@ qdrant_fallback_key_file() {
     (
       umask 077
       mkdir -p "$(dirname "$cred")"
-      printf 'Qdrant API key, generated because the password you chose does not meet the rule for the key (32 to 128 printable characters, no spaces)\nDashboard: https://%s/dashboard\nAPI key: %s\n' \
+      printf 'Qdrant API key, generated on this server at install\nDashboard: https://%s/dashboard\nAPI key: %s\n' \
         "$VA_HOST" "$gen" | write_atomic "$cred" 0600
     ) || return 1
   fi
@@ -274,18 +266,15 @@ qdrant_key_in_force() {
   fi
 }
 
-# qdrant_set_key <work-dir> <password-file>: the admin step itself (see app_create_admin).
+# qdrant_set_key <work-dir>: the admin step itself (see app_create_admin).
 qdrant_set_key() {
-  local work="$1" keyfile="$2"
+  local work="$1" keyfile="$1/key"
   if [ -n "$(qdrant_cred_key)" ]; then
     log "qdrant: using the generated API key from an earlier attempt"
-    qdrant_fallback_key_file "$work/key" || return 1
-    keyfile="$work/key"
-  elif ! qdrant_key_ok "$keyfile"; then
-    log "qdrant: the chosen password does not meet the rule for the API key, using a generated one"
-    qdrant_fallback_key_file "$work/key" || return 1
-    keyfile="$work/key"
+  else
+    log "qdrant: generating the API key"
   fi
+  qdrant_key_file "$keyfile" || return 1
   qdrant_write_config "$keyfile" || return 1
   # Qdrant reads its settings when it starts: recreated, it runs with the key.
   if ! app_compose up -d --force-recreate qdrant; then
@@ -296,17 +285,18 @@ qdrant_set_key() {
   qdrant_key_in_force "$work" "$keyfile"
 }
 
-# app_create_admin <password-file>: the API key, written to the root-only settings file, loaded by a
-# restart and proven on loopback, on every run, so a retry repairs whatever an earlier one left. The
-# work files (the key, the header, answers) live in a 0700 directory removed at the end; one a killed
-# run left is removed first.
+# app_create_admin <password-file>: the API key, generated (the password file is taken, as every
+# app's hook takes it, and never read), written to the root-only settings file, loaded by a restart
+# and proven on loopback, on every run, so a retry repairs whatever an earlier one left. The work
+# files (the key, the header, answers) live in a 0700 directory removed at the end; one a killed run
+# left is removed first.
 app_create_admin() {
   local work rc=0
   rm -rf "$(app_data_dir)"/.admin.*
   work="$(mktemp -d "$(app_data_dir)/.admin.XXXXXX")" || return 1
   (
     umask 077
-    qdrant_set_key "$work" "$1"
+    qdrant_set_key "$work"
   ) || rc=$?
   rm -rf "$work"
   [ "$rc" -eq 0 ] || return 1

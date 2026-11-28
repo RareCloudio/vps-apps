@@ -58,13 +58,10 @@ if [ "$app" = grafana ]; then
   if [ -n "$host" ]; then
     echo "  Send logs to Loki: https://$host/loki/api/v1/push, with the login in /root/vps-apps-credentials.txt"
   fi
-# Qdrant has no login, only its API key: the password, or a generated key on an "API key: " line.
+# Qdrant has no login, only its API key, which is always generated on the server and kept in the
+# credentials file. The key itself is never printed.
 elif [ "$app" = qdrant ]; then
-  if grep -q '^API key: ' "$R/root/vps-apps-credentials.txt" 2>/dev/null; then
-    echo "  The password you set does not meet the rule for the API key: the generated key is in /root/vps-apps-credentials.txt"
-  else
-    echo "  API key: the password you set when you ordered this server."
-  fi
+  echo "  API key: generated on this server, in /root/vps-apps-credentials.txt"
   if [ -n "$host" ]; then
     echo "  Dashboard: https://$host/dashboard"
   fi

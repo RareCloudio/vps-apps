@@ -279,54 +279,62 @@ merged_config() {
   [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
 }
 
-@test "the key is the password, written once to the root-only config with JWT RBAC on, loaded by a restart and proven" {
+@test "the key is generated on the server, kept in the credentials file and the root-only config with JWT RBAC on, loaded by a restart and proven" {
   app_prepare
   app_up_setup
   : >"$STUB_TMP/docker.log"
   app_create_admin "$PWF"
   [ "$(stat -c %a "$CONF")" = 600 ]
-  [ "$(yaml_key "$CONF")" = "$KEY32" ]
+  key="$(yaml_key "$CONF")"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]]
   grep -qx '  jwt_rbac: true' "$CONF"
   grep -qx 'service:' "$CONF"
+  [ "$(stat -c %a "$CRED")" = 600 ]
+  grep -qxF "API key: $key" "$CRED"
+  grep -qxF 'Dashboard: https://q.example.com/dashboard' "$CRED"
   grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.setup.yml --env-file $DATA/.env up -d --force-recreate qdrant" "$STUB_TMP/docker.log"
   # Proven on loopback after the restart: refused without the key, answered with it.
   grep -qxF 'GET http://127.0.0.1:6333/collections key=no' "$Q/events"
   grep -qxF 'GET http://127.0.0.1:6333/collections key=yes' "$Q/events"
   # The key reached curl in a header file only, never in an argument, the .env or the log.
-  refute_grep -qF "$KEY32" "$CURL_ARGV" "$DATA/.env" "$STUB_TMP/docker.log"
-  [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$KEY32" "$INSTALL_LOG"
-  [ ! -e "$CRED" ]
+  refute_grep -qF "$key" "$CURL_ARGV" "$DATA/.env" "$STUB_TMP/docker.log"
+  [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$key" "$INSTALL_LOG"
   [ "$(find "$DATA" -name '.admin.*' | wc -l)" -eq 0 ]
 }
 
-@test "a key with quotes, backslashes and YAML signs is written so Qdrant reads it back exactly" {
+@test "the password file's content is never the key and lands nowhere: not in the config, the credentials file or a log" {
   app_prepare
-  for good in "it's a \"key\" \\ with # and : and - $(printf 'x%.0s' $(seq 10))" "'$(printf 'a%.0s' $(seq 31))" "$(printf 'k%.0s' $(seq 128))" '!"#$%&()*+,-./:;<=>?@[\]^_`{|}~1'; do
-    good="${good// /_}"
-    printf '%s' "$good" >"$PWF"
+  for pw in "$KEY32" "$(printf 'k%.0s' $(seq 64))" "$(openssl rand -hex 32)" short 'has a space in it and is long enough'; do
     rm -f "$CRED"
+    printf '%s' "$pw" >"$PWF"
     app_create_admin "$PWF"
-    [ "$(yaml_key "$CONF")" = "$good" ]
-    [ ! -e "$CRED" ]
-  done
-}
-
-@test "a password that breaks the rule falls back to a generated key in the credentials file, with the dashboard" {
-  app_prepare
-  for bad in short Secret123 "$(printf 'k%.0s' $(seq 31))" "$(printf 'k%.0s' $(seq 129))" "has a space in it and is long enough" 'Pässword1xPässword1xPässword1xPä' $'tab\there-is-a-long-enough-password'; do
-    rm -f "$CRED"
-    printf '%s' "$bad" >"$PWF"
-    app_create_admin "$PWF"
-    [ "$(stat -c %a "$CRED")" = 600 ]
     key="$(yaml_key "$CONF")"
-    [ "$key" != "$bad" ]
     [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+    [ "$key" != "$pw" ]
     grep -qxF "API key: $key" "$CRED"
-    grep -qxF 'Dashboard: https://q.example.com/dashboard' "$CRED"
+    refute_grep -qF "$pw" "$CONF" "$CRED" "$DATA/.env" "$CURL_ARGV" "$STUB_TMP/docker.log"
+    [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$pw" "$INSTALL_LOG"
   done
 }
 
-@test "a retry after a fallback uses the generated key already in the credentials file" {
+@test "app_create_admin takes the password file argument but never reads it" {
+  app_prepare
+  app_create_admin "$BATS_TEST_TMPDIR/no-such-file"
+  [[ "$(yaml_key "$CONF")" =~ ^[0-9a-f]{64}$ ]]
+  refute_grep -q 'qdrant_key_ok' "$APP_DIR/app.sh"
+}
+
+@test "each install generates its own key" {
+  app_prepare
+  app_create_admin "$PWF"
+  first="$(yaml_key "$CONF")"
+  rm -f "$CRED"
+  app_create_admin "$PWF"
+  [[ "$(yaml_key "$CONF")" =~ ^[0-9a-f]{64}$ ]]
+  [ "$(yaml_key "$CONF")" != "$first" ]
+}
+
+@test "a retry uses the key already in the credentials file, whatever the password file holds" {
   app_prepare
   printf '%s' short >"$PWF"
   app_create_admin "$PWF"
@@ -336,6 +344,17 @@ merged_config() {
   app_create_admin "$PWF"
   cmp "$CRED" "$BATS_TEST_TMPDIR/cred1"
   [ "$(yaml_key "$CONF")" = "$first" ]
+}
+
+@test "a credentials file whose key is not a generated one is replaced by a new generated key" {
+  app_prepare
+  mkdir -p "$(dirname "$CRED")"
+  printf 'API key: %s\n' "it's not 'hex'" >"$CRED"
+  app_create_admin "$PWF"
+  key="$(yaml_key "$CONF")"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]]
+  grep -qxF "API key: $key" "$CRED"
+  [ "$(grep -c '^API key: ' "$CRED")" -eq 1 ]
 }
 
 @test "a retry after success writes the same key and passes" {
