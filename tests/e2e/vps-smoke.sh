@@ -4,7 +4,7 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|ghrunner|glrunner> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--checks 1,2,3] [--expect-pw-auth yes|no|auto]
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
@@ -25,7 +25,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|ghrunner|glrunner>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--checks 1,2,3,...]
                     [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -50,10 +50,14 @@ checks:
   18 grafana        admin login, signup off, data sources, node metrics, Loki push only with its credential
   19 ghrunner       the registration page: login, CSRF, token checks, host side, the runner installed (ghrunner only)
   20 glrunner       the registration page: login, CSRF, token checks, host side, GitLab Runner running (glrunner only)
+  21 openwebui      admin login through the proxy, sign-up closed, the websocket on its own origin only (openwebui only)
+  22 qdrant         no key, a wrong key or the install password refused, the generated key works (a test
+                   collection made and dropped), 6333 and 6334 closed (qdrant only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, ghrunner and glrunner 1 2 3, their own check (14 to 20),
-then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by itself, so it cannot follow
-check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18 19 20 7 8 10 12 13 9 11.
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, ghrunner and glrunner 1 2 3, their own
+check (14 to 22), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by itself, so it
+cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 7
+8 10 12 13 9 11.
 Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the repository,
 organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration token)
 are set.
@@ -86,10 +90,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | ghrunner | glrunner) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | ghrunner | glrunner) ;;
   *)
-    echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, ghrunner" \
-      "or glrunner" >&2
+    echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
+      "qdrant, ghrunner or glrunner" >&2
     usage
     ;;
 esac
@@ -107,7 +111,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -117,6 +121,8 @@ if [ -z "$CHECKS" ]; then
     wordpress) CHECKS="1,2,3,16,7,8,9,10,11,12,13" ;;
     uptimekuma) CHECKS="1,2,3,17,7,8,9,10,11,12,13" ;;
     grafana) CHECKS="1,2,3,18,7,8,9,10,11,12,13" ;;
+    openwebui) CHECKS="1,2,3,21,7,8,9,10,11,12,13" ;;
+    qdrant) CHECKS="1,2,3,22,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
   esac
@@ -124,7 +130,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|20)$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 20" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-2])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 22" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -186,6 +192,9 @@ PW="$(
   printf x
 )"
 PW="${PW%x}"
+# One trailing newline, the one an editor adds, is not part of the password: the recipe removes the
+# one its own heredoc adds in the same way (truncate -s -1). Every other byte is kept.
+PW="${PW%$'\n'}"
 
 READY=unknown # unknown | yes | no
 REASON=""
@@ -290,9 +299,9 @@ curl_cred() {
   return "$rc"
 }
 
-# app_health_path: the page Nextcloud, Forgejo, WordPress and Uptime Kuma answer once they are up
-# (the one their ready check reads); nothing for docker and n8n. Uptime Kuma's / only redirects. The
-# runner apps' page answers it only behind its login (app_health_ok).
+# app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant
+# answer once they are up (the one their ready check reads); nothing for docker and n8n. Uptime
+# Kuma's / only redirects. The runner apps' page answers it only behind its login (app_health_ok).
 app_health_path() {
   case "$APP" in
     nextcloud) echo /status.php ;;
@@ -300,13 +309,15 @@ app_health_path() {
     wordpress) echo '/?rest_route=/' ;;
     uptimekuma) echo /api/entry-page ;;
     grafana) echo /api/health ;;
-    ghrunner | glrunner) echo /healthz ;;
+    openwebui) echo /health ;;
+    qdrant | ghrunner | glrunner) echo /healthz ;;
   esac
 }
 
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
-# home, Uptime Kuma's entry page. A runner app's page answers ok behind its login (runner_health_ok).
+# home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
+# runner app's page answers ok behind its login (runner_health_ok).
 app_health_ok() {
   local out
   if is_runner_app; then
@@ -320,6 +331,8 @@ app_health_ok() {
     wordpress) jq -e --arg h "https://$HOST" '.home == $h' <<<"$out" ;;
     uptimekuma) jq -e '.type == "entryPage"' <<<"$out" ;;
     grafana) jq -e '.database == "ok"' <<<"$out" ;;
+    openwebui) jq -e '.status == true' <<<"$out" ;;
+    qdrant) grep -q 'healthz check passed' <<<"$out" ;;
     *) false ;;
   esac >/dev/null 2>&1
 }
@@ -1017,11 +1030,12 @@ EOF
   rm -f "$body"
 }
 
-# check_7_app_domain <domain>: check 7 for Nextcloud, Forgejo, Uptime Kuma, Grafana and the runner
-# apps. The new name serves the app (a runner app's page behind the same login), the .env and the
-# recreated container's caddy label list both names (Grafana's Loki container too), the app's own
-# settings follow the newest name (Forgejo's URL variables, Grafana's root URL, Nextcloud's
-# overwrite.cli.url and trusted_domains), and the server's own name keeps serving.
+# check_7_app_domain <domain>: check 7 for Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI,
+# Qdrant and the runner apps. The new name serves the app (a runner app's page behind the same
+# login), the .env and the recreated container's caddy label list both names (Grafana's Loki
+# container too), the app's own settings follow the newest name (Forgejo's URL variables, Grafana's
+# root URL, Nextcloud's overwrite.cli.url and trusted_domains) or list both (Open WebUI's CORS
+# origins), and the server's own name keeps serving.
 check_7_app_domain() {
   local domain="$1" r
   vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
@@ -1056,6 +1070,11 @@ case "$1" in
       { echo "container GF_SERVER_ROOT_URL"; exit 1; }
     l="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-grafana --filter label=com.docker.compose.service=loki | head -n 1)"
     [ "$(docker inspect -f '{{index .Config.Labels "caddy"}}' "$l")" = "$2 $3" ] || { echo "loki caddy label"; exit 1; }
+    ;;
+  openwebui)
+    grep -qxF "OPENWEBUI_CORS_ORIGINS=\"https://$2;https://$3\"" "$envf" || { echo "env OPENWEBUI_CORS_ORIGINS"; exit 1; }
+    docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | grep -qxF "CORS_ALLOW_ORIGIN=https://$2;https://$3" ||
+      { echo "container CORS_ALLOW_ORIGIN"; exit 1; }
     ;;
   nextcloud)
     occ() { docker exec -u www-data "$c" php occ --no-interaction "$@" </dev/null; }
@@ -1457,6 +1476,153 @@ check_18_grafana() {
   done
 }
 
+# --- openwebui ----------------------------------------------------------------------------------
+
+# owui_req <method> <path> [json file] [header file]: a request to https://<host><path>, with the
+# JSON body from the file when one is given and the extra header line from the header file (the
+# session token); the answer in BODY. Prints the HTTP status, 000 when nothing answered.
+owui_req() {
+  local code
+  local -a extra=()
+  [ -z "${3:-}" ] || extra+=(-H 'Content-Type: application/json' --data-binary "@$(winpath "$3")")
+  [ -z "${4:-}" ] || extra+=(-H "@$(winpath "$4")")
+  : >"$BODY"
+  code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 -X "$1" "${extra[@]}" \
+    "https://$HOST$2" </dev/null 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+# owui_ws_code <origin>: the HTTP status of a websocket handshake on Open WebUI's socket.io path
+# (backend/open_webui/socket/main.py) through the proxy, sent with that Origin: 101 when the upgrade
+# is accepted. The connection then stays open, so curl ends at its time limit; the status is what
+# counts. The handshake nonce is 16 random bytes in base64, as RFC 6455 asks, made for each call.
+owui_ws_code() {
+  local out nonce
+  nonce="$(head -c 16 /dev/urandom | base64)"
+  out="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 --max-time 8 -H 'Connection: Upgrade' \
+    -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $nonce" \
+    -H "Origin: $1" "https://$HOST/ws/socket.io/?EIO=4&transport=websocket" 2>/dev/null)" || true
+  printf '%s' "${out:0:3}"
+}
+
+check_21_openwebui() {
+  local pwf="$TMP/app.pw" req="$TMP/owui.json" bad="$TMP/bad.pw" tok="$TMP/owui.hdr" code out a
+  [ "$APP" = openwebui ] || { fail "needs --app openwebui"; return 1; }
+  ensure_ready || return 1
+  say "openwebui: the config offers no onboarding and says sign-up is off"
+  code="$(owui_req GET /api/config)"
+  { [ "$code" = 200 ] && jq -e '(has("onboarding") | not) and .features.enable_signup == false' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /api/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  say "openwebui: a sign-up is refused"
+  # The address is not one: an open sign-up would refuse it too, so this never makes an account.
+  printf '{"name":"vps-smoke","email":"vps-smoke-check","password":""}' >"$req"
+  code="$(owui_req POST /api/v1/auths/signup "$req")"
+  [ "$code" = 403 ] || { fail "POST /api/v1/auths/signup answered HTTP $code, expected 403: $(head -c 200 "$BODY")"; return 1; }
+  say "openwebui: the admin logs in with the owner email, and the session works"
+  app_pw_file "$pwf"
+  jq -cn --arg e "$OWNER_EMAIL" --rawfile p "$(winpath "$pwf")" '{email: $e, password: $p}' >"$req"
+  rm -f "$pwf"
+  code="$(owui_req POST /api/v1/auths/signin "$req")"
+  rm -f "$req"
+  { [ "$code" = 200 ] && jq -e --arg e "$OWNER_EMAIL" '.role == "admin" and .email == $e' "$BODY" >/dev/null 2>&1; } ||
+    { fail "POST /api/v1/auths/signin as $OWNER_EMAIL answered HTTP $code"; return 1; }
+  printf 'Authorization: Bearer %s\n' "$(jq -r .token "$BODY")" >"$tok"
+  code="$(owui_req GET /api/v1/auths/ "" "$tok")"
+  rm -f "$tok"
+  { [ "$code" = 200 ] && jq -e --arg e "$OWNER_EMAIL" '.role == "admin" and .email == $e' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+  say "openwebui: a wrong password is refused"
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  jq -cn --arg e "$OWNER_EMAIL" --rawfile p "$(winpath "$bad")" '{email: $e, password: $p}' >"$req"
+  rm -f "$bad"
+  code="$(owui_req POST /api/v1/auths/signin "$req")"
+  rm -f "$req"
+  [ "$code" = 400 ] || { fail "POST /api/v1/auths/signin with a wrong password answered HTTP $code, expected 400"; return 1; }
+  say "openwebui: the websocket upgrades through the proxy for its own origin, and not for another"
+  out="$(owui_ws_code "https://$HOST")"
+  [ "$out" = 101 ] || { fail "the websocket handshake with Origin https://$HOST answered HTTP $out, expected 101"; return 1; }
+  out="$(owui_ws_code "https://vps-smoke.example.com")"
+  [ "$out" != 101 ] || { fail "the websocket handshake with a foreign Origin was accepted"; return 1; }
+  say "openwebui: Open WebUI is not reachable from outside, and listens on loopback only"
+  if tcp_open "$IP" 8080; then
+    fail "port 8080 answers from outside"
+    return 1
+  fi
+  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so port 8080 was not really tested"; return 1; }
+  out="$(vcmd "ss -ltnH '( sport = :8080 )' | awk '{print \$4}'" 2>/dev/null | tr -d '\r')"
+  for a in $out; do
+    case "$a" in 127.0.0.1:*) ;; *) fail "$a listens beyond loopback"; return 1 ;; esac
+  done
+}
+
+# --- qdrant -------------------------------------------------------------------------------------
+
+# qd_req <method> <path> [header file] [json]: a request to https://<host><path>, with the api-key
+# header line from the header file when one is given and the JSON body when given; the answer in
+# BODY. Prints the HTTP status, 000 when nothing answered.
+qd_req() {
+  local code
+  local -a extra=()
+  [ -z "${3:-}" ] || extra+=(-H "@$(winpath "$3")")
+  [ -z "${4:-}" ] || extra+=(-H 'Content-Type: application/json' --data "$4")
+  : >"$BODY"
+  code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 -X "$1" "${extra[@]}" \
+    "https://$HOST$2" </dev/null 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+check_22_qdrant() {
+  local keyhdr="$TMP/qd.hdr" bad="$TMP/qd-bad.hdr" pwhdr="$TMP/qd-pw.hdr" key code out p a
+  [ "$APP" = qdrant ] || { fail "needs --app qdrant"; return 1; }
+  ensure_ready || return 1
+  # The key is always the generated one from /root/vps-apps-credentials.txt (64 hex characters): the
+  # install password must not open Qdrant. It goes to curl from a header file in the private temp dir.
+  key="$(vcmd 'sed -n "s/^API key: //p" /root/vps-apps-credentials.txt 2>/dev/null | head -n 1' 2>/dev/null | tr -d '\r\n')" || key=""
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { fail "no generated API key (64 hex characters) in /root/vps-apps-credentials.txt"; return 1; }
+  [ "$key" != "$PW" ] || { fail "the API key is the install password"; return 1; }
+  printf 'api-key: %s\n' "$key" >"$keyhdr"
+  key=""
+  printf 'api-key: wrong-%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  printf 'api-key: %s\n' "$PW" >"$pwhdr"
+  say "qdrant: the API refuses a request without the key, with a wrong one, or with the install password"
+  code="$(qd_req GET /collections)"
+  [ "$code" = 401 ] || { fail "GET /collections without a key answered HTTP $code, expected 401"; return 1; }
+  code="$(qd_req GET /collections "$bad")"
+  rm -f "$bad"
+  [ "$code" = 401 ] || { fail "GET /collections with a wrong key answered HTTP $code, expected 401"; return 1; }
+  code="$(qd_req GET /collections "$pwhdr")"
+  rm -f "$pwhdr"
+  [ "$code" = 401 ] || { fail "GET /collections with the install password as the key answered HTTP $code, expected 401"; return 1; }
+  say "qdrant: with the key, a test collection is made, read and dropped"
+  code="$(qd_req GET /collections "$keyhdr")"
+  { [ "$code" = 200 ] && jq -e '.status == "ok"' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /collections with the key answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  code="$(qd_req PUT /collections/vps-smoke "$keyhdr" '{"vectors":{"size":4,"distance":"Dot"}}')"
+  { [ "$code" = 200 ] && jq -e '.result == true' "$BODY" >/dev/null 2>&1; } ||
+    { fail "PUT /collections/vps-smoke answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  code="$(qd_req GET /collections/vps-smoke "$keyhdr")"
+  [ "$code" = 200 ] || { fail "GET /collections/vps-smoke answered HTTP $code"; return 1; }
+  code="$(qd_req DELETE /collections/vps-smoke "$keyhdr")"
+  rm -f "$keyhdr"
+  { [ "$code" = 200 ] && jq -e '.result == true' "$BODY" >/dev/null 2>&1; } ||
+    { fail "DELETE /collections/vps-smoke answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  say "qdrant: the dashboard page loads"
+  out="$(curl_t -fsSL --max-time 30 "https://$HOST/dashboard/" 2>/dev/null)" || out=""
+  grep -qi '<html' <<<"$out" || { fail "https://$HOST/dashboard/ is not a page"; return 1; }
+  say "qdrant: REST and gRPC are not reachable from outside, and nothing listens beyond loopback"
+  for p in 6333 6334; do
+    if tcp_open "$IP" "$p"; then
+      fail "port $p answers from outside"
+      return 1
+    fi
+  done
+  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 6333 and 6334 were not really tested"; return 1; }
+  out="$(vcmd "ss -ltnH '( sport = :6333 or sport = :6334 )' | awk '{print \$4}'" 2>/dev/null | tr -d '\r')"
+  for a in $out; do
+    case "$a" in 127.0.0.1:*) ;; *) fail "$a listens beyond loopback"; return 1 ;; esac
+  done
+}
+
 # --- ghrunner and glrunner -----------------------------------------------------------------------
 
 # check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page asks for its login and refuses a
@@ -1581,6 +1747,7 @@ name_of() {
     6) echo resume ;; 7) echo domain ;; 8) echo hub-64 ;; 9) echo timer ;; 10) echo docker-info ;;
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
+    21) echo openwebui ;; 22) echo qdrant ;;
   esac
 }
 func_of() {
@@ -1591,6 +1758,7 @@ func_of() {
     12) echo check_12_rc_port ;; 13) echo check_13_ssh ;; 14) echo check_14_nextcloud ;;
     15) echo check_15_forgejo ;; 16) echo check_16_wordpress ;; 17) echo check_17_uptimekuma ;;
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
+    21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;;
   esac
 }
 

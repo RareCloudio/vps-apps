@@ -1,0 +1,6 @@
+# Before exposure: Qdrant's REST API answers on the server's own loopback only, so its key is set
+# and checked before anyone else can reach it. gRPC is published nowhere, before or after.
+services:
+  qdrant:
+    ports:
+      - "127.0.0.1:6333:6333"

@@ -1,0 +1,15 @@
+# After exposure: the caddy labels serve Open WebUI on the server's own name and every extra domain
+# (VA_SITE_ADDRS in the app .env). Caddy's reverse_proxy carries the websocket the chat streams over.
+# The default network is kept for the model connections; web is the proxy's network.
+services:
+  openwebui:
+    networks:
+      - default
+      - web
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.reverse_proxy: "{{upstreams 8080}}"
+
+networks:
+  web:
+    external: true

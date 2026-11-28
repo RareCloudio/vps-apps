@@ -1,0 +1,6 @@
+# Before exposure: Open WebUI answers on the server's own loopback only, so the admin account is made
+# before anyone else can reach its first-run sign-up.
+services:
+  openwebui:
+    ports:
+      - "127.0.0.1:8080:8080"
