@@ -185,8 +185,8 @@ GitLab Runner runs from the newest release at install, pinned to that version. `
 rc status                       install status and the app's containers
 rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
-rc port open <port>[/udp]       open a port (SSH, 80 and 443 are always open)
-rc port close <port>[/udp]      close it again
+rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
+rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
@@ -218,11 +218,25 @@ Run `rc update` in the same session, right after the link: it adds the settings 
 
 ## Made for RareCloud
 
-RareCloud sells these servers ready-made: you order one and it installs itself, with your HTTPS link ready. [Have a look](https://rarecloud.io/?utm_source=github&utm_medium=readme&utm_campaign=vps-apps).
+RareCloud sells these servers ready-made: you order one and it installs itself, with your HTTPS link ready. [Have a look](https://rarecloud.io/one-click-apps/?utm_source=github&utm_medium=readme&utm_campaign=vps-apps).
 
-## Develop
+## Contributing
 
-Local test runner: `docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-test` (CI is the source of truth).
+New apps, improvements, fixes, docs, tests and security reviews are all welcome. To propose an app, open an issue with the "Propose an app" form, or send a pull request straight away. [CONTRIBUTING.md](CONTRIBUTING.md) shows how an app is put together, the bar every app meets and how to run the same checks as CI. Found a vulnerability? Please report it privately, as [SECURITY.md](SECURITY.md) explains.
+
+The quickest local test run, with Docker: `docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-test`. CI is the source of truth.
+
+## Contributors
+
+Maintained by [RareCloud](https://github.com/RareCloudio). Thank you to everyone who makes these apps better: code, docs, tests, reviews and security reports all count.
+
+Sending a pull request? Add yourself here in the same pull request, one line at the end of the list:
+
+```markdown
+- Your Name ([@your-handle](https://github.com/your-handle)): what you contributed, in a few words
+```
+
+<!-- Contributors: one line each, in the form above, newest at the end. -->
 
 ## License
 
