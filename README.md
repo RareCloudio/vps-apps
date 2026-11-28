@@ -197,6 +197,8 @@ On the Docker server, extra domains go on your own containers with the labels ab
 
 The installer runs a fixed list of steps: network (an IPv6 gateway outside the server's own prefix gets the on-link flag it needs, at install and at every boot, so IPv6 works), packages, swap, kernel settings, Docker, firewall, proxy, SSH, login message, then the app. Each finished step leaves a marker, so a second run picks up where the first one stopped.
 
+A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer, usually unattended-upgrades.
+
 Images are pinned by digest at install. `rc update` looks each image's tag up again and moves to the digest it points to now, so the proxy stays on its pinned release tag and Postgres on version 16, while n8n follows its `stable` tag within its major version. On n8n, the database password, the encryption key and the Valkey password are generated on the server, once, and stay there. On an n8n server installed by an earlier release, `rc update` also adds the settings that release did not have to the `.env`, and keeps every value already there. App data and the proxy's certificates live in Docker named volumes, so back those up.
 
 ## Move a server to newer code

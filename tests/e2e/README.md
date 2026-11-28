@@ -127,6 +127,12 @@ tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --pass
 
 To register the runner as well, set `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE` for those two runs.
 
+## A package upgrade during the install
+
+`needrestart-repro.md` runs, by hand next to a smoke run, a package upgrade from another process while
+the installer runs, and says what to check afterwards: needrestart never restarts the installer, and
+the install finishes in normal time.
+
 ## Run log
 
 | date | commit | app/mode | where tested | result |
