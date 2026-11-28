@@ -129,6 +129,8 @@ Uptime Kuma 2 on SQLite. The admin account (login `admin`, with your password) i
 
 Uptime Kuma trusts the proxy's headers, so it sees each visitor's real address, and its Primary Base URL, used in notification links, is set to your domain.
 
+Uptime Kuma takes at most 20 logins a minute, counted for everyone together rather than per address: that slows a guessing attacker down but does not stop one, and while one is at it, the same limit keeps you out too. Turn on two-factor login in **Settings** > **Security** > **2FA Settings**, so a guessed password is not enough.
+
 Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a status page is shown on the names you map to it in that status page's own settings.
 
 `rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Back up the `vps-apps-uptimekuma_uptime_kuma_data` volume.
@@ -166,6 +168,8 @@ Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prome
 Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+
+Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. Two-factor login is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
 
 Add more domains with `rc domain add <domain>`. Open WebUI answers on every name, and the chat works on each. If you set up sign-in with another provider (OAuth), first set **WebUI URL** in **Admin Panel** > **Settings** > **General** to the address people use.
 
