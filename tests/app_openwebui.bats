@@ -1,0 +1,614 @@
+#!/usr/bin/env bats
+load test_helper
+
+setup() {
+  ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  APP_DIR="$ROOT_DIR/apps/openwebui"
+  # shellcheck source=../lib/common.sh
+  . "$ROOT_DIR/lib/common.sh"
+  # shellcheck source=../lib/compose.sh
+  . "$ROOT_DIR/lib/compose.sh"
+  # shellcheck source=../lib/images.sh
+  . "$ROOT_DIR/lib/images.sh"
+  # shellcheck source=../lib/steps.sh
+  . "$ROOT_DIR/lib/steps.sh"
+  # shellcheck source=../base/60-proxy.sh
+  . "$ROOT_DIR/base/60-proxy.sh"
+  # shellcheck source=../apps/openwebui/app.sh
+  . "$APP_DIR/app.sh"
+  VA_HOST=w.example.com
+  VA_ADMIN_EMAIL=owner@example.org
+  export VA_HOST VA_ADMIN_EMAIL
+  DATA="$(p /opt/vps-apps-data/openwebui)"
+  CRED="$(p /root/vps-apps-credentials.txt)"
+  INSTALL_LOG="$(p /var/log/vps-apps-install.log)"
+  PWF="$BATS_TEST_TMPDIR/password"
+  printf '%s' 'Secret123' >"$PWF"
+  export VA_OWUI_WAIT=2 VA_OWUI_INTERVAL=0
+  # The registry serves every tag the stub is asked for, except those that contain this text: by
+  # default 0.13 is the newest Open WebUI release line.
+  printf '%s' 'open-webui:0.14' >"$STUB_TMP/inspect_fail_match"
+  # The fake Open WebUI's state, in O: email and pw (the one account, once made), signup_open,
+  # not_ready (the number of loopback /ready calls that fail first) and events (every call).
+  O="$BATS_TEST_TMPDIR/owui"
+  mkdir -p "$O"
+  : >"$O/events"
+  CURL_ARGV="$BATS_TEST_TMPDIR/curl_argv"
+  : >"$CURL_ARGV"
+  fake_openwebui
+}
+
+OWUI_REPO=ghcr.io/open-webui/open-webui
+
+# digest_of <ref>: the digest the docker stub answers for a tag.
+digest_of() {
+  printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+
+# fake_openwebui: curl as a function that answers like Open WebUI 0.13.5 does on its loopback port
+# (backend/open_webui/routers/auths.py and main.py):
+#   GET  /ready                  {"status":true} once started (O/not_ready counts the failures first)
+#   GET  /api/config             "onboarding": true while there is no account, and features.enable_signup
+#   POST /api/v1/auths/signup    with an account and sign-up off: 403. A bad email: 400. A password
+#                                over 72 bytes: 400 with the bcrypt message. Else the first account
+#                                is made, as admin, and the answer is its session.
+#   POST /api/v1/auths/signin    200 with the session for the account's own email and password, else 400
+#   GET  https://<host>/health   {"status":true}, the HTTPS ready check
+# Every argv entry goes to CURL_ARGV on its own line, the body of each call to O/bodies.
+fake_openwebui() {
+  curl() {
+    local a out="" method=GET url="" body="" code=200 email pw prev=""
+    for a in "$@"; do
+      printf '%s\n' "$a" >>"$CURL_ARGV"
+      case "$prev" in
+        -o) out="$a" ;;
+        -X) method="$a" ;;
+      esac
+      case "$a" in http://* | https://*) url="$a" ;; esac
+      prev="$a"
+    done
+    if [[ " $* " == *" --data-binary @- "* ]]; then
+      body="$(cat)"
+      printf '%s\n' "$body" >>"$O/bodies"
+    fi
+    printf '%s %s\n' "$method" "$url" >>"$O/events"
+    owui_answer() {
+      if [ -n "$out" ]; then printf '%s' "$2" >"$out"; else printf '%s' "$2"; fi
+      code="$1"
+    }
+    case "$method $url" in
+      "GET http://127.0.0.1:8080/ready")
+        local n
+        n="$(cat "$O/not_ready" 2>/dev/null || echo 0)"
+        if [ "$n" -gt 0 ]; then
+          echo $((n - 1)) >"$O/not_ready"
+          return 7
+        fi
+        owui_answer 200 '{"status":true}'
+        ;;
+      "GET http://127.0.0.1:8080/api/config")
+        [ ! -e "$O/config_broken" ] || { owui_answer 200 'Not JSON'; return 0; }
+        local signup=false onb=""
+        [ ! -e "$O/signup_open" ] || signup=true
+        [ -e "$O/email" ] || onb='"onboarding":true,'
+        owui_answer 200 "{${onb}\"status\":true,\"name\":\"Open WebUI\",\"features\":{\"auth\":true,\"enable_signup\":$signup}}"
+        ;;
+      "POST http://127.0.0.1:8080/api/v1/auths/signup")
+        email="$(jq -r .email <<<"$body")"
+        pw="$(jq -j .password <<<"$body")"
+        if [ -e "$O/signup_error" ]; then
+          owui_answer 500 '{"detail":"An internal error occurred during signup."}'
+        elif [ -e "$O/email" ] && [ ! -e "$O/signup_open" ]; then
+          owui_answer 403 '{"detail":"You do not have permission to access this resource. Please contact your administrator for assistance."}'
+        elif ! [[ "$email" =~ [^@]+@[^@]+\.[^@]+ ]]; then
+          owui_answer 400 '{"detail":"The email format you entered is invalid."}'
+        elif [ -e "$O/email" ] && [ "$(cat "$O/email")" = "$email" ]; then
+          owui_answer 400 '{"detail":"Uh-oh! This email is already registered."}'
+        elif [ "$(printf '%s' "$pw" | wc -c)" -gt 72 ] || [ -e "$O/refuse_password" ]; then
+          owui_answer 400 '{"detail":"Uh-oh! The password you entered is too long. Please make sure your password is less than 72 bytes long."}'
+          rm -f "$O/refuse_password"
+        else
+          printf '%s' "$email" >"$O/email"
+          jq -j .password <<<"$body" >"$O/pw"
+          owui_answer 200 "$(jq -cn --arg e "$email" '{token: "jwt", token_type: "Bearer", id: "1", name: "Admin", role: "admin", email: $e}')"
+        fi
+        ;;
+      "POST http://127.0.0.1:8080/api/v1/auths/signin")
+        if [ -e "$O/email" ] && [ "$(jq -r .email <<<"$body")" = "$(cat "$O/email")" ] &&
+          [ "$(jq -j .password <<<"$body")" = "$(cat "$O/pw")" ]; then
+          owui_answer 200 "$(jq -cn --arg e "$(cat "$O/email")" --arg r "$(cat "$O/role" 2>/dev/null || echo admin)" \
+            '{token: "jwt", token_type: "Bearer", id: "1", name: "Admin", role: $r, email: $e}')"
+        else
+          owui_answer 400 '{"detail":"The email or password provided is incorrect."}'
+        fi
+        ;;
+      "GET https://w.example.com/health")
+        local hb='{"status":true}'
+        [ -z "${HEALTH_BODY+x}" ] || hb="$HEALTH_BODY"
+        printf '%s' "$hb"
+        return "${HEALTH_RC:-0}"
+        ;;
+      *)
+        owui_answer 404 '{"detail":"Not Found"}'
+        ;;
+    esac
+    if [[ " $* " == *" -w %{http_code} "* ]]; then printf '%s' "$code"; fi
+    return 0
+  }
+}
+
+# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
+real_docker() {
+  local d
+  while IFS= read -r d; do
+    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
+    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
+  done < <(tr ':' '\n' <<<"$PATH")
+  return 1
+}
+
+# Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
+native_path() {
+  if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
+}
+
+merged_config() {
+  local docker f
+  local -a args=()
+  docker="$(real_docker)" || skip "no real docker on this machine"
+  for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
+  "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
+}
+
+# signups: the number of sign-up calls the fake saw.
+signups() {
+  grep -c 'auths/signup$' "$O/events" || true
+}
+
+@test "the .env is mode 600, carries the pinned image and its ref, and a second run keeps it byte-identical" {
+  app_prepare
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.13")" "$DATA/.env"
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13" "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  : >"$STUB_TMP/docker.log"
+  app_prepare
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # A re-run resolves nothing: the pinned digest and the secret stay the ones installed.
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+}
+
+@test "Open WebUI is the official image without Ollama, on a release line, never latest, main, dev or a variant" {
+  app_prepare
+  [ "$VA_OPENWEBUI_IMAGE_REF" = "$OWUI_REPO:0.13" ]
+  grep -qxF "buildx imagetools inspect $OWUI_REPO:0.13 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
+  grep -qF 'image: ${OPENWEBUI_IMAGE:-ghcr.io/open-webui/open-webui:0.13}' "$APP_DIR/compose.yml"
+  refute_grep -qE 'open-webui:(latest|main|dev|ollama|cuda)|-(ollama|cuda|slim)\b|OLLAMA' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+  refute_grep -qE 'open-webui:(latest|main|dev)|:0\.13-' "$APP_DIR/app.sh"
+}
+
+@test "at install Open WebUI takes the newest 0.x release line the registry has, and never another major" {
+  printf '%s' 'open-webui:0.16' >"$STUB_TMP/inspect_fail_match"
+  app_prepare
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.15" "$DATA/.env"
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.15")" "$DATA/.env"
+  grep -qxF "buildx imagetools inspect $OWUI_REPO:0.14 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
+  refute_grep -qE "$OWUI_REPO:1\." "$STUB_TMP/docker.log"
+}
+
+@test "the newer release line lookup is bounded when the registry answers every tag" {
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  VA_OWUI_MINOR_PROBES=3 app_prepare
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.16" "$DATA/.env"
+  [ "$(grep -c "imagetools inspect $OWUI_REPO:" "$STUB_TMP/docker.log")" -eq 4 ]
+}
+
+@test "an image that cannot be resolved fails app_prepare and leaves no .env" {
+  : >"$STUB_TMP/inspect_fail"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/.env" ]
+}
+
+@test "the session signing secret is 64 hex characters made on this server, different on every install" {
+  app_prepare
+  s1="$(sed -n 's/^OPENWEBUI_SECRET_KEY=//p' "$DATA/.env")"
+  [[ "$s1" =~ ^[0-9a-f]{64}$ ]]
+  rm -f "$DATA/.env"
+  app_prepare
+  s2="$(sed -n 's/^OPENWEBUI_SECRET_KEY=//p' "$DATA/.env")"
+  [[ "$s2" =~ ^[0-9a-f]{64}$ ]]
+  [ "$s1" != "$s2" ]
+  refute_grep -rqF "$s2" "$APP_DIR"
+}
+
+@test "VA_SITE_ADDRS and the CORS origins have the host, then the valid extra domains; invalid ones are dropped" {
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'chat.example.org\nnot a domain\n$(id).example.net\nw.example.com\n' >"$(p /etc/vps-apps/domains)"
+  app_prepare
+  grep -qxF 'VA_SITE_ADDRS="w.example.com chat.example.org"' "$DATA/.env"
+  grep -qxF 'OPENWEBUI_CORS_ORIGINS="https://w.example.com;https://chat.example.org"' "$DATA/.env"
+}
+
+@test "the template substitution is literal for a value with an ampersand and a backslash" {
+  resolve_image_digest() { printf '%s\n' 'x/y&z\w@sha256:abc'; }
+  owui_probe_digest() { return 1; }
+  app_prepare
+  grep -qxF 'OPENWEBUI_IMAGE=x/y&z\w@sha256:abc' "$DATA/.env"
+}
+
+@test "the compose files are the base and setup ones, then the base and expose ones once the marker exists" {
+  app_prepare
+  run app_compose_files
+  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[0]}" = "$APP_DIR/compose.yml" ]
+  [ "${lines[1]}" = "$APP_DIR/compose.setup.yml" ]
+  : >"$DATA/exposed"
+  run app_compose_files
+  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[1]}" = "$APP_DIR/compose.expose.yml" ]
+}
+
+@test "Open WebUI's settings: sign-up off, new users pending, login on, the secret, the CORS origins, secure cookies, no telemetry" {
+  local f="$APP_DIR/compose.yml"
+  grep -qE '^\s+ENABLE_SIGNUP: "false"$' "$f"
+  grep -qE '^\s+DEFAULT_USER_ROLE: pending$' "$f"
+  grep -qE '^\s+WEBUI_AUTH: "true"$' "$f"
+  grep -qF 'WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:?OPENWEBUI_SECRET_KEY is not set}' "$f"
+  grep -qF 'CORS_ALLOW_ORIGIN: ${OPENWEBUI_CORS_ORIGINS:?OPENWEBUI_CORS_ORIGINS is not set}' "$f"
+  grep -qE '^\s+WEBUI_SESSION_COOKIE_SECURE: "true"$' "$f"
+  grep -qE '^\s+WEBUI_AUTH_COOKIE_SECURE: "true"$' "$f"
+  grep -qE '^\s+SCARF_NO_ANALYTICS: "true"$' "$f"
+  grep -qE '^\s+DO_NOT_TRACK: "true"$' "$f"
+  grep -qE '^\s+ANONYMIZED_TELEMETRY: "false"$' "$f"
+  grep -qF -- '- openwebui_data:/app/backend/data' "$f"
+  app_prepare
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
+  [ "$(jq -r .ENABLE_SIGNUP <<<"$env")" = false ]
+  [ "$(jq -r .DEFAULT_USER_ROLE <<<"$env")" = pending ]
+  [ "$(jq -r .WEBUI_SECRET_KEY <<<"$env")" = "$(sed -n 's/^OPENWEBUI_SECRET_KEY=//p' "$DATA/.env")" ]
+  [ "$(jq -r .CORS_ALLOW_ORIGIN <<<"$env")" = "https://w.example.com" ]
+  [ "$(jq -r '.services.openwebui.volumes[0] | "\(.source):\(.target)"' <<<"$cfg")" = "openwebui_data:/app/backend/data" ]
+}
+
+@test "no compose or env file carries an admin password or an address that the database would keep" {
+  # WEBUI_ADMIN_PASSWORD would put the password in the container environment; WEBUI_URL is copied
+  # into the database on the first start and then never follows rc domain add.
+  refute_grep -qE 'WEBUI_ADMIN|ADMIN_USER|PASSWORD|WEBUI_URL|ENABLE_PERSISTENT_CONFIG|ENABLE_INITIAL_ADMIN_SIGNUP' \
+    "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+  refute_grep -qE 'ENABLE_SIGNUP: "?true|DEFAULT_USER_ROLE: (user|admin)|WEBUI_AUTH: "?false' "$APP_DIR"/compose*.yml
+}
+
+@test "the setup override publishes 8080 on loopback only, and nothing joins the proxy network before exposure" {
+  grep -qF '"127.0.0.1:8080:8080"' "$APP_DIR/compose.setup.yml"
+  refute_grep -qi 'caddy' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
+  refute_grep -qE '^\s+- web$|external: true' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
+  refute_grep -qE '^\s+ports:' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
+  app_prepare
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.openwebui.ports | length' <<<"$cfg")" = 1 ]
+  [ "$(jq -r '.services.openwebui.ports[0] | "\(.host_ip):\(.published):\(.target)"' <<<"$cfg")" = "127.0.0.1:8080:8080" ]
+  [ "$(jq -r '.services.openwebui.labels // {} | length' <<<"$cfg")" = 0 ]
+  [ "$(jq -r '.services.openwebui.networks | keys | join(",")' <<<"$cfg")" = default ]
+}
+
+@test "the expose override keeps the default network, joins web, labels exactly the names and publishes no port" {
+  grep -qF 'caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}' "$APP_DIR/compose.expose.yml"
+  grep -qF 'caddy.reverse_proxy: "{{upstreams 8080}}"' "$APP_DIR/compose.expose.yml"
+  refute_grep -qE 'https?://|:443' "$APP_DIR/compose.expose.yml"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'chat.example.org\n' >"$(p /etc/vps-apps/domains)"
+  app_prepare
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.openwebui.networks | keys | join(",")' <<<"$cfg")" = "default,web" ]
+  [ "$(jq -r '.services.openwebui.labels.caddy' <<<"$cfg")" = "w.example.com chat.example.org" ]
+  [ "$(jq -r '.services.openwebui.labels["caddy.reverse_proxy"]' <<<"$cfg")" = "{{upstreams 8080}}" ]
+  [ "$(jq -r '.services.openwebui.ports // [] | length' <<<"$cfg")" = 0 ]
+  [ "$(jq -r '.networks.web.external' <<<"$cfg")" = true ]
+}
+
+@test "app_up_setup starts the stack with the setup file and exposes nothing" {
+  app_prepare
+  app_up_setup
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.setup.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+}
+
+@test "the admin is the first account, signed up on loopback with the email and the password in the body, then proven by a login" {
+  app_prepare
+  printf '%s' 'P@ss"w\0rd $x`y;1A' >"$PWF"
+  app_create_admin "$PWF"
+  [ "$(cat "$O/email")" = owner@example.org ]
+  cmp "$O/pw" "$PWF"
+  [ "$(grep -v '/ready$' "$O/events" | tr '\n' ' ')" = "GET http://127.0.0.1:8080/api/config POST http://127.0.0.1:8080/api/v1/auths/signup POST http://127.0.0.1:8080/api/v1/auths/signin " ]
+  # The password went in the request bodies only: never in an argument, the .env or the log.
+  refute_grep -qF 'P@ss' "$CURL_ARGV" "$DATA/.env" "$STUB_TMP/docker.log"
+  [ ! -e "$INSTALL_LOG" ] || refute_grep -qF 'P@ss' "$INSTALL_LOG"
+  [ ! -e "$CRED" ]
+  # No work file is left behind.
+  [ "$(find "$DATA" -name '.admin.*' | wc -l)" -eq 0 ]
+}
+
+@test "the password never lands in the .env, a compose file or a docker argument" {
+  app_prepare
+  app_create_admin "$PWF"
+  refute_grep -qF 'Secret123' "$DATA/.env" "$STUB_TMP/docker.log" "$APP_DIR"/compose*.yml "$CURL_ARGV"
+  grep -qF '"password":"Secret123"' "$O/bodies"
+}
+
+@test "app_create_admin waits for Open WebUI on loopback before any call" {
+  app_prepare
+  echo 2 >"$O/not_ready"
+  app_create_admin "$PWF"
+  [ "$(grep -c '^GET http://127.0.0.1:8080/ready$' "$O/events")" -eq 3 ]
+  [ "$(signups)" -eq 1 ]
+}
+
+@test "app_create_admin fails, bounded, when Open WebUI never answers, and makes no sign-up call" {
+  app_prepare
+  echo 999 >"$O/not_ready"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ "$(signups)" -eq 0 ]
+  grep -qF 'openwebui: not ready on 127.0.0.1:8080' "$INSTALL_LOG"
+}
+
+@test "a retry after the account was made signs up nothing, and passes when the password logs in" {
+  app_prepare
+  app_create_admin "$PWF"
+  : >"$O/events"
+  app_create_admin "$PWF"
+  [ "$(signups)" -eq 0 ]
+  grep -q 'auths/signin$' "$O/events"
+}
+
+@test "an account that the password does not open, or that is not an admin, fails the step" {
+  app_prepare
+  printf '%s' owner@example.org >"$O/email"
+  printf '%s' Other123 >"$O/pw"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  printf '%s' Secret123 >"$O/pw"
+  printf '%s' user >"$O/role"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  rm "$O/role"
+  app_create_admin "$PWF"
+}
+
+@test "a sign-up that fails for any other reason fails the step, and a config that cannot be read signs up nothing" {
+  app_prepare
+  : >"$O/signup_error"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ ! -e "$CRED" ]
+  rm "$O/signup_error"
+  : >"$O/config_broken"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ "$(signups)" -eq 1 ]
+}
+
+@test "a password that breaks the rule falls back to a generated one in the credentials file, with the email" {
+  app_prepare
+  for bad in short Abc1234 "$(printf 'A1%.0s' $(seq 37))" 'Pässword1x' $'Tab\tPass1word' $'Secret123\n'; do
+    rm -rf "$O" "$CRED"
+    mkdir -p "$O"
+    printf '%s' "$bad" >"$PWF"
+    app_create_admin "$PWF"
+    [ "$(stat -c %a "$CRED")" = 600 ]
+    sent="$(cat "$O/pw")"
+    [ "$sent" != "$bad" ]
+    [[ "$sent" =~ ^Rc9[0-9a-f]{32}$ ]]
+    grep -qxF "Password: $sent" "$CRED"
+    grep -qxF 'Email: owner@example.org' "$CRED"
+  done
+}
+
+@test "passwords the rule takes are sent as they are, from 8 printable characters to 72" {
+  app_prepare
+  # The e2e password (tests/e2e/README.md) is among them.
+  for good in abcdefgh 'Abcdefg1' $'Ab1$"\x60\x27\\ x' "A1$(printf 'x%.0s' $(seq 70))" '!"#$%&()*+,-./:;<=>?@[\]^_`{|}~1'; do
+    rm -rf "$O"
+    mkdir -p "$O"
+    printf '%s' "$good" >"$PWF"
+    app_create_admin "$PWF"
+    [ "$(cat "$O/pw")" = "$good" ]
+    [ ! -e "$CRED" ]
+  done
+}
+
+@test "Open WebUI refusing the password triggers the fallback and a second sign-up" {
+  app_prepare
+  : >"$O/refuse_password"
+  app_create_admin "$PWF"
+  [ "$(signups)" -eq 2 ]
+  sent="$(cat "$O/pw")"
+  [ "$sent" != Secret123 ]
+  grep -qxF "Password: $sent" "$CRED"
+}
+
+@test "a retry after a fallback uses the generated password already in the credentials file" {
+  app_prepare
+  printf '%s' 'short' >"$PWF"
+  app_create_admin "$PWF"
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred1"
+  first="$(cat "$O/pw")"
+  printf '%s' 'Secret123' >"$PWF"
+  : >"$O/events"
+  app_create_admin "$PWF"
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred1"
+  [ "$(signups)" -eq 0 ]
+  grep -qF "\"password\":\"$first\"" <(tail -n 1 "$O/bodies")
+}
+
+@test "app_expose brings the setup stack up, proves sign-up is closed on loopback, then exposes" {
+  app_prepare
+  app_create_admin "$PWF"
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/docker.log"
+  : >"$O/events"
+  app_expose
+  [ -f "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+  setup_line="$(grep -n "compose.setup.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | head -n1 | cut -d: -f1)"
+  expose_line="$(grep -n "compose.expose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | head -n1 | cut -d: -f1)"
+  [ -n "$setup_line" ] && [ -n "$expose_line" ] && [ "$setup_line" -lt "$expose_line" ]
+  grep -qxF 'GET http://127.0.0.1:8080/api/config' "$O/events"
+  # The sign-up probe sends an address that is not one, so an open sign-up could create nothing.
+  [ "$(signups)" -eq 1 ]
+  tail -n 1 "$O/bodies" | jq -e '.email == "vps-apps-signup-check" and (.password | length) == 0' >/dev/null
+  [ "$(cat "$O/email")" = owner@example.org ]
+}
+
+@test "app_expose refuses while Open WebUI still offers its first-run onboarding, and changes nothing" {
+  app_prepare
+  : >"$STUB_TMP/docker.log"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+  refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
+  [ ! -e "$O/email" ]
+}
+
+@test "app_expose refuses when sign-up is open, and the probe creates no account" {
+  app_prepare
+  app_create_admin "$PWF"
+  : >"$O/signup_open"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ "$(cat "$O/email")" = owner@example.org ]
+  grep -qF 'refusing to expose' "$INSTALL_LOG"
+}
+
+@test "app_expose refuses when the config cannot be read, or Open WebUI never answers" {
+  app_prepare
+  app_create_admin "$PWF"
+  : >"$O/config_broken"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  rm "$O/config_broken"
+  echo 999 >"$O/not_ready"
+  : >"$STUB_TMP/docker.log"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
+}
+
+@test "a failed start in app_expose takes the stack down, drops the marker and shows the failed page" {
+  app_prepare
+  app_create_admin "$PWF"
+  docker() {
+    printf '%s\n' "$*" >>"$STUB_TMP/docker_calls"
+    [[ "$*" != *compose.expose.yml*" up"* ]]
+  }
+  run app_expose
+  [ "$status" -ne 0 ]
+  grep -q ' down' "$STUB_TMP/docker_calls"
+  [ ! -e "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
+}
+
+@test "a failed expose followed by a retry recovers, and the retry still refuses while sign-up is open" {
+  app_prepare
+  app_create_admin "$PWF"
+  docker() {
+    if [[ "$*" == *compose.expose.yml*" up"* ]] && [ ! -e "$BATS_TEST_TMPDIR/expose_failed_once" ]; then
+      : >"$BATS_TEST_TMPDIR/expose_failed_once"
+      return 1
+    fi
+    command docker "$@"
+  }
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
+  : >"$O/signup_open"
+  : >"$STUB_TMP/docker.log"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  grep -q "compose.setup.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
+  rm "$O/signup_open"
+  run app_expose
+  [ "$status" -eq 0 ]
+  [ -f "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+}
+
+@test "app_ready_check needs Open WebUI's health over HTTPS on the server's own name" {
+  app_ready_check
+  grep -qxF -- '--resolve' "$CURL_ARGV"
+  grep -qxF 'w.example.com:443:127.0.0.1' "$CURL_ARGV"
+  grep -qxF 'https://w.example.com/health' "$CURL_ARGV"
+  for body in '{"status":false}' 'Your Docker server is ready' ''; do
+    HEALTH_BODY="$body" run app_ready_check
+    [ "$status" -ne 0 ]
+  done
+  HEALTH_RC=60 run app_ready_check
+  [ "$status" -ne 0 ]
+}
+
+@test "app_domain_added serves every name, allows each as a CORS origin, keeps every other line and recreates the app" {
+  app_prepare
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'chat.example.org\n' >"$(p /etc/vps-apps/domains)"
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/docker.log"
+  app_domain_added chat.example.org
+  grep -qxF 'VA_SITE_ADDRS="w.example.com chat.example.org"' "$DATA/.env"
+  grep -qxF 'OPENWEBUI_CORS_ORIGINS="https://w.example.com;https://chat.example.org"' "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  diff <(grep -vE '^(VA_SITE_ADDRS|OPENWEBUI_CORS_ORIGINS)=' "$BATS_TEST_TMPDIR/before") \
+    <(grep -vE '^(VA_SITE_ADDRS|OPENWEBUI_CORS_ORIGINS)=' "$DATA/.env")
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
+}
+
+@test "Open WebUI defines no app_domain_check, so rc domain add accepts extra domains" {
+  run declare -F app_domain_check
+  [ "$status" -ne 0 ]
+}
+
+@test "rc update re-resolves the tag and moves Open WebUI to its newest 0.x release line, never to another major" {
+  app_prepare
+  printf '%s' 'open-webui:0.16' >"$STUB_TMP/inspect_fail_match"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  out="$BATS_TEST_TMPDIR/out"
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.15" "$out"
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.15")" "$out"
+  [[ "$output" == *"Open WebUI moves to the 0.15 release line"* ]]
+  refute_grep -qE "$OWUI_REPO:1\." "$STUB_TMP/docker.log"
+  # The .env itself is not written, and every other line is kept.
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13" "$DATA/.env"
+  diff <(grep -v '_IMAGE' "$DATA/.env") <(grep -v '_IMAGE' "$out")
+}
+
+@test "rc update stays on the installed release line when there is no newer one, and says nothing" {
+  app_prepare
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.13")" "$BATS_TEST_TMPDIR/out"
+}
+
+@test "rc update leaves a tag set by hand as it resolved it, and fails when the image cannot be resolved" {
+  app_prepare
+  sed -i "s#^OPENWEBUI_IMAGE_REF=.*#OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13.5#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13.5" "$BATS_TEST_TMPDIR/out"
+  : >"$STUB_TMP/inspect_fail"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$status" -ne 0 ]
+}

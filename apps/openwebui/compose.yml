@@ -1,0 +1,45 @@
+# Open WebUI in one container, with its embedded SQLite database in the data volume. No Ollama is
+# bundled: the admin connects an OpenAI-compatible API or an Ollama server in the admin settings.
+# The image digest and the secret come from the .env under /opt/vps-apps-data/openwebui (compose
+# reads it through --env-file); the image default only keeps the file valid on its own. Reached
+# through compose.setup.yml before exposure and compose.expose.yml after.
+name: vps-apps-openwebui
+
+services:
+  openwebui:
+    image: ${OPENWEBUI_IMAGE:-ghcr.io/open-webui/open-webui:0.13}
+    restart: unless-stopped
+    environment:
+      # Open WebUI signs its sessions with this key and encrypts the stored connection keys with it
+      # (https://docs.openwebui.com/reference/env-configuration#webui_secret_key). Made on this
+      # server at install.
+      WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:?OPENWEBUI_SECRET_KEY is not set}
+      # A login is always needed. With WEBUI_AUTH off Open WebUI has no accounts at all.
+      WEBUI_AUTH: "true"
+      # Nobody signs up. Open WebUI copies these two into its database on the first start and reads
+      # them from there afterwards, so they are what the admin starts with; the admin settings can
+      # change them later. The first account, the admin, is made before the app is reachable: Open
+      # WebUI does not gate the first account on ENABLE_SIGNUP (routers/auths.py, signup, in 0.13.5)
+      # and turns sign-up off again once it exists. An account made later by the admin, or by a
+      # sign-up the admin opens, waits as pending until the admin activates it.
+      ENABLE_SIGNUP: "false"
+      DEFAULT_USER_ROLE: pending
+      # The browser origins allowed for the API and the websocket: https:// and every name the proxy
+      # serves (the .env keeps them in step with VA_SITE_ADDRS). Open WebUI reads this one on every
+      # start, so rc domain add moves it. Its default is any origin.
+      CORS_ALLOW_ORIGIN: ${OPENWEBUI_CORS_ORIGINS:?OPENWEBUI_CORS_ORIGINS is not set}
+      # The proxy serves only HTTPS, so the login cookies are sent over HTTPS only.
+      WEBUI_SESSION_COOKIE_SECURE: "true"
+      WEBUI_AUTH_COOKIE_SECURE: "true"
+      # No usage statistics from the libraries inside. These are the image's own values
+      # (Dockerfile, ENV, in 0.13.5), set here so a change of the image cannot turn them on.
+      SCARF_NO_ANALYTICS: "true"
+      DO_NOT_TRACK: "true"
+      ANONYMIZED_TELEMETRY: "false"
+    volumes:
+      # The data path of the official image: the database, uploads and the model cache
+      # (https://docs.openwebui.com/getting-started/quick-start/).
+      - openwebui_data:/app/backend/data
+
+volumes:
+  openwebui_data:
