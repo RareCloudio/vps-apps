@@ -1462,6 +1462,40 @@ check_18_grafana() {
       fi
     done
   done
+  # The VPS's own requests reach Grafana through the proxy from another address than this PC's, so
+  # five wrong logins from the VPS lock only the VPS's address. The usernames are new each time, so
+  # the per-username lock is never what refuses: the sixth login is refused by the address check,
+  # which Grafana makes before it reads any password (pkg/services/authn/clients/password.go), so
+  # the right password would be refused there too. A forged X-Real-IP or X-Forwarded-For does not
+  # escape it, since the proxy sets the address. The admin then logs in from this PC. The VPS's
+  # address stays locked for Grafana's 5-minute window; no later check logs in from there.
+  say "grafana: wrong logins lock the address they come from, a forged address does not escape, another address logs in"
+  out="$(vscript "$HOST" <<'EOF' 2>/dev/null
+h="$1"
+tag="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+# login <n> [curl args...]: a wrong login for the new user vps-smoke-<tag>-<n>, from this server
+# through the proxy; prints the body, a space and the HTTP status.
+login() {
+  local n="$1"
+  shift
+  curl -sS --max-time 30 --resolve "$h:443:127.0.0.1" -H 'Content-Type: application/json' "$@" \
+    --data "{\"user\":\"vps-smoke-$tag-$n\",\"password\":\"wrong-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')\"}" \
+    -w ' %{http_code}' "https://$h/login"
+}
+for n in 1 2 3 4 5; do
+  r="$(login "$n")"
+  case "$r" in *'Invalid username or password'*' 401') ;; *) echo "wrong login $n answered: ${r:0:200}"; exit 1 ;; esac
+done
+r="$(login 6)"
+case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a sixth wrong login from the same address answered: ${r:0:200}"; exit 1 ;; esac
+r="$(login 7 -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7')"
+case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a login with a forged address was not refused as locked: ${r:0:200}"; exit 1 ;; esac
+echo ok
+EOF
+  )" || true
+  [ "$(tr -d '\r' <<<"$out" | tail -n 1)" = ok ] || { fail "the per-address login lock: $(tr -d '\r' <<<"$out" | tail -n 1)"; return 1; }
+  code="$(gf_get admin "$GF_PW" /api/user)"
+  [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
   rm -f "$lk" "$bad" "$GF_PW"
   say "grafana: Grafana, Loki and Prometheus are not reachable from outside, and listen on loopback only"
   for p in 3000 3100 9090 9091 9100; do
