@@ -284,6 +284,42 @@ APP
   refute_grep -q 'imagetools' "$STUB_TMP/docker.log"
 }
 
+@test "rc update runs the app's app_update_host first, and a failure there stops it before anything changes" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_host() { echo host >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/host_fail" ]; }
+app_fill_env() { echo fill >>"$STUB_TMP/order.log"; }
+app_update_check() { echo check >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/host_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not bring the host side of n8n up to date, nothing changed"* ]]
+  [ "$(cat "$STUB_TMP/order.log")" = host ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q 'imagetools\| pull$\| up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/host_fail" "$STUB_TMP/order.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/order.log")" = "$(printf 'host\nfill\ncheck')" ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+@test "rc update runs app_update_check once the app and the proxy are up, and fails when it fails" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_check() { echo "check after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"n8n did not pass its check after the update and was left closed"* ]]
+  [[ "$output" != *updated ]]
+  grep -qE '^check after: compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/order.log"
+}
+
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
   real_n8n_app
   printf '%s\n' "N8N_IMAGE=docker.n8n.io/n8nio/n8n@$ZEROS" N8N_IMAGE_REF=docker.n8n.io/n8nio/n8n:latest \
