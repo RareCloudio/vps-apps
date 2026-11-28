@@ -47,6 +47,43 @@ VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The release line this code takes at least; app_prepare and rc update move to the newest 0.x line.
 VA_OPENWEBUI_IMAGE_REF="ghcr.io/open-webui/open-webui:0.13"
 VA_OWUI_URL="http://127.0.0.1:8080"
+# The data path of the official image, the volume's mount point: DATA_DIR defaults to
+# BACKEND_DIR/data, /app/backend/data, and the database to sqlite:///DATA_DIR/webui.db, in WAL mode
+# (backend/open_webui/env.py, DATA_DIR, DATABASE_URL and DATABASE_ENABLE_SQLITE_WAL, in 0.13.5).
+# compose.yml sets none of them.
+VA_OWUI_DATA_PATH=/app/backend/data
+VA_OWUI_VOLUME=vps-apps-openwebui_openwebui_data
+
+# OWUI_DB_COPY_PY: run by the container's own python3 (owui_db_copy), with the data directory and
+# the release line the copy is named after. SQLite's backup API makes a consistent copy while Open
+# WebUI keeps writing (it reads through the WAL), into a temporary file that is checked
+# (PRAGMA quick_check) and then renamed to vps-apps-backups/webui-<line>.db. Only then are the
+# copies of other lines removed, so the latest copy is the only one. Prints the copy's path.
+OWUI_DB_COPY_PY='import glob, os, sqlite3, sys
+data, line = sys.argv[1], sys.argv[2]
+src = os.path.join(data, "webui.db")
+if not os.path.isfile(src):
+    sys.exit("no database at " + src)
+bdir = os.path.join(data, "vps-apps-backups")
+os.makedirs(bdir, exist_ok=True)
+dst = os.path.join(bdir, "webui-" + line + ".db")
+tmp = dst + ".tmp"
+if os.path.exists(tmp):
+    os.remove(tmp)
+s = sqlite3.connect(src)
+t = sqlite3.connect(tmp)
+s.backup(t)
+s.close()
+ok = t.execute("PRAGMA quick_check").fetchone()[0]
+t.close()
+if ok != "ok":
+    os.remove(tmp)
+    sys.exit("the copy fails its check: " + ok)
+os.replace(tmp, dst)
+for f in glob.glob(os.path.join(bdir, "webui-*.db")):
+    if f != dst:
+        os.remove(f)
+print(dst)'
 
 app_data_dir() {
   p /opt/vps-apps-data/openwebui
@@ -435,13 +472,29 @@ owui_env_set() {
   printf '%s' "$out" >"$1"
 }
 
+# owui_db_copy <line>: the database copied inside the data volume, as
+# vps-apps-backups/webui-<line>.db, by the running container (OWUI_DB_COPY_PY). Fails, with the
+# reason on stderr, unless the copy was made and checked.
+owui_db_copy() {
+  local out want
+  want="$VA_OWUI_DATA_PATH/vps-apps-backups/webui-$1.db"
+  if ! out="$(app_compose exec -T openwebui python3 -c "$OWUI_DB_COPY_PY" "$VA_OWUI_DATA_PATH" "$1" 2>&1)" ||
+    [ "$(printf '%s' "$out" | tail -n 1 | tr -d '\r')" != "$want" ]; then
+    echo "rc update: could not copy the Open WebUI database before the move from the $1 release line, nothing changed: $(printf '%s' "$out" | tail -n 1 | head -c 200)" >&2
+    return 1
+  fi
+}
+
 # app_update_env <env-file> <out-file>: rc update's hook. Writes to <out-file> what the app .env
 # becomes: the image re-resolved from its tag (lib/images.sh), then Open WebUI moved to the newest
 # release line of its major the registry has (owui_newest_minor), and never to another major. A tag
 # that is not a release line (set by hand) stays as it resolved. <env-file> itself is not written.
 # Fails when the image cannot be resolved; a failed lookup of a newer line keeps the line.
+# Before a move to another line (not for a patch inside the line), the database is copied
+# (owui_db_copy), because a new line migrates it and the migrations only go forward: the copy and
+# the old image are the way back. When the copy fails, so does the hook, and nothing changes.
 app_update_env() {
-  local ref image found new line
+  local ref image found new line old old_image
   resolve_env_images "$1" "$2" || return 1
   ref="$(sed -n 's/^OPENWEBUI_IMAGE_REF=//p' "$2" | tail -n 1)"
   image="$(sed -n 's/^OPENWEBUI_IMAGE=//p' "$2" | tail -n 1)"
@@ -449,6 +502,10 @@ app_update_env() {
   found="$(owui_newest_minor "$ref" "$image")" || return 0
   new="${found%% *}"
   if [ "$new" != "$ref" ]; then
+    old="${ref##*:}"
+    old_image="$(sed -n 's/^OPENWEBUI_IMAGE=//p' "$1" | tail -n 1)"
+    owui_db_copy "$old" || return 1
+    echo "rc update: the Open WebUI database was copied first, to vps-apps-backups/webui-$old.db in the $VA_OWUI_VOLUME volume (/var/lib/docker/volumes/$VA_OWUI_VOLUME/_data/vps-apps-backups/webui-$old.db). The way back to $old: stop Open WebUI, put that copy back as webui.db (and remove webui.db-wal and webui.db-shm), set OPENWEBUI_IMAGE_REF=$ref and OPENWEBUI_IMAGE=$old_image in $1, and start it"
     owui_env_set "$2" OPENWEBUI_IMAGE_REF "$new" || return 1
     owui_env_set "$2" OPENWEBUI_IMAGE "${found#* }" || return 1
     line="${new##*:}"

@@ -579,6 +579,7 @@ signups() {
 
 @test "rc update re-resolves the tag and moves Open WebUI to its newest 0.x release line, never to another major" {
   app_prepare
+  fake_db_copy
   printf '%s' 'open-webui:0.16' >"$STUB_TMP/inspect_fail_match"
   : >"$STUB_TMP/docker.log"
   run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
@@ -591,6 +592,107 @@ signups() {
   # The .env itself is not written, and every other line is kept.
   grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13" "$DATA/.env"
   diff <(grep -v '_IMAGE' "$DATA/.env") <(grep -v '_IMAGE' "$out")
+}
+
+# fake_db_copy: docker as a function that answers the database copy rc update makes through
+# "docker compose ... exec -T openwebui python3 -c <script> <data-dir> <line>" with the path the
+# script prints, or fails with O/copy_fail; every other call goes to the stub.
+fake_db_copy() {
+  docker() {
+    if [ "${1:-}" = compose ] && [[ " $* " == *" exec -T openwebui python3 -c "* ]]; then
+      printf 'EXEC %s %s\n' "${*: -2:1}" "${*: -1}" >>"$O/events"
+      if [ -e "$O/copy_fail" ]; then
+        echo "no database at ${*: -2:1}/webui.db" >&2
+        return 1
+      fi
+      printf '%s/vps-apps-backups/webui-%s.db\n' "${*: -2:1}" "${*: -1}"
+      return 0
+    fi
+    command docker "$@"
+  }
+}
+
+@test "the database copy reads the path of the official image, which compose leaves at its default" {
+  # DATA_DIR defaults to BACKEND_DIR/data, /app/backend/data, and DATABASE_URL to
+  # sqlite:///DATA_DIR/webui.db (backend/open_webui/env.py, v0.13.5).
+  [ "$VA_OWUI_DATA_PATH" = /app/backend/data ]
+  grep -qF -- '- openwebui_data:/app/backend/data' "$APP_DIR/compose.yml"
+  refute_grep -qE 'DATA_DIR|DATABASE_URL|DATABASE_TYPE' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+}
+
+@test "rc update copies the database before it moves to another release line, and says where and how to go back" {
+  app_prepare
+  fake_db_copy
+  printf '%s' 'open-webui:0.15' >"$STUB_TMP/inspect_fail_match"
+  old_image="$(sed -n 's/^OPENWEBUI_IMAGE=//p' "$DATA/.env")"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.14" "$BATS_TEST_TMPDIR/out"
+  # One copy, inside the container, of the database of the old line.
+  [ "$(grep -c '^EXEC ' "$O/events")" -eq 1 ]
+  grep -qxF 'EXEC /app/backend/data 0.13' "$O/events"
+  [[ "$output" == *"vps-apps-backups/webui-0.13.db"*"vps-apps-openwebui_openwebui_data"* ]]
+  [[ "$output" == *"/var/lib/docker/volumes/vps-apps-openwebui_openwebui_data/_data/vps-apps-backups/webui-0.13.db"* ]]
+  [[ "$output" == *"OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13"*"OPENWEBUI_IMAGE=$old_image"* ]]
+  [[ "$output" == *"Open WebUI moves to the 0.14 release line"* ]]
+}
+
+@test "rc update makes no database copy for a newer patch inside the same release line" {
+  app_prepare
+  fake_db_copy
+  sed -i "s#^OPENWEBUI_IMAGE=.*#OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of older-patch)#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_IMAGE=$OWUI_REPO@sha256:$(digest_of "$OWUI_REPO:0.13")" "$BATS_TEST_TMPDIR/out"
+  refute_grep -q '^EXEC ' "$O/events"
+  [ -z "$output" ]
+}
+
+@test "rc update stops, without a change, when the database copy fails or names another file" {
+  app_prepare
+  fake_db_copy
+  printf '%s' 'open-webui:0.15' >"$STUB_TMP/inspect_fail_match"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  : >"$O/copy_fail"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not copy the Open WebUI database"*"nothing changed"* ]]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  rm "$O/copy_fail"
+  docker() {
+    if [ "${1:-}" = compose ] && [[ " $* " == *" exec -T openwebui python3 -c "* ]]; then
+      echo /tmp/somewhere-else.db
+      return 0
+    fi
+    command docker "$@"
+  }
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "the copy script makes a consistent copy with SQLite's backup API, named with the old line, keeping only the latest" {
+  python3 -c 'import sqlite3' 2>/dev/null || skip "no python3 with sqlite3 on this machine"
+  d="$BATS_TEST_TMPDIR/data"
+  mkdir -p "$d/vps-apps-backups"
+  python3 -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE chat (id INTEGER PRIMARY KEY, title TEXT)")
+c.executemany("INSERT INTO chat (title) VALUES (?)", [("chat %d" % i,) for i in range(500)])
+c.commit()' "$d/webui.db"
+  : >"$d/vps-apps-backups/webui-0.12.db"
+  run python3 -c "$OWUI_DB_COPY_PY" "$d" 0.13
+  [ "$status" -eq 0 ]
+  [ "$output" = "$d/vps-apps-backups/webui-0.13.db" ]
+  [ "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM chat").fetchone()[0])' "$output")" = 500 ]
+  [ "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA quick_check").fetchone()[0])' "$output")" = ok ]
+  [ "$(ls "$d/vps-apps-backups")" = webui-0.13.db ]
+  # Without a database it fails, and makes nothing.
+  rm -rf "$d"
+  mkdir -p "$d"
+  run python3 -c "$OWUI_DB_COPY_PY" "$d" 0.13
+  [ "$status" -ne 0 ]
+  [ ! -e "$d/vps-apps-backups" ]
 }
 
 @test "rc update stays on the installed release line when there is no newer one, and says nothing" {
