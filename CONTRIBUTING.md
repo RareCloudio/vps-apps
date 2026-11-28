@@ -1,0 +1,275 @@
+# Contributing to vps-apps
+
+Thanks for taking a look. vps-apps gets better with every app, fix and review people send, and
+you do not need to work at RareCloud to send one.
+
+We welcome:
+
+- **New apps.** Something you self-host and wish installed itself this well.
+- **Improvements to existing apps.** Better defaults, an update path, a setting people ask for.
+- **Bug fixes**, in the installer, the base layer, `rc` or an app.
+- **Docs.** A README section that is wrong, unclear or missing.
+- **Tests**, for behavior the suite does not cover yet.
+- **Security reviews.** Read an app's setup and tell us what you would attack. Report a
+  vulnerability privately, as [SECURITY.md](SECURITY.md) says, never in a public issue.
+
+Apps merged here work for everyone who runs the installer, and RareCloud may also offer them on its
+servers.
+
+For a new app, open an issue with the **Propose an app** form first, so we can agree on the image,
+the admin account and the scope before you write code. A small fix can go straight to a pull
+request.
+
+## How the repo is laid out
+
+| Path | What it is |
+| --- | --- |
+| `install.sh` | The installer: checks the arguments, records them in `/etc/vps-apps/app.env`, then runs the steps in order |
+| `lib/` | Shared helpers: paths, logging, atomic writes, steps and status, images, compose, apt, needrestart |
+| `base/` | The base steps (`05-network.sh` to `80-motd.sh`), the proxy (`base/proxy/`) and the files they install (`base/files/`) |
+| `apps/<slug>/` | One directory per app. `apps/_runner-common/` is code shared by the two runner apps, not an app |
+| `bin/rc`, `bin/rc.d/` | The `rc` command, one file per subcommand |
+| `recipe/recipe.sh.tmpl`, `bin/render-recipe` | The first-boot recipe a hosting panel runs once, and the script that fills in its app, mode and version. Its bootstrap downloads one pinned commit and runs `install.sh` |
+| `tests/` | The bats suite, with stand-ins for `docker`, `curl`, `systemctl` and the rest in `tests/stubs/` |
+| `tests/e2e/` | The smoke test for a real server (`vps-smoke.sh`) and its run log |
+| `scripts/` | `lint.sh`, `check-compose.sh` and `check-caddyfile.sh`, shared by CI and your machine |
+
+An install runs these steps, each once: network, packages, swap, sysctl, docker, firewall, proxy,
+ssh, motd, then the app's four: `app_prepare`, `app_up_setup`, `app_create_admin` and
+`app_expose`. After the steps, `install.sh` calls the app's `app_ready_check` every 5 seconds, for
+up to 5 minutes, until the app answers.
+
+Each step runs in a subshell with `set -e`. The first failing command fails the step, and the
+status page then says `failed:<step>`. A finished step leaves a marker in
+`/var/lib/vps-apps/steps/`, and a second run of `install.sh` skips it. So a hook cannot set a
+variable for a later one, and every hook must be safe to run again after it was cut short.
+
+## Add an app, step by step
+
+The best models are `apps/uptimekuma/` (one container, a first-run setup made over loopback) and
+`apps/grafana/` (several containers, config files, secrets generated on the server, and its own
+`rc update` hook). `apps/forgejo/` shows an app that opens one extra public port.
+
+### 1. Pick the slug
+
+The slug is the app's name in lowercase letters and digits, with no hyphen, underscore or space:
+`uptimekuma`, `ghrunner`. It is the `--app` value, the directory `apps/<slug>/`, the data
+directory `/opt/vps-apps-data/<slug>/`, the compose project `vps-apps-<slug>` and so the volume
+names `vps-apps-<slug>_<volume>`. A directory that starts with `_` is never an app: `install.sh`
+and `rc` load `apps/<slug>/app.sh` only for a slug on their allowlist.
+
+### 2. Write the app's files
+
+| File | What goes in it |
+| --- | --- |
+| `app.sh` | The hooks below. It is sourced by `install.sh` and by `rc`, never executed. Start it with a comment that explains the order that keeps the app safe, as the existing apps do |
+| `compose.yml` | The stack with `name: vps-apps-<slug>`. Each image is `${<NAME>_IMAGE:-repo:tag}`. No `ports:` and no caddy labels. Data lives in named volumes |
+| `compose.setup.yml` | Used until the app is exposed: publishes the app's port on `127.0.0.1` only, so `app_create_admin` can reach it and nobody else can. An app with nothing to set up first can skip it (the runner apps do) |
+| `compose.expose.yml` | Used once the app is exposed: joins the external `web` network and carries the two caddy labels (below). It publishes no port |
+| `env.tmpl` | The app's `.env`, with `@KEY@` placeholders that `app_prepare` fills in: the image pairs, generated secrets and `VA_SITE_ADDRS="@VA_SITE_ADDRS@"` |
+| anything else | Config files the app mounts. `app_prepare` copies them under `/opt/vps-apps-data/<slug>/` and compose mounts them read-only (see `apps/grafana/`) |
+
+The caddy labels in `compose.expose.yml`:
+
+```yaml
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.reverse_proxy: "{{upstreams 3001}}"
+```
+
+### 3. Write the hooks
+
+The contract is described at the top of `apps/docker/app.sh` and in `rc_load_app` in `bin/rc`.
+
+| Hook | Called by | What it does |
+| --- | --- | --- |
+| `app_prepare` | step `app_prepare` | Writes the app's files and its `.env` under `/opt/vps-apps-data/<slug>/`, mode 0600 when it holds a secret. Once: an existing `.env` is kept, so a rerun keeps the same digests and secrets |
+| `app_up_setup` | step `app_up_setup` | Starts the stack without exposure |
+| `app_create_admin <pwfile>` | step `app_create_admin` | Creates the first account from the password file, over loopback. Where the app allows it, it then logs in with that password, so a retry after the account was made passes only when the password opens it |
+| `app_expose` | step `app_expose` | Refuses unless the app is safe to put on the internet, then writes the marker `exposed`, calls `set_site_mode app` and starts the stack with `compose.expose.yml`. When that start fails, it takes the stack down, removes the marker and calls `set_site_mode failed` |
+| `app_ready_check` | `install.sh`, after the steps | Returns 0 when the app answers healthy over HTTPS on its own name: `curl --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/..."` |
+| `app_compose_files` | `rc`, and every hook through `compose_run` | Prints the compose files in use, one absolute path per line: the expose file only once the marker exists |
+| `app_domain_added <domain>` | `rc domain add` | Applies `/etc/vps-apps/domains` to `VA_SITE_ADDRS` (and to any URL setting the app has), then recreates the app |
+| `app_domain_check <domain>` | `rc domain add`, optional | Returns 1 with a message when the app takes no extra domain (`docker`, `wordpress`) |
+| `app_fill_env <env>` | `rc update`, optional | Adds to the `.env` what a newer release of the app needs, keeping every value (`n8n`) |
+| `app_update_env <env> <out>` | `rc update`, optional | Writes what the `.env` becomes, for an app whose tag alone cannot keep it on one major version (`n8n`, `grafana`, `glrunner`). Without it, `rc update` re-resolves every image from its tag |
+
+Use the shared helpers instead of your own: `p <path>` around every path (the tests run in a temp
+root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`),
+`write_atomic <dest> <mode>`, `resolve_image_digest`, `compose_run`, `valid_hostname` and
+`set_site_mode`. The hooks get `VA_HOST`, `VA_IP` and `VA_ADMIN_EMAIL` from `install.sh`.
+
+### 4. Add the slug everywhere it is allowlisted
+
+The app list is spelled out on purpose in each entry point, so a typo can never load the wrong
+code. `git grep -n uptimekuma -- ':!apps/uptimekuma' ':!tests/app_uptimekuma.bats'` lists every
+place an app is named. They are:
+
+| File | What to change |
+| --- | --- |
+| `install.sh` | The usage comment at the top, the usage line in `usage_error`, and the `case "$VA_APP"` in `parse_args` with its error message |
+| `bin/render-recipe` | The usage comment, the usage line in `die`, and the `case "$app"` with its error message |
+| `recipe/recipe.sh.tmpl` | The `case "$APP"` in the embedded bootstrap, which ends the install with `failed:args` for any other app |
+| `bin/rc` | The `case "$VA_APP"` in `rc_load_env` |
+| `base/files/99-vps-apps-motd` | A branch for the login hint shown over SSH: who logs in, and where. Without one, a generic line shows |
+| `scripts/check-compose.sh` | Placeholder exports for your `.env` variables, and one `check` line per combination the app runs (`compose.yml` with `compose.setup.yml`, and `compose.yml` with `compose.expose.yml`). The script fails when a compose file is in no combination |
+| `tests/args.bats` | The two strings in "an unknown --app names every app", a `parses_as <slug>` test, and the loop in "--mode is rejected with every app but n8n" |
+| `tests/recipe.bats` | The two strings and the loop in "render-recipe names every app", and a `renders_and_installs <slug>` test |
+| `tests/rc.bats` | A `loads_app <slug>` test, a `motd_for <slug>` test for your login hint, and the loop in "the motd points to the credentials file before any login hint" |
+| `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7) |
+| `tests/e2e/README.md` | The usage line, the checks table, the health pages, the default checks and a line to run the app |
+| `README.md` | The first paragraph, the `--app` and `--password-file` rows, and the app's own section (step 5) |
+
+### 5. Write the README section
+
+Add `### <slug>` under "The apps", in the same order as the `--app` list. Say, in plain words, what
+the existing sections say:
+
+- what is installed, and what it runs on (its database, its cache);
+- the admin login (the user name, and that it is made before the app is reachable), and that
+  nobody can sign up;
+- the password rule, and that a strong password is generated into
+  `/root/vps-apps-credentials.txt` when yours does not meet it;
+- what `rc domain add` does for the app, or that it refuses;
+- the image tag the app runs from and what `rc update` does with it;
+- the volumes to back up.
+
+### 6. Write the tests first
+
+Add `tests/app_<slug>.bats`. Start from `tests/app_uptimekuma.bats`: it sources the libraries and
+the app, stubs `curl` and `docker` where it needs them, and covers each hook. Write a test, watch
+it fail, then write the code. Your file should cover what the other app tests cover:
+
+- the `.env` is 0600, carries the pinned image and its ref, and a rerun keeps it byte for byte;
+- the image comes from the tag you chose, never `latest`, a beta or a nightly;
+- before exposure, the app is on `127.0.0.1` only, with no caddy label and not on `web`;
+- after exposure, the labels name exactly the hosts, and no port is published;
+- the password is in no compose file, no `.env`, no `docker` argument and no log line;
+- the fallback password: generated when the rule fails or the app refuses yours, reused on a retry;
+- `app_expose` refuses while the app is not safe, and a failed start rolls back;
+- `app_ready_check`, `app_domain_added`, and what `rc update` does with the image.
+
+A few tests run a real `docker compose config` or `node`, and skip when the machine has neither.
+CI has both.
+
+### 7. Run the smoke test on a real server
+
+`tests/e2e/vps-smoke.sh` installs the app on a real, fresh Ubuntu 24.04 VPS through the same
+first-boot recipe and checks it from outside. [tests/e2e/README.md](tests/e2e/README.md) has the
+details. In short:
+
+- Use a server you can throw away, from any provider, with only your test SSH key on it. The script
+  never creates or deletes a server, and it refuses to run on one that already has
+  `/etc/vps-apps`.
+- `--version` is a commit GitHub serves from this repo. Push your branch and open the pull request
+  first: its head commit can then be downloaded from here, forks included.
+- The host name is `<ip-with-dashes>.sslip.io`, which shares one Let's Encrypt limit with everyone
+  else, so keep the runs few.
+- Give your app a check of its own, the next free number, that logs in as the admin through the
+  proxy and proves that sign-up is closed (checks 14 to 20 show how). Then run the defaults:
+
+```bash
+tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> --app <slug> \
+  --version <full commit sha> --password-file <file>
+```
+
+Add a row to the run log at the end of `tests/e2e/README.md`: the date, the short commit, the app,
+the server (its size, and the provider if you like; no IP address or host name) and the result, for
+example `11/11`, with anything that failed and why. If you could not run it, say why in the pull
+request.
+
+## The bar every app meets
+
+These are what the existing apps do, and what review checks first.
+
+1. **The admin account exists before the app is reachable from the internet.** The setup stack
+   publishes the app on `127.0.0.1` only, and `app_create_admin` makes the account there.
+   `app_expose` refuses unless the app proves it is safe (the admin exists, the first-run setup is
+   no longer offered, a default password no longer logs in) and only then swaps in
+   `compose.expose.yml`.
+2. **Nobody can sign up.** Turn sign-up off, and anonymous access with it, in the app's own
+   settings, even where that is already the default, so a new default cannot open it. Check it
+   before exposing (`grafana_signup_closed`, the Forgejo and WordPress checks in the smoke test).
+3. **HTTPS through the proxy labels.** The app joins the `web` network and carries the `caddy`
+   labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
+   terminates TLS itself.
+4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
+   `rc port open`. Databases and other internal services publish nothing. An app that really needs
+   a public port opens it in `app_expose` through the firewall's own apply, as Forgejo does with
+   2222 (`forgejo_open_ssh_port`), and its README section says so.
+5. **No secret in the repo or in a log.** Secrets are generated on the server in `app_prepare`
+   (`openssl rand`) and kept in the 0600 `.env`. The admin password is read from the password file
+   and reaches the app on stdin, from a 0600 file or in the environment of one `docker compose
+   exec`, never on a command line, in a compose file, in the `.env` or in `log`. CI runs gitleaks
+   over the repo.
+6. **Pinned images with an update path through `rc update`.** Pick a tag that follows one major
+   version (`2`, `34-apache`, `15-rootless`), never `latest`. `app_prepare` writes both lines of
+   the image convention in `lib/images.sh`:
+   ```text
+   <NAME>_IMAGE=repo@sha256:<digest>   what compose runs, from resolve_image_digest
+   <NAME>_IMAGE_REF=repo:tag           the tag rc update resolves again
+   ```
+   When the tag alone cannot keep the app on its major version, add `app_update_env`.
+7. **A password rule with a generated fallback.** Check the app's own password rule on the exact
+   bytes of the password file (`uk_password_ok`, `grafana_password_ok`). When the password breaks
+   it, or the app refuses it, generate a strong one that meets the rule, save it to
+   `/root/vps-apps-credentials.txt` (mode 0600: a line that says why, the login, and a `Password:`
+   line) and use the saved one on every retry. The login message then points there.
+
+## Run the checks locally, as CI does
+
+CI (`.github/workflows/ci.yml`) runs on Ubuntu 24.04: `scripts/lint.sh` (shellcheck at style level,
+and the executable bits in git), `bats tests/`, `scripts/check-compose.sh`,
+`scripts/check-caddyfile.sh` and gitleaks.
+
+On Linux, or in WSL on Windows:
+
+```bash
+sudo apt-get install -y --no-install-recommends bats shellcheck jq
+scripts/lint.sh
+bats tests/
+scripts/check-compose.sh     # needs docker compose
+scripts/check-caddyfile.sh   # needs a running Docker; it pulls the proxy image
+```
+
+On Windows, clone the repo inside WSL's own file system (for example `~/vps-apps`), not under
+`/mnt/c`: the tests check file modes, and `/mnt/c` does not keep them. Keep line endings LF.
+
+gitleaks, the same release and checksum as CI (take both from `ci.yml` if they changed):
+
+```bash
+v=8.30.1
+curl -sSfL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz"
+echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+/tmp/gitleaks detect --no-git -v
+```
+
+With Docker only, the test runner image runs `bats tests/` and `scripts/lint.sh` on Ubuntu 24.04:
+
+```bash
+docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-test
+```
+
+## Commits and pull requests
+
+- **Small and focused.** One app, one fix or one improvement per pull request. Unrelated cleanups go
+  in a pull request of their own.
+- **Tests first.** A change in behavior comes with the test that fails without it.
+- **Commit messages** follow the style in `git log`: a type and a scope, then what changes, in plain
+  words: `feat(uptimekuma): ...`, `fix(rc): ...`, `docs(readme): ...`, `test(e2e): ...`.
+- **The pull request description** says why (the problem, and who has it), what changed, which
+  tests you ran with their counts, the smoke test result or why it did not run, and anything you
+  are unsure about. The pull request template has a short checklist.
+- Write English, in plain words, in code comments, docs and messages alike.
+
+## Credit
+
+Add yourself to the **Contributors** section of the [README](README.md#contributors) in the same
+pull request: your name, a link to your GitHub profile and what you contributed, in one line. Every
+kind of contribution counts: code, docs, tests, reviews and security reports. If you reported a
+security problem privately, we add you once the fix is out, if you want to be named.
+
+## License
+
+vps-apps is MIT licensed. What you contribute is shared under the same license.
