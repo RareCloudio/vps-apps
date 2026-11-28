@@ -24,7 +24,9 @@ apt_wait_lock() {
 # to ten minutes for the dpkg lock (unattended-upgrades often holds it on a fresh VPS).
 # NEEDRESTART_SUSPEND makes needrestart's apt hook (/usr/lib/needrestart/apt-pinvoke) skip its run,
 # so our own apt runs restart no service in the middle of the install. The hook leaves its marker
-# in place, and the next apt run without the variable (unattended-upgrades) makes those restarts.
+# in place, and the next apt run without the variable that installs or upgrades a package (for
+# example unattended-upgrades on a day it installs an update) makes those restarts. Until then, a
+# service that uses a library one of our runs upgraded keeps the old copy.
 apt_safe() {
   apt_wait_lock || return 1
   DEBIAN_FRONTEND=noninteractive dpkg --configure -a

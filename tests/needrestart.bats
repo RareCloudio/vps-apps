@@ -141,8 +141,12 @@ STUB
   local entry known="" found
   for entry in "${UNITS[@]}"; do known+="${entry% *}"$'\n'; done
   # vps-apps-$app-register.service is written for both runner apps.
-  found="$(cd "$ROOT_DIR" &&
-    grep -rhoE --exclude=needrestart-vps-apps.conf --exclude='*.md' 'vps-apps-[A-Za-z0-9$_-]+\.service' install.sh lib base apps bin recipe |
+  # The unit files shipped in base/files count too, so a unit installed only through a loop over
+  # those files (base/50-firewall.sh) cannot be missed.
+  found="$(cd "$ROOT_DIR" && {
+    grep -rhoE --exclude=needrestart-vps-apps.conf --exclude='*.md' 'vps-apps-[A-Za-z0-9$_-]+\.service' install.sh lib base apps bin recipe
+    for f in base/files/vps-apps-*.service; do basename "$f"; done
+  } |
     sed 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' |
     sort -u)"
   [ "$found" = "$(printf '%s' "$known" | sort -u)" ]

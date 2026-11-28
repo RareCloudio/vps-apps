@@ -61,12 +61,16 @@ Use a VPS you created for this test, never a customer's server.
 - The trigger finished on its own within a few minutes and needrestart deferred the installer:
 
   ```bash
-  journalctl -u rc-repro --no-pager | grep -E -A3 'Restarting services|deferred'
+  # What needrestart restarted: must NOT name vps-apps-install.service.
+  journalctl -u rc-repro -o cat | sed -n '/^Restarting services/,/^$/p'
+  # What it left alone: MUST name vps-apps-install.service.
+  journalctl -u rc-repro -o cat | sed -n '/^Service restarts being deferred/,/^$/p'
   ```
 
-  `vps-apps-install.service` appears under "Service restarts being deferred", and never in a
-  `systemctl restart` line under "Restarting services...". Other services (for example `fwupd` and
-  `upower`) may be restarted; that is expected.
+  Check the two sections separately. needrestart prints each deferred unit as the
+  `systemctl restart <unit>` command it did not run, sorted by name, so the installer is near the end
+  of the deferred list and its line there looks like a restart. Other services (for example `fwupd`
+  and `upower`) may be restarted; that is expected.
 
 - The installer was never stopped or started again:
 
@@ -85,7 +89,7 @@ Use a VPS you created for this test, never a customer's server.
 ## Seeing the old failure (optional)
 
 The same steps with the base commit of the fix (the commit before it) show the old failure: the
-trigger's journal has `vps-apps-install.service` in the `systemctl restart` line, the installer's
+trigger's journal has `vps-apps-install.service` in its "Restarting services" section, the installer's
 journal shows it stopped with SIGTERM and started again, and the trigger hangs until the dpkg lock
 wait runs out. That costs a VPS and a certificate from the shared Let's Encrypt limit, so do it only
 when the fix itself is in doubt.

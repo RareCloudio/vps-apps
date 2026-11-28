@@ -142,3 +142,4 @@ the install finishes in normal time.
 | 2026-11-27 | 8c764df | n8n starter | VPS on thg1, 4 GB | 11/11 |
 | 2026-11-27 | 8c764df | n8n pro | VPS on thg1, 8 GB | 11/11 |
 | 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | VPS on thg1, 2 GB | 3/3 |
+| 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | VPS on thg1, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
