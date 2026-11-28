@@ -24,6 +24,14 @@ services:
       # sign-up the admin opens, waits as pending until the admin activates it.
       ENABLE_SIGNUP: "false"
       DEFAULT_USER_ROLE: pending
+      # No other way in or out from the start, set explicitly so a change of the image's defaults
+      # cannot open one: no account made by a first OAuth sign-in, no LDAP sign-in, and no sharing
+      # of chats to the Open WebUI community site (config.py, ENABLE_OAUTH_SIGNUP, ENABLE_LDAP and
+      # ENABLE_COMMUNITY_SHARING, in 0.13.5; the last one is on by default). Like the two above they
+      # are copied into the database on the first start, and the admin settings change them later.
+      ENABLE_OAUTH_SIGNUP: "false"
+      ENABLE_LDAP: "false"
+      ENABLE_COMMUNITY_SHARING: "false"
       # The browser origins allowed for the API and the websocket: https:// and every name the proxy
       # serves (the .env keeps them in step with VA_SITE_ADDRS). Open WebUI reads this one on every
       # start, so rc domain add moves it. Its default is any origin.

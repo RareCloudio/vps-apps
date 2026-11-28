@@ -253,6 +253,9 @@ signups() {
 @test "Open WebUI's settings: sign-up off, new users pending, login on, the secret, the CORS origins, secure cookies, no telemetry" {
   local f="$APP_DIR/compose.yml"
   grep -qE '^\s+ENABLE_SIGNUP: "false"$' "$f"
+  grep -qE '^\s+ENABLE_OAUTH_SIGNUP: "false"$' "$f"
+  grep -qE '^\s+ENABLE_LDAP: "false"$' "$f"
+  grep -qE '^\s+ENABLE_COMMUNITY_SHARING: "false"$' "$f"
   grep -qE '^\s+DEFAULT_USER_ROLE: pending$' "$f"
   grep -qE '^\s+WEBUI_AUTH: "true"$' "$f"
   grep -qF 'WEBUI_SECRET_KEY: ${OPENWEBUI_SECRET_KEY:?OPENWEBUI_SECRET_KEY is not set}' "$f"
@@ -267,6 +270,9 @@ signups() {
   cfg="$(merged_config compose.yml compose.setup.yml)"
   env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
   [ "$(jq -r .ENABLE_SIGNUP <<<"$env")" = false ]
+  [ "$(jq -r .ENABLE_OAUTH_SIGNUP <<<"$env")" = false ]
+  [ "$(jq -r .ENABLE_LDAP <<<"$env")" = false ]
+  [ "$(jq -r .ENABLE_COMMUNITY_SHARING <<<"$env")" = false ]
   [ "$(jq -r .DEFAULT_USER_ROLE <<<"$env")" = pending ]
   [ "$(jq -r .WEBUI_SECRET_KEY <<<"$env")" = "$(sed -n 's/^OPENWEBUI_SECRET_KEY=//p' "$DATA/.env")" ]
   [ "$(jq -r .CORS_ALLOW_ORIGIN <<<"$env")" = "https://w.example.com" ]
