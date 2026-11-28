@@ -63,7 +63,8 @@ yaml_key() {
 #   - curl GET 127.0.0.1:6333/healthz: "healthz check passed", no key needed.
 #   - curl GET 127.0.0.1:6333/collections: with no key in force, or with Q/open, 200 for anyone; with
 #     a key, 200 only with the header "api-key: <key>" (read from the -H @file), else 401.
-#   - curl GET https://<host>/healthz with --resolve: the HTTPS ready check.
+#   - curl GET https://<host>/healthz with --resolve: the HTTPS ready check, and GET
+#     https://<host>/collections like the loopback one (HTTPS_COLLECTIONS_CODE overrides its status).
 fake_qdrant() {
   docker() {
     if [ "${1:-}" = compose ] && [[ " $* " == *" up "* ]] && [ ! -e "$Q/ignore_reload" ]; then
@@ -93,8 +94,10 @@ fake_qdrant() {
         fi
         body='healthz check passed'
         ;;
-      http://127.0.0.1:6333/collections)
-        if [ ! -s "$Q/loaded_key" ] || [ -e "$Q/open" ] || [ "$hdr" = "api-key: $(cat "$Q/loaded_key")" ]; then
+      http://127.0.0.1:6333/collections | https://q.example.com/collections)
+        if [ -n "${HTTPS_COLLECTIONS_CODE:-}" ] && [[ "$url" == https://* ]]; then
+          code="$HTTPS_COLLECTIONS_CODE" body=''
+        elif [ ! -s "$Q/loaded_key" ] || [ -e "$Q/open" ] || [ "$hdr" = "api-key: $(cat "$Q/loaded_key")" ]; then
           body='{"result":{"collections":[]},"status":"ok","time":0.000001}'
         else
           code=401 body='Must provide an API key or an Authorization bearer token'
@@ -484,6 +487,7 @@ merged_config() {
 }
 
 @test "app_ready_check needs Qdrant's health page over HTTPS on the server's own name" {
+  printf '%s' "$KEY32" >"$Q/loaded_key"
   app_ready_check
   grep -qxF 'q.example.com:443:127.0.0.1' "$CURL_ARGV"
   grep -qxF 'https://q.example.com/healthz' "$CURL_ARGV"
@@ -493,6 +497,27 @@ merged_config() {
   done
   HEALTH_RC=60 run app_ready_check
   [ "$status" -ne 0 ]
+}
+
+@test "app_ready_check also needs the collection list refused without a key over HTTPS, so Qdrant without its settings is never ready" {
+  # No key in force: Qdrant started without its settings file answers the list to anyone.
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  grep -qxF 'GET https://q.example.com/collections key=no' "$Q/events"
+  printf '%s' "$KEY32" >"$Q/loaded_key"
+  : >"$Q/open"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  rm "$Q/open"
+  app_ready_check
+  HTTPS_COLLECTIONS_CODE=403 app_ready_check
+  for code in 200 404 500 000; do
+    HTTPS_COLLECTIONS_CODE="$code" run app_ready_check
+    [ "$status" -ne 0 ]
+  done
+  # The check sends no key, and never the one in force.
+  refute_grep -qF "$KEY32" "$CURL_ARGV"
+  refute_grep -q 'GET https://q.example.com/collections key=yes' "$Q/events"
 }
 
 @test "app_domain_added serves every name, keeps every other line of the .env and recreates the app" {

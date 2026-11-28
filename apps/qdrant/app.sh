@@ -349,12 +349,16 @@ app_expose() {
 }
 
 # Qdrant's /healthz must answer over HTTPS on the server's own name with a valid certificate; it
-# needs no key. The body is captured first: a pipe into a reader can fail curl with error 23 under
-# pipefail.
+# needs no key. And the collection list, asked there without a key, must be refused (401, or 403),
+# so a Qdrant that started without its settings file, and so without its key, is never reported
+# ready. The body is captured first: a pipe into a reader can fail curl with error 23 under pipefail.
 app_ready_check() {
-  local body
+  local body code
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz")" || return 1
-  [[ "$body" == *"healthz check passed"* ]]
+  [[ "$body" == *"healthz check passed"* ]] || return 1
+  code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --resolve "$VA_HOST:443:127.0.0.1" \
+    "https://$VA_HOST/collections")" || return 1
+  [ "$code" = 401 ] || [ "$code" = 403 ]
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains, so
