@@ -19,7 +19,9 @@ tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
   that key.
 - `--version` must already be pushed to GitHub: the script first checks that
   `https://codeload.github.com/RareCloudio/vps-apps/tar.gz/<sha>` answers 200.
-- `--password-file` holds the root password, byte for byte (no trailing newline: write it with `printf %s`).
+- `--password-file` holds the root password. One trailing newline is removed, as the recipe removes the one
+  its heredoc adds, so a file saved by an editor works; any other byte is sent as it is (write it with
+  `printf %s` to be sure).
   The brief's password is `PW=$'Ab1$"\x60\x27\\ x'`. The script substitutes it into the recipe exactly as
   Virtualizor does and never prints it. The rendered recipe is written only to a private temp dir that is
   removed on exit, and the script refuses to run on a VPS where `/etc/vps-apps` already exists. The login
@@ -142,9 +144,11 @@ the install finishes in normal time.
 
 | date | commit | app/mode | where tested | result |
 |------|--------|----------|--------------|--------|
-| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS on fra1 (Virtualizor, 2 GB) | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (node template has no on-link route) |
-| 2026-11-27 | 8c764df | docker | VPS on thg1, 2 GB, probe host on thg1 | 11/11 (check 5 re-run alone after the probe host's own reboot; IPv4 and IPv6 probed, IPv6 route added by hand on both VPS because the node template lacks on-link) |
-| 2026-11-27 | 8c764df | n8n starter | VPS on thg1, 4 GB | 11/11 |
-| 2026-11-27 | 8c764df | n8n pro | VPS on thg1, 8 GB | 11/11 |
-| 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | VPS on thg1, 2 GB | 3/3 |
-| 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | VPS on thg1, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
+| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS, 2 GB (Virtualizor) | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (node template has no on-link route) |
+| 2026-11-27 | 8c764df | docker | a VPS in a second location, 2 GB, probe host in the same location | 11/11 (check 5 re-run alone after the probe host's own reboot; IPv4 and IPv6 probed, IPv6 route added by hand on both VPS because the node template lacks on-link) |
+| 2026-11-27 | 8c764df | n8n starter | a VPS in a second location, 4 GB | 11/11 |
+| 2026-11-27 | 8c764df | n8n pro | a VPS in a second location, 8 GB | 11/11 |
+| 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | a VPS in a second location, 2 GB | 3/3 |
+| 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | a VPS in a second location, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
+| 2026-11-28 | 6487723 | openwebui | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11 (about 1.1 GB of memory in use once ready) |
+| 2026-11-28 | 6487723 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |

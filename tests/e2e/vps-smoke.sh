@@ -192,6 +192,9 @@ PW="$(
   printf x
 )"
 PW="${PW%x}"
+# One trailing newline, the one an editor adds, is not part of the password: the recipe removes the
+# one its own heredoc adds in the same way (truncate -s -1). Every other byte is kept.
+PW="${PW%$'\n'}"
 
 READY=unknown # unknown | yes | no
 REASON=""

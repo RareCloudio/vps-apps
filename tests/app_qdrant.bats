@@ -604,7 +604,8 @@ merged_config() {
   app_prepare
   printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
   # An earlier rc update wrote the .env for v1.21, then its pull failed: Qdrant still runs 1.20.
-  sed -i -e "s#^QDRANT_IMAGE_REF=.*#QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21#"     -e "s#^QDRANT_IMAGE=.*#QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.21")#" "$DATA/.env"
+  sed -i -e "s#^QDRANT_IMAGE_REF=.*#QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21#" \
+    -e "s#^QDRANT_IMAGE=.*#QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.21")#" "$DATA/.env"
   printf '%s' 1.20.2 >"$Q/version"
   : >"$STUB_TMP/docker.log"
   run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"

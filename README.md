@@ -157,7 +157,7 @@ Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prome
 
 ### openwebui
 
-Open WebUI, a chat interface for AI models, on its built-in SQLite database. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
 
@@ -173,7 +173,7 @@ Qdrant can only check the key against the key itself, not against a hash, so the
 
 Access tokens (Qdrant's JWT RBAC) are on. Instead of giving your apps the key, give each one a token signed with the key that allows reading or writing only the collections it needs. The dashboard makes them on its **Access Tokens** page; see [Granular Access API Keys](https://qdrant.tech/documentation/security/#granular-access-api-keys). A new key makes every token invalid.
 
-Clients use the REST API on port 443. Give them the port with the address, since the clients default to 6333: in Python, `QdrantClient(url="https://<your host>:443", api_key=...)`. gRPC is not served, so leave `prefer_grpc` off. Qdrant sends no usage statistics.
+Qdrant keeps the vectors in memory by default, so the memory it needs grows with your data: plan the server's memory for the size of your collections. Clients use the REST API on port 443. Give them the port with the address, since the clients default to 6333: in Python, `QdrantClient(url="https://<your host>:443", api_key=...)`. gRPC is not served, so leave `prefer_grpc` off. Qdrant sends no usage statistics.
 
 Add more domains with `rc domain add <domain>`: Qdrant answers on every name.
 
