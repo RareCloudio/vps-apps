@@ -1282,19 +1282,43 @@ check_14_nextcloud() {
   [ "$code" = 401 ] || { fail "PROPFIND with a wrong password answered HTTP $code, expected 401"; return 1; }
 }
 
+# fj_cmd <forgejo args>: the remote command that runs Forgejo's CLI in the exposed app container.
+fj_cmd() {
+  printf '%s' 'F=/opt/vps-apps/current/apps/forgejo; docker compose -f "$F/compose.yml" -f "$F/compose.expose.yml"'
+  printf ' %s' '--env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo forgejo' "$@"
+}
+
+# Once exposed, the account password logs in only through the web sign-in form, behind an image
+# captcha a script cannot read, so this check cannot log in with it from outside. The install's own
+# loopback login proved it (app_create_admin). What this check proves from outside: the admin
+# exists, a basic login with the right password is refused on the API, and the sign-in form refuses
+# the right password without the captcha.
 check_15_forgejo() {
   local pwf="$TMP/app.pw" code out
   [ "$APP" = forgejo ] || { fail "needs --app forgejo"; return 1; }
   ensure_ready || return 1
+  say "forgejo: gitadmin is an active site admin"
+  out="$(vcmd "$(fj_cmd admin user list --admin)" 2>/dev/null | tr -d '\r')" || out=""
+  awk 'NR > 1 && $2 == "gitadmin" && $4 == "true" { found = 1 } END { exit !found }' <<<"$out" ||
+    { fail "forgejo admin user list --admin does not list gitadmin as active: $(head -c 200 <<<"$out")"; return 1; }
   app_pw_file "$pwf"
-  say "forgejo: API login as gitadmin"
-  : >"$BODY"
-  code="$(curl_cred gitadmin "$pwf" -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 \
+  say "forgejo: the password does not log in over the API"
+  code="$(curl_cred gitadmin "$pwf" -sS -o /dev/null -w '%{http_code}' --max-time 30 \
     "https://$HOST/api/v1/user" 2>/dev/null)" || code=000
+  [ "$code" = 401 ] || { rm -f "$pwf"; fail "GET /api/v1/user with gitadmin's password answered HTTP $code, expected 401"; return 1; }
+  vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-forgejo --filter label=com.docker.compose.service=forgejo | head -n 1) | grep -qxF FORGEJO__service__ENABLE_BASIC_AUTHENTICATION=false" >/dev/null 2>&1 ||
+    { rm -f "$pwf"; fail "the Forgejo container does not run with ENABLE_BASIC_AUTHENTICATION=false"; return 1; }
+  say "forgejo: the sign-in form asks for the captcha and refuses the right password without it"
+  out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/login" 2>/dev/null)" || out=""
+  { grep -qF 'name="img-captcha-response"' <<<"$out" && grep -qF '/captcha/' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "/user/login shows no image captcha"; return 1; }
+  : >"$BODY"
+  code="$(curl_t -sS --max-time 30 -o "$(winpath "$BODY")" -w '%{http_code}' -H 'Accept-Language: en-US' \
+    --data-urlencode 'user_name=gitadmin' --data-urlencode "password@$(winpath "$pwf")" \
+    "https://$HOST/user/login" 2>/dev/null)" || code=000
   rm -f "$pwf"
-  [ "$code" = 200 ] || { fail "GET /api/v1/user as gitadmin answered HTTP $code"; return 1; }
-  jq -e '.login == "gitadmin" and .is_admin == true' "$BODY" >/dev/null 2>&1 ||
-    { fail "GET /api/v1/user is not the site admin gitadmin: $(head -c 200 "$BODY")"; return 1; }
+  { [ "$code" = 200 ] && grep -qF 'The CAPTCHA code is incorrect.' "$BODY"; } ||
+    { fail "POST /user/login with the right password and no captcha answered HTTP $code, expected 200 with the captcha error"; return 1; }
   say "forgejo: sign-up is closed"
   out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/sign_up" 2>/dev/null)" || out=""
   grep -q 'Registration is disabled' <<<"$out" || { fail "/user/sign_up does not say Registration is disabled"; return 1; }

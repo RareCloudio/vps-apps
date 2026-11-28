@@ -96,6 +96,8 @@ Git over SSH runs on port 2222, which the installer opens in the firewall:
 git clone ssh://git@<your host>:2222/<owner>/<repo>.git
 ```
 
+Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. For the same reason your password works only on that page: git over HTTPS, the API and the package registries take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. Two-factor login is in **Settings** > **Security**.
+
 Every page needs a login. To show public repositories to visitors, set `FORGEJO_REQUIRE_SIGNIN_VIEW=false` in `/opt/vps-apps-data/forgejo/.env` and run `rc update`.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes Forgejo's main address, used in links and clone URLs, and every earlier name keeps working.
