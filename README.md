@@ -177,7 +177,7 @@ Clients use the REST API on port 443. Give them the port with the address, since
 
 Add more domains with `rc domain add <domain>`: Qdrant answers on every name.
 
-Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of the line the server runs, then the next line, and it says which. Run it again until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
+Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of its line, then the next line, and it says which. It moves to the next line only when Qdrant itself answers that it runs the current one and is ready; when Qdrant does not answer, or still runs an older line because an earlier update did not finish, it applies the current line again and says so. After each step, wait until Qdrant answers before running `rc update` again, until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
 
 ### ghrunner
 

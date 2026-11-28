@@ -63,6 +63,8 @@ yaml_key() {
 #   - curl GET 127.0.0.1:6333/healthz: "healthz check passed", no key needed.
 #   - curl GET 127.0.0.1:6333/collections: with no key in force, or with Q/open, 200 for anyone; with
 #     a key, 200 only with the header "api-key: <key>" (read from the -H @file), else 401.
+#   - curl GET https://<host>/ with --resolve: the running version (Q/version, default 1.20.2), and
+#     GET https://<host>/readyz: ready unless Q/not_readyz; with Q/down neither answers.
 #   - curl GET https://<host>/healthz with --resolve: the HTTPS ready check, and GET
 #     https://<host>/collections like the loopback one (HTTPS_COLLECTIONS_CODE overrides its status).
 fake_qdrant() {
@@ -107,6 +109,15 @@ fake_qdrant() {
         body="${HEALTH_BODY-healthz check passed}"
         printf '%s' "$body"
         return "${HEALTH_RC:-0}"
+        ;;
+      https://q.example.com/readyz)
+        # curl -f on a 503: exit 22.
+        [ ! -e "$Q/down" ] && [ ! -e "$Q/not_readyz" ] || return 22
+        body='all shards are ready'
+        ;;
+      https://q.example.com/)
+        [ ! -e "$Q/down" ] || return 7
+        body="{\"title\":\"qdrant - vector search engine\",\"version\":\"$(cat "$Q/version" 2>/dev/null || echo 1.20.2)\",\"commit\":\"0\"}"
         ;;
       *) code=404 body='' ;;
     esac
@@ -561,11 +572,76 @@ merged_config() {
   grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21" "$out"
   grep -qxF "QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.21")" "$out"
   [[ "$output" == *"Qdrant moves to the v1.21 release line"* ]]
-  [[ "$output" == *"run rc update again"* ]]
+  [[ "$output" == *"wait until Qdrant answers"*"then run rc update again"* ]]
+  # The running version was read from Qdrant itself, over HTTPS on its own name, and it was ready.
+  grep -qxF 'GET https://q.example.com/ key=no' "$Q/events"
+  grep -qxF 'GET https://q.example.com/readyz key=no' "$Q/events"
+  grep -qxF 'q.example.com:443:127.0.0.1' "$CURL_ARGV"
   refute_grep -qE "$QDRANT_REPO:(v1.22|v2)" "$STUB_TMP/docker.log"
   # The .env itself is not written, and every other line is kept.
   grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.20" "$DATA/.env"
   diff <(grep -v '_IMAGE' "$DATA/.env") <(grep -v '_IMAGE' "$out")
+}
+
+@test "rc update steps one line per run: the next run moves on only once Qdrant runs the line the .env names" {
+  app_prepare
+  printf '%s' 'qdrant:v1.23' >"$STUB_TMP/inspect_fail_match"
+  out="$BATS_TEST_TMPDIR/out"
+  run app_update_env "$DATA/.env" "$out"
+  [ "$status" -eq 0 ]
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21" "$out"
+  cp "$out" "$DATA/.env"
+  # The pull and restart worked: Qdrant now runs 1.21.
+  printf '%s' 1.21.0 >"$Q/version"
+  run app_update_env "$DATA/.env" "$out"
+  [ "$status" -eq 0 ]
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.22" "$out"
+  grep -qxF "QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.22")" "$out"
+  [[ "$output" == *"Qdrant moves to the v1.22 release line"* ]]
+}
+
+@test "rc update never skips a line when the pull failed after the .env moved: it applies the .env line again" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  # An earlier rc update wrote the .env for v1.21, then its pull failed: Qdrant still runs 1.20.
+  sed -i -e "s#^QDRANT_IMAGE_REF=.*#QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21#"     -e "s#^QDRANT_IMAGE=.*#QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.21")#" "$DATA/.env"
+  printf '%s' 1.20.2 >"$Q/version"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.21")" "$BATS_TEST_TMPDIR/out"
+  [[ "$output" == *"Qdrant runs 1.20.2"*"applies the v1.21 release line again"* ]]
+  [[ "$output" == *"wait until Qdrant answers"* ]]
+  refute_grep -q "$QDRANT_REPO:v1.22" "$STUB_TMP/docker.log"
+}
+
+@test "rc update does not step while Qdrant is not ready or does not answer, and says to wait" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  for state in not_readyz down; do
+    rm -f "$Q/not_readyz" "$Q/down"
+    : >"$Q/$state"
+    : >"$STUB_TMP/docker.log"
+    run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+    [ "$status" -eq 0 ]
+    grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.20" "$BATS_TEST_TMPDIR/out"
+    grep -qxF "QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.20")" "$BATS_TEST_TMPDIR/out"
+    [[ "$output" == *"Qdrant does not answer as ready"*"stays on the v1.20 release line"* ]]
+    [[ "$output" == *"wait until Qdrant answers"* ]]
+    refute_grep -q "$QDRANT_REPO:v1.21" "$STUB_TMP/docker.log"
+  done
+}
+
+@test "rc update fails, so nothing is pulled or restarted, when Qdrant runs a newer line than the .env names" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  for v in 1.22.1 2.0.0; do
+    printf '%s' "$v" >"$Q/version"
+    run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Qdrant runs $v, newer than the v1.20 release line"*"never moved back"* ]]
+  done
 }
 
 @test "rc update stays on the release line when it is the newest, and says nothing" {
