@@ -150,5 +150,5 @@ the install finishes in normal time.
 | 2026-11-27 | 8c764df | n8n pro | a VPS in a second location, 8 GB | 11/11 |
 | 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | a VPS in a second location, 2 GB | 3/3 |
 | 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | a VPS in a second location, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
-| 2026-11-28 | 6487723 | openwebui | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11 (about 1.1 GB of memory in use once ready) |
-| 2026-11-28 | 6487723 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-28 | 4061f19 | openwebui | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11, then `rc update` ran clean (same release line, about 1.1 GB of memory in use) |
+| 2026-11-28 | 4061f19 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11, then `rc update` ran clean and read the running version (same release line, about 430 MB of memory in use) |
