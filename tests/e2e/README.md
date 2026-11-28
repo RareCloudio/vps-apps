@@ -127,6 +127,12 @@ tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --pass
 
 To register the runner as well, set `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE` for those two runs.
 
+## A package upgrade during the install
+
+`needrestart-repro.md` runs, by hand next to a smoke run, a package upgrade from another process while
+the installer runs, and says what to check afterwards: needrestart never restarts the installer, and
+the install finishes in normal time.
+
 ## Run log
 
 | date | commit | app/mode | where tested | result |
@@ -136,3 +142,4 @@ To register the runner as well, set `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE`
 | 2026-11-27 | 8c764df | n8n starter | VPS on thg1, 4 GB | 11/11 |
 | 2026-11-27 | 8c764df | n8n pro | VPS on thg1, 8 GB | 11/11 |
 | 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | VPS on thg1, 2 GB | 3/3 |
+| 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | VPS on thg1, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
