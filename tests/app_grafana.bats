@@ -26,6 +26,8 @@ setup() {
   # The registry serves every tag the stub is asked for, except those that contain this text: by
   # default 13.3 is the newest Grafana 13 release line.
   printf '%s' 'grafana/grafana:13.4' >"$STUB_TMP/inspect_fail_match"
+  # And 3.1.1 is the newest Tempo 3 release: no next patch, no next minor.
+  tempo_newest_is 3.1.1
   # The fake Grafana's state: G/pw (the admin password it holds, "admin" after its first start),
   # G/events (every call, in order). Failure injection through files in G.
   G="$BATS_TEST_TMPDIR/grafana"
@@ -38,6 +40,16 @@ setup() {
 }
 
 GRAFANA_REPO=grafana/grafana
+TEMPO_REPO=grafana/tempo
+
+# tempo_newest_is <X.Y.Z>: the registry answers no Tempo release after X.Y.Z: neither the next
+# patch nor the next minor's .0 (the stub fails a ref that contains a line of the file).
+tempo_newest_is() {
+  local major minor patch
+  IFS=. read -r major minor patch <<<"$1"
+  printf '%s\n' "$TEMPO_REPO:$major.$minor.$((patch + 1))" "$TEMPO_REPO:$major.$((minor + 1)).0" \
+    >"$STUB_TMP/inspect_fail_match_tempo"
+}
 
 # digest_of <ref>: the digest the docker stub answers for a tag.
 digest_of() {
@@ -53,9 +65,10 @@ digest_of() {
 #     password the admin already has it prints nothing more and exits 0, as the real command does
 #     (pkg/cmd/grafana-cli/commands/reset_password_command.go returns nil on every other error);
 #   - "docker compose ... exec -T caddy caddy hash-password": reads up to a newline (EOF before one
-#     is an error) and prints a bcrypt-shaped hash derived from the input;
+#     is an error) and prints a bcrypt-shaped hash derived from the input; the stdin of the Nth call
+#     is in G/hash_stdin.N;
 #   - curl against Grafana (127.0.0.1:3000: /api/health, /api/user with basic auth, the signup call,
-#     /api/org/), Loki's /ready, Prometheus's /-/ready, and the HTTPS ready check.
+#     /api/org/), Loki's /ready, Tempo's /ready, Prometheus's /-/ready, and the HTTPS ready check.
 # Every other docker call goes to the stub on PATH.
 fake_grafana() {
   docker() {
@@ -71,8 +84,9 @@ fake_grafana() {
       *" exec -T caddy caddy hash-password "*)
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         printf 'docker hash\n' >>"$G/events"
-        cat >"$G/hash_stdin"
-        fake_hash "$G/hash_stdin"
+        n="$(grep -c '^docker hash$' "$G/events")"
+        cat >"$G/hash_stdin.$n"
+        fake_hash "$G/hash_stdin.$n"
         ;;
       *)
         printf 'docker %s\n' "$*" >>"$G/events"
@@ -222,6 +236,10 @@ fake_http() {
       [ ! -e "$G/loki_down" ] || return 7
       printf 'ready' >"$G/body"
       ;;
+    "GET http://127.0.0.1:3200/ready")
+      [ ! -e "$G/tempo_down" ] || return 7
+      printf 'ready' >"$G/body"
+      ;;
     "GET http://127.0.0.1:9090/-/ready")
       [ ! -e "$G/prometheus_down" ] || return 7
       printf 'Prometheus Server is Ready.' >"$G/body"
@@ -231,6 +249,9 @@ fake_http() {
       ;;
     "POST https://g.example.com/loki/api/v1/push")
       printf '%s' "${PUSH_CODE:-401}" >"$G/code"
+      ;;
+    "POST https://g.example.com/v1/traces")
+      printf '%s' "${TRACE_CODE:-401}" >"$G/code"
       ;;
     *)
       printf 404 >"$G/code"
@@ -283,6 +304,10 @@ env_get() {
   grep -qxF "PROMETHEUS_IMAGE_REF=prom/prometheus:v3" "$DATA/.env"
   grep -qxF "NODE_EXPORTER_IMAGE=prom/node-exporter@sha256:$(digest_of prom/node-exporter:v1)" "$DATA/.env"
   grep -qxF "NODE_EXPORTER_IMAGE_REF=prom/node-exporter:v1" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$DATA/.env"
+  grep -qxF 'TEMPO_INGESTION_RATE_BYTES=250000' "$DATA/.env"
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$(cat "$APP_DIR/provisioning/datasources.yaml" "$APP_DIR/provisioning/dashboards.yaml" | sha256sum | cut -d' ' -f1)" "$DATA/.env"
   grep -qxF "GRAFANA_ROOT_URL=https://g.example.com/" "$DATA/.env"
   grep -qxF 'VA_SITE_ADDRS="g.example.com"' "$DATA/.env"
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
@@ -304,6 +329,7 @@ env_get() {
   [ "$VA_GRAFANA_LOKI_IMAGE_REF" = grafana/loki:3 ]
   [ "$VA_GRAFANA_PROMETHEUS_IMAGE_REF" = prom/prometheus:v3 ]
   [ "$VA_GRAFANA_NODE_EXPORTER_IMAGE_REF" = prom/node-exporter:v1 ]
+  [ "$VA_GRAFANA_TEMPO_IMAGE_REF" = "$TEMPO_REPO:3.1.1" ]
   grep -qxF "buildx imagetools inspect $GRAFANA_REPO:13.3 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
   grep -qF 'image: ${GRAFANA_IMAGE:-grafana/grafana:13.3}' "$APP_DIR/compose.yml"
   grep -qF 'image: ${LOKI_IMAGE:-grafana/loki:3}' "$APP_DIR/compose.yml"
@@ -319,6 +345,35 @@ env_get() {
   grep -qxF "GRAFANA_IMAGE=$GRAFANA_REPO@sha256:$(digest_of "$GRAFANA_REPO:13.5")" "$DATA/.env"
   grep -qxF "buildx imagetools inspect $GRAFANA_REPO:13.4 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
   refute_grep -qE "$GRAFANA_REPO:(14|12)" "$STUB_TMP/docker.log"
+}
+
+@test "at install Tempo takes the newest 3.y.z release the registry has, never Tempo 4 or a release candidate" {
+  # 3.1.2, 3.1.3 and 3.2.0 exist; 3.1.4, 3.2.1 and 3.3.0 do not.
+  printf '%s\n' "$TEMPO_REPO:3.1.4" "$TEMPO_REPO:3.2.1" "$TEMPO_REPO:3.3.0" >"$STUB_TMP/inspect_fail_match_tempo"
+  app_prepare
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.0" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.2.0")" "$DATA/.env"
+  for ref in 3.1.1 3.1.2 3.1.3 3.1.4 3.2.0 3.2.1 3.3.0; do
+    grep -qxF "buildx imagetools inspect $TEMPO_REPO:$ref --format {{json .Manifest}}" "$STUB_TMP/docker.log"
+  done
+  # 3.1.4 failed, so the lookup went to 3.2.0, never to 3.1.5, Tempo 4 or a release candidate.
+  refute_grep -qE "$TEMPO_REPO:(4\.|3\.1\.5|.*-rc)" "$STUB_TMP/docker.log"
+}
+
+@test "the Tempo release lookup is bounded when the registry answers every tag" {
+  rm -f "$STUB_TMP/inspect_fail_match_tempo"
+  VA_GRAFANA_TEMPO_PROBES=3 app_prepare
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.4" "$DATA/.env"
+  [ "$(grep -c "imagetools inspect $TEMPO_REPO:" "$STUB_TMP/docker.log")" -eq 4 ]
+}
+
+@test "a Tempo tag that is not a full release is refused, so a moving tag can never be pinned by mistake" {
+  run grafana_tempo_newest "$TEMPO_REPO:3"
+  [ "$status" -ne 0 ]
+  run grafana_tempo_newest "$TEMPO_REPO:latest"
+  [ "$status" -ne 0 ]
+  run grafana_tempo_newest "$TEMPO_REPO:3.1"
+  [ "$status" -ne 0 ]
 }
 
 @test "the newer release line lookup is bounded when the registry answers every tag" {
@@ -367,10 +422,27 @@ env_get() {
   # reads up to, at a bcrypt cost that keeps a flood of wrong passwords cheap.
   proxy="$(p /opt/vps-apps-data/proxy)"
   grep -qxF "compose -f $proxy/compose.yml --env-file $proxy/.env exec -T caddy caddy hash-password --bcrypt-cost 10" "$STUB_TMP/docker.log"
-  [ "$(cat "$G/hash_stdin")" = "$pw" ]
-  [ "$(tail -c 1 "$G/hash_stdin" | od -An -tx1 | tr -d ' ')" = 0a ]
+  [ "$(cat "$G/hash_stdin.1")" = "$pw" ]
+  [ "$(tail -c 1 "$G/hash_stdin.1" | od -An -tx1 | tr -d ' ')" = 0a ]
   refute_grep -qF "$pw" "$STUB_TMP/docker.log" "$CURL_ARGV" "$DATA/.env" "$APP_DIR"/compose*.yml
   refute_grep -rqF "$pw" "$DATA" "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "the Tempo push credential: its own password, hashed by the proxy's caddy from stdin, plain only in the 0600 credentials file" {
+  app_prepare
+  pw="$(sed -n 's/^Tempo push password: //p' "$CRED")"
+  [[ "$pw" =~ ^[0-9a-f]{48}$ ]]
+  [ "$pw" != "$(sed -n 's/^Loki push password: //p' "$CRED")" ]
+  grep -qxF 'Tempo push URL: https://g.example.com/v1/traces' "$CRED"
+  grep -qxF 'Tempo push username: tempo' "$CRED"
+  refute_grep -q '^Password: ' "$CRED"
+  grep -qxF "TEMPO_PUSH_HASH='$(fake_hash_of "$pw")'" "$DATA/.env"
+  [ "$(grep -c '^docker hash$' "$G/events")" -eq 2 ]
+  [ "$(cat "$G/hash_stdin.2")" = "$pw" ]
+  refute_grep -qF "$pw" "$STUB_TMP/docker.log" "$CURL_ARGV" "$DATA/.env" "$APP_DIR"/compose*.yml
+  refute_grep -rqF "$pw" "$DATA" "$(p /var/log/vps-apps-install.log)"
+  # The Loki section, then the Tempo one, each under its own heading.
+  [ "$(grep -n '^Loki push URL: ' "$CRED" | cut -d: -f1)" -lt "$(grep -n '^Tempo push URL: ' "$CRED" | cut -d: -f1)" ]
 }
 
 @test "a hash that fails or does not look like bcrypt fails app_prepare and writes no .env" {
@@ -385,16 +457,19 @@ env_get() {
   [ ! -e "$DATA/.env" ]
 }
 
-@test "a re-run without .env reuses the Loki password already in the credentials file and keeps the admin section" {
+@test "a re-run without .env reuses the Loki and Tempo passwords already in the credentials file and keeps the admin section" {
   mkdir -p "$(dirname "$CRED")"
   {
     printf 'Loki push password: %s\n' "$(printf 'a%.0s' $(seq 48))"
+    printf 'Tempo push password: %s\n' "$(printf 'c%.0s' $(seq 48))"
     printf '\nGrafana admin login, generated because the password you chose does not meet Grafana rules\n'
     printf 'Username: admin\nPassword: Rc9%s\n' "$(printf 'b%.0s' $(seq 32))"
   } >"$CRED"
   app_prepare
-  [ "$(cat "$G/hash_stdin")" = "$(printf 'a%.0s' $(seq 48))" ]
+  [ "$(cat "$G/hash_stdin.1")" = "$(printf 'a%.0s' $(seq 48))" ]
+  [ "$(cat "$G/hash_stdin.2")" = "$(printf 'c%.0s' $(seq 48))" ]
   grep -qxF "Loki push password: $(printf 'a%.0s' $(seq 48))" "$CRED"
+  grep -qxF "Tempo push password: $(printf 'c%.0s' $(seq 48))" "$CRED"
   grep -qxF "Password: Rc9$(printf 'b%.0s' $(seq 32))" "$CRED"
   grep -qxF 'Username: admin' "$CRED"
   [ "$(stat -c %a "$CRED")" = 600 ]
@@ -417,12 +492,13 @@ env_get() {
   app_prepare
   c="$DATA/config"
   cmp "$c/loki/loki.yaml" "$APP_DIR/loki.yaml"
+  cmp "$c/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
   cmp "$c/prometheus/prometheus.yml" "$APP_DIR/prometheus.yml"
   cmp "$c/prometheus/prometheus-agent.yml" "$APP_DIR/prometheus-agent.yml"
   cmp "$c/grafana/datasources/vps-apps.yaml" "$APP_DIR/provisioning/datasources.yaml"
   cmp "$c/grafana/providers/vps-apps.yaml" "$APP_DIR/provisioning/dashboards.yaml"
   cmp "$c/grafana/dashboards/server.json" "$APP_DIR/dashboards/server.json"
-  for f in loki/loki.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml \
+  for f in loki/loki.yaml tempo/tempo.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml \
     grafana/datasources/vps-apps.yaml grafana/providers/vps-apps.yaml grafana/dashboards/server.json; do
     [ "$(stat -c %a "$c/$f")" = 644 ]
   done
@@ -455,7 +531,7 @@ env_get() {
     [[ "$line" =~ ^\ +-\ \"127\.0\.0\.1:[0-9]+:[0-9]+\"$ ]]
     n=$((n + 1))
   done < <(grep -hE '^\s+- "?[0-9.:\[]*:?[0-9]+"?$' "$APP_DIR"/compose*.yml)
-  [ "$n" -eq 3 ]
+  [ "$n" -eq 4 ]
   refute_grep -qE '^\s+ports:' "$APP_DIR/compose.expose.yml"
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
@@ -463,9 +539,12 @@ env_get() {
   [ "$(jq -r '.services.grafana.ports[0] | "\(.host_ip):\(.published):\(.target)"' <<<"$cfg")" = "127.0.0.1:3000:3000" ]
   [ "$(jq -r '.services.loki.ports[0] | "\(.host_ip):\(.published):\(.target)"' <<<"$cfg")" = "127.0.0.1:3100:3100" ]
   [ "$(jq -r '.services.prometheus.ports[0] | "\(.host_ip):\(.published):\(.target)"' <<<"$cfg")" = "127.0.0.1:9090:9090" ]
+  # Tempo's query API only, for the ready check: never its OTLP port.
+  [ "$(jq -r '[.services.tempo.ports[] | "\(.host_ip):\(.published):\(.target)"] | join(",")' <<<"$cfg")" = "127.0.0.1:3200:3200" ]
   [ "$(jq -r '[.services[] | (.labels // {}) | length] | add' <<<"$cfg")" = 0 ]
   [ "$(jq -r '.services.grafana.networks | keys | join(",")' <<<"$cfg")" = default ]
   [ "$(jq -r '.services.loki.networks | keys | join(",")' <<<"$cfg")" = default ]
+  [ "$(jq -r '.services.tempo.networks | keys | join(",")' <<<"$cfg")" = default ]
   # Before exposure Grafana may make its first admin (with its default password, replaced next).
   [ "$(jq -r '.services.grafana.environment.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION // "unset"' <<<"$cfg")" = unset ]
 }
@@ -490,6 +569,15 @@ env_get() {
   [ "$(jq -r '.services.loki.labels["caddy.handle.basic_auth.loki"] | gsub("\\$\\$"; "$")' <<<"$cfg")" = "$hash" ]
   # Exactly those label keys, nothing that would route another Loki path.
   [ "$(jq -r '.services.loki.labels | keys | join(" ")' <<<"$cfg")" = "caddy caddy.handle caddy.handle.basic_auth.loki caddy.handle.reverse_proxy" ]
+  # Tempo: on web, the OTLP over HTTP traces path only, with its own credential.
+  [ "$(jq -r '.services.tempo.networks | keys | join(",")' <<<"$cfg")" = "default,web" ]
+  [ "$(jq -r '.services.tempo.labels.caddy' <<<"$cfg")" = "g.example.com logs.example.org" ]
+  [ "$(jq -r '.services.tempo.labels["caddy.handle"]' <<<"$cfg")" = /v1/traces ]
+  [ "$(jq -r '.services.tempo.labels["caddy.handle.reverse_proxy"]' <<<"$cfg")" = "{{upstreams 4318}}" ]
+  hash="$(sed -n "s/^TEMPO_PUSH_HASH='\(.*\)'$/\1/p" "$DATA/.env")"
+  [ -n "$hash" ]
+  [ "$(jq -r '.services.tempo.labels["caddy.handle.basic_auth.tempo"] | gsub("\\$\\$"; "$")' <<<"$cfg")" = "$hash" ]
+  [ "$(jq -r '.services.tempo.labels | keys | join(" ")' <<<"$cfg")" = "caddy caddy.handle caddy.handle.basic_auth.tempo caddy.handle.reverse_proxy" ]
   [ "$(jq -r '[.services[] | (.ports // [])[] | "\(.host_ip):\(.published)"] | join(",")' <<<"$cfg")" = "127.0.0.1:9090" ]
   [ "$(jq -r '.services.grafana.environment.GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION' <<<"$cfg")" = true ]
 }
@@ -498,12 +586,23 @@ env_get() {
   grep -qxF '      caddy.handle: /loki/api/v1/push' "$APP_DIR/compose.expose.yml"
   grep -qxF '      caddy.handle.basic_auth.loki: ${LOKI_PUSH_HASH:?LOKI_PUSH_HASH is not set}' "$APP_DIR/compose.expose.yml"
   grep -qxF '      caddy.handle.reverse_proxy: "{{upstreams 3100}}"' "$APP_DIR/compose.expose.yml"
-  [ "$(grep -c '^      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}$' "$APP_DIR/compose.expose.yml")" -eq 2 ]
+  [ "$(grep -c '^      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}$' "$APP_DIR/compose.expose.yml")" -eq 3 ]
   # No wildcard and no other Loki path anywhere in the labels.
   refute_grep -qE 'loki/api/v1/(push\*|push/|query|tail|label|series|index|delete)|/loki/\*|/loki\*' <(yaml_of compose.expose.yml)
   refute_grep -qE 'https?://|:443' <(yaml_of compose.expose.yml)
   # Loki's own config keeps the tenant API off; the proxy is the only gate.
   grep -qxF 'auth_enabled: false' "$APP_DIR/loki.yaml"
+}
+
+@test "the traces route is the exact OTLP traces path behind basic auth: no other OTLP signal, no gRPC, no query API" {
+  grep -qxF '      caddy.handle: /v1/traces' "$APP_DIR/compose.expose.yml"
+  grep -qxF '      caddy.handle.basic_auth.tempo: ${TEMPO_PUSH_HASH:?TEMPO_PUSH_HASH is not set}' "$APP_DIR/compose.expose.yml"
+  grep -qxF '      caddy.handle.reverse_proxy: "{{upstreams 4318}}"' "$APP_DIR/compose.expose.yml"
+  # Neither a wildcard nor the metrics or logs signals, nor the gRPC service path or Tempo's API.
+  refute_grep -qE '/v1/traces(\*|/)|/v1/(metrics|logs)|/v1/\*|opentelemetry\.proto|upstreams (4317|3200)|/api/(search|traces|v2)' <(yaml_of compose.expose.yml)
+  # Tempo listens for OTLP over HTTP only.
+  refute_grep -qE '^\s+grpc:' "$APP_DIR/tempo.yaml"
+  grep -qxF '          endpoint: "0.0.0.0:4318"' "$APP_DIR/tempo.yaml"
 }
 
 @test "node-exporter and the agent run in the host's network namespace, listening on loopback only" {
@@ -568,8 +667,9 @@ env_get() {
   for m in $(sed -n 's/^    mem_limit: \([0-9]*\)m$/\1/p' "$APP_DIR/compose.yml"); do
     total=$((total + m))
   done
-  [ "$(grep -c '^    mem_limit: ' "$APP_DIR/compose.yml")" -eq 5 ]
-  [ "$total" -le 1750 ]
+  [ "$(grep -c '^    mem_limit: ' "$APP_DIR/compose.yml")" -eq 6 ]
+  # 1712 MB before Tempo, plus its 128 MB.
+  [ "$total" -le 1840 ]
 }
 
 # --- the config files ---------------------------------------------------------------------------
@@ -614,13 +714,50 @@ env_get() {
   [ "$(jq -r '.services.loki.environment.LOKI_INGESTION_RATE_MB' <<<"$cfg")" = 4 ]
 }
 
-@test "rc update adds no rate to the .env and does not rewrite loki.yaml" {
-  run declare -F app_fill_env
-  [ "$status" -ne 0 ]
-  # The config files are written by app_prepare only.
-  [ "$(grep -c 'grafana_write_configs' "$APP_DIR/app.sh")" -eq 3 ]
+@test "rc update adds no Loki rate to the .env and rewrites neither loki.yaml nor the Prometheus files" {
+  app_prepare
+  c="$DATA/config"
+  sed -i '/^LOKI_INGESTION_RATE_MB=/d' "$DATA/.env"
+  for f in loki/loki.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml; do
+    printf 'kept' >"$c/$f"
+  done
+  app_update_host
+  app_fill_env "$DATA/.env"
+  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  refute_grep -q '^LOKI_INGESTION_RATE_MB=' "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  for f in loki/loki.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml; do
+    [ "$(cat "$c/$f")" = kept ]
+  done
+  # Every config file is written by app_prepare; rc update writes only Tempo's and the data sources.
+  [ "$(grep -c 'grafana_write_configs$\|grafana_write_configs ||' "$APP_DIR/app.sh")" -eq 1 ]
   [ "$(sed -n '/^app_prepare()/,/^}/p' "$APP_DIR/app.sh" | grep -c 'grafana_write_configs')" -eq 1 ]
-  refute_grep -q 'grafana_write_configs' <(sed -n '/^app_update_env()/,/^}/p' "$APP_DIR/app.sh")
+  [ "$(sed -n '/^grafana_write_trace_configs()/,/^}/p' "$APP_DIR/app.sh" | grep -c 'write_atomic')" -eq 2 ]
+}
+
+@test "Tempo keeps 15 days of traces on the filesystem, in single binary mode, and reports nothing to Grafana Labs" {
+  t="$APP_DIR/tempo.yaml"
+  grep -qxF '    backend: local' "$t"
+  grep -qxF '      path: /var/tempo/wal' "$t"
+  grep -qxF '      path: /var/tempo/blocks' "$t"
+  # Both copies of the retention: the scheduler's and the worker's.
+  [ "$(grep -cxF '        block_retention: 360h' "$t")" -eq 1 ]
+  [ "$(grep -cxF '    block_retention: 360h' "$t")" -eq 1 ]
+  grep -qxF '  reporting_enabled: false' "$t"
+  grep -qxF '  http_listen_port: 3200' "$t"
+  # No metrics-generator and no MCP server.
+  refute_grep -qE '^metrics_generator:|mcp_server' "$t"
+  grep -qF '"-target=all", "-config.file=/etc/tempo/vps-apps/tempo.yaml", "-config.expand-env=true"' "$APP_DIR/compose.yml"
+}
+
+@test "Tempo's ingestion limit keeps a sender from filling a small disk: 0.25 MB a second, an 8 MB burst" {
+  ov="$(sed -n '/^overrides:$/,/^[^ ]/p' "$APP_DIR/tempo.yaml")"
+  # shellcheck disable=SC2016 # Tempo's own ${VAR:-default}, expanded by Tempo
+  grep -qxF '      rate_limit_bytes: ${TEMPO_INGESTION_RATE_BYTES:-250000}' <<<"$ov"
+  grep -qxF '      burst_size_bytes: 8000000' <<<"$ov"
+  app_prepare
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.tempo.environment.TEMPO_INGESTION_RATE_BYTES' <<<"$cfg")" = 250000 ]
+  [ "$(jq -r '.services.tempo.mem_limit' <<<"$cfg")" = 134217728 ]
 }
 
 @test "Prometheus keeps 15 days and at most 4 GB, scrapes itself, and the agent sends node-exporter's metrics to it" {
@@ -641,8 +778,13 @@ env_get() {
   grep -qxF '    url: http://prometheus:9090' "$f"
   grep -qxF '    uid: vps-apps-loki' "$f"
   grep -qxF '    url: http://loki:3100' "$f"
-  [ "$(grep -c '^    access: proxy$' "$f")" -eq 2 ]
-  [ "$(grep -c '^    editable: false$' "$f")" -eq 2 ]
+  grep -qxF '    uid: vps-apps-tempo' "$f"
+  grep -qxF '    url: http://tempo:3200' "$f"
+  # A span links to its logs in the provisioned Loki.
+  grep -qxF '        datasourceUid: vps-apps-loki' "$f"
+  grep -qxF '        filterByTraceID: true' "$f"
+  [ "$(grep -c '^    access: proxy$' "$f")" -eq 3 ]
+  [ "$(grep -c '^    editable: false$' "$f")" -eq 3 ]
   grep -qxF '      path: /etc/grafana/vps-apps-dashboards' "$APP_DIR/provisioning/dashboards.yaml"
   d="$APP_DIR/dashboards/server.json"
   jq -e '.uid == "vps-apps-server" and (.panels | length) >= 8' "$d" >/dev/null
@@ -845,9 +987,9 @@ env_get() {
   app_expose
   [ -f "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
-  order="$(grep -nE 'compose.setup.yml --env-file .* up -d$|/api/health$|3100/ready$|9090/-/ready$|/api/user$|/api/user/signup$|/api/org/$|compose.expose.yml --env-file .* up -d$' "$G/events" | cut -d: -f2- |
+  order="$(grep -nE 'compose.setup.yml --env-file .* up -d$|/api/health$|3100/ready$|3200/ready$|9090/-/ready$|/api/user$|/api/user/signup$|/api/org/$|compose.expose.yml --env-file .* up -d$' "$G/events" | cut -d: -f2- |
     sed -E 's#^docker .*compose.setup.yml.*#setup#; s#^docker .*compose.expose.yml.*#expose#; s#^curl [A-Z]+ ##' | uniq | tr '\n' ' ')"
-  [ "$order" = "setup http://127.0.0.1:3000/api/health http://127.0.0.1:3100/ready http://127.0.0.1:9090/-/ready http://127.0.0.1:3000/api/user http://127.0.0.1:3000/api/user/signup http://127.0.0.1:3000/api/org/ expose " ]
+  [ "$order" = "setup http://127.0.0.1:3000/api/health http://127.0.0.1:3100/ready http://127.0.0.1:3200/ready http://127.0.0.1:9090/-/ready http://127.0.0.1:3000/api/user http://127.0.0.1:3000/api/user/signup http://127.0.0.1:3000/api/org/ expose " ]
   # The default password was tried, once, and refused; the signup probe sends no real address.
   [ "$(grep -cxF 'curl GET http://127.0.0.1:3000/api/user' "$G/events")" -eq 1 ]
   jq -e '.email | test("@") | not' "$G/curl_stdin" >/dev/null
@@ -883,10 +1025,10 @@ env_get() {
   [ ! -e "$DATA/exposed" ]
 }
 
-@test "app_expose fails without exposing when Grafana, Loki or Prometheus never answers" {
+@test "app_expose fails without exposing when Grafana, Loki, Tempo or Prometheus never answers" {
   app_prepare
   app_create_admin "$PWF"
-  for f in loki_down prometheus_down; do
+  for f in loki_down tempo_down prometheus_down; do
     : >"$G/$f"
     run app_expose
     [ "$status" -ne 0 ]
@@ -953,16 +1095,19 @@ env_get() {
 
 # --- app_ready_check, extra domains, rc update -------------------------------------------------
 
-@test "app_ready_check needs Grafana healthy over HTTPS on the server's own name, and the push path asking for credentials" {
+@test "app_ready_check needs Grafana healthy over HTTPS on the server's own name, and both push paths asking for credentials" {
   app_ready_check
   grep -qF -- '-fsS' "$CURL_ARGV"
   grep -qxF -- '--resolve' "$CURL_ARGV"
   grep -qxF 'g.example.com:443:127.0.0.1' "$CURL_ARGV"
   grep -qxF 'https://g.example.com/api/health' "$CURL_ARGV"
   grep -qxF 'https://g.example.com/loki/api/v1/push' "$CURL_ARGV"
-  # The push path answering anything but 401 (no route, or no auth) is not ready.
+  grep -qxF 'https://g.example.com/v1/traces' "$CURL_ARGV"
+  # Either push path answering anything but 401 (no route, or no auth) is not ready.
   for code in 404 200 204 502; do
     PUSH_CODE="$code" run app_ready_check
+    [ "$status" -ne 0 ]
+    TRACE_CODE="$code" run app_ready_check
     [ "$status" -ne 0 ]
   done
   # A failing database, any other answer, and a curl failure (a bad certificate) are not ready.
@@ -1040,4 +1185,143 @@ env_get() {
   printf '%s' 'grafana/loki' >"$STUB_TMP/inspect_fail_match"
   run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
   [ "$status" -ne 0 ]
+}
+
+@test "rc update moves Tempo to the newest 3.y.z release and says so, never to Tempo 4" {
+  app_prepare
+  # 3.1.1 was the last 3.1 release; 3.2.0 to 3.2.3 came after it.
+  printf '%s\n' "$TEMPO_REPO:3.1.2" "$TEMPO_REPO:3.2.4" "$TEMPO_REPO:3.3.0" >"$STUB_TMP/inspect_fail_match_tempo"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  out="$BATS_TEST_TMPDIR/out"
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.3" "$out"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.2.3")" "$out"
+  [[ "$output" == *"Tempo moves to 3.2.3, the newest release of Tempo 3"* ]]
+  refute_grep -qE "$TEMPO_REPO:4\." "$STUB_TMP/docker.log"
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$DATA/.env"
+}
+
+@test "rc update keeps a Tempo tag set by hand that is not a release as it resolved it" {
+  app_prepare
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:main-5f336bd#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:main-5f336bd" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:main-5f336bd")" "$BATS_TEST_TMPDIR/out"
+  [[ "$output" != *"Tempo moves"* ]]
+}
+
+@test "the provisioning checksum reaches Grafana's environment, and rc update sets it to what this code holds" {
+  app_prepare
+  sum="$(grafana_provisioning_sum)"
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]]
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.grafana.environment.VA_PROVISIONING_SUM' <<<"$cfg")" = "$sum" ]
+  # An older value is replaced, a missing line is added: either way compose sees a new environment.
+  sed -i 's/^GRAFANA_PROVISIONING_SUM=.*/GRAFANA_PROVISIONING_SUM=old/' "$DATA/.env"
+  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$(grep -c '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out")" -eq 1 ]
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$sum" "$BATS_TEST_TMPDIR/out"
+  sed -i '/^GRAFANA_PROVISIONING_SUM=/d' "$DATA/.env"
+  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$(grep -c '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out2")" -eq 1 ]
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$sum" "$BATS_TEST_TMPDIR/out2"
+}
+
+# old_server: a server installed by the release before Tempo: its .env without the Tempo lines and
+# the provisioning checksum, a credentials file with the Loki login and a generated admin login,
+# and no tempo.yaml.
+old_server() {
+  app_prepare
+  sed -i '/^TEMPO_/d; /^GRAFANA_PROVISIONING_SUM=/d' "$DATA/.env"
+  LOKI_PW="$(sed -n 's/^Loki push password: //p' "$CRED")"
+  ADMIN_PW="Rc9$(printf 'b%.0s' $(seq 32))"
+  grafana_write_credentials "$LOKI_PW" "$ADMIN_PW"
+  rm -rf "$DATA/config/tempo"
+  printf 'old data sources\n' >"$DATA/config/grafana/datasources/vps-apps.yaml"
+  : >"$G/events"
+  : >"$STUB_TMP/docker.log"
+}
+
+@test "rc update on a server installed before Tempo: Tempo's config, its credential, its image and the data source" {
+  old_server
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_update_host
+  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
+  cmp "$DATA/config/grafana/datasources/vps-apps.yaml" "$APP_DIR/provisioning/datasources.yaml"
+  app_fill_env "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # Every line the server had is kept, in order; the new ones follow.
+  [ "$(head -n "$(wc -l <"$BATS_TEST_TMPDIR/before")" "$DATA/.env")" = "$(cat "$BATS_TEST_TMPDIR/before")" ]
+  pw="$(sed -n 's/^Tempo push password: //p' "$CRED")"
+  [[ "$pw" =~ ^[0-9a-f]{48}$ ]]
+  grep -qxF "TEMPO_PUSH_HASH='$(fake_hash_of "$pw")'" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$DATA/.env"
+  grep -qxF 'TEMPO_INGESTION_RATE_BYTES=250000' "$DATA/.env"
+  [ "$(cat "$G/hash_stdin.1")" = "$pw" ]
+  # The credentials file keeps the Loki and admin logins, and gains the Tempo one.
+  [ "$(stat -c %a "$CRED")" = 600 ]
+  grep -qxF "Loki push password: $LOKI_PW" "$CRED"
+  grep -qxF "Password: $ADMIN_PW" "$CRED"
+  grep -qxF 'Tempo push URL: https://g.example.com/v1/traces' "$CRED"
+  refute_grep -qF "$pw" "$DATA/.env" "$STUB_TMP/docker.log"
+  # rc update then resolves the Tempo image from its tag and sets the checksum.
+  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$(grafana_provisioning_sum)" "$BATS_TEST_TMPDIR/out"
+}
+
+@test "app_fill_env on a server that has Tempo changes nothing and hashes nothing" {
+  app_prepare
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  : >"$G/events"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  refute_grep -qx 'docker hash' "$G/events"
+  # A second fill after an old server's first one is the same.
+  old_server
+  app_fill_env "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env2"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env2"
+}
+
+@test "app_fill_env after an interrupted fill reuses the Tempo password the credentials file already holds" {
+  old_server
+  grafana_write_credentials "$LOKI_PW" "$ADMIN_PW" "$(printf 'd%.0s' $(seq 48))"
+  app_fill_env "$DATA/.env"
+  grep -qxF "TEMPO_PUSH_HASH='$(fake_hash_of "$(printf 'd%.0s' $(seq 48))")'" "$DATA/.env"
+  grep -qxF "Tempo push password: $(printf 'd%.0s' $(seq 48))" "$CRED"
+}
+
+@test "a Tempo hash that fails leaves the .env and the credentials file as they were" {
+  old_server
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  : >"$G/hash_fail"
+  run app_fill_env "$DATA/.env"
+  [ "$status" -ne 0 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+}
+
+@test "app_fill_env adds its lines after a last line without a newline" {
+  old_server
+  printf 'LAST=1' >>"$DATA/.env"
+  app_fill_env "$DATA/.env"
+  grep -qxF 'LAST=1' "$DATA/.env"
+  grep -q '^TEMPO_PUSH_HASH=' "$DATA/.env"
+}
+
+@test "the generated admin password, made after Tempo, keeps the Loki and Tempo logins" {
+  app_prepare
+  loki="$(sed -n 's/^Loki push password: //p' "$CRED")"
+  tempo="$(sed -n 's/^Tempo push password: //p' "$CRED")"
+  grafana_fallback_password_file "$BATS_TEST_TMPDIR/pw"
+  grep -qxF "Loki push password: $loki" "$CRED"
+  grep -qxF "Tempo push password: $tempo" "$CRED"
+  grep -qxF "Password: $(cat "$BATS_TEST_TMPDIR/pw")" "$CRED"
 }

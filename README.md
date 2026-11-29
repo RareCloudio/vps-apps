@@ -238,7 +238,7 @@ The first **Browser Engine** monitor starts a whole browser, Chromium, which tak
 
 ### grafana
 
-Grafana with Loki for logs and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Grafana with Loki for logs, Tempo for traces and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name, and from the address they came from, for up to 5 minutes. So someone who keeps trying `admin` can keep you signed out for up to 5 minutes at a time, and visitors who come over IPv6 all count as one address (see [IPv6 visitors share one address](#ipv6-visitors-share-one-address)). Grafana has no two-factor login of its own, so that limit and your password are what protect the admin account: keep the password long and used nowhere else.
 
@@ -311,11 +311,57 @@ usermod -aG adm,systemd-journal,docker alloy
 systemctl enable alloy && systemctl restart alloy
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
+That push address is the only part of Loki on the internet. Loki's query API, Tempo's and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
-Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
+Tempo takes traces over OTLP, the OpenTelemetry protocol, at `https://<your host>/v1/traces`, with the user `tempo` and a password generated on the server, both in `/root/vps-apps-credentials.txt`. Every OpenTelemetry SDK, the OpenTelemetry Collector and Grafana Alloy can send there, over HTTPS (OTLP over gRPC is not offered). Traces show in Grafana under **Explore** with the **Tempo** data source, and a span links to its logs in Loki: the lines that hold its trace ID, from the container named like the span's service.
 
-Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prometheus from `v3` and node-exporter from `v1`. `rc update` moves each to the newest release of the major version it runs, and never to another major version, because their database migrations only go forward. Back up the `vps-apps-grafana_grafana_data`, `vps-apps-grafana_loki_data` and `vps-apps-grafana_prometheus_data` volumes.
+For an app instrumented with an OpenTelemetry SDK, set these in the app's environment, with the `Authorization` value made by `printf 'tempo:%s' '<the Tempo push password>' | base64 -w0`. The `%20` is a space, as the variable's format wants it; the server takes traces only, so the last two lines keep the SDK from sending metrics and logs there:
+
+```bash
+OTEL_SERVICE_NAME=checkout
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<your host>/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic%20<the base64 value>
+OTEL_METRICS_EXPORTER=none
+OTEL_LOGS_EXPORTER=none
+```
+
+To send the traces of several apps on another server through one Alloy, point their SDKs at `http://127.0.0.1:4318` with no password, and add this to the Alloy config above, with `TEMPO_PUSH_PASSWORD=<the Tempo push password>` in `/etc/default/alloy` next to the Loki one:
+
+```alloy
+otelcol.receiver.otlp "local" {
+  http {
+    endpoint = "127.0.0.1:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlphttp.rarecloud.input]
+  }
+}
+
+otelcol.auth.basic "rarecloud" {
+  username = "tempo"
+  password = sys.env("TEMPO_PUSH_PASSWORD")
+}
+
+otelcol.exporter.otlphttp "rarecloud" {
+  client {
+    endpoint = "https://<your host>"
+    auth     = otelcol.auth.basic.rarecloud.handler
+  }
+}
+```
+
+Tempo keeps traces for 15 days and, like Loki, has no limit by size. It takes up to 0.25 MB of spans a second (250000 bytes) after a burst of 8 MB; a client that sends faster is refused (HTTP 429) and sends again later. To take more, set `TEMPO_INGESTION_RATE_BYTES` in `/opt/vps-apps-data/grafana/.env` and run `rc update`. A server installed before Tempo gets it, its credential and the data source from `rc update`, which adds the Tempo login to `/root/vps-apps-credentials.txt` and keeps the Loki and admin logins there.
+
+Add more domains with `rc domain add <domain>`. Grafana and the two push addresses answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
+
+Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Tempo from the newest release of Tempo 3, Prometheus from `v3` and node-exporter from `v1`. `rc update` moves each to the newest release of the major version it runs, and never to another major version, because their database migrations only go forward. Back up the `vps-apps-grafana_grafana_data`, `vps-apps-grafana_loki_data`, `vps-apps-grafana_tempo_data` and `vps-apps-grafana_prometheus_data` volumes.
 
 ### openwebui
 
