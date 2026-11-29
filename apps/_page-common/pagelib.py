@@ -15,6 +15,15 @@ answers whether this is the server's root password, and keeps the limit on wrong
     SameSite=Strict, kept in memory only: it ends after SESSION_IDLE without a request, after
     SESSION_MAX in all, at Log out, or when the page restarts. Every form of a logged-in page carries
     the session's own CSRF value.
+  - A session also ends when root's password changes: the login keeps the fingerprint the password
+    check gave for the hash that opened it, and at most every SESSION_RECHECK seconds a request asks
+    the check whether it still holds (auth.py, the session op). Anything but "valid" ends the
+    session, so a restart of the password check ends every session at its next check, and so does
+    a check that does not answer.
+  - A request body is read within one deadline for the whole request, BODY_DEADLINE seconds on the
+    monotonic clock, so a client that trickles its body cannot hold one of the MAX_CLIENTS slots for
+    long. The proxy in front buffers small bodies whole before it passes them on (request_buffers
+    in the caddy labels), so this deadline is the second line.
   - The client address the password check counts is the last one in X-Forwarded-For, which the
     proxy sets to the address it sees and never takes from a client (Caddy's reverse_proxy ignores
     an incoming X-Forwarded-For from a client it does not trust:
@@ -27,7 +36,6 @@ import base64
 import hashlib
 import hmac
 import html
-import http.cookies
 import http.server
 import json
 import math
@@ -50,9 +58,15 @@ MAX_SESSIONS = 32
 MAX_CLIENTS = 16
 # The largest form this library reads.
 MAX_BODY = 4096
-# How long a login waits for the password check, which answers one check after another and makes
-# each take a few seconds while many wrong passwords come in (auth.py, the global brake).
+# How long a login waits for the password check. It answers one request after another and never
+# waits on purpose (auth.py), so an answer comes within a few crypt calls.
 AUTH_TIMEOUT = 20
+# How often, at most, a session asks the password check whether root's hash is still the one that
+# opened it.
+SESSION_RECHECK = 5 * 60
+# The time a request's body may take to arrive, in all.
+BODY_DEADLINE = 10
+FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 SESSION_COOKIE = "__Host-vps_session"
 CSRF_COOKIE = "__Host-vps_csrf"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -94,15 +108,21 @@ def minutes(seconds):
     return "1 minute" if n == 1 else f"{n} minutes"
 
 
+def seconds(n):
+    n = max(1, math.ceil(n))
+    return "1 second" if n == 1 else f"{n} seconds"
+
+
 class Sessions:
-    """Session tokens in memory, each with its CSRF value. Thread-safe."""
+    """Session tokens in memory, each with its CSRF value and the password check's fingerprint of
+    the hash that opened it. Thread-safe."""
 
     def __init__(self, clock):
         self.clock = clock
         self.lock = threading.Lock()
         self.items = {}
 
-    def create(self):
+    def create(self, fingerprint):
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         now = self.clock()
         with self.lock:
@@ -110,7 +130,8 @@ class Sessions:
             while len(self.items) >= MAX_SESSIONS:
                 oldest = min(self.items, key=lambda t: self.items[t]["created"])
                 del self.items[oldest]
-            self.items[token] = {"created": now, "seen": now, "csrf": csrf}
+            self.items[token] = {"created": now, "seen": now, "checked": now, "csrf": csrf,
+                                 "fingerprint": fingerprint}
         return token
 
     def get(self, token):
@@ -126,6 +147,13 @@ class Sessions:
                 s = dict(s, token=token)
             return s
 
+    def checked(self, token):
+        """Records that the password check confirmed the session now."""
+        with self.lock:
+            s = self.items.get(token)
+            if s is not None:
+                s["checked"] = self.clock()
+
     def end(self, token):
         with self.lock:
             self.items.pop(token, None)
@@ -136,9 +164,9 @@ class Sessions:
             del self.items[t]
 
 
-def ask_auth(path, address, password):
-    """The password check's answer for this address and password, None when it cannot be had."""
-    req = json.dumps({"op": "check", "address": address, "password": password}).encode("utf-8") + b"\n"
+def ask(path, request):
+    """The password check's answer to one request, None when it cannot be had."""
+    req = json.dumps(request).encode("utf-8") + b"\n"
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(AUTH_TIMEOUT)
@@ -158,6 +186,30 @@ def ask_auth(path, address, password):
         req = b""
 
 
+def ask_auth(path, address, password):
+    """The password check's answer for this address and password, None when it cannot be had."""
+    return ask(path, {"op": "check", "address": address, "password": password})
+
+
+def parse_cookies(headers):
+    """The cookies of the Cookie headers, name to value, the first of a name kept. Parsed by hand,
+    as browsers send them (RFC 6265, 5.4): pairs split on ";", then on the first "=", both sides
+    trimmed, and a value in double quotes taken without them. A pair this cannot read is skipped
+    alone: http.cookies.SimpleCookie drops every cookie of a header that holds one value it does
+    not like, so one odd cookie a parent domain set would end the login."""
+    jar = {}
+    for header in headers:
+        for pair in header.split(";"):
+            name, sep, value = pair.partition("=")
+            name, value = name.strip(), value.strip()
+            if not sep or not name:
+                continue
+            if len(value) >= 2 and value[0] == value[-1] == '"':
+                value = value[1:-1]
+            jar.setdefault(name, value)
+    return jar
+
+
 class Server(http.server.ThreadingHTTPServer):
     """One thread per request, at most MAX_CLIENTS at once."""
 
@@ -167,6 +219,7 @@ class Server(http.server.ThreadingHTTPServer):
         super().__init__(addr, handler)
         self.prefix = prefix
         self.auth_socket = auth_socket
+        self.clock = clock
         self.sessions = Sessions(clock)
         self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
         self.log_lines = []
@@ -222,6 +275,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     @property
     def prefix(self):
         return self.server.prefix
+
+    def parse_request(self):
+        # The request line has been read; its body must arrive within BODY_DEADLINE from here.
+        self.deadline = time.monotonic() + BODY_DEADLINE
+        return super().parse_request()
 
     # --- Logging: method, path without its query, and status; never a header or a body. The
     # container's own health check every 30 seconds is left out.
@@ -292,16 +350,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # --- Cookies and the session
     def cookies(self):
-        jar = http.cookies.SimpleCookie()
-        try:
-            for raw in self.headers.get_all("Cookie") or []:
-                jar.load(raw)
-        except http.cookies.CookieError:
-            return {}
-        return {k: m.value for k, m in jar.items()}
+        return parse_cookies(self.headers.get_all("Cookie") or [])
 
     def session(self):
-        return self.server.sessions.get(self.cookies().get(SESSION_COOKIE))
+        """The visitor's session, or None. Once SESSION_RECHECK has passed since the password check
+        last confirmed it, it asks again; any answer but "valid" ends the session."""
+        s = self.server.sessions.get(self.cookies().get(SESSION_COOKIE))
+        if s is None:
+            return None
+        if self.server.clock() - s["checked"] >= SESSION_RECHECK:
+            answer = ask(self.server.auth_socket, {"op": "session", "fingerprint": s["fingerprint"]})
+            if (answer or {}).get("result") != "valid":
+                self.server.sessions.end(s["token"])
+                return None
+            self.server.sessions.checked(s["token"])
+        return s
 
     def client_address_for_auth(self):
         """The last address in X-Forwarded-For (the one the proxy added), else the peer's."""
@@ -324,15 +387,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return not sites or sites[0] == "same-origin"
 
     # --- Reading a form
-    def discard(self, length):
-        """Reads and drops what a refused request sent, up to 64 KiB within one second, and closes
-        the connection after the answer: a socket closed with unread data resets, and the client
-        could lose the answer."""
-        self.close_connection = True
+    def read_body(self, length, deadline):
+        """Up to length bytes of the body, read before deadline (monotonic); None when the deadline
+        passes or the client hangs up first. The connection then closes after the answer."""
+        data = b""
         try:
-            self.connection.settimeout(1)
+            while len(data) < length:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(length - len(data))
+                if not chunk:
+                    return None
+                data += chunk
+            return data
+        except OSError:
+            return None
+        finally:
+            if len(data) < length:
+                self.close_connection = True
+            self.connection.settimeout(self.timeout)
+
+    def discard(self, length):
+        """Reads and drops what a refused request sent, up to 64 KiB, within the request's deadline
+        and one second at most, and closes the connection after the answer: a socket closed with
+        unread data resets, and the client could lose the answer."""
+        self.close_connection = True
+        deadline = min(self.deadline, time.monotonic() + 1)
+        try:
             left = min(length, 65536) if length is not None else 65536
             while left > 0:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    break
+                self.connection.settimeout(wait)
                 chunk = self.rfile.read1(left)
                 if not chunk or length is None:
                     break
@@ -362,7 +451,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if ctype != "application/x-www-form-urlencoded":
             self.discard(length)
             return 415
-        body = self.rfile.read(length)
+        body = self.read_body(length, self.deadline)
+        if body is None:
+            return 408
         try:
             pairs = urllib.parse.parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
                                            encoding=encoding, errors="strict", max_num_fields=8)
@@ -477,16 +568,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         result = (answer or {}).get("result")
         retry = (answer or {}).get("retry_after")
         retry = retry if isinstance(retry, int) and retry > 0 else 0
-        if result == "ok":
-            token = self.server.sessions.create()
+        fingerprint = (answer or {}).get("fingerprint")
+        if result == "ok" and isinstance(fingerprint, str) and FINGERPRINT.fullmatch(fingerprint):
+            token = self.server.sessions.create(fingerprint)
             self.redirect(self.prefix + "/", headers=[("Set-Cookie", f"{SESSION_COOKIE}={token}; {COOKIE_FLAGS}")])
         elif result == "locked" or (result == "failed" and retry):
             self.login_form(429, f"Too many wrong passwords from your address. Try again in {minutes(retry or 60)}.")
+        elif result == "busy":
+            self.login_form(429, "Many wrong passwords are being tried on this server right now, so it checks one "
+                                 f"password at a time. Try again in {seconds(retry or 30)}.")
         elif result == "failed":
             self.login_form(401, "This is not the password.")
+        elif result == "expired":
+            self.login_form(503, "The server's root password has expired. Log in over SSH once to set a new one, then "
+                                 "log in here with it.")
         elif result == "unavailable":
-            self.login_form(503, "This server's root account has no password the page can check. Set one over SSH "
-                                 "with passwd, or reset it from your hosting panel, then log in with it.")
+            self.login_form(503, "This server's root account has no password the page can check: none is set, or it "
+                                 "is locked. Set one over SSH with passwd, or reset it from your hosting panel, then "
+                                 "log in with it.")
         else:
             self.login_form(503, "The password check is not available right now. Try again in a minute.")
 

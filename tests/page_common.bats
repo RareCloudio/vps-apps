@@ -23,7 +23,7 @@ py() {
   py_class "$@"
 }
 
-@test "auth.py: the root password opens, a locked or empty root hash falls back to the install password" {
+@test "auth.py: the root password opens; no hash at all falls back to the install password, a locked or expired one opens nothing" {
   py test_auth TheCheck
 }
 
@@ -31,7 +31,7 @@ py() {
   py test_auth TheLockout
 }
 
-@test "auth.py: many addresses failing turn on the global brake, one alone cannot" {
+@test "auth.py: the global brake climbs to one check every 30 seconds, answers busy at once, one address alone cannot turn it on" {
   py test_auth TheGlobalBrake
 }
 
@@ -39,8 +39,12 @@ py() {
   py test_auth TheProtocol
 }
 
-@test "auth.py: the accept loop on a unix socket survives oversized, stalled and closed clients" {
+@test "auth.py: the accept loop survives oversized, stalled and closed clients, and drops a check whose client hung up" {
   py test_auth TheSocket
+}
+
+@test "auth.py: a login's fingerprint names the hash that opened it, and the session op says when it changed" {
+  py test_auth TheFingerprint
 }
 
 @test "auth.py: hash reads stdin, serve and ping work on a socket path" {
@@ -65,6 +69,22 @@ py() {
 
 @test "pagelib.py: a stalled client does not hold the page, and past the client limit it recovers" {
   py test_pagelib TheServer
+}
+
+@test "pagelib.py: one odd cookie from a parent domain does not break the login" {
+  py test_pagelib TheCookies
+}
+
+@test "pagelib.py: a session ends at its next check once root's password changed or the check restarted" {
+  py test_pagelib TheSessionCheck
+}
+
+@test "pagelib.py: busy, expired and unavailable answers say what to do" {
+  py test_pagelib TheAnswers
+}
+
+@test "pagelib.py: a body that trickles is cut off at one deadline for the whole request" {
+  py test_pagelib TheBodyDeadline
 }
 
 # --- page.sh, the host side ------------------------------------------------------------------------

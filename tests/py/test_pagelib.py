@@ -72,15 +72,10 @@ class PageTest(unittest.TestCase):
         with open(self.shadow, "w", encoding="ascii") as f:
             f.write(f"root:{CRYPT.hash(b'Root-pass-1')}:19000:0:99999:7:::\n")
         self.sock = os.path.join(d, "auth.sock")
+        self.none = os.path.join(d, "none")
         self.auth_clock = Clock()
-        lines = []
-        self.auth_log = lines
-        self.auth_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.auth_listener.bind(self.sock)
-        self.auth_listener.listen(16)
-        svc = auth.Service(auth.Checker(CRYPT, self.shadow, os.path.join(d, "none")),
-                           auth.Limiter(self.auth_clock), self.auth_clock, lambda a, r: lines.append(f"{a} {r}"))
-        threading.Thread(target=auth.serve, args=(self.auth_listener, svc), daemon=True).start()
+        self.auth_log = []
+        self.start_auth()
 
         self.clock = Clock()
         self.server = pagelib.make_server(Demo, "127.0.0.1", 0, prefix=self.prefix, auth_socket=self.sock,
@@ -91,6 +86,15 @@ class PageTest(unittest.TestCase):
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.cookies = {}
+
+    def start_auth(self):
+        """The real password check on self.sock, a new process's worth: a new fingerprint key."""
+        self.auth_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.auth_listener.bind(self.sock)
+        self.auth_listener.listen(16)
+        svc = auth.Service(auth.Checker(CRYPT, self.shadow, self.none), auth.Limiter(self.auth_clock),
+                           self.auth_clock, lambda a, r: self.auth_log.append(f"{a} {r}"))
+        threading.Thread(target=auth.serve, args=(self.auth_listener, svc), daemon=True).start()
 
     def tearDown(self):
         self.server.shutdown()
@@ -399,6 +403,178 @@ class TheServer(PageTest):
             except (ConnectionError, http.client.HTTPException, OSError):
                 time.sleep(0.1)
         self.assertEqual(self.request("GET", "/healthz")[1], "ok")
+
+class TheCookies(PageTest):
+    def test_an_odd_cookie_from_a_parent_domain_before_ours_does_not_break_the_login(self):
+        _, html = self.request("GET", "/login")
+        csrf = self.csrf_of(html)
+        ours = self.cookies["__Host-vps_csrf"]
+        odd = 'tracking="a b [c] \\"d\\""; ga=GA1.2.3; x=[1,2]; bare; =nameless; q="quoted value"'
+        resp, _ = self.request("POST", "/login", self.form(csrf=csrf, password="Root-pass-1"), cookies=False,
+                               headers={"Cookie": f"{odd}; __Host-vps_csrf={ours}"})
+        self.assertEqual(resp.status, 303)
+        token = self.cookies["__Host-vps_session"]
+        resp, html = self.request("GET", "/", cookies=False, headers={"Cookie": f"{odd}; __Host-vps_session={token}"})
+        self.assertEqual(resp.status, 200)
+        self.assertIn("secret content", html)
+
+    def test_parse_cookies_splits_on_semicolons_then_the_first_equals_sign(self):
+        jar = pagelib.parse_cookies(['a=1; b = x=y ; c="q v"; d; =e; a=2', "f=[g]"])
+        self.assertEqual(jar, {"a": "1", "b": "x=y", "c": "q v", "f": "[g]"})
+
+
+class TheSessionCheck(PageTest):
+    """A session asks the password check again at most every SESSION_RECHECK seconds."""
+
+    def test_a_session_goes_on_while_root_password_stays_the_same(self):
+        self.login()
+        for _ in range(3):
+            self.clock.now += pagelib.SESSION_RECHECK + 1
+            self.assertEqual(self.request("GET", "/")[0].status, 200)
+
+    def test_a_changed_root_password_ends_the_session_at_the_next_check(self):
+        self.login()
+        with open(self.shadow, "w", encoding="ascii") as f:
+            f.write(f"root:{CRYPT.hash(b'Root-pass-2')}:19000:0:99999:7:::\n")
+        # Before the next check is due, the session still holds.
+        self.clock.now += pagelib.SESSION_RECHECK - 1
+        self.assertEqual(self.request("GET", "/")[0].status, 200)
+        self.clock.now += 2
+        resp, html = self.request("GET", "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/login"))
+        self.assertNotIn("secret content", html)
+        # The session is gone for good.
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
+    def test_a_restart_of_the_password_check_ends_the_session_at_the_next_check(self):
+        self.login()
+        self.auth_listener.close()
+        os.unlink(self.sock)
+        self.start_auth()
+        self.clock.now += pagelib.SESSION_RECHECK + 1
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
+    def test_a_password_check_that_does_not_answer_ends_the_session(self):
+        self.login()
+        self.auth_listener.close()
+        os.unlink(self.sock)
+        self.clock.now += pagelib.SESSION_RECHECK + 1
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
+
+class TheAnswers(PageTest):
+    def fake_answer(self, answer):
+        """The password check replaced by one that gives this answer to everything."""
+        self.auth_listener.close()
+        os.unlink(self.sock)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(self.sock)
+        listener.listen(4)
+        self.addCleanup(listener.close)
+
+        def fake():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(json.dumps(answer).encode() + b"\n")
+
+        threading.Thread(target=fake, daemon=True).start()
+
+    def test_busy_says_how_long_to_wait(self):
+        self.fake_answer({"result": "busy", "retry_after": 12})
+        resp, html = self.login()
+        self.assertEqual(resp.status, 429)
+        self.assertIn("Try again in 12 seconds.", html)
+
+    def test_expired_says_to_log_in_over_ssh(self):
+        self.fake_answer({"result": "expired"})
+        resp, html = self.login()
+        self.assertEqual(resp.status, 503)
+        self.assertIn("root password has expired. Log in over SSH once", html)
+
+    def test_unavailable_names_a_locked_password_too(self):
+        self.fake_answer({"result": "unavailable"})
+        resp, html = self.login()
+        self.assertEqual(resp.status, 503)
+        self.assertIn("none is set, or it is locked", html)
+
+    def test_an_ok_without_a_fingerprint_logs_nobody_in(self):
+        self.fake_answer({"result": "ok"})
+        resp, _ = self.login()
+        self.assertEqual(resp.status, 503)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+
+
+class TheBodyDeadline(PageTest):
+    def setUp(self):
+        super().setUp()
+        self.old = pagelib.BODY_DEADLINE
+        pagelib.BODY_DEADLINE = 1.5
+
+    def tearDown(self):
+        pagelib.BODY_DEADLINE = self.old
+        super().tearDown()
+
+    def trickle(self, path, length, pause):
+        """A POST whose body comes one byte every pause seconds; returns (the status line, seconds)."""
+        s = socket.create_connection(("127.0.0.1", self.port))
+        start = time.monotonic()
+        answer = b""
+        try:
+            s.sendall((f"POST {path} HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                       f"Content-Length: {length}\r\n\r\n").encode())
+            for _ in range(length):
+                try:
+                    s.sendall(b"a")
+                except OSError:
+                    break
+                time.sleep(pause)
+                s.setblocking(False)
+                try:
+                    answer += s.recv(4096)
+                except BlockingIOError:
+                    pass
+                finally:
+                    s.setblocking(True)
+                if answer:
+                    break
+            if not answer:
+                s.settimeout(10)
+                answer = s.recv(4096)
+            return answer.split(b"\r\n", 1)[0], time.monotonic() - start
+        finally:
+            s.close()
+
+    def test_a_login_body_that_trickles_is_cut_off_at_the_deadline(self):
+        line, took = self.trickle("/login", 100, 0.2)
+        self.assertEqual(line, b"HTTP/1.0 408 Request Timeout")
+        self.assertLess(took, 4)
+        self.assertEqual(self.auth_log, [])
+
+    def test_the_deadline_is_for_the_whole_body_not_each_byte(self):
+        # Each byte comes well within the socket's own 15-second timeout; the whole body does not
+        # come within the deadline.
+        line, took = self.trickle("/login", 50, 0.5)
+        self.assertEqual(line, b"HTTP/1.0 408 Request Timeout")
+        self.assertLess(took, 4)
+
+    def test_the_page_answers_others_while_one_trickles(self):
+        done = []
+        t = threading.Thread(target=lambda: done.append(self.trickle("/login", 100, 0.2)))
+        t.start()
+        time.sleep(0.3)
+        self.assertEqual(self.request("GET", "/healthz")[1], "ok")
+        t.join(10)
+        self.assertEqual(done[0][0], b"HTTP/1.0 408 Request Timeout")
+
+    def test_a_refused_body_is_discarded_within_a_second(self):
+        line, took = self.trickle("/other", 100, 0.2)
+        self.assertEqual(line, b"HTTP/1.0 404 Not Found")
+        self.assertLess(took, 3)
 
 
 if __name__ == "__main__":
