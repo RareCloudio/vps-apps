@@ -434,3 +434,57 @@ load_app() {
   app_create_admin "$BATS_TEST_TMPDIR/password"
   [ ! -e "$STUB_TMP/docker.log" ]
 }
+
+# page_example: the compose example on the landing page (the <pre id="compose-example"> block),
+# as a customer copies it.
+page_example() {
+  sed -n '/<pre id="compose-example">/,/<\/pre>/p' "$ROOT_DIR/apps/docker/www/index.html" |
+    sed -e 's#^<pre id="compose-example"><code>##' -e 's#</code></pre>$##'
+}
+
+@test "the landing page's compose example restarts after a reboot and uses the proxy's network and labels" {
+  ex="$(page_example)"
+  [ -n "$ex" ]
+  grep -qxF '    restart: unless-stopped' <<<"$ex"
+  grep -qxF '      caddy: myapp.example.com' <<<"$ex"
+  grep -qxF '      caddy.reverse_proxy: "{{upstreams 3000}}"' <<<"$ex"
+  grep -qxF '      - web' <<<"$ex"
+  grep -qxF '    external: true' <<<"$ex"
+  # No published port: the proxy reaches the container over web.
+  refute_grep -q 'ports:' <<<"$ex"
+  # The network the proxy step creates and the proxy reads its labels from.
+  grep -qF 'docker network create web' "$ROOT_DIR/base/60-proxy.sh"
+  grep -qxF '      CADDY_INGRESS_NETWORKS: web' "$ROOT_DIR/base/proxy/compose.yml"
+  # Plain text a browser shows as is: nothing to unescape.
+  refute_grep -qE '[<>&]' <<<"$ex"
+}
+
+@test "the landing page's compose example is a valid compose file" {
+  local d docker
+  while IFS= read -r d; do
+    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
+    [ -x "$d/docker" ] && { docker="$d/docker"; break; }
+  done < <(tr ':' '\n' <<<"$PATH")
+  [ -n "${docker:-}" ] || skip "no real docker on this machine"
+  mkdir -p "$BATS_TEST_TMPDIR/myapp"
+  page_example >"$BATS_TEST_TMPDIR/myapp/compose.yml"
+  f="$BATS_TEST_TMPDIR/myapp/compose.yml"
+  if command -v wslpath >/dev/null; then f="$(wslpath -w "$f")"; fi
+  cfg="$("$docker" compose -f "$f" config --format json)"
+  [ "$(jq -r '.services.app.restart' <<<"$cfg")" = unless-stopped ]
+  [ "$(jq -r '.networks.web.external' <<<"$cfg")" = true ]
+}
+
+@test "the landing page says how to save and start the example, step by step" {
+  page="$ROOT_DIR/apps/docker/www/index.html"
+  grep -qF 'compose.yml' "$page"
+  grep -qF 'docker compose up -d' "$page"
+  grep -qF 'mkdir -p /opt/myapp' "$page"
+  grep -qF 'cd /opt/myapp' "$page"
+  grep -qF 'A record' "$page"
+  # Every rc command it names is one rc has.
+  for c in $(grep -oE 'rc [a-z]+' "$page" | sort -u | cut -d' ' -f2); do
+    [ -f "$ROOT_DIR/bin/rc.d/$c.sh" ]
+  done
+  grep -qF 'rc logs myapp-app-1' "$page"
+}

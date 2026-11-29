@@ -34,6 +34,13 @@ VA_NEXTCLOUD_VALKEY_IMAGE_REF="valkey/valkey:8-alpine"
 VA_NC_LOOPBACK="http://127.0.0.1:8080"
 # The minimum length of Nextcloud's default password policy (the password_policy app's minLength).
 VA_NC_MIN_PASSWORD=10
+# The apps every server gets from the app store on top of the ones Nextcloud ships: Calendar and
+# Contacts, which Nextcloud's web installer offers as recommended apps and occ maintenance:install
+# skips (https://github.com/nextcloud/server/blob/v34.0.6/core/src/components/setup/RecommendedApps.vue).
+# They are the pages for calendars and contacts in the browser; CalDAV and CardDAV themselves come
+# with the dav app Nextcloud ships. Notes, Tasks and Deck stay one click away on the Apps page:
+# each is one more app to keep updated, and not something everyone uses.
+VA_NC_STORE_APPS=(calendar contacts)
 
 app_data_dir() {
   p /opt/vps-apps-data/nextcloud
@@ -348,6 +355,205 @@ app_create_admin() {
   fi
   rm -f "$tmp"
   [ "$rc" -eq 0 ] || return 1
+  nc_finish_setup || true
+}
+
+# nc_admin_email: the admin account's email from VA_ADMIN_EMAIL (the customer's --admin-email, or
+# admin@<host>), set with occ user:setting when the admin has none yet and the address is a plain
+# one (https://docs.nextcloud.com/server/34/admin_manual/occ_users.html). An email set later, in
+# Nextcloud or by hand, is never changed. Calendar invitations and the password reset need it.
+# Never fails: a problem is logged.
+nc_admin_email() {
+  local email="${VA_ADMIN_EMAIL:-}" info
+  if [ -z "$email" ] || ! valid_email "$email"; then
+    log "nextcloud: no plain admin email to set"
+    return 0
+  fi
+  if ! info="$(nc_admin_info)"; then
+    log "nextcloud: cannot read the admin account, its email is not set"
+    return 0
+  fi
+  [ -z "$(jq -r '.email // empty' <<<"$info" 2>/dev/null)" ] || return 0
+  nc_occ user:setting admin settings email "$email" >/dev/null 2>&1 ||
+    log "nextcloud: could not set the admin's email"
+  return 0
+}
+
+# nc_occ_limited <seconds> <occ args...>: nc_occ for a command that can run for a long time or hang,
+# stopped after <seconds> by timeout inside the container (coreutils, in the Debian base of the
+# image), with a KILL 10 seconds after the TERM. The limit has to be inside the container: killing
+# docker compose exec on the host leaves php running there. Exits 124 or 137 when it was stopped.
+nc_occ_limited() {
+  local limit="$1"
+  shift
+  app_compose exec -T -u www-data nextcloud timeout -k 10 "$limit" php occ --no-interaction "$@" </dev/null
+}
+
+# nc_timed_out <exit code>: the code is the one timeout gives when it stopped the command.
+nc_timed_out() {
+  [ "$1" -eq 124 ] || [ "$1" -eq 137 ]
+}
+
+# nc_store_apps: each app of VA_NC_STORE_APPS that is not installed yet is installed from the app
+# store and enabled (occ app:install, which picks the newest release that supports the Nextcloud
+# version this server runs: https://docs.nextcloud.com/server/34/admin_manual/occ_apps.html). An app
+# that is there but disabled is left so: someone turned it off. The app store is on the internet,
+# and occ downloads from it with no time limit of its own, so each install is stopped after
+# VA_NC_APP_INSTALL_LIMIT seconds (180: an app is a few MB). A failure or a timeout is logged and
+# the next app tried; it never fails the caller, and the next rc update tries again.
+nc_store_apps() {
+  local apps app out rc limit="${VA_NC_APP_INSTALL_LIMIT:-180}"
+  if ! apps="$(nc_occ_json app:list)"; then
+    log "nextcloud: cannot read the app list, so ${VA_NC_STORE_APPS[*]} were not checked"
+    return 0
+  fi
+  for app in "${VA_NC_STORE_APPS[@]}"; do
+    # An empty list comes as a JSON array, so only objects are asked.
+    if jq -e --arg a "$app" '[(.enabled, .disabled) | objects | has($a)] | any' <<<"$apps" >/dev/null 2>&1; then
+      continue
+    fi
+    rc=0
+    out="$(nc_occ_limited "$limit" app:install "$app" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      log "nextcloud: installed and enabled $app"
+    elif nc_timed_out "$rc"; then
+      log "nextcloud: installing $app from the app store timed out after $limit seconds, rc update tries again"
+    else
+      log "nextcloud: could not install $app from the app store, rc update tries again: $(head -n 1 <<<"$out" | head -c 200)"
+    fi
+  done
+  return 0
+}
+
+# nc_occ_run <seconds> <occ args...>: one limited occ run whose output is not needed. Prints
+# "done", "timed out" or "failed", and logs the last two.
+nc_occ_run() {
+  local limit="$1" rc=0
+  shift
+  nc_occ_limited "$limit" "$@" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "done"
+  elif nc_timed_out "$rc"; then
+    log "nextcloud: $* timed out after $limit seconds"
+    echo "timed out"
+  else
+    log "nextcloud: $* failed"
+    echo failed
+  fi
+}
+
+# nc_add_indices <seconds>, nc_migrate_mimetypes <seconds>: the two runs the Administration
+# overview asks for: the database indices the schema has and the database lacks (occ
+# db:add-missing-indices, https://docs.nextcloud.com/server/34/admin_manual/occ_database.html),
+# and the repair steps with the expensive ones, which are the mimetype migrations (occ
+# maintenance:repair --include-expensive). Both are safe to run again, and one stopped by its
+# limit leaves nothing half done: Postgres rolls back an index it was still building when the
+# connection goes, and each repair step starts over on the next run. Each prints what nc_occ_run
+# prints.
+nc_add_indices() {
+  nc_occ_run "$1" db:add-missing-indices
+}
+
+nc_migrate_mimetypes() {
+  nc_occ_run "$1" maintenance:repair --include-expensive
+}
+
+# nc_finish_setup: the end of the setup, before exposure: the admin's email, Calendar and Contacts,
+# then the indices and the repair, so the Administration overview has nothing to ask on day one.
+# On a new, empty instance both runs take seconds; VA_NC_SETUP_REPAIR_LIMIT (600 seconds each) only
+# stops one that hangs, early enough to leave the install most of its time. Nothing here fails the
+# install.
+nc_finish_setup() {
+  local limit="${VA_NC_SETUP_REPAIR_LIMIT:-600}"
+  nc_admin_email
+  nc_store_apps
+  nc_add_indices "$limit" >/dev/null
+  nc_migrate_mimetypes "$limit" >/dev/null
+  return 0
+}
+
+# nc_wait_for_occ: wait, bounded, until occ status says Nextcloud is installed, out of maintenance
+# and with no upgrade pending. After rc update the image's entrypoint copies the new code and runs
+# the upgrade first (https://github.com/nextcloud/docker#update-to-a-newer-version), and once the
+# app is exposed occ is the way in, the loopback port being gone.
+nc_wait_for_occ() {
+  local deadline out
+  deadline=$((SECONDS + ${VA_NC_WAIT:-600}))
+  until out="$(nc_occ_json status)" &&
+    jq -e '.installed == true and .maintenance == false and .needsDbUpgrade == false' <<<"$out" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep "${VA_NC_INTERVAL:-3}"
+  done
+}
+
+# nc_pending_maintenance: what occ setupchecks reports as waiting, one word per line: "indices"
+# when its DatabaseHasMissingIndices check is not a success, "mimetypes" when its
+# MimeTypeMigrationAvailable check is not. The JSON output (--output=json) is
+# {category: {check class: {name, severity, ...}}}; the class names are matched, since the names
+# are translated (core/Command/SetupChecks.php and apps/settings/lib/SetupChecks/ in
+# https://github.com/nextcloud/server/tree/v34.0.6). occ setupchecks exits 1 whenever any check is
+# not a success, so its exit code only says whether it was stopped. Some checks make HTTP requests,
+# hence the limit (VA_NC_SETUPCHECKS_LIMIT, 300 seconds). Fails when it was stopped or its answer
+# cannot be read.
+nc_pending_maintenance() {
+  local out rc=0 limit="${VA_NC_SETUPCHECKS_LIMIT:-300}"
+  out="$(nc_occ_limited "$limit" setupchecks --output=json 2>/dev/null)" || rc=$?
+  ! nc_timed_out "$rc" || return 1
+  out="$(tail -n 1 <<<"$out")"
+  jq -er 'if type == "object" then
+      [.[] | objects | to_entries[] | select((.value | type) == "object" and .value.severity != "success")
+        | .key | split("\\") | last
+        | if . == "DatabaseHasMissingIndices" then "indices" elif . == "MimeTypeMigrationAvailable" then "mimetypes" else empty end]
+      | .[]
+    else error("not an object") end' <<<"$out" 2>/dev/null || [ "$?" -eq 4 ]
+}
+
+# app_after_update: for rc update, once the stack runs the new images. When Nextcloud answers, the
+# admin's email and the store apps are made sure of as at setup. Then occ setupchecks decides
+# (nc_pending_maintenance): occ db:add-missing-indices runs only when it reports missing indices,
+# and occ maintenance:repair --include-expensive only when it reports mimetype migrations. On a
+# large server both can take long and slow Nextcloud while users are on it, so neither runs
+# without a reason; each is stopped after VA_NC_UPDATE_REPAIR_LIMIT seconds (3600: an index on a
+# large file table can take many minutes). Says in one line on stdout what it did or skipped, and
+# never fails: what is left is done by the next rc update.
+app_after_update() {
+  local pending idx mime limit="${VA_NC_UPDATE_REPAIR_LIMIT:-3600}" r
+  if ! nc_wait_for_occ; then
+    echo "rc update: Nextcloud is not ready yet, so its database indices and repair steps wait for the next rc update"
+    return 0
+  fi
+  nc_admin_email
+  nc_store_apps
+  if ! pending="$(nc_pending_maintenance)"; then
+    echo "rc update: cannot read Nextcloud's setup checks, so the database indices and the mimetype migrations wait for the next rc update"
+    return 0
+  fi
+  if ! grep -qx indices <<<"$pending" && ! grep -qx mimetypes <<<"$pending"; then
+    echo "rc update: Nextcloud reports no missing database indices and no mimetype migrations, so neither ran"
+    return 0
+  fi
+  idx="no missing database indices"
+  if grep -qx indices <<<"$pending"; then
+    r="$(nc_add_indices "$limit")"
+    case "$r" in
+      done) idx="added the missing database indices" ;;
+      "timed out") idx="adding the missing database indices timed out after $limit seconds, the next rc update tries again" ;;
+      *) idx="adding the missing database indices failed, the next rc update tries again" ;;
+    esac
+  fi
+  mime="no mimetype migrations to run"
+  if grep -qx mimetypes <<<"$pending"; then
+    r="$(nc_migrate_mimetypes "$limit")"
+    case "$r" in
+      done) mime="ran the mimetype migrations" ;;
+      "timed out") mime="the mimetype migrations timed out after $limit seconds, the next rc update tries again" ;;
+      *) mime="the mimetype migrations failed, the next rc update tries again" ;;
+    esac
+  fi
+  echo "rc update: Nextcloud: $idx; $mime"
+  return 0
 }
 
 # nc_exposable: Nextcloud may face the internet: status.php says installed, not in maintenance and
