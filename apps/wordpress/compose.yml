@@ -17,8 +17,9 @@ name: vps-apps-wordpress
 # wp-includes/capabilities.php and wp_is_file_mod_allowed in wp-includes/load.php, WordPress 7.1.5;
 # https://developer.wordpress.org/advanced-administration/wordpress/wp-config/#disable-the-plugin-and-theme-file-editor).
 # A new install sets WP_DISALLOW_FILE_EDIT=true in its .env (env.tmpl); a server installed before
-# has no such line and keeps its editors. The image runs WORDPRESS_CONFIG_EXTRA on every request,
-# so a change to the .env applies once the container is recreated.
+# has no such line and keeps its editors. A value the site's own wp-config.php already defined is
+# left as it is. The image runs WORDPRESS_CONFIG_EXTRA on every request, so a change to the .env
+# applies once the container is recreated.
 x-wordpress-env: &wordpress-env
   WORDPRESS_DB_HOST: db
   WORDPRESS_DB_NAME: ${DB_NAME:-wordpress}
@@ -35,7 +36,7 @@ x-wordpress-env: &wordpress-env
   WORDPRESS_CONFIG_EXTRA: |
     define('WP_HOME', 'https://${WP_HOST:?WP_HOST is not set}');
     define('WP_SITEURL', 'https://${WP_HOST:?WP_HOST is not set}');
-    define('DISALLOW_FILE_EDIT', filter_var('${WP_DISALLOW_FILE_EDIT:-false}', FILTER_VALIDATE_BOOLEAN));
+    defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', filter_var('${WP_DISALLOW_FILE_EDIT:-false}', FILTER_VALIDATE_BOOLEAN));
 
 services:
   db:

@@ -568,7 +568,7 @@ EOF
   grep -qxF 'WP_DISALLOW_FILE_EDIT=true' "$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"
   extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
-  grep -qxF "define('DISALLOW_FILE_EDIT', filter_var('true', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
+  grep -qxF "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', filter_var('true', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
   [ "$(jq -r '.services.cli.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")" = "$extra" ]
   # Not DISALLOW_FILE_MODS: that one would also stop plugin, theme and core installs and updates.
   refute_grep -qF DISALLOW_FILE_MODS <(grep -hv '^[[:space:]]*#' "$APP_DIR/compose.yml" "$APP_DIR/env.tmpl")
@@ -580,7 +580,7 @@ EOF
   cat "$BATS_TEST_TMPDIR/old.env" >"$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"
   extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
-  grep -qxF "define('DISALLOW_FILE_EDIT', filter_var('false', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
+  grep -qxF "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', filter_var('false', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
   # And rc update adds nothing to the .env of such a server.
   stub_docker
   app_fill_env "$DATA/.env"

@@ -83,8 +83,8 @@ forgejo_lfs_secret() {
 }
 
 # app_fill_env <env-file>: rc update's first hook (bin/rc.d/update.sh), before any image is
-# resolved. A server installed before Git LFS was turned on has no FORGEJO_LFS_JWT_SECRET, which
-# compose.yml needs: one is made and added, and every other line is kept byte for byte. A value
+# resolved. A server installed before Git LFS was turned on has no FORGEJO_LFS_JWT_SECRET for
+# compose.yml to pass on: one is made and added, and every other line is kept byte for byte. A value
 # Forgejo could not read (not 43 characters of its alphabet) is replaced the same way; a good one is
 # left alone, so the file is not written at all. Git LFS was off on such a server, so no LFS token
 # was ever signed with another secret. The file keeps its mode (0600) and is replaced atomically.
