@@ -44,7 +44,8 @@ checks:
   12 rc-port        rc port open/close leaves DOCKER-USER without a stale rule or a duplicate
   13 ssh            sshd on 22, password login and authorized_keys as the VPS shows them
   14 nextcloud      WebDAV as admin answers 207, a wrong password 401 (nextcloud only)
-  15 forgejo        API login as gitadmin, sign-up closed, git SSH on 2222 (forgejo only)
+  15 forgejo        gitadmin is an active admin, the password refused over the API, a captcha on sign-in,
+                   sign-up closed, git SSH on 2222 (forgejo only)
   16 wordpress      wp-login.php as admin, installer closed, registration off, xmlrpc.php 403 (wordpress only)
   17 uptimekuma     setup no longer offered, admin logs in through the proxy (uptimekuma only)
   18 grafana        admin login, signup off, data sources, node metrics, Loki push only with its credential
@@ -1329,12 +1330,12 @@ check_15_forgejo() {
 }
 
 # wp_login_out <password file> [curl args...]: a wp-login.php login as admin from this PC; prints the
-# HTTP status and the redirect address.
+# HTTP status and the redirect address. WP_LOGIN_USER logs in as another user.
 wp_login_out() {
   local pwf="$1"
   shift
   curl_t -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$@" \
-    -b 'wordpress_test_cookie=WP%20Cookie%20check' --data-urlencode 'log=admin' \
+    -b 'wordpress_test_cookie=WP%20Cookie%20check' --data-urlencode "log=${WP_LOGIN_USER:-admin}" \
     --data-urlencode "pwd@$(winpath "$pwf")" --data-urlencode 'testcookie=1' \
     "https://$HOST/wp-login.php" 2>/dev/null || true
 }
@@ -1346,7 +1347,7 @@ wp_cli_cmd() {
 }
 
 check_16_wordpress() {
-  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" hdrs="$TMP/wp.headers" out path n
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" hdrs="$TMP/wp.headers" out path rc
   [ "$APP" = wordpress ] || { fail "needs --app wordpress"; return 1; }
   ensure_ready || return 1
   app_pw_file "$pwf"
@@ -1377,31 +1378,72 @@ check_16_wordpress() {
       "https://$HOST$path" 2>/dev/null)" || out=""
     [ "$out" = 403 ] || { fail "POST $path answered HTTP '$out', expected 403"; return 1; }
   done
-  # The login limit plugin: five wrong passwords from this PC lock its address. WordPress answers a
-  # wrong password with its form again (200); the plugin then refuses with 429 before WordPress
-  # checks anything, the right password and a forged client address included. The VPS's own address
-  # is not locked. The README's way out, WP-CLI's "wp transient delete --all", lifts the lock, and the
-  # right password logs in again.
-  say "wordpress: five wrong passwords lock this PC's address with 429, the right password too, until WP-CLI clears it"
-  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
-  for n in 1 2 3 4 5; do
-    out="$(wp_login_out "$bad")"
-    [ "${out%% *}" = 200 ] || { rm -f "$bad"; fail "wrong password $n answered '$out', expected WordPress's form again (200)"; return 1; }
-  done
-  out="$(wp_login_out "$bad")"
-  [ "${out%% *}" = 429 ] || { rm -f "$bad"; fail "a sixth wrong password answered '$out', expected 429"; return 1; }
+  # The login limit plugin. Everything that can leave a lock or the test subscriber behind runs in
+  # wp_lock_steps; the cleanup after it runs whatever happened there, so a failed run leaves this
+  # PC's address unlocked. The README's way out, WP-CLI's "wp transient delete --all", is that
+  # cleanup, and the right password then logs in again.
+  say "wordpress: five wrong passwords lock this PC's address with 429, a subscriber's login does not reset the count, WP-CLI clears it"
+  WP_READER="vps-smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+  WP_READER_MADE=no
+  rc=0
+  wp_lock_steps "$bad" "$pwf" || rc=1
+  if ! vcmd_t 300 "$(wp_cli_cmd transient delete --all)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp transient delete --all failed"; else REASON="$REASON; and wp transient delete --all failed"; fi
+    REASON="$REASON: this PC's address may stay locked for up to an hour"
+    rc=1
+  fi
+  if [ "$WP_READER_MADE" = yes ] && ! vcmd_t 300 "$(wp_cli_cmd user delete "$WP_READER" --yes)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp user delete $WP_READER failed"; else REASON="$REASON; and wp user delete $WP_READER failed"; fi
+    REASON="$REASON: the test subscriber is still on the site"
+    rc=1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$bad" "$pwf" "$TMP/reader.pw"
+    return 1
+  fi
   app_pw_file "$pwf"
   out="$(wp_login_out "$pwf")"
-  [ "${out%% *}" = 429 ] || { rm -f "$bad" "$pwf"; fail "the right password from the locked address answered '$out', expected 429"; return 1; }
-  out="$(wp_login_out "$pwf" -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Real-IP: 203.0.113.9')"
-  [ "${out%% *}" = 429 ] || { rm -f "$bad" "$pwf"; fail "the right password with a forged address answered '$out', expected 429"; return 1; }
-  out="$(vcmd "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --resolve $HOST:443:127.0.0.1 --data 'log=admin&pwd=vps-smoke-wrong&testcookie=1' -b 'wordpress_test_cookie=WP%20Cookie%20check' https://$HOST/wp-login.php" 2>/dev/null | tr -d '\r\n')" || out=""
-  [ "$out" = 200 ] || { rm -f "$bad" "$pwf"; fail "a wrong password from the VPS's own address answered '$out', expected 200: the lock is not per address"; return 1; }
-  vcmd_t 300 "$(wp_cli_cmd transient delete --all)" >/dev/null 2>&1 || { rm -f "$bad" "$pwf"; fail "wp transient delete --all failed"; return 1; }
-  out="$(wp_login_out "$pwf")"
-  rm -f "$bad" "$pwf"
+  rm -f "$bad" "$pwf" "$TMP/reader.pw"
   [ "$out" = "302 https://$HOST/wp-admin/" ] ||
     { fail "after wp transient delete --all the right password answered '$out', expected a 302 to https://$HOST/wp-admin/"; return 1; }
+}
+
+# wp_lock_steps <wrong password file> <password file>: check 16's lock checks. Four wrong passwords
+# from this PC answer WordPress's form again (200). A subscriber made for the test ($WP_READER) then
+# logs in from the same address, which must leave the count as it is, so the fifth wrong password
+# locks the address: the plugin refuses with 429 before WordPress checks anything, the right
+# password and a forged client address included. The VPS's own address is not locked. Sets
+# WP_READER_MADE=yes once the subscriber exists; the caller removes it and every lock.
+wp_lock_steps() {
+  local bad="$1" pwf="$2" rpw="$TMP/reader.pw" out n
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  for n in 1 2 3 4; do
+    out="$(wp_login_out "$bad")"
+    [ "${out%% *}" = 200 ] || { fail "wrong password $n answered '$out', expected WordPress's form again (200)"; return 1; }
+  done
+  # A throwaway subscriber on a test server, with a throwaway hex password: on the command line is
+  # fine for it, unlike the install password.
+  printf 'Reader-%s' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >"$rpw"
+  vcmd_t 300 "$(wp_cli_cmd user create "$WP_READER" "$WP_READER@example.invalid" --role=subscriber \
+    "--user_pass=$(cat "$rpw")" --porcelain)" >/dev/null 2>&1 || { fail "wp user create $WP_READER failed"; return 1; }
+  WP_READER_MADE=yes
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [[ "$out" == "302 https://$HOST/wp-admin/"* ]] ||
+    { fail "the subscriber's login from this PC answered '$out', expected a 302 into /wp-admin/"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 200 ] || { fail "wrong password 5, after the subscriber's login, answered '$out', expected 200"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 429 ] ||
+    { fail "a sixth wrong password answered '$out', expected 429: the subscriber's login reset the count, or nothing counts"; return 1; }
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [ "${out%% *}" = 429 ] || { fail "the subscriber's login from the locked address answered '$out', expected 429"; return 1; }
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  [ "${out%% *}" = 429 ] || { fail "the right password from the locked address answered '$out', expected 429"; return 1; }
+  out="$(wp_login_out "$pwf" -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Real-IP: 203.0.113.9')"
+  [ "${out%% *}" = 429 ] || { fail "the right password with a forged address answered '$out', expected 429"; return 1; }
+  out="$(vcmd "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --resolve $HOST:443:127.0.0.1 --data 'log=admin&pwd=vps-smoke-wrong&testcookie=1' -b 'wordpress_test_cookie=WP%20Cookie%20check' https://$HOST/wp-login.php" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 200 ] || { fail "a wrong password from the VPS's own address answered '$out', expected 200: the lock is not per address"; return 1; }
 }
 
 # uk_cmd <mode>: the remote command that runs apps/uptimekuma/admin.js <mode> https://<host> with the
@@ -1535,6 +1577,12 @@ check_18_grafana() {
   # the right password would be refused there too. A forged X-Real-IP or X-Forwarded-For does not
   # escape it, since the proxy sets the address. The admin then logs in from this PC. The VPS's
   # address stays locked for Grafana's 5-minute window; no later check logs in from there.
+  # What it proves: once 5 wrong logins from one address are in the window, that address is refused,
+  # whatever the username. Grafana counts the failures of the last 5 minutes, and a refused login
+  # adds none. On a fresh server the lock comes after exactly 5 checked logins. A rerun inside the
+  # window still finds the earlier run's failures, so the lock can come sooner (even at the first
+  # login): that is accepted, and the PASS line says how many logins were checked. More than 5
+  # checked logins without a lock fails.
   say "grafana: wrong logins lock the address they come from, a forged address does not escape, another address logs in"
   out="$(vscript "$HOST" <<'EOF' 2>/dev/null
 h="$1"
@@ -1548,18 +1596,28 @@ login() {
     --data "{\"user\":\"vps-smoke-$tag-$n\",\"password\":\"wrong-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')\"}" \
     -w ' %{http_code}' "https://$h/login"
 }
-for n in 1 2 3 4 5; do
+checked=0 n=0
+while :; do
+  n=$((n + 1))
   r="$(login "$n")"
-  case "$r" in *'Invalid username or password'*' 401') ;; *) echo "wrong login $n answered: ${r:0:200}"; exit 1 ;; esac
+  case "$r" in
+    *'Invalid username or password'*' 401')
+      checked=$((checked + 1))
+      [ "$checked" -le 5 ] || { echo "a sixth wrong login from the same address was checked, not refused"; exit 1; }
+      ;;
+    *'Login temporarily blocked'*' 401') break ;;
+    *) echo "wrong login $n answered: ${r:0:200}"; exit 1 ;;
+  esac
 done
-r="$(login 6)"
-case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a sixth wrong login from the same address answered: ${r:0:200}"; exit 1 ;; esac
-r="$(login 7 -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7')"
+r="$(login "$((n + 1))" -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7')"
 case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a login with a forged address was not refused as locked: ${r:0:200}"; exit 1 ;; esac
-echo ok
+echo "ok $checked"
 EOF
   )" || true
-  [ "$(tr -d '\r' <<<"$out" | tail -n 1)" = ok ] || { fail "the per-address login lock: $(tr -d '\r' <<<"$out" | tail -n 1)"; return 1; }
+  out="$(tr -d '\r' <<<"$out" | tail -n 1)"
+  [[ "$out" =~ ^ok\ [0-5]$ ]] || { fail "the per-address login lock: $out"; return 1; }
+  [ "$out" = "ok 5" ] ||
+    NOTE="${NOTE:+$NOTE; }the VPS's address was still locked from an earlier run: refused after ${out#ok } checked wrong logins, not 5"
   code="$(gf_get admin "$GF_PW" /api/user)"
   [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
   rm -f "$lk" "$bad" "$GF_PW"
