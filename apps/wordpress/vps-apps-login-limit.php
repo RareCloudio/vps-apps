@@ -25,9 +25,16 @@
  *
  * The address is REMOTE_ADDR, which the image's mod_remoteip sets from the X-Forwarded-For of the
  * proxy, a private address it trusts; the proxy replaces any X-Forwarded-For a client sends. An IPv6
- * address counts with its whole /64. Attempts from one address are counted one at a time: each takes
- * a database lock named after the address (MariaDB GET_LOCK, freed when the request ends), so a burst
- * of parallel requests gets no more tries than one after the other.
+ * address would count with its whole /64, but only when WordPress sees the visitor's real IPv6
+ * address. On a vps-apps server it does not: the proxy's Docker network is IPv4 only, so Docker
+ * relays every IPv6 connection to the proxy from one address of its own, and all IPv6 visitors
+ * count as that one address (README.md, "IPv6 visitors share one address"). Attempts from one
+ * address are counted one at a time: each takes a database lock named after the address (MariaDB
+ * GET_LOCK, freed when the request ends), so a burst of parallel requests gets no more tries than
+ * one after the other.
+ *
+ * Only an administrator's login (manage_options) clears an address's failures; see
+ * vps_apps_ll_succeeded().
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -113,6 +120,8 @@ function vps_apps_ll_failed() {
 	if ( ! is_array( $s ) ) {
 		$s = array( 'fails' => 0, 'first' => $now, 'until' => 0, 'locks' => 0 );
 	}
+	// The window is fixed, not sliding: it starts at the first failure, and the first failure after it
+	// has ended starts a new count from 1.
 	if ( $now - $s['first'] > VPS_APPS_LL_WINDOW ) {
 		$s['fails'] = 0;
 		$s['first'] = $now;
@@ -128,13 +137,21 @@ function vps_apps_ll_failed() {
 	vps_apps_ll_release();
 }
 
-/** A login with the account password: forget this address's failures, and only this address's. */
-function vps_apps_ll_succeeded() {
+/**
+ * A login with the account password. When the user can manage the site (manage_options, an
+ * administrator), this address's record is forgotten, and only this address's. Anyone else's login
+ * leaves the record as it is, the count, any lock and the lock history alike: otherwise whoever
+ * holds any account could log in with it between guesses and never reach the 5th failure. A lock in
+ * force is never reached here anyway, since the guard refuses before core checks the password.
+ */
+function vps_apps_ll_succeeded( $user_login = '', $user = null ) {
 	$addr = vps_apps_ll_addr();
 	if ( '' === $addr ) {
 		return;
 	}
-	delete_transient( vps_apps_ll_key( $addr ) );
+	if ( $user && user_can( $user, 'manage_options' ) ) {
+		delete_transient( vps_apps_ll_key( $addr ) );
+	}
 	vps_apps_ll_release();
 }
 
@@ -164,8 +181,10 @@ add_filter(
 add_filter(
 	'determine_current_user',
 	function ( $user_id ) {
-		// Before core checks an application password (priority 20), and only for a request that
-		// carries a basic login and no logged-in cookie.
+		// Before core checks an application password (priority 20), for a request that carries a
+		// basic login and has no user yet. Core checks the admin cookie at priority 10 and the
+		// logged-in cookie at 20, so only a valid admin cookie skips the guard here; a request with a
+		// logged-in cookie and a basic login is guarded like one without the cookie.
 		if ( empty( $user_id ) && isset( $_SERVER['PHP_AUTH_USER'], $_SERVER['PHP_AUTH_PW'] ) ) {
 			vps_apps_ll_guard();
 		}
@@ -189,4 +208,4 @@ add_filter(
 
 add_action( 'wp_login_failed', 'vps_apps_ll_failed', 10, 0 );
 add_action( 'application_password_failed_authentication', 'vps_apps_ll_failed', 10, 0 );
-add_action( 'wp_login', 'vps_apps_ll_succeeded', 10, 0 );
+add_action( 'wp_login', 'vps_apps_ll_succeeded', 10, 2 );

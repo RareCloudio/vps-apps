@@ -4,8 +4,8 @@
 // stubbed here; each simulated request runs the plugin's hooks the way WordPress 7.1 runs them:
 //   - wp-login.php: wp_signon() -> wp_authenticate(), which applies the "authenticate" filter (core
 //     checks the password at priority 20) and fires "wp_login_failed" on a failure that is not an
-//     empty username or password; wp_signon() fires "wp_login" on success
-//     (wp-includes/pluggable.php and wp-includes/user.php).
+//     empty username or password; wp_signon() fires "wp_login" on success, with the login and the
+//     WP_User (wp-includes/pluggable.php and wp-includes/user.php).
 //   - a REST request with a basic login: the "determine_current_user" filter, where core checks an
 //     application password at priority 20 and fires "application_password_failed_authentication" on
 //     a failure.
@@ -85,6 +85,16 @@ class FakeWpdb {
 }
 $wpdb = new FakeWpdb();
 
+// The users of the simulated site: "admin" can manage options (an administrator), "reader" cannot
+// (a subscriber, or any other account someone could be given).
+$users = [
+    'admin' => (object) ['user_login' => 'admin', 'caps' => ['manage_options', 'read']],
+    'reader' => (object) ['user_login' => 'reader', 'caps' => ['read']],
+];
+function user_can($user, $cap) {
+    return is_object($user) && in_array($cap, $user->caps, true);
+}
+
 require __DIR__ . '/../../apps/wordpress/vps-apps-login-limit.php';
 
 const RIGHT = 'Right-Password1';
@@ -109,7 +119,7 @@ function login($addr, $password, $user = 'admin') {
         }
         // Core's own check, at priority 20.
         if ($password === RIGHT) {
-            run_hooks('wp_login', $user, null);
+            run_hooks('wp_login', $user, $GLOBALS['users'][$user]);
             return 'ok';
         }
         run_hooks('wp_login_failed', $user, null);
@@ -185,6 +195,38 @@ $s['until'] = time() - 1;
 set_state(A, $s);
 check('A logs in once its lock has ended', login(A, RIGHT) === 'ok');
 check("A's success clears its record", state(A) === false);
+
+// A success clears the address only when an administrator logged in. Anyone else's success leaves
+// the record as it is: an attacker with any account could otherwise reset the count between guesses
+// at the admin password.
+reset_all();
+for ($i = 1; $i <= 4; $i++) {
+    login(A, "wrong-$i");
+}
+check('a subscriber logs in from A after four wrong admin passwords', login(A, RIGHT, 'reader') === 'ok');
+check("the subscriber's success leaves A's count at four", state(A)['fails'] === 4);
+check("the subscriber's success frees the database lock it took", count($GLOBALS['locks']) === 5 && count($GLOBALS['released']) === 5);
+check('so a fifth wrong admin password from A is checked', login(A, 'wrong-5') === 'wrong');
+check('and locks A', login(A, RIGHT) === 429);
+check('a subscriber cannot log in from A while it is locked', login(A, RIGHT, 'reader') === 429);
+$s = state(A);
+$s['until'] = time() - 1;
+set_state(A, $s);
+check('a subscriber logs in from A once the lock has ended', login(A, RIGHT, 'reader') === 'ok');
+check("the subscriber's success keeps A's lock count", state(A)['locks'] === 1);
+for ($i = 1; $i <= 5; $i++) {
+    login(A, "wrong-again-$i");
+}
+check('so the second lock of the day still lasts 20 minutes', abs(state(A)['until'] - time() - 1200) <= 2);
+reset_all();
+for ($i = 1; $i <= 4; $i++) {
+    login(A, "wrong-$i");
+}
+check("an administrator's success clears A", login(A, RIGHT) === 'ok' && state(A) === false);
+for ($i = 1; $i <= 4; $i++) {
+    login(A, "wrong-after-$i");
+}
+check('so four more wrong passwords after it do not lock A', login(A, RIGHT) === 'ok');
 
 // The lock grows on every repeat within a day: 10, 20, 40 minutes, then at most an hour.
 reset_all();
