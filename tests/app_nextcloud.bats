@@ -179,6 +179,8 @@ fake_occ() {
         s="$(cat "$NC/app_$a" 2>/dev/null)" || continue
         base="$(jq -c --arg a "$a" --arg s "$s" '.[$s][$a] = "6.0.0"' <<<"$base")"
       done
+      # NC/no_disabled: nothing is disabled, which PHP encodes as an empty array.
+      [ ! -e "$NC/no_disabled" ] || base="$(jq -c '.disabled = []' <<<"$base")"
       printf '%s\n' "$base"
       ;;
     *" config:system:set "* | *" background:cron")
@@ -1064,4 +1066,12 @@ exposed_server() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"rc update tries again"* ]]
   [ ! -e "$DATA/maintained-image" ]
+}
+
+@test "an app list with no disabled app (an empty JSON array) still shows an installed app as installed" {
+  exposed_server ""
+  : >"$NC/no_disabled"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 0 ]
 }

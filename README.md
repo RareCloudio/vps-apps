@@ -41,7 +41,7 @@ Arguments:
 | `--ip` | The server's public IPv4 address |
 | `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, and the user `admin` of the runner apps' registration page. The Docker and Qdrant apps do not use it: Qdrant's API key is generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
-| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
+| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 

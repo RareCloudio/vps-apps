@@ -392,7 +392,8 @@ nc_store_apps() {
     return 0
   fi
   for app in "${VA_NC_STORE_APPS[@]}"; do
-    if jq -e --arg a "$app" '((.enabled // {}) | has($a)) or ((.disabled // {}) | has($a))' <<<"$apps" >/dev/null 2>&1; then
+    # An empty list comes as a JSON array, so only objects are asked.
+    if jq -e --arg a "$app" '[(.enabled, .disabled) | objects | has($a)] | any' <<<"$apps" >/dev/null 2>&1; then
       continue
     fi
     if out="$(nc_occ app:install "$app" 2>&1)"; then
