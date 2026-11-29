@@ -1,4 +1,4 @@
-# Before exposure: Grafana and Loki answer on the server's own loopback only, so the admin password
+# Before exposure: Grafana, Loki and Tempo answer on the server's own loopback only, so the admin password
 # is set and the stack is checked before anyone else can reach it. On its first start Grafana makes
 # the admin with its default password, which app.sh replaces through Grafana's CLI.
 services:
@@ -8,3 +8,7 @@ services:
   loki:
     ports:
       - "127.0.0.1:3100:3100"
+  # Tempo's query API, for the ready check before exposure only.
+  tempo:
+    ports:
+      - "127.0.0.1:3200:3200"

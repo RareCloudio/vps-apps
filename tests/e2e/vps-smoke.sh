@@ -1815,8 +1815,29 @@ gf_push() {
   fi
 }
 
+# gf_trace_push <password file or "-">: POST one span with GF_TRACE as its trace ID to the traces path
+# over OTLP/HTTP with JSON, as tempo with that password ("-": no credential); prints the HTTP status.
+gf_trace_push() {
+  local body now
+  now="$(date +%s)000000000"
+  body="{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"vps-smoke\"}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"$GF_TRACE\",\"spanId\":\"${GF_TRACE:0:16}\",\"name\":\"vps-smoke-span\",\"kind\":1,\"startTimeUnixNano\":\"$now\",\"endTimeUnixNano\":\"$now\"}]}]}]}"
+  if [ "$1" = - ]; then
+    curl_t -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST -H 'Content-Type: application/json' \
+      --data "$body" "https://$HOST/v1/traces" 2>/dev/null || true
+  else
+    curl_cred tempo "$1" -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST \
+      -H 'Content-Type: application/json' --data "$body" "https://$HOST/v1/traces" 2>/dev/null || true
+  fi
+}
+
+# gf_trace_back: the pushed span comes back by its trace ID through Grafana's Tempo data source.
+gf_trace_back() {
+  [ "$(gf_get admin "$GF_PW" "/api/datasources/proxy/uid/vps-apps-tempo/api/v2/traces/$GF_TRACE")" = 200 ] &&
+    jq -e '[.. | objects | select(has("name")) | .name] | index("vps-smoke-span") != null' "$BODY" >/dev/null 2>&1
+}
+
 check_18_grafana() {
-  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a n=0
+  local lk="$TMP/loki.pw" tk="$TMP/tempo.pw" bad="$TMP/bad.pw" code out uid path iface p a n=0
   GF_PW="$TMP/app.pw"
   [ "$APP" = grafana ] || { fail "needs --app grafana"; return 1; }
   ensure_ready || return 1
@@ -1836,8 +1857,8 @@ check_18_grafana() {
   { [ "$code" = 401 ] && jq -e '.message == "User signup is disabled"' "$BODY" >/dev/null 2>&1; } ||
     { fail "POST /api/user/signup answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   [ "$(http_code "https://$HOST/api/org/")" = 401 ] || { fail "GET /api/org/ without a login is not 401"; return 1; }
-  say "grafana: the Prometheus and Loki data sources are healthy"
-  for uid in vps-apps-prometheus vps-apps-loki; do
+  say "grafana: the Prometheus, Loki and Tempo data sources are healthy"
+  for uid in vps-apps-prometheus vps-apps-loki vps-apps-tempo; do
     code="$(gf_get admin "$GF_PW" "/api/datasources/uid/$uid/health")"
     { [ "$code" = 200 ] && jq -e '.status == "OK"' "$BODY" >/dev/null 2>&1; } ||
       { fail "the $uid data source health answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
@@ -1889,6 +1910,39 @@ check_18_grafana() {
         return 1
       fi
     done
+  done
+  # Caddy answers the traces path itself, so a refused push never reaches Grafana and never counts
+  # as a failed login there. Tempo's own paths are probed without a credential only, for that reason.
+  say "grafana: the Tempo traces path takes only its credential, and the span comes back through Grafana"
+  vcmd 'sed -n "s/^Tempo push password: //p" /root/vps-apps-credentials.txt | head -n 1' 2>/dev/null | tr -d '\r\n' >"$tk"
+  [ -s "$tk" ] || { fail "no Tempo push password in /root/vps-apps-credentials.txt"; return 1; }
+  GF_TRACE="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  code="$(gf_trace_push -)"
+  [ "$code" = 401 ] || { fail "a trace push without the credential answered HTTP $code, expected 401"; return 1; }
+  code="$(gf_trace_push "$bad")"
+  [ "$code" = 401 ] || { fail "a trace push with a wrong password answered HTTP $code, expected 401"; return 1; }
+  code="$(gf_trace_push "$lk")"
+  [ "$code" = 401 ] || { fail "a trace push with the Loki password answered HTTP $code, expected 401"; return 1; }
+  code="$(gf_trace_push "$tk")"
+  [ "$code" = 200 ] || { fail "a trace push with the generated credential answered HTTP $code, expected 200"; return 1; }
+  retry 60 5 gf_trace_back || { fail "the pushed span does not come back through Grafana's Tempo data source"; return 1; }
+  say "grafana: Tempo takes 250000 bytes a second on a new install, and its API is not public"
+  out="$(vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-grafana --filter label=com.docker.compose.service=tempo | head -n 1)" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qxF 'TEMPO_INGESTION_RATE_BYTES=250000' <<<"$out" && grep -qxF -- '-config.expand-env=true' <<<"$out"; } ||
+    { fail "the Tempo container does not run with TEMPO_INGESTION_RATE_BYTES=250000 and -config.expand-env=true"; return 1; }
+  for path in "/api/v2/traces/$GF_TRACE" "/api/traces/$GF_TRACE" /api/search /api/echo /status/config; do
+    : >"$BODY"
+    code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 "https://$HOST$path" 2>/dev/null)" || code=000
+    # Tempo's /api/echo answers exactly "echo"; the other paths would carry the trace or the config.
+    if grep -qF -e "$GF_TRACE" -e vps-smoke-span -e 'rate_limit_bytes' "$BODY" || [ "$(cat "$BODY")" = echo ]; then
+      fail "GET $path answered HTTP $code with Tempo's data"
+      return 1
+    fi
+  done
+  for path in /v1/metrics /v1/logs /v1/traces/x /opentelemetry.proto.collector.trace.v1.TraceService/Export; do
+    code="$(curl_t -sS -o /dev/null -w '%{http_code}' --max-time 30 -X POST -H 'Content-Type: application/json' \
+      --data '{}' "https://$HOST$path" 2>/dev/null)" || code=000
+    case "$code" in 2*) fail "POST $path answered HTTP $code: only /v1/traces takes OTLP"; return 1 ;; esac
   done
   # The VPS's own requests reach Grafana through the proxy from another address than this PC's, so
   # five wrong logins from the VPS lock only the VPS's address. The usernames are new each time, so
@@ -1944,15 +1998,15 @@ EOF
     return 1
   fi
   [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
-  rm -f "$lk" "$bad" "$GF_PW"
-  say "grafana: Grafana, Loki and Prometheus are not reachable from outside, and listen on loopback only"
-  for p in 3000 3100 9090 9091 9100; do
+  rm -f "$lk" "$tk" "$bad" "$GF_PW"
+  say "grafana: Grafana, Loki, Tempo and Prometheus are not reachable from outside, and listen on loopback only"
+  for p in 3000 3100 3200 4317 4318 9090 9091 9100; do
     if tcp_open "$IP" "$p"; then
       fail "port $p answers from outside"
       return 1
     fi
   done
-  out="$(vcmd "ss -ltnH '( sport = :3000 or sport = :3100 or sport = :9090 or sport = :9091 or sport = :9100 )' | awk '{print \$4}'" 2>/dev/null | tr -d '\r')"
+  out="$(vcmd "ss -ltnH '( sport = :3000 or sport = :3100 or sport = :3200 or sport = :4317 or sport = :4318 or sport = :9090 or sport = :9091 or sport = :9100 )' | awk '{print \$4}'" 2>/dev/null | tr -d '\r')"
   for a in $out; do
     case "$a" in 127.0.0.1:*) ;; *) fail "$a listens beyond loopback"; return 1 ;; esac
   done

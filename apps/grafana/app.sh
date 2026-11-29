@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The "grafana" app: Grafana with Loki for logs, Prometheus for metrics and node-exporter for this
-# server's own metrics. Sourced by install.sh and by rc, never executed. It implements the hook
+# The "grafana" app: Grafana with Loki for logs, Tempo for traces, Prometheus for metrics and
+# node-exporter for this server's own metrics. Sourced by install.sh and by rc, never executed. It implements the hook
 # contract described in apps/docker/app.sh.
 #
 # The order that matters: the stack starts with Grafana and Loki published on 127.0.0.1 only
@@ -22,8 +22,14 @@
 #
 # Loki takes logs from the customer's other servers on https://<host>/loki/api/v1/push, behind
 # Caddy's basic auth with a credential made on this server: its plain password is in
-# /root/vps-apps-credentials.txt (0600) and only its bcrypt hash is in the .env. Loki's query API is
-# never public; Grafana reads Loki and Prometheus on the stack's internal network.
+# /root/vps-apps-credentials.txt (0600) and only its bcrypt hash is in the .env. Tempo takes traces
+# the same way, over OTLP on https://<host>/v1/traces, with a credential of its own. Neither query
+# API is ever public; Grafana reads Loki, Tempo and Prometheus on the stack's internal network.
+#
+# A server installed before Tempo gets it from rc update: app_update_host copies the config files
+# (tempo.yaml, the Tempo data source), app_fill_env makes the Tempo credential and adds it to the
+# .env and the credentials file, and the changed GRAFANA_PROVISIONING_SUM makes compose recreate
+# Grafana, which reads its data sources only when it starts.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Grafana OSS has no tag per major version: 13.3 follows the newest 13.3.x patch. 13 is the current
@@ -36,12 +42,21 @@ VA_GRAFANA_IMAGE_REF="grafana/grafana:13.3"
 VA_GRAFANA_LOKI_IMAGE_REF="grafana/loki:3"
 VA_GRAFANA_PROMETHEUS_IMAGE_REF="prom/prometheus:v3"
 VA_GRAFANA_NODE_EXPORTER_IMAGE_REF="prom/node-exporter:v1"
+# Tempo publishes only X.Y.Z tags: no tag follows a major or minor version. This is the lowest
+# release this code takes; app_prepare and rc update move to the newest 3.y.z the registry has
+# (grafana_tempo_newest), and never to Tempo 4.
+VA_GRAFANA_TEMPO_IMAGE_REF="grafana/tempo:3.1.1"
 VA_GRAFANA_ADMIN="admin"
 VA_GRAFANA_URL="http://127.0.0.1:3000"
 VA_GRAFANA_LOKI_URL="http://127.0.0.1:3100"
+VA_GRAFANA_TEMPO_URL="http://127.0.0.1:3200"
 VA_GRAFANA_PROMETHEUS_URL="http://127.0.0.1:9090"
 VA_GRAFANA_PUSH_PATH=/loki/api/v1/push
 VA_GRAFANA_PUSH_USER="loki"
+VA_GRAFANA_TRACE_PATH=/v1/traces
+VA_GRAFANA_TRACE_USER="tempo"
+# What a .env without the line gets, the same as a new install (env.tmpl).
+VA_GRAFANA_TEMPO_RATE_BYTES=250000
 # The bcrypt cost of the push credential's hash. The password is 192 random bits, so the cost
 # protects nothing against guessing; it only sets what each check costs Caddy, and Caddy's default
 # of 14 lets a flood of wrong passwords take a whole CPU.
@@ -86,8 +101,9 @@ app_site_addrs() {
 grafana_write_configs() {
   local c
   c="$(app_data_dir)/config"
-  mkdir -p "$c/loki" "$c/prometheus" "$c/grafana/datasources" "$c/grafana/providers" "$c/grafana/dashboards" &&
+  mkdir -p "$c/loki" "$c/tempo" "$c/prometheus" "$c/grafana/datasources" "$c/grafana/providers" "$c/grafana/dashboards" &&
     write_atomic "$c/loki/loki.yaml" 0644 <"$VA_APP_DIR/loki.yaml" &&
+    write_atomic "$c/tempo/tempo.yaml" 0644 <"$VA_APP_DIR/tempo.yaml" &&
     write_atomic "$c/prometheus/prometheus.yml" 0644 <"$VA_APP_DIR/prometheus.yml" &&
     write_atomic "$c/prometheus/prometheus-agent.yml" 0644 <"$VA_APP_DIR/prometheus-agent.yml" &&
     write_atomic "$c/grafana/datasources/vps-apps.yaml" 0644 <"$VA_APP_DIR/provisioning/datasources.yaml" &&
@@ -125,6 +141,40 @@ grafana_newest_minor() {
   printf '%s %s\n' "$ref" "$image"
 }
 
+# grafana_tempo_newest <repo:X.Y.Z> [<image>]: print "<repo:X.Y'.Z'> <image>", the newest X.y.z
+# release the registry has, at or above X.Y.Z, and its digest-pinned image. Tempo publishes its
+# releases one after the other, so the lookup takes the next patch while there is one, then the next
+# minor's .0, and stops when neither resolves, after VA_GRAFANA_TEMPO_PROBES (20) steps at most. The
+# major X never changes. Release candidates (an -rc suffix) are never probed. The image of X.Y.Z is
+# resolved unless given; fails only when it cannot be.
+grafana_tempo_newest() {
+  local ref="$1" image="${2:-}" repo major minor patch next found i
+  [[ "$ref" =~ ^(.+):([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  repo="${BASH_REMATCH[1]}" major="${BASH_REMATCH[2]}" minor="${BASH_REMATCH[3]}" patch="${BASH_REMATCH[4]}"
+  if [ -z "$image" ]; then
+    image="$(resolve_image_digest "$ref")" || return 1
+  fi
+  for ((i = 0; i < ${VA_GRAFANA_TEMPO_PROBES:-20}; i++)); do
+    next="$repo:$major.$minor.$((patch + 1))"
+    if found="$(grafana_probe_digest "$next")"; then
+      ref="$next" image="$found" patch=$((patch + 1))
+      continue
+    fi
+    next="$repo:$major.$((minor + 1)).0"
+    found="$(grafana_probe_digest "$next")" || break
+    ref="$next" image="$found" minor=$((minor + 1)) patch=0
+  done
+  printf '%s %s\n' "$ref" "$image"
+}
+
+# grafana_provisioning_sum: the checksum of the files Grafana reads only at its start (its data
+# sources and dashboard providers), as this code holds them. compose.yml puts it in Grafana's
+# environment, so a change recreates Grafana.
+grafana_provisioning_sum() {
+  cat "$VA_APP_DIR/provisioning/datasources.yaml" "$VA_APP_DIR/provisioning/dashboards.yaml" |
+    sha256sum | cut -d' ' -f1
+}
+
 # grafana_cred_file: the credentials file, shared with the other apps' generated logins.
 grafana_cred_file() {
   p /root/vps-apps-credentials.txt
@@ -139,13 +189,13 @@ grafana_cred_value() {
   awk -v p="$1" 'index($0, p) == 1 { print substr($0, length(p) + 1); exit }' "$f"
 }
 
-# grafana_write_credentials <loki-password> <admin-password>: the credentials file, mode 0600,
-# replaced atomically: the Loki push login, then, when <admin-password> is not empty, the generated
-# Grafana admin login. Its "Password: " line is the one rc users and the other apps know as the
-# generated login; the Loki lines carry their own names. Either part is left out when its password
-# is empty.
+# grafana_write_credentials <loki-password> <admin-password> [<tempo-password>]: the credentials
+# file, mode 0600, replaced atomically: the Loki push login, the Tempo push login, then, when
+# <admin-password> is not empty, the generated Grafana admin login. Its "Password: " line is the one
+# rc users and the other apps know as the generated login; the Loki and Tempo lines carry their own
+# names. Each part is left out when its password is empty.
 grafana_write_credentials() {
-  local f
+  local f sep=""
   f="$(grafana_cred_file)"
   (
     umask 077
@@ -156,20 +206,29 @@ grafana_write_credentials() {
       printf 'Loki log push for this server, for Grafana Alloy or any other Loki client\n'
       printf 'Loki push URL: https://%s%s\nLoki push username: %s\nLoki push password: %s\n' \
         "$VA_HOST" "$VA_GRAFANA_PUSH_PATH" "$VA_GRAFANA_PUSH_USER" "$1"
+      sep=$'\n'
+    fi
+    if [ -n "${3:-}" ]; then
+      printf '%s' "$sep"
+      printf 'Tempo trace push for this server, OTLP over HTTPS, for an OpenTelemetry SDK, the Collector or Grafana Alloy\n'
+      printf 'Tempo push URL: https://%s%s\nTempo push username: %s\nTempo push password: %s\n' \
+        "$VA_HOST" "$VA_GRAFANA_TRACE_PATH" "$VA_GRAFANA_TRACE_USER" "$3"
+      sep=$'\n'
     fi
     if [ -n "$2" ]; then
-      [ -z "$1" ] || printf '\n'
+      printf '%s' "$sep"
       printf 'Grafana admin login, generated because the password you chose does not meet Grafana rules\n'
       printf 'Username: %s\nPassword: %s\n' "$VA_GRAFANA_ADMIN" "$2"
     fi
   } | write_atomic "$f" 0600
 }
 
-# grafana_push_password: the Loki push password: the one already in the credentials file (a retry
-# after an interrupted install), or a new one of 24 random bytes in hex.
+# grafana_push_password [<prefix>]: a push password, Loki's by default: the one already in the
+# credentials file on the line that starts with <prefix> (a retry after an interrupted install), or
+# a new one of 24 random bytes in hex.
 grafana_push_password() {
   local pw
-  pw="$(grafana_cred_value 'Loki push password: ')"
+  pw="$(grafana_cred_value "${1:-Loki push password: }")"
   if [[ ! "$pw" =~ ^[0-9a-f]{48}$ ]]; then
     pw="$(openssl rand -hex 24)" || return 1
     [[ "$pw" =~ ^[0-9a-f]{48}$ ]] || return 1
@@ -201,7 +260,8 @@ grafana_hash_password() {
 # is resolved before any secret is made or anything written; the credentials file is written before
 # the .env, so the hash in the .env always matches a password the file holds.
 app_prepare() {
-  local data grafana_ref grafana_image loki_image prom_image ne_image secret pw hash line out="" key found
+  local data grafana_ref grafana_image loki_image prom_image ne_image tempo_ref tempo_image secret pw hash
+  local tempo_pw tempo_hash line out="" key found
   data="$(app_data_dir)"
   mkdir -p "$data"
   grafana_write_configs || return 1
@@ -210,23 +270,30 @@ app_prepare() {
   found="$(grafana_newest_minor "$VA_GRAFANA_IMAGE_REF")" || return 1
   grafana_ref="${found%% *}" grafana_image="${found#* }"
   loki_image="$(resolve_image_digest "$VA_GRAFANA_LOKI_IMAGE_REF")" || return 1
+  found="$(grafana_tempo_newest "$VA_GRAFANA_TEMPO_IMAGE_REF")" || return 1
+  tempo_ref="${found%% *}" tempo_image="${found#* }"
   prom_image="$(resolve_image_digest "$VA_GRAFANA_PROMETHEUS_IMAGE_REF")" || return 1
   ne_image="$(resolve_image_digest "$VA_GRAFANA_NODE_EXPORTER_IMAGE_REF")" || return 1
   secret="$(openssl rand -hex 32)" || return 1
   [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || return 1
   pw="$(grafana_push_password)" || return 1
-  # printf is a builtin: the password reaches caddy through a pipe, on no command line.
+  tempo_pw="$(grafana_push_password 'Tempo push password: ')" || return 1
+  # printf is a builtin: each password reaches caddy through a pipe, on no command line.
   hash="$(printf '%s\n' "$pw" | grafana_hash_password)" || return 1
-  grafana_write_credentials "$pw" "$(grafana_cred_value 'Password: ')" || return 1
+  tempo_hash="$(printf '%s\n' "$tempo_pw" | grafana_hash_password)" || return 1
+  grafana_write_credentials "$pw" "$(grafana_cred_value 'Password: ')" "$tempo_pw" || return 1
 
   local -A vars=(
     [GRAFANA_IMAGE]="$grafana_image" [GRAFANA_IMAGE_REF]="$grafana_ref"
     [LOKI_IMAGE]="$loki_image" [LOKI_IMAGE_REF]="$VA_GRAFANA_LOKI_IMAGE_REF"
+    [TEMPO_IMAGE]="$tempo_image" [TEMPO_IMAGE_REF]="$tempo_ref"
     [PROMETHEUS_IMAGE]="$prom_image" [PROMETHEUS_IMAGE_REF]="$VA_GRAFANA_PROMETHEUS_IMAGE_REF"
     [NODE_EXPORTER_IMAGE]="$ne_image" [NODE_EXPORTER_IMAGE_REF]="$VA_GRAFANA_NODE_EXPORTER_IMAGE_REF"
     [GRAFANA_SECRET_KEY]="$secret"
     [GRAFANA_ROOT_URL]="https://$VA_HOST/"
     [LOKI_PUSH_HASH]="$hash"
+    [TEMPO_PUSH_HASH]="$tempo_hash"
+    [GRAFANA_PROVISIONING_SUM]="$(grafana_provisioning_sum)"
     [VA_SITE_ADDRS]="$(app_site_addrs)"
   )
   while IFS= read -r line || [ -n "$line" ]; do
@@ -297,7 +364,7 @@ grafana_password_ok() {
 }
 
 # grafana_fallback_password_file <file>: write a generated password into <file>: the one already in
-# the credentials file, or a new one, then kept there next to the Loki push login.
+# the credentials file, or a new one, then kept there next to the Loki and Tempo push logins.
 grafana_fallback_password_file() {
   local gen
   gen="$(grafana_cred_value 'Password: ')"
@@ -305,7 +372,8 @@ grafana_fallback_password_file() {
     gen="$(openssl rand -hex 16)" || return 1
     [[ "$gen" =~ ^[0-9a-f]{32}$ ]] || return 1
     gen="Rc9$gen"
-    grafana_write_credentials "$(grafana_cred_value 'Loki push password: ')" "$gen" || return 1
+    grafana_write_credentials "$(grafana_cred_value 'Loki push password: ')" "$gen" \
+      "$(grafana_cred_value 'Tempo push password: ')" || return 1
   fi
   printf '%s' "$gen" >"$1"
 }
@@ -468,8 +536,8 @@ grafana_exposable() {
   [ "$rc" -eq 0 ]
 }
 
-# app_expose: first puts the stack back into setup state (marker removed, Grafana and Loki on the
-# loopback ports only) and waits until Grafana, Loki and Prometheus answer. That makes a retry after
+# app_expose: first puts the stack back into setup state (marker removed, Grafana, Loki and Tempo on
+# the loopback ports only) and waits until Grafana, Loki, Tempo and Prometheus answer. That makes a retry after
 # a failed or interrupted expose recover on its own, and it is where the checks can be made. Then it
 # refuses unless grafana_exposable holds, so a Grafana with its default password, an open signup or
 # anonymous access is never put on the internet.
@@ -481,6 +549,7 @@ app_expose() {
   fi
   grafana_wait_for_api || return 1
   grafana_wait_ready "$VA_GRAFANA_LOKI_URL/ready" Loki || return 1
+  grafana_wait_ready "$VA_GRAFANA_TEMPO_URL/ready" Tempo || return 1
   grafana_wait_ready "$VA_GRAFANA_PROMETHEUS_URL/-/ready" Prometheus || return 1
   if ! grafana_exposable; then
     log "grafana: refusing to expose, the default password, signup or anonymous access is open or unreadable"
@@ -500,16 +569,18 @@ app_expose() {
 }
 
 # Grafana must be healthy over HTTPS on the server's own name with a valid certificate, and the Loki
-# push path there must ask for its credential (401), which says that the proxy serves both
-# containers' labels. The body is captured first: a pipe into a reader can fail curl with error 23
-# under pipefail.
+# push path and the Tempo traces path there must each ask for their credential (401), which says
+# that the proxy serves all three containers' labels. The body is captured first: a pipe into a
+# reader can fail curl with error 23 under pipefail.
 app_ready_check() {
-  local body code
+  local body code path
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/api/health")" || return 1
   [ "$(jq -r '.database // empty' <<<"$body" 2>/dev/null)" = ok ] || return 1
-  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" \
-    -X POST "https://$VA_HOST$VA_GRAFANA_PUSH_PATH")" || return 1
-  [ "$code" = 401 ]
+  for path in "$VA_GRAFANA_PUSH_PATH" "$VA_GRAFANA_TRACE_PATH"; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" \
+      -X POST "https://$VA_HOST$path")" || return 1
+    [ "$code" = 401 ] || return 1
+  done
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains, so
@@ -545,23 +616,90 @@ grafana_env_set() {
   printf '%s' "$out" >"$1"
 }
 
+# grafana_env_put <file> <key> <value>: like grafana_env_set, and the line added at the end when
+# the file has none.
+grafana_env_put() {
+  if grep -q "^$2=" "$1"; then
+    grafana_env_set "$1" "$2" "$3"
+  else
+    printf '%s=%s\n' "$2" "$3" >>"$1"
+  fi
+}
+
+# grafana_write_trace_configs: tempo.yaml and Grafana's data sources, as this code holds them. Only
+# these two: rc update never rewrites loki.yaml or the Prometheus files, so it never changes what an
+# existing server's Loki or Prometheus accepts.
+grafana_write_trace_configs() {
+  local c
+  c="$(app_data_dir)/config"
+  mkdir -p "$c/tempo" "$c/grafana/datasources" &&
+    write_atomic "$c/tempo/tempo.yaml" 0644 <"$VA_APP_DIR/tempo.yaml" &&
+    write_atomic "$c/grafana/datasources/vps-apps.yaml" 0644 <"$VA_APP_DIR/provisioning/datasources.yaml"
+}
+
+# app_update_host: rc update's first hook. A server installed by an earlier release gets tempo.yaml
+# and the Tempo data source before compose starts Tempo (grafana_write_trace_configs).
+app_update_host() {
+  grafana_write_trace_configs
+}
+
+# app_fill_env <env-file>: rc update's hook for a server installed before Tempo. When the .env has
+# no Tempo credential, it makes one as app_prepare does (the password already in the credentials
+# file, else a new one; its hash from the running proxy), writes the credentials file first, keeping
+# the Loki and admin logins, then adds the hash. The Tempo image tag and ingestion rate are added
+# when missing; rc update then resolves TEMPO_IMAGE from the tag. Every other line is kept, and a
+# key already there is never changed.
+app_fill_env() {
+  local add="" pw hash
+  if ! grep -q '^TEMPO_PUSH_HASH=' "$1"; then
+    pw="$(grafana_push_password 'Tempo push password: ')" || return 1
+    hash="$(printf '%s\n' "$pw" | grafana_hash_password)" || return 1
+    grafana_write_credentials "$(grafana_cred_value 'Loki push password: ')" \
+      "$(grafana_cred_value 'Password: ')" "$pw" || return 1
+    add+="TEMPO_PUSH_HASH='$hash'"$'\n'
+  fi
+  grep -q '^TEMPO_IMAGE_REF=' "$1" || add+="TEMPO_IMAGE_REF=$VA_GRAFANA_TEMPO_IMAGE_REF"$'\n'
+  grep -q '^TEMPO_INGESTION_RATE_BYTES=' "$1" || add+="TEMPO_INGESTION_RATE_BYTES=$VA_GRAFANA_TEMPO_RATE_BYTES"$'\n'
+  [ -n "$add" ] || return 0
+  # A last line without its newline gets one first, so the new lines are lines of their own.
+  {
+    cat "$1"
+    [ -z "$(tail -c 1 "$1")" ] || printf '\n'
+    printf '%s' "$add"
+  } | write_atomic "$1" 0600
+}
+
 # app_update_env <env-file> <out-file>: rc update's hook. Writes to <out-file> what the app .env
 # becomes: every image re-resolved from its tag (lib/images.sh), then Grafana moved to the newest
-# release line of its major the registry has (grafana_newest_minor), and never to another major.
-# A Grafana tag that is not a release line (set by hand) stays as it resolved. <env-file> itself is
-# not written. Fails when an image cannot be resolved; a failed lookup of a newer line keeps the line.
+# release line of its major the registry has (grafana_newest_minor) and Tempo to the newest release
+# of its major (grafana_tempo_newest), never to another major, and GRAFANA_PROVISIONING_SUM set to
+# what this code holds. A tag that is not a release line or a release (set by hand) stays as it
+# resolved. <env-file> itself is not written. Fails when an image cannot be resolved; a failed
+# lookup of a newer release keeps the one there.
 app_update_env() {
   local ref image found new major
   resolve_env_images "$1" "$2" || return 1
   ref="$(sed -n 's/^GRAFANA_IMAGE_REF=//p' "$2" | tail -n 1)"
   image="$(sed -n 's/^GRAFANA_IMAGE=//p' "$2" | tail -n 1)"
-  [[ "$ref" =~ ^.+:[0-9]+\.[0-9]+$ ]] || return 0
-  found="$(grafana_newest_minor "$ref" "$image")" || return 0
-  new="${found%% *}"
-  if [ "$new" != "$ref" ]; then
-    grafana_env_set "$2" GRAFANA_IMAGE_REF "$new" || return 1
-    grafana_env_set "$2" GRAFANA_IMAGE "${found#* }" || return 1
-    major="${ref##*:}"
-    echo "rc update: Grafana moves to the ${new##*:} release line, the newest of Grafana ${major%%.*}"
+  if [[ "$ref" =~ ^.+:[0-9]+\.[0-9]+$ ]] && found="$(grafana_newest_minor "$ref" "$image")"; then
+    new="${found%% *}"
+    if [ "$new" != "$ref" ]; then
+      grafana_env_set "$2" GRAFANA_IMAGE_REF "$new" || return 1
+      grafana_env_set "$2" GRAFANA_IMAGE "${found#* }" || return 1
+      major="${ref##*:}"
+      echo "rc update: Grafana moves to the ${new##*:} release line, the newest of Grafana ${major%%.*}"
+    fi
   fi
+  ref="$(sed -n 's/^TEMPO_IMAGE_REF=//p' "$2" | tail -n 1)"
+  image="$(sed -n 's/^TEMPO_IMAGE=//p' "$2" | tail -n 1)"
+  if [[ "$ref" =~ ^.+:[0-9]+\.[0-9]+\.[0-9]+$ ]] && found="$(grafana_tempo_newest "$ref" "$image")"; then
+    new="${found%% *}"
+    if [ "$new" != "$ref" ]; then
+      grafana_env_set "$2" TEMPO_IMAGE_REF "$new" || return 1
+      grafana_env_set "$2" TEMPO_IMAGE "${found#* }" || return 1
+      major="${ref##*:}"
+      echo "rc update: Tempo moves to ${new##*:}, the newest release of Tempo ${major%%.*}"
+    fi
+  fi
+  grafana_env_put "$2" GRAFANA_PROVISIONING_SUM "$(grafana_provisioning_sum)"
 }

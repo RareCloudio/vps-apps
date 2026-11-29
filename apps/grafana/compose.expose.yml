@@ -1,5 +1,6 @@
 # After exposure: the caddy labels serve Grafana on the server's names (VA_SITE_ADDRS in the app .env)
-# and, on the same names, Loki's push path only, behind basic auth. caddy-docker-proxy merges the two
+# and, on the same names, Loki's push path and Tempo's traces path only, each behind its own basic
+# auth. caddy-docker-proxy merges the two
 # containers' labels into one site block, and Caddy runs the handle block before the catch-all
 # reverse_proxy (https://caddyserver.com/docs/caddyfile/directives#directive-order). The path matcher
 # is exact, so Loki's query API and every other Loki path are never public: they reach Grafana, which
@@ -33,6 +34,21 @@ services:
       caddy.handle: /loki/api/v1/push
       caddy.handle.basic_auth.loki: ${LOKI_PUSH_HASH:?LOKI_PUSH_HASH is not set}
       caddy.handle.reverse_proxy: "{{upstreams 3100}}"
+
+  tempo:
+    networks:
+      - default
+      - web
+    # Tempo's OTLP over HTTP traces path only, with its own credential: user tempo, its bcrypt hash
+    # made by caddy hash-password at install or by the rc update that added Tempo. The plain
+    # password is in /root/vps-apps-credentials.txt. /v1/traces is the path every OTLP exporter
+    # appends to OTEL_EXPORTER_OTLP_ENDPOINT, so clients set only https://<host>. Tempo's query API
+    # (3200) is never public.
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.handle: /v1/traces
+      caddy.handle.basic_auth.tempo: ${TEMPO_PUSH_HASH:?TEMPO_PUSH_HASH is not set}
+      caddy.handle.reverse_proxy: "{{upstreams 4318}}"
 
 networks:
   web:

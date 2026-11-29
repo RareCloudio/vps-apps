@@ -1,6 +1,6 @@
-# Grafana with Loki (logs), Prometheus (metrics) and node-exporter (this server's own metrics). The
-# secrets and image digests come from the .env under /opt/vps-apps-data/grafana (compose reads it
-# through --env-file); the image defaults only keep the file valid on its own. The config files
+# Grafana with Loki (logs), Tempo (traces), Prometheus (metrics) and node-exporter (this server's
+# own metrics). The secrets and image digests come from the .env under /opt/vps-apps-data/grafana
+# (compose reads it through --env-file); the image defaults only keep the file valid on its own. The config files
 # mounted below are the ones in this directory, copied to /opt/vps-apps-data/grafana/config by
 # app.sh. Reached through compose.setup.yml before exposure and compose.expose.yml after.
 #
@@ -14,7 +14,8 @@
 #
 # The memory limits keep one heavy query from starving the rest on a 2 GB server. At idle the
 # processes hold about 200 MB (Grafana), 45 MB (Loki), 37 MB (Prometheus), 32 MB (the agent) and
-# 8 MB (node-exporter) of anonymous memory, measured on 13.3.2, 3.7.11, 3.16.0 and 1.13.1.
+# 8 MB (node-exporter) of anonymous memory, measured on 13.3.2, 3.7.11, 3.16.0 and 1.13.1. Tempo
+# holds about 24 MB at idle and 65 MB while it refuses a flood over its ingestion limit (3.1.1).
 name: vps-apps-grafana
 
 services:
@@ -23,6 +24,7 @@ services:
     restart: unless-stopped
     depends_on:
       - loki
+      - tempo
       - prometheus
     environment:
       # Grafana reads GF_<SECTION>_<KEY> over its config file
@@ -50,6 +52,10 @@ services:
       # Grafana's own /metrics needs no login by default and nothing here scrapes it.
       GF_METRICS_ENABLED: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/vps-apps-dashboards/server.json
+      # Grafana reads its provisioned data sources only when it starts. app.sh writes the checksum
+      # of those files here (grafana_provisioning_sum), so when rc update brings new ones, compose
+      # sees a changed environment and recreates Grafana, which then reads them. Grafana ignores it.
+      VA_PROVISIONING_SUM: ${GRAFANA_PROVISIONING_SUM:-}
       # Go's garbage collector works harder before the container's memory limit is reached.
       GOMEMLIMIT: 512MiB
     mem_limit: 640m
@@ -75,6 +81,23 @@ services:
       # The image's data path, owned by its loki user (https://grafana.com/docs/loki/v3.7.x/setup/install/docker/).
       - loki_data:/loki
       - /opt/vps-apps-data/grafana/config/loki:/etc/loki/vps-apps:ro
+
+  # Tempo publishes only X.Y.Z tags, so app.sh holds it on major version 3 (grafana_tempo_newest).
+  tempo:
+    image: ${TEMPO_IMAGE:-grafana/tempo:3.1.1}
+    restart: unless-stopped
+    # -config.expand-env fills ${...} in tempo.yaml from this environment
+    # (https://grafana.com/docs/tempo/latest/configuration/#use-environment-variables-in-the-configuration).
+    command: ["-target=all", "-config.file=/etc/tempo/vps-apps/tempo.yaml", "-config.expand-env=true"]
+    environment:
+      GOMEMLIMIT: 100MiB
+      # Spans a second, in bytes (tempo.yaml).
+      TEMPO_INGESTION_RATE_BYTES: ${TEMPO_INGESTION_RATE_BYTES:-250000}
+    mem_limit: 128m
+    volumes:
+      # The write-ahead log and the blocks, owned by the image's tempo user.
+      - tempo_data:/var/tempo
+      - /opt/vps-apps-data/grafana/config/tempo:/etc/tempo/vps-apps:ro
 
   # Prometheus 3 sets GOMEMLIMIT from the container's memory limit on its own (--auto-gomemlimit).
   prometheus:
@@ -125,5 +148,6 @@ services:
 volumes:
   grafana_data:
   loki_data:
+  tempo_data:
   prometheus_data:
   prometheus_agent_data:

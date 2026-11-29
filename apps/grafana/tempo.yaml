@@ -1,0 +1,57 @@
+# Tempo in single binary mode (-target=all) on the local filesystem, from Tempo's own single binary
+# example (example/docker-compose/single-binary/tempo.yaml in grafana/tempo 3.1.1), without its
+# metrics-generator and MCP server, and with retention and ingestion limits for a small server.
+# app.sh copies this file to /opt/vps-apps-data/grafana/config/tempo/ and compose.yml mounts that
+# directory read-only. Tempo refuses to start on a key it does not know, so a typo fails the start.
+#
+# Tempo runs without authentication (one tenant). Only its OTLP over HTTP traces path is reachable
+# from the internet, through Caddy with basic auth (compose.expose.yml); Grafana reads Tempo's query
+# API on the internal network. OTLP over gRPC is not configured, so nothing listens on 4317.
+server:
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          # 0.0.0.0 inside the container, so Caddy reaches it on the web network. Nothing publishes
+          # 4318 on the host.
+          endpoint: "0.0.0.0:4318"
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+# Traces are deleted after 15 days, as logs (loki.yaml) and metrics (prometheus.yml) are. In single
+# binary mode the backend scheduler plans the retention jobs and the backend worker runs them, and
+# each has its own copy of the setting (docs/sources/tempo/configuration/manifest.md in 3.1.1), so
+# both are set.
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 360h
+backend_worker:
+  compaction:
+    block_retention: 360h
+
+# Retention bounds traces by age only; like Loki, Tempo has no size-based retention. The ingestion
+# rate is what bounds the disk. It comes from TEMPO_INGESTION_RATE_BYTES in the app .env (Tempo runs
+# with -config.expand-env): 250000 bytes a second, Loki's 0.25 MB/s, at most about 21 GB of spans a
+# day before compression. A push over the limit gets HTTP 429, which OTLP exporters retry after a
+# while. Tempo's own default is 30 MB/s. The burst stays at 8 MB, as Loki's, above what an
+# OpenTelemetry Collector or Alloy batch usually holds.
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: ${TEMPO_INGESTION_RATE_BYTES:-250000}
+      burst_size_bytes: 8000000
+
+# Tempo reports anonymous usage statistics to Grafana Labs by default.
+usage_report:
+  reporting_enabled: false
