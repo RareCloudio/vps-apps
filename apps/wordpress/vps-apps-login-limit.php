@@ -149,7 +149,9 @@ function vps_apps_ll_succeeded( $user_login = '', $user = null ) {
 	if ( '' === $addr ) {
 		return;
 	}
-	if ( $user && user_can( $user, 'manage_options' ) ) {
+	// Only a real WP_User is asked: another plugin may fire wp_login with any object, and
+	// user_can() on one that is not a WP_User is a fatal error.
+	if ( $user instanceof WP_User && user_can( $user, 'manage_options' ) ) {
 		delete_transient( vps_apps_ll_key( $addr ) );
 	}
 	vps_apps_ll_release();

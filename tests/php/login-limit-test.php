@@ -87,12 +87,26 @@ $wpdb = new FakeWpdb();
 
 // The users of the simulated site: "admin" can manage options (an administrator), "reader" cannot
 // (a subscriber, or any other account someone could be given).
+class WP_User {
+    public $user_login;
+    public $caps;
+    public function __construct($login, $caps) {
+        $this->user_login = $login;
+        $this->caps = $caps;
+    }
+}
 $users = [
-    'admin' => (object) ['user_login' => 'admin', 'caps' => ['manage_options', 'read']],
-    'reader' => (object) ['user_login' => 'reader', 'caps' => ['read']],
+    // What another plugin could pass to wp_login: an object that is not a WP_User.
+    'other' => (object) ['user_login' => 'other', 'caps' => ['manage_options']],
+    'admin' => new WP_User('admin', ['manage_options', 'read']),
+    'reader' => new WP_User('reader', ['read']),
 ];
+// The real user_can() calls $user->has_cap(), a fatal error on an object that is not a WP_User.
 function user_can($user, $cap) {
-    return is_object($user) && in_array($cap, $user->caps, true);
+    if (!($user instanceof WP_User)) {
+        throw new Error('user_can() on an object that is not a WP_User');
+    }
+    return in_array($cap, $user->caps, true);
 }
 
 require __DIR__ . '/../../apps/wordpress/vps-apps-login-limit.php';
@@ -332,6 +346,14 @@ for ($i = 1; $i <= 7; $i++) {
 check('without an address nothing is counted', $transients === [] && $GLOBALS['locks'] === []);
 check('without an address the right password logs in', login(null, RIGHT) === 'ok');
 check('a malformed address counts as no address', vps_apps_ll_addr_of('not an address') === '');
+
+// Another plugin fires wp_login with an object that is not a WP_User: no fatal error, nothing cleared.
+$transients = [];
+for ($i = 1; $i <= 4; $i++) {
+    login(A, "wrong-$i");
+}
+check('a login with an object that is not a WP_User does not fail', login(A, RIGHT, 'other') === 'ok');
+check('and it clears nothing', state(A)['fails'] === 4);
 
 if ($failed > 0) {
     echo "$failed case(s) failed\n";

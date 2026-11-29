@@ -1424,9 +1424,11 @@ wp_lock_steps() {
   # A throwaway subscriber on a test server, with a throwaway hex password: on the command line is
   # fine for it, unlike the install password.
   printf 'Reader-%s' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >"$rpw"
+  # Set before the create: a create that times out may still have made the user, and the cleanup
+  # must then remove it (deleting a user that does not exist only fails that one command).
+  WP_READER_MADE=yes
   vcmd_t 300 "$(wp_cli_cmd user create "$WP_READER" "$WP_READER@example.invalid" --role=subscriber \
     "--user_pass=$(cat "$rpw")" --porcelain)" >/dev/null 2>&1 || { fail "wp user create $WP_READER failed"; return 1; }
-  WP_READER_MADE=yes
   out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
   [[ "$out" == "302 https://$HOST/wp-admin/"* ]] ||
     { fail "the subscriber's login from this PC answered '$out', expected a 302 into /wp-admin/"; return 1; }
@@ -1561,7 +1563,7 @@ check_18_grafana() {
     # Grafana counts a refused basic-auth request as a failed login from this PC's address, and
     # five of those in 5 minutes lock the address (the per-address protection this app turns on),
     # which would refuse the admin's own login at the end of this check. Two per run leaves room
-    # for a rerun inside the window.
+    # for one rerun inside the window; a third run inside it locks this PC, and the last step says so.
     n=$((n + 1))
     for p in - "$lk"; do
       [ "$p" = - ] || [ "$n" -le 2 ] || continue
@@ -1626,6 +1628,10 @@ EOF
   [ "$out" = "ok 5" ] ||
     NOTE="${NOTE:+$NOTE; }the VPS's address was still locked from an earlier run: refused after ${out#ok } checked wrong logins, not 5"
   code="$(gf_get admin "$GF_PW" /api/user)"
+  if [ "$code" != 200 ] && grep -q 'login-attempt.blocked' "$BODY"; then
+    fail "this PC's address is locked in Grafana by earlier runs of this check (their Loki probes count as wrong logins): wait 5 minutes and run it again"
+    return 1
+  fi
   [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
   rm -f "$lk" "$bad" "$GF_PW"
   say "grafana: Grafana, Loki and Prometheus are not reachable from outside, and listen on loopback only"
