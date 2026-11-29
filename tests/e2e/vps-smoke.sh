@@ -1509,7 +1509,7 @@ gf_push() {
 }
 
 check_18_grafana() {
-  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a
+  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a n=0
   GF_PW="$TMP/app.pw"
   [ "$APP" = grafana ] || { fail "needs --app grafana"; return 1; }
   ensure_ready || return 1
@@ -1557,7 +1557,14 @@ check_18_grafana() {
   say "grafana: Loki's query API is not public, not even with the push credential"
   for path in /loki/api/v1/labels '/loki/api/v1/query_range?query=%7Bjob%3D%22vps-smoke%22%7D' \
     /loki/api/v1/push/../labels /loki/api/v1/tail /ready /metrics; do
+    # Every path is tried without a credential; only the first two also with the push credential.
+    # Grafana counts a refused basic-auth request as a failed login from this PC's address, and
+    # five of those in 5 minutes lock the address (the per-address protection this app turns on),
+    # which would refuse the admin's own login at the end of this check. Two per run leaves room
+    # for a rerun inside the window.
+    n=$((n + 1))
     for p in - "$lk"; do
+      [ "$p" = - ] || [ "$n" -le 2 ] || continue
       if [ "$p" = - ]; then
         : >"$BODY"
         code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 "https://$HOST$path" 2>/dev/null)" || code=000
