@@ -30,13 +30,17 @@ The code in this repository:
   the HTTPS proxy, Docker, swap, the kernel settings and the login message;
 - the `rc` command (`bin/rc`, `bin/rc.d/`);
 - each app's setup (`apps/`): how it creates the admin account, keeps sign-up closed, stores its
-  secrets and is put on the internet, its compose files, and the runner apps' registration page;
+  secrets and is put on the internet, its compose files, and the server page (`apps/_page-common/`:
+  its login, the root password check and its limit on wrong passwords, and the pages of the runner
+  apps and Qdrant);
 - the first-boot recipe (`recipe/`, `bin/render-recipe`) and the bootstrap it installs;
 - this repository's CI (`.github/workflows/`), since its code runs as root on servers.
 
 For example: a way to reach an app before its admin account exists, a port that should be closed
 and is not, a password or token on a command line, in a log or in a file others can read, a way to
-open sign-up, or a way around the runner page's login or token checks.
+open sign-up, a way around the server page's login, its limit on wrong passwords or the runner
+page's token checks, or a way for the page to read more than it should (a password hash, root's
+files).
 
 ## What is not
 

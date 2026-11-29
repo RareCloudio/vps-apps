@@ -1,17 +1,20 @@
 # After exposure: the caddy labels serve the page on the server's own name and every extra domain
-# (VA_SITE_ADDRS), all behind Caddy's basic auth with the user admin and the bcrypt hash of the order
-# password (RUNNER_PAGE_AUTH_HASH, made by app_create_admin). Compose refuses to start the page here
-# without that hash, so it is never served without the login. The credential stops at Caddy: the
-# Authorization header is not passed to the page. The page joins only the proxy's network.
+# (VA_SITE_ADDRS). The page has its own login (apps/_page-common/pagelib.py): without a session it
+# shows only the login form, which takes the server's root password, checked by the host's password
+# check service. app_expose refuses to add these labels until the page, asked in its own container,
+# proves that. The page joins only the proxy's network.
 services:
   page:
     networks:
       - web
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
-      caddy.basic_auth.admin: ${RUNNER_PAGE_AUTH_HASH:?RUNNER_PAGE_AUTH_HASH is not set}
       caddy.reverse_proxy: "{{upstreams 8080}}"
-      caddy.reverse_proxy.header_up: "-Authorization"
+      # The proxy reads a request body (up to 16 KiB, the page takes 4) whole before it passes the
+      # request on, so a client that trickles its body holds a proxy goroutine, not one of the page's
+      # 16 slots. Checked with Caddy 2.11.4, the one in caddy-docker-proxy 2.13.1:
+      # https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#request_buffers
+      caddy.reverse_proxy.request_buffers: 16KiB
 
 networks:
   web:

@@ -10,6 +10,11 @@
 #      resolve_env_images: write the new content to the second file, change nothing else, fail when
 #      something cannot be resolved). Both .env files are resolved first and written only when both
 #      resolved, so a failure leaves every image as it was and nothing is pulled or restarted.
+#   3. An app with an app_update_host hook first brings what it keeps on the host (users, systemd
+#      units) to what this code needs; a failure stops rc update before any image or .env changes.
+#      An app with an app_update_check hook proves, once everything is up, that the app is still safe
+#      (the server page's login, for the apps that serve one); a failure makes rc update fail, and the
+#      hook itself leaves the app closed.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
 rc_update() {
@@ -20,6 +25,10 @@ rc_update() {
   needrestart_protect || echo "rc update: could not write $(p /etc/needrestart/conf.d/vps-apps.conf)" >&2
   proxy="$(p /opt/vps-apps-data/proxy)"
   app_env="$(p "/opt/vps-apps-data/$VA_APP/.env")"
+  if declare -F app_update_host >/dev/null && ! app_update_host; then
+    echo "rc update: could not bring the host side of $VA_APP up to date, nothing changed" >&2
+    exit 1
+  fi
   if declare -F app_fill_env >/dev/null && ! app_fill_env "$app_env"; then
     echo "rc update: could not add the new settings to $app_env, nothing changed" >&2
     exit 1
@@ -45,5 +54,9 @@ rc_update() {
   rc_compose up -d
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" pull
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" up -d
+  if declare -F app_update_check >/dev/null && ! app_update_check; then
+    echo "rc update: $VA_APP did not pass its check after the update and was left closed; see $(p /var/log/vps-apps-install.log)" >&2
+    exit 1
+  fi
   echo "updated"
 }

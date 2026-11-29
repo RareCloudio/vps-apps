@@ -284,6 +284,42 @@ APP
   refute_grep -q 'imagetools' "$STUB_TMP/docker.log"
 }
 
+@test "rc update runs the app's app_update_host first, and a failure there stops it before anything changes" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_host() { echo host >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/host_fail" ]; }
+app_fill_env() { echo fill >>"$STUB_TMP/order.log"; }
+app_update_check() { echo check >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/host_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not bring the host side of n8n up to date, nothing changed"* ]]
+  [ "$(cat "$STUB_TMP/order.log")" = host ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q 'imagetools\| pull$\| up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/host_fail" "$STUB_TMP/order.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/order.log")" = "$(printf 'host\nfill\ncheck')" ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+@test "rc update runs app_update_check once the app and the proxy are up, and fails when it fails" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_check() { echo "check after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"n8n did not pass its check after the update and was left closed"* ]]
+  [[ "$output" != *updated ]]
+  grep -qE '^check after: compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/order.log"
+}
+
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
   real_n8n_app
   printf '%s\n' "N8N_IMAGE=docker.n8n.io/n8nio/n8n@$ZEROS" N8N_IMAGE_REF=docker.n8n.io/n8nio/n8n:latest \
@@ -379,7 +415,8 @@ APP
   run "$MOTD_SRC"
   [ "$status" -eq 0 ]
   refute_grep -qF 'S3cretMarker' <<<"$output"
-  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v 'password you set')
+  # The text may name the password you set and the server's root password, never read one.
+  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v "password you set\|server's root password")
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {
@@ -639,43 +676,44 @@ motd_for() {
   [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
 }
 
-@test "the motd names the Qdrant dashboard, and always points to the credentials file for the generated API key" {
-  local hint="  API key: generated on this server, in /root/vps-apps-credentials.txt"
+@test "the motd names the Qdrant server page and dashboard, and always points to the credentials file for the generated API key" {
+  local hint="  API key: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
+  [[ "$output" == *"  Server page: https://app.example.com/_server/, log in with the server's root password"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
   refute_grep -q 'Login:' <<<"$output"
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
   refute_grep -qF 'owner@example.org' <<<"$output"
   mkdir -p "$(p /root)"
   printf 'Dashboard: https://app.example.com/dashboard\nAPI key: %s\n' "$(printf 'd%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
 }
 
-@test "the motd names the runner page login and where to register, for each runner app" {
+@test "the motd names the runner page login, the root password, and where to register, for each runner app" {
   motd_for ghrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner registration token from GitHub."* ]]
   refute_grep -qF 'owner@example.org' <<<"$output"
   motd_for glrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner authentication token (glrt-) from GitLab."* ]]
   refute_grep -q 'GitHub' <<<"$output"
 }
 
-@test "the motd keeps the runner's register line when the page login is a generated one" {
+@test "on a runner server the motd names the root password even when an earlier release left a generated login" {
   local app
   mkdir -p "$(p /root)"
   printf 'Username: admin\nPassword: %s\n' "$(printf 'c%.0s' $(seq 35))" >"$(p /root/vps-apps-credentials.txt)"
   for app in ghrunner glrunner; do
     motd_for "$app"
-    [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
+    [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
     [[ "$output" == *"  Register the runner: https://app.example.com/, with a"* ]]
-    refute_grep -q 'Login:' <<<"$output"
+    refute_grep -q 'does not meet' <<<"$output"
     refute_grep -qF "$(printf 'c%.0s' $(seq 35))" <<<"$output"
   done
 }
@@ -684,7 +722,7 @@ motd_for() {
   local app
   mkdir -p "$(p /root)"
   : >"$(p /root/vps-apps-credentials.txt)"
-  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui ghrunner glrunner; do
+  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui; do
     motd_for "$app"
     [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
     refute_grep -q 'Login:' <<<"$output"
