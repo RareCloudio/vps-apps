@@ -844,8 +844,7 @@ APP
   # stop, then start: the app goes down before its database, and comes up after it.
   grep -qE "^compose -f .*/n8n/compose\.yml -f .*/n8n/compose\.expose\.yml --env-file .*/opt/vps-apps-data/n8n/\.env stop$" "$STUB_TMP/docker.log"
   [ "$(grep -nE ' stop$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -nE ' start$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" ]
-  run grep -cE ' restart$' "$STUB_TMP/docker.log"
-  [ "$output" = 0 ]
+  [ "$(grep -cE ' restart$' "$STUB_TMP/docker.log" || true)" = 0 ]
   grep -qxF 'check app.example.com' "$STUB_TMP/ready.log"
   [ "${lines[-1]}" = ready ]
   # The proxy and the images are left alone.
