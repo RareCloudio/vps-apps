@@ -784,3 +784,75 @@ STUB
   [[ "$output" == *"no container or service named nosuch"* ]]
   refute_grep -q 'logs --tail' "$STUB_TMP/docker.log"
 }
+
+# ready_hook: the stub app gets a ready check that logs each call and passes unless
+# $STUB_TMP/not_ready exists.
+ready_hook() {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_ready_check() { echo "check $VA_HOST" >>"$STUB_TMP/ready.log"; [ ! -e "$STUB_TMP/not_ready" ]; }
+APP
+}
+
+@test "rc restart restarts the app's containers, then waits for the app's own ready check" {
+  ready_hook
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  grep -qE "^compose -f .*/n8n/compose\.yml -f .*/n8n/compose\.expose\.yml --env-file .*/opt/vps-apps-data/n8n/\.env restart$" "$STUB_TMP/docker.log"
+  grep -qxF 'check app.example.com' "$STUB_TMP/ready.log"
+  [ "${lines[-1]}" = ready ]
+  # The proxy and the images are left alone.
+  refute_grep -qE 'pull|up -d|proxy' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart exits 1 and says so when the app does not answer in time" {
+  ready_hook
+  : >"$STUB_TMP/not_ready"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
+  [[ "$output" == *"rc logs"* ]]
+  grep -q restart "$STUB_TMP/docker.log"
+}
+
+@test "rc restart refuses while the install is still running, and touches nothing" {
+  ready_hook
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/site-mode"
+  run "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc restart refuses before the app serves on its domain" {
+  ready_hook
+  printf '%s' failed:app_expose >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed >"$STATE/site-mode"
+  run "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not serving yet"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc restart after a failed ready check of the install still restarts" {
+  ready_hook
+  printf '%s' failed:ready-check >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  grep -q ' restart$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart takes no argument and RC_RESTART_WAIT must be a number" {
+  run "$RC" restart n8n
+  [ "$status" -eq 2 ]
+  run env RC_RESTART_WAIT=soon "$RC" restart
+  [ "$status" -eq 2 ]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "the rc usage names rc restart" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc restart +restart' <<<"$output"
+}

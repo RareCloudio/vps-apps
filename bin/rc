@@ -22,6 +22,7 @@ rc_usage() {
     echo "  rc status                         the install status and the app's containers"
     echo "  rc logs [service]                 follow the app's logs"
     echo "  rc update                         refresh each image to its tag's newest digest and restart"
+    echo "  rc restart                        restart the app's containers and wait until it answers"
     echo "  rc domain add <domain>            serve the app on one more domain"
     echo "  rc port open <port>[/tcp|/udp]    open a host or container port"
     echo "  rc port close <port>[/tcp|/udp]   close it again"

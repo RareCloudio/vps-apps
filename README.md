@@ -215,13 +215,16 @@ GitLab Runner runs from the newest release at install, pinned to that version. `
 rc status                       install status and the app's containers
 rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
+rc restart                      restart the app's containers and wait until the app answers
 rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-On the Docker server, extra domains go on your own containers with the labels above. WordPress serves one address only, so `rc domain add` refuses there.
+`rc restart` restarts the app's own containers as they are, with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. It refuses while the install is still running.
+
+On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. WordPress serves one address only, so `rc domain add` refuses there.
 
 ## How it works
 
