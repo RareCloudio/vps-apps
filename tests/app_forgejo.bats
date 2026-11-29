@@ -208,19 +208,6 @@ fake_api() {
   esac
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && {
-      echo "$d/docker"
-      return 0
-    }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -229,7 +216,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -272,6 +259,7 @@ server_pw() {
 }
 
 @test "Git LFS is on, signed with the secret from the .env, and stored in the data volume" {
+  need_real_docker
   unset FORGEJO_REQUIRE_SIGNIN_VIEW
   app_prepare
   s="$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")"
@@ -500,6 +488,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "the merged config: Forgejo knows its HTTPS name, its SSH port, and that signup and the installer are off" {
+  need_real_docker
   # The shell's own values would win over the .env in compose; keep the test about the .env.
   unset FORGEJO_REQUIRE_SIGNIN_VIEW
   app_prepare
@@ -532,6 +521,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "the web sign-in asks for Forgejo's own image captcha, before and after exposure" {
+  need_real_docker
   app_prepare
   for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
     # shellcheck disable=SC2086 # two file names
@@ -546,6 +536,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "a password logs in over the API and git only before exposure; once exposed, those take tokens" {
+  need_real_docker
   app_prepare
   # app_create_admin proves the password with a basic login on loopback and deletes its setup token
   # with it, so the setup stack keeps Forgejo's default.
@@ -563,6 +554,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "a REQUIRE_SIGNIN_VIEW set to false in the .env is the one Forgejo gets" {
+  need_real_docker
   unset FORGEJO_REQUIRE_SIGNIN_VIEW
   app_prepare
   sed -i 's/^FORGEJO_REQUIRE_SIGNIN_VIEW=true$/FORGEJO_REQUIRE_SIGNIN_VIEW=false/' "$DATA/.env"
@@ -575,6 +567,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "compose refuses to start Forgejo without the secret key or the URL settings" {
+  need_real_docker
   app_prepare
   for k in FORGEJO_SECRET_KEY FORGEJO_ROOT_URL FORGEJO_DOMAIN; do
     cp "$DATA/.env" "$BATS_TEST_TMPDIR/env.bak"
@@ -587,6 +580,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "before exposure only loopback 3000 is published: no SSH port, no caddy label, no proxy network" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services.forgejo.ports | length' <<<"$cfg")" = 1 ]
@@ -599,6 +593,7 @@ PINNED_SPELLINGS=(
 }
 
 @test "after exposure: the caddy label on the host, the web network, and only the git SSH port published" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.forgejo.labels.caddy' <<<"$cfg")" = f.example.com ]

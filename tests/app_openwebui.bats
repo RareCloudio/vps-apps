@@ -137,16 +137,6 @@ fake_openwebui() {
   }
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -155,7 +145,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -253,6 +243,7 @@ signups() {
 }
 
 @test "Open WebUI's settings: sign-up off, new users pending, login on, the secret, the CORS origins, secure cookies, no telemetry" {
+  need_real_docker
   local f="$APP_DIR/compose.yml"
   grep -qE '^\s+ENABLE_SIGNUP: "false"$' "$f"
   grep -qE '^\s+ENABLE_OAUTH_SIGNUP: "false"$' "$f"
@@ -282,6 +273,7 @@ signups() {
 }
 
 @test "a new install starts with the Ollama and OpenAI connections off, so nothing calls a dead address" {
+  need_real_docker
   f="$APP_DIR/compose.yml"
   grep -qE '^\s+ENABLE_OLLAMA_API: "false"$' "$f"
   grep -qE '^\s+ENABLE_OPENAI_API: "false"$' "$f"
@@ -311,6 +303,7 @@ signups() {
 }
 
 @test "the setup override publishes 8080 on loopback only, and nothing joins the proxy network before exposure" {
+  need_real_docker
   grep -qF '"127.0.0.1:8080:8080"' "$APP_DIR/compose.setup.yml"
   refute_grep -qi 'caddy' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
   refute_grep -qE '^\s+- web$|external: true' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
@@ -324,6 +317,7 @@ signups() {
 }
 
 @test "the expose override keeps the default network, joins web, labels exactly the names and publishes no port" {
+  need_real_docker
   grep -qF 'caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}' "$APP_DIR/compose.expose.yml"
   grep -qF 'caddy.reverse_proxy: "{{upstreams 8080}}"' "$APP_DIR/compose.expose.yml"
   refute_grep -qE 'https?://|:443' "$APP_DIR/compose.expose.yml"

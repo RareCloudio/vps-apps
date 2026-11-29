@@ -231,16 +231,6 @@ fake_qdrant() {
   }
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -249,7 +239,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -347,6 +337,7 @@ merged_config() {
 }
 
 @test "Qdrant loads the config file read-only with --config-path, keeps its data in volumes and sends no telemetry" {
+  need_real_docker
   local f="$APP_DIR/compose.yml"
   grep -qF 'command: ["./entrypoint.sh", "--config-path", "/qdrant/config/vps-apps/vps-apps.yaml"]' "$f"
   grep -qF -- '- /opt/vps-apps-data/qdrant/config:/qdrant/config/vps-apps:ro' "$f"
@@ -372,6 +363,7 @@ merged_config() {
 }
 
 @test "the setup override publishes the REST port on loopback only, gRPC nowhere, and nothing joins the proxy network" {
+  need_real_docker
   grep -qF '"127.0.0.1:6333:6333"' "$APP_DIR/compose.setup.yml"
   refute_grep -q '6334' "$APP_DIR"/compose*.yml
   refute_grep -qi 'caddy' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
@@ -390,6 +382,7 @@ merged_config() {
 }
 
 @test "the expose override joins web, labels exactly the names for the REST port and the page, and publishes no port" {
+  need_real_docker
   grep -qF 'caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}' "$APP_DIR/compose.expose.yml"
   grep -qF 'caddy.reverse_proxy: "{{upstreams 6333}}"' "$APP_DIR/compose.expose.yml"
   refute_grep -qE '^[^#]*(https?://|:443)' "$APP_DIR/compose.expose.yml"
@@ -428,6 +421,7 @@ merged_config() {
 }
 
 @test "exposed, Qdrant refuses to start unless its settings file has an api_key of 64 hex characters, then runs the image's command" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.qdrant.entrypoint[0:2] | join(" ")' <<<"$cfg")" = "/bin/sh -c" ]
@@ -471,6 +465,7 @@ merged_config() {
 }
 
 @test "the server page runs unprivileged, with the key's copy, the status and the auth socket read-only, and the inbox" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r .services.page.user <<<"$cfg")" = "$ME_UID:$ME_GID" ]

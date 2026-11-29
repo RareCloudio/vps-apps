@@ -190,19 +190,6 @@ line_of() {
   grep -nE "$1" "$EVENTS" | head -n1 | cut -d: -f1
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && {
-      echo "$d/docker"
-      return 0
-    }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -212,7 +199,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" --profile cli config --format json
 }
@@ -311,6 +298,7 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
 }
 
 @test "the PHP upload limits are raised and the file is mounted read-only into PHP's conf.d" {
+  need_real_docker
   app_prepare
   [ "$(stat -c %a "$DATA/php.ini")" = 644 ]
   grep -qxF 'upload_max_filesize = 64M' "$DATA/php.ini"
@@ -341,6 +329,7 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
 }
 
 @test "the login limit plugin is written on every run and mounted read-only as a must-use plugin" {
+  need_real_docker
   app_prepare
   [ "$(stat -c %a "$DATA/vps-apps-login-limit.php")" = 644 ]
   cmp "$DATA/vps-apps-login-limit.php" "$APP_DIR/vps-apps-login-limit.php"
@@ -505,6 +494,7 @@ EOF
 }
 
 @test "merged setup config: loopback 8080 for WordPress only, no labels, nothing else published" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = "cli,db,wordpress" ]
@@ -518,6 +508,7 @@ EOF
 }
 
 @test "merged expose config: WordPress on default and web with the host label, no published port" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.wordpress.networks | keys | join(",")' <<<"$cfg")" = "default,web" ]
@@ -537,6 +528,7 @@ EOF
 }
 
 @test "merged expose config: the xmlrpc.php matcher and its 403 sit next to the reverse proxy" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.wordpress.labels["caddy.@xmlrpc.path"]' <<<"$cfg")" = "/xmlrpc.php /xmlrpc.php/*" ]
@@ -547,6 +539,7 @@ EOF
 }
 
 @test "merged config: WordPress knows its HTTPS address, and WP-CLI gets the same environment" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
@@ -567,6 +560,7 @@ EOF
 }
 
 @test "a new install turns off the theme and plugin file editors (DISALLOW_FILE_EDIT), for WP-CLI too" {
+  need_real_docker
   app_prepare
   grep -qxF 'WP_DISALLOW_FILE_EDIT=true' "$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"
@@ -578,6 +572,7 @@ EOF
 }
 
 @test "a server installed before keeps its file editors: no WP_DISALLOW_FILE_EDIT line defines nothing" {
+  need_real_docker
   app_prepare
   grep -vE '^WP_DISALLOW_FILE_EDIT=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old.env"
   cat "$BATS_TEST_TMPDIR/old.env" >"$DATA/.env"
@@ -638,6 +633,7 @@ needs_php_and_docker() {
 }
 
 @test "merged config: MariaDB root stays on localhost, upgrades itself and has a real healthcheck" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services.db.environment.MARIADB_ROOT_HOST' <<<"$cfg")" = localhost ]

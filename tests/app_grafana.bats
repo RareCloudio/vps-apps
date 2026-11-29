@@ -238,16 +238,6 @@ fake_http() {
   esac
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -256,7 +246,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -447,6 +437,7 @@ env_get() {
 }
 
 @test "every published port is on loopback, and nothing joins the proxy network or carries a label before exposure" {
+  need_real_docker
   refute_grep -qi 'caddy' <(yaml_of compose.setup.yml) <(yaml_of compose.yml)
   refute_grep -qE '^\s+- web$|external: true' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
   # Every port mapping in every file names 127.0.0.1.
@@ -471,6 +462,7 @@ env_get() {
 }
 
 @test "the expose override joins Grafana and Loki to web with the labels, and publishes only Prometheus on loopback" {
+  need_real_docker
   mkdir -p "$(p /etc/vps-apps)"
   printf 'logs.example.org\n' >"$(p /etc/vps-apps/domains)"
   app_prepare
@@ -507,6 +499,7 @@ env_get() {
 }
 
 @test "node-exporter and the agent run in the host's network namespace, listening on loopback only" {
+  need_real_docker
   app_prepare
   grep -qF -- '- --web.listen-address=127.0.0.1:9100' "$APP_DIR/compose.yml"
   grep -qF -- '- --web.listen-address=127.0.0.1:9091' "$APP_DIR/compose.yml"
@@ -524,6 +517,7 @@ env_get() {
 }
 
 @test "Grafana's settings: the root URL, the secret key, no signup, no anonymous access, secure cookies, no public metrics" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   env='.services.grafana.environment'
@@ -542,6 +536,7 @@ env_get() {
 }
 
 @test "wrong logins are limited per username and per client address, before and after exposure" {
+  need_real_docker
   app_prepare
   for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
     # shellcheck disable=SC2086 # two file names
@@ -602,6 +597,7 @@ env_get() {
 }
 
 @test "a new install takes 0.25 MB of logs a second; a server installed before keeps 4" {
+  need_real_docker
   app_prepare
   grep -qxF 'LOKI_INGESTION_RATE_MB=0.25' "$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"

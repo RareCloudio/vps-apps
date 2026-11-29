@@ -117,16 +117,6 @@ exec_stdin_of() {
   cat "$BATS_TEST_TMPDIR/exec_stdin.$((n - 1))"
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -135,7 +125,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -198,6 +188,7 @@ UK_REPO=louislam/uptime-kuma
 }
 
 @test "the database is SQLite by env, so Uptime Kuma never shows its database setup page" {
+  need_real_docker
   grep -qE '^\s+UPTIME_KUMA_DB_TYPE: sqlite$' "$APP_DIR/compose.yml"
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
@@ -208,6 +199,7 @@ UK_REPO=louislam/uptime-kuma
 }
 
 @test "the setup override publishes 3001 on loopback only, and nothing joins the proxy network before exposure" {
+  need_real_docker
   grep -qF '"127.0.0.1:3001:3001"' "$APP_DIR/compose.setup.yml"
   refute_grep -qi 'caddy' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
   refute_grep -qE '^\s+- web$|external: true' "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.yml"
@@ -221,6 +213,7 @@ UK_REPO=louislam/uptime-kuma
 }
 
 @test "the expose override keeps the default network, joins web, labels the names and publishes no port" {
+  need_real_docker
   mkdir -p "$(p /etc/vps-apps)"
   printf 'status.example.org\n' >"$(p /etc/vps-apps/domains)"
   app_prepare

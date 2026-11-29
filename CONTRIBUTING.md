@@ -183,7 +183,9 @@ it fail, then write the code. Your file should cover what the other app tests co
 - `app_ready_check`, `app_domain_added`, and what `rc update` does with the image.
 
 A few tests run a real `docker compose config`, `node`, `python3` (the runner page) or `perl`
-(the needrestart file), and skip when the tool is missing. CI has them all.
+(the needrestart file), and skip when the tool is missing. CI has them all. Check for the tool in
+the test itself (`need_real_docker`, in `tests/test_helper.bash`, for Docker): a `skip` inside
+`run` or `$(...)` ends only that subshell, and the test goes on and fails.
 
 ### 7. Run the smoke test on a real server
 
