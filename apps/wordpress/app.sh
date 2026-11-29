@@ -67,16 +67,44 @@ wp_secret() {
   printf '%s' "$s"
 }
 
-# app_prepare: php.ini and the login limit plugin on every run, then the .env, created once. An
-# existing .env is kept as it is, so every secret stays byte-identical on a re-run. Every image is
-# resolved and every secret made before anything is written. The host goes into PHP code (WP_HOME),
-# so it must be a plain name.
-#
-# The plugin (vps-apps-login-limit.php, in this directory) limits wrong logins, which WordPress core
-# does not. compose.yml mounts it read-only into wp-content/mu-plugins, where WordPress loads every
-# file without a way to turn it off from the admin, and every start mounts it again (rc update and
-# rc domain add included). Docker makes the mount point inside the site volume; the image copies
-# WordPress around it on its first start and leaves mu-plugins alone afterwards.
+# wp_write_mounted_files: the two files compose.yml mounts from the data directory, written again
+# from this release on every call, so a rerun is safe:
+#   - php.ini, PHP's upload limits;
+#   - vps-apps-login-limit.php, the plugin that limits wrong logins, which WordPress core does not.
+#     compose.yml mounts it read-only into wp-content/mu-plugins, where WordPress loads every file
+#     without a way to turn it off from the admin, and every start mounts it again. Docker makes the
+#     mount point inside the site volume; the image copies WordPress around it on its first start and
+#     leaves mu-plugins alone afterwards.
+# Before this release compose.yml used Docker's short bind syntax, which makes an empty directory at
+# a missing source path and mounts that; a later write_atomic would then land inside it. So an
+# empty directory at either path is removed first. A directory with anything in it is refused, never
+# removed: it is not ours to delete.
+wp_write_mounted_files() {
+  local data f
+  data="$(app_data_dir)"
+  mkdir -p "$data"
+  for f in php.ini vps-apps-login-limit.php; do
+    if [ -d "$data/$f" ] && ! rmdir "$data/$f" 2>/dev/null; then
+      echo "wordpress: $data/$f is a directory with files in it, where the file compose.yml mounts belongs; move it away, then run the command again" >&2
+      log "wordpress: $data/$f is a directory with files in it, not the file compose.yml mounts"
+      return 1
+    fi
+    write_atomic "$data/$f" 0644 <"$VA_APP_DIR/$f" || return 1
+  done
+}
+
+# app_fill_env <env-file>: rc update's first hook (bin/rc.d/update.sh), called before any image is
+# resolved and before the stack is recreated. rc update never runs app_prepare, so a server moved to
+# this code from a release without the login limit gets the plugin (and php.ini) here. The .env
+# itself needs nothing new and is left as it is.
+app_fill_env() {
+  wp_write_mounted_files
+}
+
+# app_prepare: php.ini and the login limit plugin on every run (wp_write_mounted_files), then the
+# .env, created once. An existing .env is kept as it is, so every secret stays byte-identical on a
+# re-run. Every image is resolved and every secret made before anything is written. The host goes
+# into PHP code (WP_HOME), so it must be a plain name.
 app_prepare() {
   local data wp_image cli_image db_image line key out="" k
   if ! valid_hostname "${VA_HOST:-}"; then
@@ -84,9 +112,7 @@ app_prepare() {
     return 1
   fi
   data="$(app_data_dir)"
-  mkdir -p "$data"
-  write_atomic "$data/php.ini" 0644 <"$VA_APP_DIR/php.ini" || return 1
-  write_atomic "$data/vps-apps-login-limit.php" 0644 <"$VA_APP_DIR/vps-apps-login-limit.php" || return 1
+  wp_write_mounted_files || return 1
   [ ! -f "$data/.env" ] || return 0
 
   wp_image="$(resolve_image_digest "$VA_WORDPRESS_IMAGE_REF")" || return 1
