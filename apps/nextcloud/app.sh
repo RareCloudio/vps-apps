@@ -379,14 +379,30 @@ nc_admin_email() {
   return 0
 }
 
+# nc_occ_limited <seconds> <occ args...>: nc_occ for a command that can run for a long time or hang,
+# stopped after <seconds> by timeout inside the container (coreutils, in the Debian base of the
+# image), with a KILL 10 seconds after the TERM. The limit has to be inside the container: killing
+# docker compose exec on the host leaves php running there. Exits 124 or 137 when it was stopped.
+nc_occ_limited() {
+  local limit="$1"
+  shift
+  app_compose exec -T -u www-data nextcloud timeout -k 10 "$limit" php occ --no-interaction "$@" </dev/null
+}
+
+# nc_timed_out <exit code>: the code is the one timeout gives when it stopped the command.
+nc_timed_out() {
+  [ "$1" -eq 124 ] || [ "$1" -eq 137 ]
+}
+
 # nc_store_apps: each app of VA_NC_STORE_APPS that is not installed yet is installed from the app
 # store and enabled (occ app:install, which picks the newest release that supports the Nextcloud
 # version this server runs: https://docs.nextcloud.com/server/34/admin_manual/occ_apps.html). An app
 # that is there but disabled is left so: someone turned it off. The app store is on the internet,
-# so a failure is logged and the next app tried; it never fails the caller, and the next rc update
-# tries again.
+# and occ downloads from it with no time limit of its own, so each install is stopped after
+# VA_NC_APP_INSTALL_LIMIT seconds (180: an app is a few MB). A failure or a timeout is logged and
+# the next app tried; it never fails the caller, and the next rc update tries again.
 nc_store_apps() {
-  local apps app out
+  local apps app out rc limit="${VA_NC_APP_INSTALL_LIMIT:-180}"
   if ! apps="$(nc_occ_json app:list)"; then
     log "nextcloud: cannot read the app list, so ${VA_NC_STORE_APPS[*]} were not checked"
     return 0
@@ -396,8 +412,12 @@ nc_store_apps() {
     if jq -e --arg a "$app" '[(.enabled, .disabled) | objects | has($a)] | any' <<<"$apps" >/dev/null 2>&1; then
       continue
     fi
-    if out="$(nc_occ app:install "$app" 2>&1)"; then
+    rc=0
+    out="$(nc_occ_limited "$limit" app:install "$app" 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ]; then
       log "nextcloud: installed and enabled $app"
+    elif nc_timed_out "$rc"; then
+      log "nextcloud: installing $app from the app store timed out after $limit seconds, rc update tries again"
     else
       log "nextcloud: could not install $app from the app store, rc update tries again: $(head -n 1 <<<"$out" | head -c 200)"
     fi
@@ -405,39 +425,50 @@ nc_store_apps() {
   return 0
 }
 
-# nc_repair: the two runs the Administration overview asks for on a fresh install and after an
-# upgrade: the database indices the schema has and the database lacks (occ db:add-missing-indices,
-# https://docs.nextcloud.com/server/34/admin_manual/occ_database.html), then the repair steps,
-# the expensive ones too, such as the mimetype migrations (occ maintenance:repair
-# --include-expensive). Both are safe to run again. Fails when one of them failed, after logging it.
-nc_repair() {
-  local rc=0
-  nc_occ db:add-missing-indices >/dev/null 2>&1 || { log "nextcloud: db:add-missing-indices failed"; rc=1; }
-  nc_occ maintenance:repair --include-expensive >/dev/null 2>&1 ||
-    { log "nextcloud: maintenance:repair --include-expensive failed"; rc=1; }
-  return "$rc"
+# nc_occ_run <seconds> <occ args...>: one limited occ run whose output is not needed. Prints
+# "done", "timed out" or "failed", and logs the last two.
+nc_occ_run() {
+  local limit="$1" rc=0
+  shift
+  nc_occ_limited "$limit" "$@" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "done"
+  elif nc_timed_out "$rc"; then
+    log "nextcloud: $* timed out after $limit seconds"
+    echo "timed out"
+  else
+    log "nextcloud: $* failed"
+    echo failed
+  fi
 }
 
-# nc_image: the Nextcloud image this server runs, from the .env.
-nc_image() {
-  sed -n 's/^NEXTCLOUD_IMAGE=//p' "$(app_data_dir)/.env" | tail -n 1
+# nc_add_indices <seconds>, nc_migrate_mimetypes <seconds>: the two runs the Administration
+# overview asks for: the database indices the schema has and the database lacks (occ
+# db:add-missing-indices, https://docs.nextcloud.com/server/34/admin_manual/occ_database.html),
+# and the repair steps with the expensive ones, which are the mimetype migrations (occ
+# maintenance:repair --include-expensive). Both are safe to run again, and one stopped by its
+# limit leaves nothing half done: Postgres rolls back an index it was still building when the
+# connection goes, and each repair step starts over on the next run. Each prints what nc_occ_run
+# prints.
+nc_add_indices() {
+  nc_occ_run "$1" db:add-missing-indices
 }
 
-# nc_record_repair: remember the image the repair ran on (maintained-image), so rc update runs it
-# again only once the image changed.
-nc_record_repair() {
-  nc_image | write_atomic "$(app_data_dir)/maintained-image" 0644
+nc_migrate_mimetypes() {
+  nc_occ_run "$1" maintenance:repair --include-expensive
 }
 
 # nc_finish_setup: the end of the setup, before exposure: the admin's email, Calendar and Contacts,
 # then the indices and the repair, so the Administration overview has nothing to ask on day one.
-# Nothing here fails the install.
+# On a new, empty instance both runs take seconds; VA_NC_SETUP_REPAIR_LIMIT (600 seconds each) only
+# stops one that hangs, early enough to leave the install most of its time. Nothing here fails the
+# install.
 nc_finish_setup() {
+  local limit="${VA_NC_SETUP_REPAIR_LIMIT:-600}"
   nc_admin_email
   nc_store_apps
-  if nc_repair; then
-    nc_record_repair
-  fi
+  nc_add_indices "$limit" >/dev/null
+  nc_migrate_mimetypes "$limit" >/dev/null
   return 0
 }
 
@@ -457,26 +488,71 @@ nc_wait_for_occ() {
   done
 }
 
+# nc_pending_maintenance: what occ setupchecks reports as waiting, one word per line: "indices"
+# when its DatabaseHasMissingIndices check is not a success, "mimetypes" when its
+# MimeTypeMigrationAvailable check is not. The JSON output (--output=json) is
+# {category: {check class: {name, severity, ...}}}; the class names are matched, since the names
+# are translated (core/Command/SetupChecks.php and apps/settings/lib/SetupChecks/ in
+# https://github.com/nextcloud/server/tree/v34.0.6). occ setupchecks exits 1 whenever any check is
+# not a success, so its exit code only says whether it was stopped. Some checks make HTTP requests,
+# hence the limit (VA_NC_SETUPCHECKS_LIMIT, 300 seconds). Fails when it was stopped or its answer
+# cannot be read.
+nc_pending_maintenance() {
+  local out rc=0 limit="${VA_NC_SETUPCHECKS_LIMIT:-300}"
+  out="$(nc_occ_limited "$limit" setupchecks --output=json 2>/dev/null)" || rc=$?
+  ! nc_timed_out "$rc" || return 1
+  out="$(tail -n 1 <<<"$out")"
+  jq -er 'if type == "object" then
+      [.[] | objects | to_entries[] | select((.value | type) == "object" and .value.severity != "success")
+        | .key | split("\\") | last
+        | if . == "DatabaseHasMissingIndices" then "indices" elif . == "MimeTypeMigrationAvailable" then "mimetypes" else empty end]
+      | .[]
+    else error("not an object") end' <<<"$out" 2>/dev/null || [ "$?" -eq 4 ]
+}
+
 # app_after_update: for rc update, once the stack runs the new images. When Nextcloud answers, the
-# admin's email and the store apps are made sure of as at setup, and the indices and the repair run
-# when the image is not the one they last ran on (a server installed before they were recorded
-# included). Says on stdout what it did or could not do, and never fails: what is left is done by
-# the next rc update.
+# admin's email and the store apps are made sure of as at setup. Then occ setupchecks decides
+# (nc_pending_maintenance): occ db:add-missing-indices runs only when it reports missing indices,
+# and occ maintenance:repair --include-expensive only when it reports mimetype migrations. On a
+# large server both can take long and slow Nextcloud while users are on it, so neither runs
+# without a reason; each is stopped after VA_NC_UPDATE_REPAIR_LIMIT seconds (3600: an index on a
+# large file table can take many minutes). Says in one line on stdout what it did or skipped, and
+# never fails: what is left is done by the next rc update.
 app_after_update() {
+  local pending idx mime limit="${VA_NC_UPDATE_REPAIR_LIMIT:-3600}" r
   if ! nc_wait_for_occ; then
     echo "rc update: Nextcloud is not ready yet, so its database indices and repair steps wait for the next rc update"
     return 0
   fi
   nc_admin_email
   nc_store_apps
-  if [ "$(cat "$(app_data_dir)/maintained-image" 2>/dev/null)" != "$(nc_image)" ]; then
-    echo "rc update: adding missing database indices and running Nextcloud's repair steps"
-    if nc_repair; then
-      nc_record_repair
-    else
-      echo "rc update: Nextcloud's repair did not finish (see /var/log/vps-apps-install.log), rc update tries again"
-    fi
+  if ! pending="$(nc_pending_maintenance)"; then
+    echo "rc update: cannot read Nextcloud's setup checks, so the database indices and the mimetype migrations wait for the next rc update"
+    return 0
   fi
+  if ! grep -qx indices <<<"$pending" && ! grep -qx mimetypes <<<"$pending"; then
+    echo "rc update: Nextcloud reports no missing database indices and no mimetype migrations, so neither ran"
+    return 0
+  fi
+  idx="no missing database indices"
+  if grep -qx indices <<<"$pending"; then
+    r="$(nc_add_indices "$limit")"
+    case "$r" in
+      done) idx="added the missing database indices" ;;
+      "timed out") idx="adding the missing database indices timed out after $limit seconds, the next rc update tries again" ;;
+      *) idx="adding the missing database indices failed, the next rc update tries again" ;;
+    esac
+  fi
+  mime="no mimetype migrations to run"
+  if grep -qx mimetypes <<<"$pending"; then
+    r="$(nc_migrate_mimetypes "$limit")"
+    case "$r" in
+      done) mime="ran the mimetype migrations" ;;
+      "timed out") mime="the mimetype migrations timed out after $limit seconds, the next rc update tries again" ;;
+      *) mime="the mimetype migrations failed, the next rc update tries again" ;;
+    esac
+  fi
+  echo "rc update: Nextcloud: $idx; $mime"
   return 0
 }
 

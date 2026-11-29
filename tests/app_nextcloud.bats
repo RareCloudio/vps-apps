@@ -93,7 +93,30 @@ fake_password_from_env() {
 #   NC/add_fail     user:add fails with a generic error; NC/config_fail: config:system:set fails
 #   NC/registration the registration app is enabled
 #   NC/noise        a PHP notice line comes before every JSON answer
+#   NC/hang_<name> the occ command (appinstall, indices, repair, setupchecks) hangs; the fake runs a
+#                  real timeout with the limit the call gives, around a sleep that outlasts it
+#   NC/missing_indices, NC/mimetypes: occ setupchecks reports them
 fake_occ() {
+  local -a argv=("$@")
+  local i limit="" hang=""
+  for i in "${!argv[@]}"; do
+    if [ "${argv[i]}" = timeout ] && [ "${argv[i + 1]}" = -k ]; then
+      limit="${argv[i + 3]}"
+      break
+    fi
+  done
+  case "$*" in
+    *" app:install "*) hang=appinstall ;;
+    *" db:add-missing-indices") hang=indices ;;
+    *" maintenance:repair --include-expensive") hang=repair ;;
+    *" setupchecks --output=json") hang=setupchecks ;;
+  esac
+  if [ -n "$hang" ] && [ -e "$NC/hang_$hang" ]; then
+    # Without a limit in the call, the hang would last forever: the test fails instead.
+    [ -n "$limit" ] || { echo "no limit on $hang" >>"$NC/unlimited"; return 99; }
+    timeout -k 1 "$limit" sleep 30
+    return
+  fi
   if [ -e "$NC/noise" ] && [[ "$*" == *"--output=json" ]]; then
     echo 'PHP Deprecated:  Something is deprecated in /var/www/html/lib/base.php on line 1'
   fi
@@ -133,6 +156,19 @@ fake_occ() {
     *" maintenance:repair --include-expensive")
       [ ! -e "$NC/repair_fail" ] || return 1
       echo ' - Repair mime types'
+      ;;
+    *" setupchecks --output=json")
+      local idx=success mime=success
+      [ ! -e "$NC/missing_indices" ] || idx=warning
+      [ ! -e "$NC/mimetypes" ] || mime=warning
+      [ ! -e "$NC/setupchecks_garbage" ] || { echo 'not json'; return 1; }
+      jq -cn --arg idx "$idx" --arg mime "$mime" '{
+        "database": {"OCA\\Settings\\SetupChecks\\DatabaseHasMissingIndices": {"name": "Database missing indices", "severity": $idx, "description": "x", "descriptionParameters": [], "linkToDoc": null}},
+        "files": {"OCA\\Settings\\SetupChecks\\MimeTypeMigrationAvailable": {"name": "Mimetype migrations available", "severity": $mime, "description": "x", "descriptionParameters": [], "linkToDoc": null}},
+        "security": {"OCA\\Settings\\SetupChecks\\Other": {"name": "Other", "severity": "warning", "description": "x", "descriptionParameters": [], "linkToDoc": null}}
+      }'
+      # occ setupchecks exits 1 when any check is not a success.
+      return 1
       ;;
     *" status --output=json")
       if [ -e "$NC/occ_down" ]; then
@@ -955,26 +991,50 @@ set_up() {
   [ "$(occ_calls 'user:setting')" -eq 0 ]
 }
 
-@test "setup ends with the missing indices and the expensive repair, after the apps, and records the image" {
+@test "setup ends with the missing indices and the expensive repair, after the apps" {
   set_up
   con="$(line_of 'app:install contacts')"
   idx="$(line_of 'occ --no-interaction db:add-missing-indices')"
   rep="$(line_of 'occ --no-interaction maintenance:repair --include-expensive')"
   expose_up="$(line_of "compose.expose.yml --env-file $DATA/.env up -d")"
   [ "$con" -gt 0 ] && [ "$con" -lt "$idx" ] && [ "$idx" -lt "$rep" ] && [ "$rep" -lt "$expose_up" ]
-  [ "$(cat "$DATA/maintained-image")" = "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" ]
 }
 
-@test "a failed repair never fails the install, and is not recorded, so rc update runs it again" {
+@test "every occ run that can hang has its limit inside the container, not on docker compose exec" {
+  set_up
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 180 php occ --no-interaction app:install calendar$' "$DLOG"
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 600 php occ --no-interaction db:add-missing-indices$' "$DLOG"
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 600 php occ --no-interaction maintenance:repair --include-expensive$' "$DLOG"
+}
+
+@test "an app store install that hangs is stopped at its limit, logged, and the install goes on" {
+  : >"$NC/hang_appinstall"
+  VA_NC_APP_INSTALL_LIMIT=1 set_up
+  [ ! -e "$NC/unlimited" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: installing calendar from the app store timed out after 1 seconds, rc update tries again' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: installing contacts from the app store timed out' "$(p /var/log/vps-apps-install.log)"
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 1 ]
+}
+
+@test "a repair run that hangs at setup is stopped at its limit, logged, and the install goes on" {
+  : >"$NC/hang_indices"
+  : >"$NC/hang_repair"
+  VA_NC_SETUP_REPAIR_LIMIT=1 set_up
+  [ ! -e "$NC/unlimited" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: db:add-missing-indices timed out after 1 seconds' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: maintenance:repair --include-expensive timed out after 1 seconds' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a failed repair never fails the install" {
   : >"$NC/repair_fail"
   set_up
   [ -e "$DATA/exposed" ]
-  [ ! -e "$DATA/maintained-image" ]
   grep -q 'nextcloud: maintenance:repair --include-expensive failed' "$(p /var/log/vps-apps-install.log)"
   rm -f "$NC/repair_fail"
   : >"$NC/indices_fail"
   app_create_admin "$PWF"
-  [ ! -e "$DATA/maintained-image" ]
   grep -q 'nextcloud: db:add-missing-indices failed' "$(p /var/log/vps-apps-install.log)"
 }
 
@@ -986,8 +1046,7 @@ set_up() {
   [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 2 ]
 }
 
-# exposed_server <recorded image>: an exposed Nextcloud with its admin, the apps in place, and the
-# image the repair last ran on recorded (none for an empty argument).
+# exposed_server: an exposed Nextcloud with its admin and the apps in place.
 exposed_server() {
   app_prepare
   installed_with_admin
@@ -995,45 +1054,107 @@ exposed_server() {
   printf enabled >"$NC/app_calendar"
   printf enabled >"$NC/app_contacts"
   printf '%s' owner@example.org >"$NC/admin_email"
-  [ -z "$1" ] || printf '%s' "$1" >"$DATA/maintained-image"
   : >"$DLOG"
 }
 
-@test "rc update on a new image: once occ says Nextcloud is up, the repair runs and the image is recorded" {
-  exposed_server "nextcloud@sha256:$(printf '1%.0s' $(seq 64))"
+@test "rc update with nothing reported by the setup checks runs neither the indices nor the repair" {
+  exposed_server
   run app_after_update
   [ "$status" -eq 0 ]
   st="$(line_of 'occ --no-interaction status --output=json')"
-  idx="$(line_of 'db:add-missing-indices')"
-  [ "$st" -gt 0 ] && [ "$st" -lt "$idx" ]
-  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 1 ]
-  [ "$(cat "$DATA/maintained-image")" = "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" ]
-  [[ "$output" == *"database indices"* ]]
+  sc="$(line_of 'occ --no-interaction setupchecks --output=json')"
+  [ "$st" -gt 0 ] && [ "$st" -lt "$sc" ]
+  grep -qE 'nextcloud timeout -k 10 [0-9]+ php occ --no-interaction setupchecks --output=json$' "$DLOG"
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud reports no missing database indices and no mimetype migrations, so neither ran" ]
   # After exposure occ is the way in: the loopback port is gone.
   refute_grep -q '127.0.0.1:8080' "$CURL_ARGV"
 }
 
-@test "rc update on the same image runs no repair, but installs an app that went missing" {
-  exposed_server ""
-  printf '%s' "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" >"$DATA/maintained-image"
+@test "rc update adds the missing indices when the setup checks report them, and only those" {
+  exposed_server
+  : >"$NC/missing_indices"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 1 ]
+  grep -qE 'nextcloud timeout -k 10 3600 php occ --no-interaction db:add-missing-indices$' "$DLOG"
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: added the missing database indices; no mimetype migrations to run" ]
+}
+
+@test "rc update runs the expensive repair when the setup checks report mimetype migrations, and only that" {
+  exposed_server
+  : >"$NC/mimetypes"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  grep -qE 'nextcloud timeout -k 10 3600 php occ --no-interaction maintenance:repair --include-expensive$' "$DLOG"
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: no missing database indices; ran the mimetype migrations" ]
+}
+
+@test "rc update with both reported runs both, the indices first" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/mimetypes"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(line_of 'db:add-missing-indices')" -lt "$(line_of 'maintenance:repair --include-expensive')" ]
+  [ "$output" = "rc update: Nextcloud: added the missing database indices; ran the mimetype migrations" ]
+}
+
+@test "a repair run that hangs after rc update is stopped at its limit, said in one line, and never fails rc update" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/mimetypes"
+  : >"$NC/hang_indices"
+  VA_NC_UPDATE_REPAIR_LIMIT=1 run app_after_update
+  [ "$status" -eq 0 ]
+  [ ! -e "$NC/unlimited" ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: adding the missing database indices timed out after 1 seconds, the next rc update tries again; ran the mimetype migrations" ]
+}
+
+@test "a failed repair after rc update is said and does not fail rc update" {
+  exposed_server
+  : >"$NC/mimetypes"
+  : >"$NC/repair_fail"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the mimetype migrations failed, the next rc update tries again"* ]]
+}
+
+@test "setup checks that hang or cannot be read skip both runs and say so" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/hang_setupchecks"
+  VA_NC_SETUPCHECKS_LIMIT=1 run app_after_update
+  [ "$status" -eq 0 ]
+  [ ! -e "$NC/unlimited" ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$output" = "rc update: cannot read Nextcloud's setup checks, so the database indices and the mimetype migrations wait for the next rc update" ]
+  rm -f "$NC/hang_setupchecks"
+  : >"$NC/setupchecks_garbage"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [[ "$output" == *"cannot read Nextcloud's setup checks"* ]]
+}
+
+@test "rc update installs an app that went missing" {
+  exposed_server
   rm -f "$NC/app_contacts"
   run app_after_update
   [ "$status" -eq 0 ]
-  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
-  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
   [ "$(occ_calls 'app:install')" -eq 1 ]
   [ "$(cat "$NC/app_contacts")" = enabled ]
 }
 
-@test "rc update on a server installed before the repair was recorded runs it once" {
-  exposed_server ""
-  app_after_update
-  app_after_update
-  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 1 ]
-}
-
 @test "rc update sets the admin email when the admin has none yet, and never changes one" {
-  exposed_server ""
+  exposed_server
   rm -f "$NC/admin_email"
   VA_ADMIN_EMAIL=owner@example.org app_after_update
   [ "$(cat "$NC/admin_email")" = owner@example.org ]
@@ -1043,33 +1164,25 @@ exposed_server() {
 }
 
 @test "rc update while Nextcloud still upgrades waits, bounded, then says so and changes nothing" {
-  exposed_server ""
+  exposed_server
   : >"$NC/upgrade"
+  : >"$NC/missing_indices"
   run app_after_update
   [ "$status" -eq 0 ]
   [[ "$output" == *"Nextcloud is not ready yet"* ]]
   [[ "$output" == *"rc update"* ]]
-  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "$(occ_calls 'setupchecks')" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
   [ "$(occ_calls 'app:install')" -eq 0 ]
-  [ ! -e "$DATA/maintained-image" ]
   rm -f "$NC/upgrade"
   : >"$NC/occ_down"
   run app_after_update
   [ "$status" -eq 0 ]
-  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
-}
-
-@test "a failed repair after rc update is said, not recorded, and does not fail rc update" {
-  exposed_server ""
-  : >"$NC/repair_fail"
-  run app_after_update
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"rc update tries again"* ]]
-  [ ! -e "$DATA/maintained-image" ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
 }
 
 @test "an app list with no disabled app (an empty JSON array) still shows an installed app as installed" {
-  exposed_server ""
+  exposed_server
   : >"$NC/no_disabled"
   run app_after_update
   [ "$status" -eq 0 ]
