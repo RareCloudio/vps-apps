@@ -356,6 +356,37 @@ server_pw() {
   done
 }
 
+@test "the web sign-in asks for Forgejo's own image captcha, before and after exposure" {
+  app_prepare
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    cfg_env() { jq -r --arg k "$1" '.services.forgejo.environment[$k] // "unset"' <<<"$cfg"; }
+    [ "$(cfg_env FORGEJO__service__ENABLE_CAPTCHA)" = true ]
+    [ "$(cfg_env FORGEJO__service__REQUIRE_CAPTCHA_FOR_LOGIN)" = true ]
+    # The image captcha is made by Forgejo itself; no other type calls an outside service.
+    [ "$(cfg_env FORGEJO__service__CAPTCHA_TYPE)" = image ]
+  done
+  refute_grep -qiE 'RECAPTCHA|HCAPTCHA|MCAPTCHA|TURNSTILE' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+}
+
+@test "a password logs in over the API and git only before exposure; once exposed, those take tokens" {
+  app_prepare
+  # app_create_admin proves the password with a basic login on loopback and deletes its setup token
+  # with it, so the setup stack keeps Forgejo's default.
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__service__ENABLE_BASIC_AUTHENTICATION // "unset"' <<<"$cfg")" = unset ]
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__service__ENABLE_BASIC_AUTHENTICATION' <<<"$cfg")" = false ]
+  refute_grep -q 'ENABLE_BASIC_AUTHENTICATION' "$APP_DIR/compose.yml" "$APP_DIR/compose.setup.yml" "$APP_DIR/env.tmpl"
+  # Nothing after exposure logs in with the password: the only basic login is in the admin step.
+  calls='forgejo_login_ok|forgejo_basic_header'
+  in_admin="$(sed -n '/^forgejo_make_admin() {$/,/^}$/p' "$APP_DIR/app.sh" | grep -cE "$calls")"
+  [ "$in_admin" -eq 2 ]
+  # Everywhere else, only the two definitions (comments aside).
+  [ "$(grep -v '^[[:space:]]*#' "$APP_DIR/app.sh" | grep -cE "$calls")" -eq $((in_admin + 2)) ]
+}
+
 @test "a REQUIRE_SIGNIN_VIEW set to false in the .env is the one Forgejo gets" {
   unset FORGEJO_REQUIRE_SIGNIN_VIEW
   app_prepare

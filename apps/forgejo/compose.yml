@@ -37,6 +37,16 @@ services:
       FORGEJO__security__REVERSE_PROXY_TRUSTED_PROXIES: "127.0.0.0/8,::1/128,172.16.0.0/12,192.168.0.0/16"
       FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION: "false"
       FORGEJO__service__ENABLE_REVERSE_PROXY_AUTHENTICATION_API: "false"
+      # Forgejo has no limit on wrong passwords, so the web sign-in asks for a captcha. The image
+      # type is drawn by Forgejo itself and calls no outside service. Forgejo checks it only in the
+      # web sign-in form (routers/web/auth/auth.go, SignInPost) and in sign-up forms, which are off
+      # here; the API and the CLI never see it (modules/setting/service.go and
+      # services/context/captcha.go in 15.0.12;
+      # https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/#service-service). The API and git
+      # stop taking the password once exposed (compose.expose.yml).
+      FORGEJO__service__ENABLE_CAPTCHA: "true"
+      FORGEJO__service__REQUIRE_CAPTCHA_FOR_LOGIN: "true"
+      FORGEJO__service__CAPTCHA_TYPE: image
     volumes:
       - forgejo_data:/var/lib/gitea
 

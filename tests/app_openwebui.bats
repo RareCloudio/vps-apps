@@ -279,6 +279,14 @@ signups() {
   [ "$(jq -r '.services.openwebui.volumes[0] | "\(.source):\(.target)"' <<<"$cfg")" = "openwebui_data:/app/backend/data" ]
 }
 
+@test "two-factor sign-in is left to the admin: nothing here turns it on" {
+  # ENABLE_MFA requires an authenticator of every account in 0.13.5, so the installer's sign-in check
+  # would get an enrollment step instead of a session, and the admin's first sign-in too.
+  refute_grep -qE 'ENABLE_MFA|MFA_' <(grep -v '^\s*#' "$APP_DIR/compose.yml") "$APP_DIR/compose.setup.yml" \
+    "$APP_DIR/compose.expose.yml" "$APP_DIR/env.tmpl"
+  grep -qE '^\s+# .*ENABLE_MFA' "$APP_DIR/compose.yml"
+}
+
 @test "no compose or env file carries an admin password or an address that the database would keep" {
   # WEBUI_ADMIN_PASSWORD would put the password in the container environment; WEBUI_URL is copied
   # into the database on the first start and then never follows rc domain add.
