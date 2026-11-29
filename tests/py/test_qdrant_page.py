@@ -46,7 +46,8 @@ class QdrantPageTest(unittest.TestCase):
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.sock)
         self.listener.listen(8)
-        svc = auth.Service(auth.Checker(CRYPT, shadow, os.path.join(d, "none")), auth.Limiter(), log=lambda a, r: None)
+        svc = auth.Service(auth.Checker(CRYPT, shadow, os.path.join(d, "none"), seen=os.path.join(d, "seen")),
+                           auth.Limiter(), log=lambda a, r: None)
         threading.Thread(target=auth.serve, args=(self.listener, svc), daemon=True).start()
 
         self.key_dir = os.path.join(d, "key")

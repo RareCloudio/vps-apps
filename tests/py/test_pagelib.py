@@ -92,7 +92,8 @@ class PageTest(unittest.TestCase):
         self.auth_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.auth_listener.bind(self.sock)
         self.auth_listener.listen(16)
-        svc = auth.Service(auth.Checker(CRYPT, self.shadow, self.none), auth.Limiter(self.auth_clock),
+        svc = auth.Service(auth.Checker(CRYPT, self.shadow, self.none, seen=self.none + ".seen"),
+                           auth.Limiter(self.auth_clock),
                            self.auth_clock, lambda a, r: self.auth_log.append(f"{a} {r}"))
         threading.Thread(target=auth.serve, args=(self.auth_listener, svc), daemon=True).start()
 
@@ -177,6 +178,22 @@ class TheLogin(PageTest):
         self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
         self.assertEqual(resp.getheader("Cache-Control"), "no-store")
         self.assertEqual(resp.getheader("Referrer-Policy"), "same-origin")
+        # The longest password the check takes (auth.py MAX_PASSWORD, what libxcrypt takes).
+        self.assertEqual(pagelib.MAX_PASSWORD, 511)
+        self.assertIn('maxlength="511"', html)
+
+    def test_every_answer_keeps_other_origins_out_of_the_window_and_the_response(self):
+        # Qdrant's own dashboard shares the page's address: a window it opens gets no handle on the
+        # page, and nothing of the page loads into another site.
+        self.login()
+        for method, path in (("GET", "/login"), ("GET", "/"), ("GET", "/healthz"), ("GET", "/nothing"),
+                             ("POST", "/nothing")):
+            resp, _ = self.request(method, path)
+            self.assertEqual(resp.getheader("Cross-Origin-Opener-Policy"), "same-origin", path)
+            self.assertEqual(resp.getheader("Cross-Origin-Resource-Policy"), "same-origin", path)
+        resp, _ = self.request("GET", "/", cookies=False)
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.getheader("Cross-Origin-Opener-Policy"), "same-origin")
 
     def test_the_root_password_logs_in_with_a_strict_session_cookie_and_shows_the_page(self):
         resp, _ = self.login()
@@ -419,8 +436,21 @@ class TheCookies(PageTest):
         self.assertIn("secret content", html)
 
     def test_parse_cookies_splits_on_semicolons_then_the_first_equals_sign(self):
-        jar = pagelib.parse_cookies(['a=1; b = x=y ; c="q v"; d; =e; a=2', "f=[g]"])
-        self.assertEqual(jar, {"a": "1", "b": "x=y", "c": "q v", "f": "[g]"})
+        jar = pagelib.parse_cookies(['a=1; b = x=y ; c="q v"; d; =e; a=2', "f=[g]", "\tg\t=\t1\t"])
+        self.assertEqual(jar, {"a": "1", "b": "x=y", "c": "q v", "f": "[g]", "g": "1"})
+
+    def test_a_cookie_whose_name_is_ours_only_once_trimmed_of_other_whitespace_never_shadows_ours(self):
+        # A sibling host can set a cookie on the parent domain whose name ends in ours after a Unicode
+        # whitespace character. Only spaces and tabs are trimmed, and a name that is not an RFC 6265
+        # token is skipped, so the real session cookie wins.
+        for ws in ("\x85", "\xa0", "\u2028", "\x0b", "\x0c", "\x1c"):
+            for name in (ws + "__Host-vps_session", "__Host-vps_session" + ws):
+                jar = pagelib.parse_cookies([f"{name}=evil; __Host-vps_session=real"])
+                self.assertEqual(jar.get("__Host-vps_session"), "real", repr(name))
+                self.assertNotIn(name, jar)
+                self.assertNotIn(name.strip(), [k for k in jar if k != "__Host-vps_session"])
+        jar = pagelib.parse_cookies(["a b=1; (x)=2; y\"=3; z/=4; ok=5"])
+        self.assertEqual(jar, {"ok": "5"})
 
 
 class TheSessionCheck(PageTest):

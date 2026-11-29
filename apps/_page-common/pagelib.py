@@ -29,6 +29,10 @@ answers whether this is the server's root password, and keeps the limit on wrong
     an incoming X-Forwarded-For from a client it does not trust:
     https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults).
   - No JavaScript is needed. A page may add a small script, which the policy allows by its hash.
+  - Every answer carries Cross-Origin-Opener-Policy and Cross-Origin-Resource-Policy same-origin:
+    a window another origin opens gets no handle on the page, and no other origin can load its
+    answers. On Qdrant the page shares its origin with Qdrant's own dashboard, which these do not
+    keep out (the README says what that means).
 Standard library only.
 """
 
@@ -58,6 +62,9 @@ MAX_SESSIONS = 32
 MAX_CLIENTS = 16
 # The largest form this library reads.
 MAX_BODY = 4096
+# The longest password the login form takes, auth.py's MAX_PASSWORD (what libxcrypt takes). The
+# browser counts characters, auth.py bytes: a longer one in bytes is a wrong password there.
+MAX_PASSWORD = 511
 # How long a login waits for the password check. It answers one request after another and never
 # waits on purpose (auth.py), so an answer comes within a few crypt calls.
 AUTH_TIMEOUT = 20
@@ -70,6 +77,8 @@ FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 SESSION_COOKIE = "__Host-vps_session"
 CSRF_COOKIE = "__Host-vps_csrf"
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+# A cookie name: an RFC 6265 token (RFC 2616 2.2), any CHAR but controls and separators.
+COOKIE_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 COOKIE_FLAGS = "Path=/; Secure; HttpOnly; SameSite=Strict"
 
 STYLE = (
@@ -194,15 +203,17 @@ def ask_auth(path, address, password):
 def parse_cookies(headers):
     """The cookies of the Cookie headers, name to value, the first of a name kept. Parsed by hand,
     as browsers send them (RFC 6265, 5.4): pairs split on ";", then on the first "=", both sides
-    trimmed, and a value in double quotes taken without them. A pair this cannot read is skipped
-    alone: http.cookies.SimpleCookie drops every cookie of a header that holds one value it does
-    not like, so one odd cookie a parent domain set would end the login."""
+    trimmed of spaces and tabs only, and a value in double quotes taken without them. A pair this
+    cannot read is skipped alone: http.cookies.SimpleCookie drops every cookie of a header that
+    holds one value it does not like, so one odd cookie a parent domain set would end the login. A
+    name that is not a token is skipped too: trimmed of other whitespace (str.strip takes U+0085 and
+    U+00A0), a cookie another host set could take our name and come first."""
     jar = {}
     for header in headers:
         for pair in header.split(";"):
             name, sep, value = pair.partition("=")
-            name, value = name.strip(), value.strip()
-            if not sep or not name:
+            name, value = name.strip(" \t"), value.strip(" \t")
+            if not sep or not COOKIE_NAME.fullmatch(name):
                 continue
             if len(value) >= 2 and value[0] == value[-1] == '"':
                 value = value[1:-1]
@@ -309,6 +320,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # same-origin, not no-referrer: under no-referrer browsers send "Origin: null" with a form's
         # POST (Fetch standard, "append a request Origin header"), which same_origin() refuses.
         self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
@@ -537,7 +550,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             f'<section><h2>Log in</h2><form method="post" action="{esc(self.prefix)}/login">',
             f'<input type="hidden" name="csrf" value="{esc(csrf)}">',
             '<label for="password">The server\'s root password</label>',
-            '<input id="password" name="password" type="password" required maxlength="1024" '
+            f'<input id="password" name="password" type="password" required maxlength="{MAX_PASSWORD}" '
             'autocomplete="current-password" autofocus>',
             '<button type="submit">Log in</button></form>',
             '<p class="hint">The password root logs in with over SSH. It changes when you change root\'s '
