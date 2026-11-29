@@ -169,7 +169,7 @@ Uptime Kuma takes at most 20 logins a minute, counted for everyone together rath
 
 Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a status page is shown on the names you map to it in that status page's own settings.
 
-A **Browser Engine** monitor runs a whole browser and takes about 300 MB of memory for each one, so a small server fits one or two of them.
+The first **Browser Engine** monitor starts a whole browser, Chromium, which takes about 300 MB of memory. Later ones share that browser: each check opens a page in it and closes it again.
 
 `rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Uptime Kuma 2 has no backup or export page of its own, so back up the `vps-apps-uptimekuma_uptime_kuma_data` volume: it holds the monitors, the notifications and their history.
 
@@ -240,16 +240,15 @@ loki.write "rarecloud" {
 }
 ```
 
-Then give Alloy the password and the right to read the journal and Docker's logs, and restart it. Members of the `docker` group control Docker, which on that server is as much as root; leave out the `docker` group and the `discovery.docker`, `discovery.relabel` and `loki.source.docker` blocks if you only want the journal.
+Then give Alloy the password: open `/etc/default/alloy` as root in an editor (`nano /etc/default/alloy`) and add the line `LOKI_PUSH_PASSWORD=<the Loki push password>`, or change it if it is there. An editor keeps the password out of your shell history, and running the steps again does not add a second line. Then make the file readable by root only, give Alloy the right to read the journal and Docker's logs, and restart it. Members of the `docker` group control Docker, which on that server is as much as root; leave out the `docker` group and the `discovery.docker`, `discovery.relabel` and `loki.source.docker` blocks if you only want the journal.
 
 ```bash
-echo 'LOKI_PUSH_PASSWORD=<the Loki push password>' >> /etc/default/alloy
 chmod 600 /etc/default/alloy
 usermod -aG adm,systemd-journal,docker alloy
 systemctl enable alloy && systemctl restart alloy
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is told to slow down and tries again. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
+That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
 Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
 
@@ -270,7 +269,7 @@ docker run -d --name ollama --restart unless-stopped --network vps-apps-openwebu
 docker exec ollama ollama pull <model>
 ```
 
-Local models need at least 4 GB of memory and a 40 GB disk: the Ollama image takes about 8.5 GB and Open WebUI's about 6.5 GB, so a 25 GB disk has about 3 GB left for models. A small model with the default context of 2048 tokens gives an empty answer when you ask it about a file you uploaded: raise **Context Length** in the model's advanced parameters.
+Local models need at least 4 GB of memory and a 40 GB disk: the Ollama image takes about 8.5 GB and Open WebUI's about 6.5 GB, so a 25 GB disk has about 3 GB left for models. With the model's default context length, a small model can give an empty answer when you ask it about a file you uploaded: raise **Context Length** in the model's advanced parameters.
 
 An account you add sees no models until you give it access: in **Admin Panel** > **Settings** > **Models**, open the model and change who can use it.
 
