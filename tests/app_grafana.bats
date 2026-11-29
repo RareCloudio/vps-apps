@@ -541,6 +541,22 @@ env_get() {
     "/etc/grafana/provisioning/datasources:true /etc/grafana/provisioning/dashboards:true /etc/grafana/vps-apps-dashboards:true" ]
 }
 
+@test "wrong logins are limited per username and per client address, before and after exposure" {
+  app_prepare
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    env='.services.grafana.environment'
+    [ "$(jq -r "$env.GF_SECURITY_DISABLE_IP_ADDRESS_LOGIN_PROTECTION" <<<"$cfg")" = false ]
+    # The username check and the protection as a whole stay on Grafana's defaults.
+    [ "$(jq -r "$env.GF_SECURITY_DISABLE_USERNAME_LOGIN_PROTECTION // \"unset\"" <<<"$cfg")" = unset ]
+    [ "$(jq -r "$env.GF_SECURITY_DISABLE_BRUTE_FORCE_LOGIN_PROTECTION // \"unset\"" <<<"$cfg")" = unset ]
+  done
+  # The address Grafana counts is the one Caddy saw: X-Real-IP, set by the proxy, over the client's.
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.grafana.labels["caddy.reverse_proxy.header_up"]' <<<"$cfg")" = "X-Real-IP {remote_host}" ]
+}
+
 @test "no compose or env file carries an admin password, and nothing turns signup or anonymous access on" {
   refute_grep -qiE 'ADMIN_PASSWORD|__FILE|PASSWORD' <(yaml_of compose.yml) <(yaml_of compose.setup.yml) <(yaml_of compose.expose.yml) "$APP_DIR/env.tmpl"
   refute_grep -qE 'ALLOW_SIGN_UP: "true"|ANONYMOUS_ENABLED: "true"|password_policy|DISABLE_LOGIN_FORM|AUTH_PROXY' "$APP_DIR"/compose*.yml

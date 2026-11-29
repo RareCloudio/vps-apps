@@ -32,6 +32,13 @@ services:
       ENABLE_OAUTH_SIGNUP: "false"
       ENABLE_LDAP: "false"
       ENABLE_COMMUNITY_SHARING: "false"
+      # Wrong passwords: Open WebUI refuses sign-ins for an email after 15 tries in 3 minutes
+      # (routers/auths.py, signin_rate_limiter, in 0.13.5). Two-factor sign-in (ENABLE_MFA) stays the
+      # admin's choice and is not set here: in 0.13.5 it requires an authenticator of every account,
+      # signs every device out and asks each account to enroll at its next sign-in, so the installer's
+      # own sign-in check would get an enrollment step instead of a session (utils/auth.py,
+      # create_signin_response, and utils/mfa.py). The admin turns it on in the admin settings,
+      # Authentication, "Require an authenticator for all users".
       # The browser origins allowed for the API and the websocket: https:// and every name the proxy
       # serves (the .env keeps them in step with VA_SITE_ADDRS). Open WebUI reads this one on every
       # start, so rc domain add moves it. Its default is any origin.

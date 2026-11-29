@@ -44,7 +44,8 @@ checks:
   12 rc-port        rc port open/close leaves DOCKER-USER without a stale rule or a duplicate
   13 ssh            sshd on 22, password login and authorized_keys as the VPS shows them
   14 nextcloud      WebDAV as admin answers 207, a wrong password 401 (nextcloud only)
-  15 forgejo        API login as gitadmin, sign-up closed, git SSH on 2222 (forgejo only)
+  15 forgejo        gitadmin is an active admin, the password refused over the API, a captcha on sign-in,
+                   sign-up closed, git SSH on 2222 (forgejo only)
   16 wordpress      wp-login.php as admin, installer closed, registration off, xmlrpc.php 403 (wordpress only)
   17 uptimekuma     setup no longer offered, admin logs in through the proxy (uptimekuma only)
   18 grafana        admin login, signup off, data sources, node metrics, Loki push only with its credential
@@ -1282,19 +1283,43 @@ check_14_nextcloud() {
   [ "$code" = 401 ] || { fail "PROPFIND with a wrong password answered HTTP $code, expected 401"; return 1; }
 }
 
+# fj_cmd <forgejo args>: the remote command that runs Forgejo's CLI in the exposed app container.
+fj_cmd() {
+  printf '%s' 'F=/opt/vps-apps/current/apps/forgejo; docker compose -f "$F/compose.yml" -f "$F/compose.expose.yml"'
+  printf ' %s' '--env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo forgejo' "$@"
+}
+
+# Once exposed, the account password logs in only through the web sign-in form, behind an image
+# captcha a script cannot read, so this check cannot log in with it from outside. The install's own
+# loopback login proved it (app_create_admin). What this check proves from outside: the admin
+# exists, a basic login with the right password is refused on the API, and the sign-in form refuses
+# the right password without the captcha.
 check_15_forgejo() {
   local pwf="$TMP/app.pw" code out
   [ "$APP" = forgejo ] || { fail "needs --app forgejo"; return 1; }
   ensure_ready || return 1
+  say "forgejo: gitadmin is an active site admin"
+  out="$(vcmd "$(fj_cmd admin user list --admin)" 2>/dev/null | tr -d '\r')" || out=""
+  awk 'NR > 1 && $2 == "gitadmin" && $4 == "true" { found = 1 } END { exit !found }' <<<"$out" ||
+    { fail "forgejo admin user list --admin does not list gitadmin as active: $(head -c 200 <<<"$out")"; return 1; }
   app_pw_file "$pwf"
-  say "forgejo: API login as gitadmin"
-  : >"$BODY"
-  code="$(curl_cred gitadmin "$pwf" -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 \
+  say "forgejo: the password does not log in over the API"
+  code="$(curl_cred gitadmin "$pwf" -sS -o /dev/null -w '%{http_code}' --max-time 30 \
     "https://$HOST/api/v1/user" 2>/dev/null)" || code=000
+  [ "$code" = 401 ] || { rm -f "$pwf"; fail "GET /api/v1/user with gitadmin's password answered HTTP $code, expected 401"; return 1; }
+  vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-forgejo --filter label=com.docker.compose.service=forgejo | head -n 1) | grep -qxF FORGEJO__service__ENABLE_BASIC_AUTHENTICATION=false" >/dev/null 2>&1 ||
+    { rm -f "$pwf"; fail "the Forgejo container does not run with ENABLE_BASIC_AUTHENTICATION=false"; return 1; }
+  say "forgejo: the sign-in form asks for the captcha and refuses the right password without it"
+  out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/login" 2>/dev/null)" || out=""
+  { grep -qF 'name="img-captcha-response"' <<<"$out" && grep -qF '/captcha/' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "/user/login shows no image captcha"; return 1; }
+  : >"$BODY"
+  code="$(curl_t -sS --max-time 30 -o "$(winpath "$BODY")" -w '%{http_code}' -H 'Accept-Language: en-US' \
+    --data-urlencode 'user_name=gitadmin' --data-urlencode "password@$(winpath "$pwf")" \
+    "https://$HOST/user/login" 2>/dev/null)" || code=000
   rm -f "$pwf"
-  [ "$code" = 200 ] || { fail "GET /api/v1/user as gitadmin answered HTTP $code"; return 1; }
-  jq -e '.login == "gitadmin" and .is_admin == true' "$BODY" >/dev/null 2>&1 ||
-    { fail "GET /api/v1/user is not the site admin gitadmin: $(head -c 200 "$BODY")"; return 1; }
+  { [ "$code" = 200 ] && grep -qF 'The CAPTCHA code is incorrect.' "$BODY"; } ||
+    { fail "POST /user/login with the right password and no captcha answered HTTP $code, expected 200 with the captcha error"; return 1; }
   say "forgejo: sign-up is closed"
   out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/sign_up" 2>/dev/null)" || out=""
   grep -q 'Registration is disabled' <<<"$out" || { fail "/user/sign_up does not say Registration is disabled"; return 1; }
@@ -1304,8 +1329,25 @@ check_15_forgejo() {
     { fail "ssh-keyscan -p 2222 $HOST returned no host key"; return 1; }
 }
 
+# wp_login_out <password file> [curl args...]: a wp-login.php login as admin from this PC; prints the
+# HTTP status and the redirect address. WP_LOGIN_USER logs in as another user.
+wp_login_out() {
+  local pwf="$1"
+  shift
+  curl_t -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$@" \
+    -b 'wordpress_test_cookie=WP%20Cookie%20check' --data-urlencode "log=${WP_LOGIN_USER:-admin}" \
+    --data-urlencode "pwd@$(winpath "$pwf")" --data-urlencode 'testcookie=1' \
+    "https://$HOST/wp-login.php" 2>/dev/null || true
+}
+
+# wp_cli_cmd <wp args>: the remote command that runs WP-CLI on the exposed site, as the README shows.
+wp_cli_cmd() {
+  printf '%s' 'cd /opt/vps-apps/current/apps/wordpress && docker compose -f compose.yml -f compose.expose.yml'
+  printf ' %s' '--env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp' "$@"
+}
+
 check_16_wordpress() {
-  local pwf="$TMP/app.pw" hdrs="$TMP/wp.headers" out path
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" hdrs="$TMP/wp.headers" out path rc
   [ "$APP" = wordpress ] || { fail "needs --app wordpress"; return 1; }
   ensure_ready || return 1
   app_pw_file "$pwf"
@@ -1336,6 +1378,74 @@ check_16_wordpress() {
       "https://$HOST$path" 2>/dev/null)" || out=""
     [ "$out" = 403 ] || { fail "POST $path answered HTTP '$out', expected 403"; return 1; }
   done
+  # The login limit plugin. Everything that can leave a lock or the test subscriber behind runs in
+  # wp_lock_steps; the cleanup after it runs whatever happened there, so a failed run leaves this
+  # PC's address unlocked. The README's way out, WP-CLI's "wp transient delete --all", is that
+  # cleanup, and the right password then logs in again.
+  say "wordpress: five wrong passwords lock this PC's address with 429, a subscriber's login does not reset the count, WP-CLI clears it"
+  WP_READER="vps-smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+  WP_READER_MADE=no
+  rc=0
+  wp_lock_steps "$bad" "$pwf" || rc=1
+  if ! vcmd_t 300 "$(wp_cli_cmd transient delete --all)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp transient delete --all failed"; else REASON="$REASON; and wp transient delete --all failed"; fi
+    REASON="$REASON: this PC's address may stay locked for up to an hour"
+    rc=1
+  fi
+  if [ "$WP_READER_MADE" = yes ] && ! vcmd_t 300 "$(wp_cli_cmd user delete "$WP_READER" --yes)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp user delete $WP_READER failed"; else REASON="$REASON; and wp user delete $WP_READER failed"; fi
+    REASON="$REASON: the test subscriber is still on the site"
+    rc=1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$bad" "$pwf" "$TMP/reader.pw"
+    return 1
+  fi
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  rm -f "$bad" "$pwf" "$TMP/reader.pw"
+  [ "$out" = "302 https://$HOST/wp-admin/" ] ||
+    { fail "after wp transient delete --all the right password answered '$out', expected a 302 to https://$HOST/wp-admin/"; return 1; }
+}
+
+# wp_lock_steps <wrong password file> <password file>: check 16's lock checks. Four wrong passwords
+# from this PC answer WordPress's form again (200). A subscriber made for the test ($WP_READER) then
+# logs in from the same address, which must leave the count as it is, so the fifth wrong password
+# locks the address: the plugin refuses with 429 before WordPress checks anything, the right
+# password and a forged client address included. The VPS's own address is not locked. Sets
+# WP_READER_MADE=yes once the subscriber exists; the caller removes it and every lock.
+wp_lock_steps() {
+  local bad="$1" pwf="$2" rpw="$TMP/reader.pw" out n
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  for n in 1 2 3 4; do
+    out="$(wp_login_out "$bad")"
+    [ "${out%% *}" = 200 ] || { fail "wrong password $n answered '$out', expected WordPress's form again (200)"; return 1; }
+  done
+  # A throwaway subscriber on a test server, with a throwaway hex password: on the command line is
+  # fine for it, unlike the install password.
+  printf 'Reader-%s' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >"$rpw"
+  # Set before the create: a create that times out may still have made the user, and the cleanup
+  # must then remove it (deleting a user that does not exist only fails that one command).
+  WP_READER_MADE=yes
+  vcmd_t 300 "$(wp_cli_cmd user create "$WP_READER" "$WP_READER@example.invalid" --role=subscriber \
+    "--user_pass=$(cat "$rpw")" --porcelain)" >/dev/null 2>&1 || { fail "wp user create $WP_READER failed"; return 1; }
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [[ "$out" == "302 https://$HOST/wp-admin/"* ]] ||
+    { fail "the subscriber's login from this PC answered '$out', expected a 302 into /wp-admin/"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 200 ] || { fail "wrong password 5, after the subscriber's login, answered '$out', expected 200"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 429 ] ||
+    { fail "a sixth wrong password answered '$out', expected 429: the subscriber's login reset the count, or nothing counts"; return 1; }
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [ "${out%% *}" = 429 ] || { fail "the subscriber's login from the locked address answered '$out', expected 429"; return 1; }
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  [ "${out%% *}" = 429 ] || { fail "the right password from the locked address answered '$out', expected 429"; return 1; }
+  out="$(wp_login_out "$pwf" -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Real-IP: 203.0.113.9')"
+  [ "${out%% *}" = 429 ] || { fail "the right password with a forged address answered '$out', expected 429"; return 1; }
+  out="$(vcmd "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --resolve $HOST:443:127.0.0.1 --data 'log=admin&pwd=vps-smoke-wrong&testcookie=1' -b 'wordpress_test_cookie=WP%20Cookie%20check' https://$HOST/wp-login.php" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 200 ] || { fail "a wrong password from the VPS's own address answered '$out', expected 200: the lock is not per address"; return 1; }
 }
 
 # uk_cmd <mode>: the remote command that runs apps/uptimekuma/admin.js <mode> https://<host> with the
@@ -1401,7 +1511,7 @@ gf_push() {
 }
 
 check_18_grafana() {
-  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a
+  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a n=0
   GF_PW="$TMP/app.pw"
   [ "$APP" = grafana ] || { fail "needs --app grafana"; return 1; }
   ensure_ready || return 1
@@ -1449,7 +1559,14 @@ check_18_grafana() {
   say "grafana: Loki's query API is not public, not even with the push credential"
   for path in /loki/api/v1/labels '/loki/api/v1/query_range?query=%7Bjob%3D%22vps-smoke%22%7D' \
     /loki/api/v1/push/../labels /loki/api/v1/tail /ready /metrics; do
+    # Every path is tried without a credential; only the first two also with the push credential.
+    # Grafana counts a refused basic-auth request as a failed login from this PC's address, and
+    # five of those in 5 minutes lock the address (the per-address protection this app turns on),
+    # which would refuse the admin's own login at the end of this check. Two per run leaves room
+    # for one rerun inside the window; a third run inside it locks this PC, and the last step says so.
+    n=$((n + 1))
     for p in - "$lk"; do
+      [ "$p" = - ] || [ "$n" -le 2 ] || continue
       if [ "$p" = - ]; then
         : >"$BODY"
         code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 "https://$HOST$path" 2>/dev/null)" || code=000
@@ -1462,6 +1579,60 @@ check_18_grafana() {
       fi
     done
   done
+  # The VPS's own requests reach Grafana through the proxy from another address than this PC's, so
+  # five wrong logins from the VPS lock only the VPS's address. The usernames are new each time, so
+  # the per-username lock is never what refuses: the sixth login is refused by the address check,
+  # which Grafana makes before it reads any password (pkg/services/authn/clients/password.go), so
+  # the right password would be refused there too. A forged X-Real-IP or X-Forwarded-For does not
+  # escape it, since the proxy sets the address. The admin then logs in from this PC. The VPS's
+  # address stays locked for Grafana's 5-minute window; no later check logs in from there.
+  # What it proves: once 5 wrong logins from one address are in the window, that address is refused,
+  # whatever the username. Grafana counts the failures of the last 5 minutes, and a refused login
+  # adds none. On a fresh server the lock comes after exactly 5 checked logins. A rerun inside the
+  # window still finds the earlier run's failures, so the lock can come sooner (even at the first
+  # login): that is accepted, and the PASS line says how many logins were checked. More than 5
+  # checked logins without a lock fails.
+  say "grafana: wrong logins lock the address they come from, a forged address does not escape, another address logs in"
+  out="$(vscript "$HOST" <<'EOF' 2>/dev/null
+h="$1"
+tag="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+# login <n> [curl args...]: a wrong login for the new user vps-smoke-<tag>-<n>, from this server
+# through the proxy; prints the body, a space and the HTTP status.
+login() {
+  local n="$1"
+  shift
+  curl -sS --max-time 30 --resolve "$h:443:127.0.0.1" -H 'Content-Type: application/json' "$@" \
+    --data "{\"user\":\"vps-smoke-$tag-$n\",\"password\":\"wrong-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')\"}" \
+    -w ' %{http_code}' "https://$h/login"
+}
+checked=0 n=0
+while :; do
+  n=$((n + 1))
+  r="$(login "$n")"
+  case "$r" in
+    *'Invalid username or password'*' 401')
+      checked=$((checked + 1))
+      [ "$checked" -le 5 ] || { echo "a sixth wrong login from the same address was checked, not refused"; exit 1; }
+      ;;
+    *'Login temporarily blocked'*' 401') break ;;
+    *) echo "wrong login $n answered: ${r:0:200}"; exit 1 ;;
+  esac
+done
+r="$(login "$((n + 1))" -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7')"
+case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a login with a forged address was not refused as locked: ${r:0:200}"; exit 1 ;; esac
+echo "ok $checked"
+EOF
+  )" || true
+  out="$(tr -d '\r' <<<"$out" | tail -n 1)"
+  [[ "$out" =~ ^ok\ [0-5]$ ]] || { fail "the per-address login lock: $out"; return 1; }
+  [ "$out" = "ok 5" ] ||
+    NOTE="${NOTE:+$NOTE; }the VPS's address was still locked from an earlier run: refused after ${out#ok } checked wrong logins, not 5"
+  code="$(gf_get admin "$GF_PW" /api/user)"
+  if [ "$code" != 200 ] && grep -q 'login-attempt.blocked' "$BODY"; then
+    fail "this PC's address is locked in Grafana by earlier runs of this check (their Loki probes count as wrong logins): wait 5 minutes and run it again"
+    return 1
+  fi
+  [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
   rm -f "$lk" "$bad" "$GF_PW"
   say "grafana: Grafana, Loki and Prometheus are not reachable from outside, and listen on loopback only"
   for p in 3000 3100 9090 9091 9100; do
