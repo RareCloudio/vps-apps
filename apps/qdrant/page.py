@@ -22,12 +22,14 @@ only. Its one script is the copy button, allowed by its hash; without it the key
 select.
 """
 
+import calendar
 import html
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 
 # The shared page library, mounted beside this file's directory (apps/_page-common), as in the repo.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_page-common"))
@@ -43,6 +45,11 @@ AUTH_SOCKET = os.environ.get("PAGE_AUTH_SOCKET", pagelib.AUTH_SOCKET)
 # The key the install and newkey.sh generate: 32 random bytes in hex.
 KEY = re.compile(r"[0-9a-f]{64}")
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
+# A "working" status older than this is a run that was cut off (a crash, a reboot): the page shows it
+# as failed, so nobody waits for ever and a new key can be asked for. A new key takes a minute or two.
+STALE_WORKING = 15 * 60
+# The wall clock the status times are compared with (tests replace it).
+now = time.time
 
 # The copy button: the text of the element its data-copy names, to the clipboard.
 SCRIPT = (
@@ -62,8 +69,17 @@ def read_key():
     return raw if KEY.fullmatch(raw) else None
 
 
+def parse_time(text):
+    """Seconds since 1970 of a status time ("2026-11-28T10:00:00Z"), None when it is not one."""
+    try:
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
+    except (TypeError, ValueError):
+        return None
+
+
 def read_status():
-    """What newkey.sh last wrote: state (none, working, done or failed) and a message."""
+    """What newkey.sh last wrote: state (none, working, done or failed) and a message. A "working"
+    older than STALE_WORKING, or with no time that can be read, is shown as failed."""
     try:
         with open(STATUS, "rb") as f:
             raw = f.read(4097)
@@ -72,7 +88,13 @@ def read_status():
         status = None
     if not isinstance(status, dict):
         return {"state": "none", "message": "", "updated": ""}
-    return {k: status[k] if isinstance(status.get(k), str) else "" for k in ("state", "message", "updated")}
+    status = {k: status[k] if isinstance(status.get(k), str) else "" for k in ("state", "message", "updated")}
+    if status["state"] == "working":
+        started = parse_time(status["updated"])
+        if started is None or now() - started > STALE_WORKING:
+            status["state"] = "failed"
+            status["message"] = "Making the new key was cut off before it finished. Make a new API key again."
+    return status
 
 
 def pending():
@@ -186,7 +208,7 @@ class Page(pagelib.Handler):
             self.page(200, body, session)
             return True
         if path == PREFIX + "/new-key/confirm":
-            if not queue():
+            if read_status()["state"] == "working" or not queue():
                 self.show(409, session, "A new key is already being made. Wait for it to finish.")
             else:
                 self.redirect(PREFIX + "/")

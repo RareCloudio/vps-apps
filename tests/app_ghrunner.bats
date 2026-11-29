@@ -417,7 +417,9 @@ with_login() {
   [ "$(label "$cfg" caddy)" = "ghrunner-ab12cd.example.com ci.example.org" ]
   [ "$(label "$cfg" caddy.reverse_proxy)" = "{{upstreams 8080}}" ]
   # The login is the page's own; the proxy adds none.
-  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy" ]
+  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy,caddy.reverse_proxy.request_buffers" ]
+  # The proxy reads a request body whole before the page sees it, so a slow client holds no page slot.
+  [ "$(label "$cfg" caddy.reverse_proxy.request_buffers)" = 16KiB ]
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
   refute_grep -qi 'basic_auth\|RUNNER_PAGE_AUTH_HASH' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
   grep -qF 'caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}' "$APP_DIR/compose.expose.yml"

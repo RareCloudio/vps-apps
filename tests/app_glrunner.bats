@@ -281,7 +281,8 @@ digest_of() {
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
   [ "$(jq -r '.services["gitlab-runner"].networks | keys | join(",")' <<<"$cfg")" = default ]
-  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy" ]
+  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy,caddy.reverse_proxy.request_buffers" ]
+  [ "$(jq -r '.services.page.labels["caddy.reverse_proxy.request_buffers"]' <<<"$cfg")" = 16KiB ]
   [ "$(jq -r '.services.page.labels.caddy' <<<"$cfg")" = glrunner-ab12cd.example.com ]
   [ "$(jq -r '.services["gitlab-runner"].labels // {} | length' <<<"$cfg")" = 0 ]
 }

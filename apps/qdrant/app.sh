@@ -156,7 +156,9 @@ Unit=vps-apps-qdrant-newkey.service
 WantedBy=multi-user.target
 UNIT
   # Root on purpose (no User=): it writes Qdrant's root-only settings and recreates Qdrant. TMPDIR
-  # keeps anything bash or a tool writes on the tmpfs.
+  # keeps anything bash or a tool writes on the tmpfs. Enabled for boot too: with no request it only
+  # republishes the page's key and the credentials file from the settings file, and marks a run a
+  # reboot cut off as failed (qdrant_newkey_locked).
   write_atomic "$unit_dir/vps-apps-qdrant-newkey.service" 0644 <<UNIT || return 1
 [Unit]
 Description=vps-apps: make a new Qdrant API key, put it in force and prove it
@@ -168,21 +170,26 @@ ExecStart=/bin/bash /opt/vps-apps/current/apps/qdrant/newkey.sh
 Environment=TMPDIR=/run/vps-apps-qdrant/work
 UMask=0077
 TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload || return 1
+  systemctl enable vps-apps-qdrant-newkey.service || return 1
   systemctl enable --now vps-apps-qdrant-newkey.path
 }
 
 # qdrant_publish_key <key-file>: the key's copy the page reads, root:vps-apps-page 0440, replaced
-# atomically. Only a key of the generated shape is published.
+# atomically with its owner and mode set before the rename (page_install_file), so a cut never leaves
+# it unreadable for the page; a copy that already holds the key gets its owner and mode again. Only a
+# key of the generated shape is published.
 qdrant_publish_key() {
   local key f
   key="$(cat "$1")" || return 1
   [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
   f="$(qdrant_page_key_file)"
   mkdir -p "$(dirname "$f")" || return 1
-  printf '%s\n' "$key" | write_atomic "$f" 0440 || return 1
-  chown "root:$VA_PAGE_USER" "$f"
+  printf '%s\n' "$key" | page_install_file "$f" 0440 "root:$VA_PAGE_USER"
 }
 
 # qdrant_write_credentials <key-file>: /root/vps-apps-credentials.txt with the key, where the page
@@ -500,23 +507,25 @@ app_expose() {
 
 # qdrant_page_check: over HTTPS on the server's own name, the server page sends a visitor without a
 # session to its login and the password check answers (page_login_enforced_https), and a browser
-# that opens / is sent to the page: a 302 to /_server/ for a request that accepts text/html. None of
-# it needs Qdrant itself.
+# that opens / is sent to the page: a 302 to /_server/ for a top-level navigation (Sec-Fetch-Mode:
+# navigate), with Vary: Sec-Fetch-Mode. None of it needs Qdrant itself.
 qdrant_page_check() {
   local head
   page_login_enforced_https "$VA_QDRANT_PAGE_PREFIX" || return 1
-  head="$(curl -sS -o /dev/null -D - --max-time 10 -H 'Accept: text/html,application/xhtml+xml' \
+  head="$(curl -sS -o /dev/null -D - --max-time 10 -H 'Sec-Fetch-Mode: navigate' -H 'Accept: text/html' \
     --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
   [[ "$head" =~ ^HTTP/[0-9.]+\ 302[[:space:]] ]] || return 1
-  grep -qi "^location: $VA_QDRANT_PAGE_PREFIX/"$'\r'"\?$" <<<"$head"
+  grep -qi "^location: $VA_QDRANT_PAGE_PREFIX/"$'\r'"\?$" <<<"$head" || return 1
+  grep -qi '^vary:.*sec-fetch-mode' <<<"$head"
 }
 
 # app_ready_check: Qdrant's /healthz must answer over HTTPS on the server's own name with a valid
 # certificate; it needs no key. The collection list, asked there without a key, must be refused (401,
 # or 403), so a Qdrant that started without its settings file, and so without its key, is never
-# reported ready. GET / without text/html is still Qdrant's own answer (its version), which API
-# clients read, and the server page answers as qdrant_page_check says. The bodies are captured first:
-# a pipe into a reader can fail curl with error 23 under pipefail.
+# reported ready. GET / from an API client is still Qdrant's own answer (its version), which API
+# clients read, even with an Accept header that names text/html as Java's default does, and the
+# server page answers as qdrant_page_check says. The bodies are captured first: a pipe into a reader
+# can fail curl with error 23 under pipefail.
 app_ready_check() {
   local body code
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz")" || return 1
@@ -524,7 +533,8 @@ app_ready_check() {
   code="$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' --resolve "$VA_HOST:443:127.0.0.1" \
     "https://$VA_HOST/collections")" || return 1
   [ "$code" = 401 ] || [ "$code" = 403 ] || return 1
-  body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
+  body="$(curl -fsS --max-time 10 -H 'Accept: text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2' \
+    --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/")" || return 1
   jq -e '.version | strings | length > 0' <<<"$body" >/dev/null 2>&1 || return 1
   qdrant_page_check
 }
@@ -778,9 +788,28 @@ qdrant_newkey_request() {
   qdrant_newkey_locked 8>"$work/.lock"
 }
 
+# qdrant_sync_from_config: the page's copy of the key and the credentials file written again from
+# Qdrant's settings file, the source of truth: Qdrant reads that file and nothing else when it
+# starts. A run cut off after it wrote the settings file and before the other two (qdrant_use_key)
+# can never leave the page and the credentials showing another key than the one Qdrant takes after
+# its next start. Nothing to do before the admin step, when the file holds no key yet.
+qdrant_sync_from_config() {
+  local tmp rc=0
+  tmp="$(mktemp -d "$(qdrant_run_dir)/work/sync.XXXXXX")" || return 1
+  if qdrant_config_key "$tmp/key"; then
+    (
+      umask 077
+      qdrant_publish_key "$tmp/key" && qdrant_write_credentials "$tmp/key"
+    ) || rc=1
+  fi
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 qdrant_newkey_locked() {
   local rc=0 tmp
   flock -w 300 8 || return 1
+  qdrant_sync_from_config || qdrant_say "the page's key and the credentials file could not be written from the settings file"
   qdrant_take_request || rc=$?
   case "$rc" in
     1) return 0 ;;

@@ -11,6 +11,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from urllib.parse import urlencode
 
@@ -225,7 +226,7 @@ class TheNewKey(QdrantPageTest):
 
     def test_the_page_shows_what_the_host_wrote(self):
         self.login()
-        self.write_status(state="working", message="Qdrant restarts with the new key.", updated="")
+        self.write_status(state="working", message="Qdrant restarts with the new key.", updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         _, html = self.page()
         self.assertIn("Qdrant restarts with the new key.", html)
         self.assertIn('http-equiv="refresh"', html)
@@ -240,6 +241,38 @@ class TheNewKey(QdrantPageTest):
             f.write("not json")
         _, html = self.page()
         self.assertIn(f'<code id="api-key">{HEX64}</code>', html)
+    def test_a_working_status_older_than_15_minutes_shows_as_failed_and_a_new_key_can_be_asked(self):
+        self.login()
+        stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        self.write_status(state="working", message="Qdrant restarts with the new key.", updated=stamp(1_800_000_000))
+        old = qpage.now
+        try:
+            qpage.now = lambda: 1_800_000_000 + qpage.STALE_WORKING - 1
+            _, html = self.page()
+            self.assertIn('class="state-working"', html)
+            self.assertNotIn('action="/_server/new-key"', html)
+            qpage.now = lambda: 1_800_000_000 + qpage.STALE_WORKING + 1
+            _, html = self.page()
+            self.assertIn('class="state-failed"', html)
+            self.assertIn("cut off before it finished", html)
+            self.assertNotIn('http-equiv="refresh"', html)
+            self.assertIn('action="/_server/new-key"', html)
+        finally:
+            qpage.now = old
+        # A working status with no time that can be read is not trusted either.
+        self.write_status(state="working", message="x", updated="soon")
+        _, html = self.page()
+        self.assertIn('class="state-failed"', html)
+
+    def test_the_confirmation_is_refused_while_a_new_key_is_being_made(self):
+        self.login()
+        self.write_status(state="working", message="Qdrant restarts with the new key.",
+                          updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        _, html = self.page()
+        resp, html = self.request("POST", "/_server/new-key/confirm", urlencode({"csrf": self.csrf_of(html)}))
+        self.assertEqual(resp.status, 409)
+        self.assertIn("A new key is already being made.", html)
+        self.assertEqual(os.listdir(self.inbox), [])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,11 @@ services:
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
       caddy.reverse_proxy: "{{upstreams 8080}}"
+      # The proxy reads a request body (up to 16 KiB, the page takes 4) whole before it passes the
+      # request on, so a client that trickles its body holds a proxy goroutine, not one of the page's
+      # 16 slots. Checked with Caddy 2.11.4, the one in caddy-docker-proxy 2.13.1:
+      # https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#request_buffers
+      caddy.reverse_proxy.request_buffers: 16KiB
 
 networks:
   web:

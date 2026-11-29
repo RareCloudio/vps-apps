@@ -135,7 +135,7 @@ fake_qdrant() {
     command docker "$@"
   }
   curl() {
-    local a out="" url="" hdr="" code=200 prev="" body head="" dump="" accept=""
+    local a out="" url="" hdr="" code=200 prev="" body head="" dump="" accept="" mode=""
     for a in "$@"; do
       printf '%s\n' "$a" >>"$CURL_ARGV"
       case "$prev" in
@@ -146,6 +146,8 @@ fake_qdrant() {
             hdr="$(cat "${a#@}")"
           elif [[ "$a" == Accept:* ]]; then
             accept="$a"
+          elif [[ "$a" == Sec-Fetch-Mode:* ]]; then
+            mode="$a"
           fi
           ;;
       esac
@@ -183,12 +185,17 @@ fake_qdrant() {
         body='all shards are ready'
         ;;
       https://q.example.com/)
-        # A browser (Accept holds text/html) is sent to the server page by the proxy, unless
-        # Q/no_redirect; an API client gets Qdrant's version.
-        if [[ "$accept" == *text/html* ]] && [ ! -e "$Q/no_redirect" ]; then
-          head=$'HTTP/2 302 \r\nlocation: /_server/\r\n\r\n' body=''
+        # A browser (Sec-Fetch-Mode: navigate) is sent to the server page by the proxy, unless
+        # Q/no_redirect; an API client gets Qdrant's version. Both answers carry Vary, unless
+        # Q/no_vary. Q/accept_redirect is a proxy that redirects on Accept instead (the old rule).
+        local vary=$'vary: Sec-Fetch-Mode\r\n'
+        [ ! -e "$Q/no_vary" ] || vary=""
+        if { [ "$mode" = "Sec-Fetch-Mode: navigate" ] || { [ -e "$Q/accept_redirect" ] && [[ "$accept" == *text/html* ]]; }; } &&
+          [ ! -e "$Q/no_redirect" ]; then
+          head=$'HTTP/2 302 \r\nlocation: /_server/\r\n'"$vary"$'\r\n' body=''
         else
           [ ! -e "$Q/down" ] || return 7
+          head=$'HTTP/2 200 \r\ncontent-type: application/json\r\n'"$vary"$'\r\n'
           body="{\"title\":\"qdrant - vector search engine\",\"version\":\"$(cat "$Q/version" 2>/dev/null || echo 1.20.2)\",\"commit\":\"0\"}"
         fi
         ;;
@@ -378,19 +385,28 @@ merged_config() {
   [ "$(jq -r '.services.qdrant.labels.caddy' <<<"$cfg")" = "q.example.com vectors.example.org" ]
   [ "$(jq -r '.services.qdrant.labels["caddy.reverse_proxy"]' <<<"$cfg")" = "{{upstreams 6333}}" ]
   [ "$(jq -r '.services.qdrant.ports // [] | length' <<<"$cfg")" = 0 ]
-  # A browser opening / goes to the page; an API client asking / still reaches Qdrant. The page's
+  # A browser opening / (a top-level navigation) goes to the page; an API client asking / still
+  # reaches Qdrant, whatever its Accept header; the answer at / says it varies on that. The page's
   # session cookie never reaches Qdrant.
   [ "$(jq -r '.services.qdrant.labels | keys | join(" ")' <<<"$cfg")" = \
-    "caddy caddy.@vps_apps_browser.header caddy.@vps_apps_browser.path caddy.redir caddy.reverse_proxy caddy.reverse_proxy.header_up" ]
+    "caddy caddy.@vps_apps_browser.header caddy.@vps_apps_browser.path caddy.@vps_apps_root.path caddy.header caddy.redir caddy.reverse_proxy caddy.reverse_proxy.header_up" ]
   [ "$(jq -r '.services.qdrant.labels["caddy.@vps_apps_browser.path"]' <<<"$cfg")" = / ]
-  [ "$(jq -r '.services.qdrant.labels["caddy.@vps_apps_browser.header"]' <<<"$cfg")" = "Accept *text/html*" ]
+  [ "$(jq -r '.services.qdrant.labels["caddy.@vps_apps_browser.header"]' <<<"$cfg")" = "Sec-Fetch-Mode navigate" ]
   [ "$(jq -r '.services.qdrant.labels["caddy.redir"]' <<<"$cfg")" = "@vps_apps_browser /_server/ 302" ]
+  [ "$(jq -r '.services.qdrant.labels["caddy.@vps_apps_root.path"]' <<<"$cfg")" = / ]
+  [ "$(jq -r '.services.qdrant.labels["caddy.header"]' <<<"$cfg")" = "@vps_apps_root +Vary Sec-Fetch-Mode" ]
   [ "$(jq -r '.services.qdrant.labels["caddy.reverse_proxy.header_up"]' <<<"$cfg")" = "-Cookie" ]
-  # The page: /_server* only, on the proxy network alone, no port.
-  [ "$(jq -r '.services.page.labels | keys | join(" ")' <<<"$cfg")" = "caddy caddy.handle caddy.handle.reverse_proxy" ]
+  refute_grep -qiE '^[^#]*accept' "$APP_DIR/compose.expose.yml"
+  # The page: /_server* only, its request bodies buffered by the proxy, on the proxy network alone,
+  # no port.
+  [ "$(jq -r '.services.page.labels | keys | join(" ")' <<<"$cfg")" = \
+    "caddy caddy.handle caddy.handle.reverse_proxy caddy.handle.reverse_proxy.request_buffers" ]
   [ "$(jq -r '.services.page.labels.caddy' <<<"$cfg")" = "q.example.com vectors.example.org" ]
   [ "$(jq -r '.services.page.labels["caddy.handle"]' <<<"$cfg")" = "/_server*" ]
   [ "$(jq -r '.services.page.labels["caddy.handle.reverse_proxy"]' <<<"$cfg")" = "{{upstreams 8080}}" ]
+  [ "$(jq -r '.services.page.labels["caddy.handle.reverse_proxy.request_buffers"]' <<<"$cfg")" = 16KiB ]
+  # Qdrant's own API is not buffered: uploads and snapshots stream.
+  [ "$(jq -r '.services.qdrant.labels | keys | map(select(test("request_buffers"))) | length' <<<"$cfg")" = 0 ]
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
 }
@@ -441,7 +457,7 @@ merged_config() {
   # The page's copy: the key alone, for root and the page user only.
   [ "$(cat "$DATA/page-key/api-key")" = "$key" ]
   [ "$(stat -c %a "$DATA/page-key/api-key")" = 440 ]
-  grep -qxF "chown root:vps-apps-page $DATA/page-key/api-key" "$STUB_TMP/calls.log"
+  grep -qE "^chown root:vps-apps-page $DATA/page-key/.new.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
   [ "$(stat -c %a "$DATA/page-key")" = 750 ]
   grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.setup.yml --env-file $DATA/.env up -d --force-recreate qdrant" "$STUB_TMP/docker.log"
   # Proven on loopback after the restart: refused without the key, answered with it.
@@ -729,8 +745,10 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   app_ready_check
   grep -qxF 'https://q.example.com/_server/' "$CURL_ARGV"
   grep -qxF 'https://q.example.com/_server/login' "$CURL_ARGV"
-  grep -qxF 'Accept: text/html,application/xhtml+xml' "$CURL_ARGV"
-  for flag in page_open no_redirect auth_down down; do
+  grep -qxF 'Sec-Fetch-Mode: navigate' "$CURL_ARGV"
+  # A proxy that sends a browser on by its Accept header (Java's default holds text/html), or whose
+  # answer at / does not say it varies, is not ready.
+  for flag in page_open no_redirect auth_down down accept_redirect no_vary; do
     : >"$Q/$flag"
     run app_ready_check
     [ "$status" -ne 0 ] || { echo "ready with $flag"; return 1; }
@@ -965,6 +983,9 @@ py_class() {
   grep -qxF 'UMask=0077' "$svc"
   refute_grep -q '^User=' "$svc"
   grep -qxF 'enable --now vps-apps-qdrant-newkey.path' "$STUB_TMP/systemctl.log"
+  # The service runs at boot as well, to write the page's key and the credentials from the settings.
+  grep -qxF 'WantedBy=multi-user.target' "$svc"
+  grep -qxF 'enable vps-apps-qdrant-newkey.service' "$STUB_TMP/systemctl.log"
   [ -x "$APP_DIR/newkey.sh" ] || [ "$(git -C "$ROOT_DIR" ls-files -s apps/qdrant/newkey.sh | cut -d' ' -f1)" = 100755 ]
 }
 
@@ -996,6 +1017,47 @@ new_key_request() {
   cmp "$DATA/page-status/status.json" "$BATS_TEST_TMPDIR/before"
   [ "$(yaml_key "$CONF")" = "$OLD" ]
   [ ! -s "$STUB_TMP/docker.log" ]
+}
+
+@test "every run, and so every boot, writes the page's key and the credentials again from the settings file" {
+  exposed_qdrant
+  # A run cut off after it wrote the settings file with a new key, before the page's copy and the
+  # credentials file: Qdrant takes the settings file's key at its next start.
+  new="$(printf 'ab%.0s' $(seq 32))"
+  printf '%s' "$new" >"$BATS_TEST_TMPDIR/new"
+  qdrant_write_config "$BATS_TEST_TMPDIR/new"
+  [ "$(cat "$DATA/page-key/api-key")" = "$OLD" ]
+  grep -qxF "API key: $OLD" "$CRED"
+  printf '{"state":"working","message":"Qdrant restarts with a new API key.","updated":"2026-11-28T10:00:00Z"}' \
+    >"$DATA/page-status/status.json"
+  # What newkey.sh runs, and its exit trap.
+  newkey_run() {
+    local rc=0
+    qdrant_newkey_request || rc=$?
+    qdrant_newkey_interrupted
+    return "$rc"
+  }
+  run newkey_run
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DATA/page-key/api-key")" = "$new" ]
+  [ "$(stat -c %a "$DATA/page-key/api-key")" = 440 ]
+  grep -qxF "API key: $new" "$CRED"
+  [ "$(grep -c '^API key: ' "$CRED")" -eq 1 ]
+  [ "$(stat -c %a "$CRED")" = 600 ]
+  # The cut-off run shows as failed; nothing was recreated and no new key was made.
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [ "$(yaml_key "$CONF")" = "$new" ]
+  refute_grep -q 'force-recreate' "$STUB_TMP/docker.log"
+  [ -z "$(ls -A "$(p /run/vps-apps-qdrant/work)" | grep -v '^\.lock$')" ]
+  [[ "$output" != *"$new"* && "$output" != *"$OLD"* ]]
+}
+
+@test "before the admin step, a run has no key to write and changes nothing" {
+  app_prepare
+  run qdrant_newkey_request
+  [ "$status" -eq 0 ]
+  [ ! -e "$DATA/page-key/api-key" ]
+  [ ! -e "$CRED" ]
 }
 
 @test "a request makes a new key, puts it in force everywhere, and proves the old one refused and the new one answered" {
