@@ -114,7 +114,11 @@ FORGEJO__mailer__USER=git@example.com
 FORGEJO__mailer__PASSWD='your-smtp-password'
 ```
 
-Put a value that has `$`, `#` or a space in single quotes. Any other `FORGEJO__<section>__<KEY>` line from Forgejo's [configuration cheat sheet](https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/) works the same way, except the settings the installer fixes (the locked web installer, closed sign-up, the captcha and the rest in `apps/forgejo/compose.yml`), which keep their values. Without email, set a new password for the admin with Forgejo's CLI. It takes the password on the command line, so give a temporary one: Forgejo asks for a new one at the next sign-in.
+Put a value that has `$`, `#` or a space in single quotes, and write a single quote inside it as `'` (`'it's'`). Any other `FORGEJO__<section>__<KEY>` line from Forgejo's [configuration cheat sheet](https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/) works the same way. Forgejo writes these values into its own `app.ini`, in the data volume, every time it starts, so removing a line later does not undo it: set the line to the old value (Forgejo's default is in the cheat sheet) and run `rc update`.
+
+A few settings are fixed by the installer and cannot be set this way. In `apps/forgejo/compose.yml`: the locked web installer, closed sign-up, the secret key, the SQLite database, the address and domain Forgejo uses in links and clone URLs, the web port, Forgejo's own SSH server and its port, the proxies it trusts (and proxy login, which stays off), the sign-in captcha, the login needed to see pages (set through `FORGEJO_REQUIRE_SIGNIN_VIEW` above), and Git LFS with its secret and path. In `apps/forgejo/compose.expose.yml`: password logins outside the sign-in page, which stay off once Forgejo is on the internet. A line that sets one of them, however it is spelled (`GITEA__` in place of `FORGEJO__`, the section in other letters, a `__FILE` suffix), stops the installer, `rc update` and `rc domain add` with the line's number, because Forgejo would read both values in no fixed order. Remove the line and run the command again.
+
+Without email, set a new password for the admin with Forgejo's CLI. It takes the password on the command line, so give a temporary one: Forgejo asks for a new one at the next sign-in.
 
 ```bash
 cd /opt/vps-apps/current/apps/forgejo

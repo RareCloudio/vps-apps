@@ -354,6 +354,85 @@ server_pw() {
   [ "$(cfg_env FORGEJO__service__ENABLE_BASIC_AUTHENTICATION)" = false ]
 }
 
+# The spellings of a pinned setting that compose passes on as a variable of their own, each one
+# Forgejo's environment-to-ini reads into app.ini (modules/setting/config_env.go in 15.0: the
+# prefix FORGEJO__ or GITEA__, the section lowercased, a __FILE suffix, _0X.._ escapes).
+PINNED_SPELLINGS=(
+  'GITEA__service__DISABLE_REGISTRATION=false'
+  'FORGEJO__SERVICE__DISABLE_REGISTRATION=false'
+  'FORGEJO__Security__INSTALL_LOCK=false'
+  'FORGEJO__security__INSTALL_LOCK__FILE=/var/lib/gitea/lock'
+  'GITEA__SERVER__ROOT_URL=https://other.example/'
+  'GITEA__service__ENABLE_BASIC_AUTHENTICATION__FILE=/tmp/on'
+  'FORGEJO__SERVIC_0X45___DISABLE_REGISTRATION=false'
+  'FORGEJO__SECUR_0xC4B0_TY__INSTALL_LOCK=false'
+  'export GITEA__security__REVERSE_PROXY_TRUSTED_PROXIES=0.0.0.0/0'
+  'FORGEJO__service__disable_registration=false'
+)
+
+@test "the pinned settings are every FORGEJO__ entry of compose.yml and compose.expose.yml" {
+  run forgejo_pinned_settings
+  [ "$status" -eq 0 ]
+  for want in 'security INSTALL_LOCK' 'service DISABLE_REGISTRATION' 'service ENABLE_BASIC_AUTHENTICATION' \
+    'server ROOT_URL' 'server DOMAIN' 'server SSH_DOMAIN' 'server SSH_PORT' 'server START_SSH_SERVER' \
+    'security REVERSE_PROXY_TRUSTED_PROXIES' 'service ENABLE_CAPTCHA' 'service REQUIRE_CAPTCHA_FOR_LOGIN' \
+    'security SECRET_KEY' 'server LFS_JWT_SECRET'; do
+    grep -qxF "$want" <<<"$output"
+  done
+  [ "${#lines[@]}" -eq "$(grep -hcE '^ +FORGEJO__[A-Za-z0-9_]+:' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml" | awk '{ s += $1 } END { print s }')" ]
+}
+
+@test "rc update refuses a .env line that spells a pinned setting another way, naming the line, never the value" {
+  app_prepare
+  for spelling in "${PINNED_SPELLINGS[@]}"; do
+    cp "$DATA/.env" "$BATS_TEST_TMPDIR/clean"
+    printf '%s\n' 'FORGEJO__mailer__ENABLED=true' "$spelling" >>"$DATA/.env"
+    n="$(wc -l <"$DATA/.env")"
+    cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+    run app_fill_env "$DATA/.env"
+    echo "$spelling: $output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"line $n of "* ]]
+    name="${spelling#export }"
+    name="${name%%=*}"
+    [[ "$output" == *"$name"* ]]
+    [[ "$output" != *"${spelling#*=}"* ]]
+    grep -qF "line $n of" "$(p /var/log/vps-apps-install.log)"
+    refute_grep -qF -- "${spelling#*=}" "$(p /var/log/vps-apps-install.log)"
+    cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+    cp "$BATS_TEST_TMPDIR/clean" "$DATA/.env"
+  done
+}
+
+@test "settings the installer does not pin, comments and the installer's own lines pass the check" {
+  app_prepare
+  printf '%s\n' 'FORGEJO__mailer__ENABLED=true' 'GITEA__mailer__SMTP_ADDR=smtp.example.com' \
+    '# GITEA__service__DISABLE_REGISTRATION=false' '' 'FORGEJO__repository__DEFAULT_PRIVATE=private' \
+    'FORGEJO__service__DEFAULT_KEEP_EMAIL_PRIVATE=true' >>"$DATA/.env"
+  forgejo_env_check "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "every start refuses such a line before compose runs: setup, expose and a domain added" {
+  app_prepare
+  printf '%s\n' 'GITEA__service__DISABLE_REGISTRATION=false' >>"$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'git.example.org\n' >"$(p /etc/vps-apps/domains)"
+  for hook in app_up_setup app_expose "app_domain_added git.example.org"; do
+    : >"$STUB_TMP/docker.log"
+    # shellcheck disable=SC2086 # a hook and its argument
+    run $hook
+    [ "$status" -ne 0 ]
+    [[ "$output" == *GITEA__service__DISABLE_REGISTRATION* ]]
+    refute_grep -q ' up ' "$STUB_TMP/docker.log"
+    cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  done
+  [ ! -e "$DATA/exposed" ]
+}
+
 @test "two installs get different secret keys" {
   app_prepare
   first="$(sed -n 's/^FORGEJO_SECRET_KEY=//p' "$DATA/.env")"
