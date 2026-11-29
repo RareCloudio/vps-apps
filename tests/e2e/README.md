@@ -156,3 +156,7 @@ the install finishes in normal time.
 | 2026-11-29 | 58f8d3e | wordpress, moved from the previous release with `rc update` | a VPS, 1 vCPU / 1 GB / 25 GB | `rc update` ran clean, the plugin is a regular file in `mu-plugins`, five wrong passwords answered 200 and the sixth 429, the site stayed up |
 | 2026-11-29 | 58f8d3e | forgejo | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
 | 2026-11-29 | 58f8d3e | grafana | a VPS, 2 vCPU / 4 GB / 40 GB | 10/11: check 18 failed because the check itself sent six refused basic-auth requests from the tester's address, which Grafana rightly locked. With the check sending two, check 18 passed, and passed again on a rerun inside the 5 minute window |
+| 2026-11-29 | f50287f | n8n pro | a VPS, 4 vCPU / 4 GB / 40 GB | 11/11 |
+| 2026-11-29 | f50287f | n8n starter | a VPS, 2 vCPU / 2 GB / 25 GB | 11/11 |
+| 2026-11-29 | f50287f | docker | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-29 | f50287f | nextcloud | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11 |
