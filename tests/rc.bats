@@ -851,6 +851,79 @@ APP
   [ ! -e "$STUB_TMP/docker.log" ]
 }
 
+@test "rc restart prefers the app's app_restart_check over its ready check" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() { echo restart-check >>"$STUB_TMP/ready.log"; }
+APP
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+}
+
+# runner_server <ghrunner|glrunner>: rc on a runner server whose ready check could never pass after
+# the install (it needs the install's password file), with a curl stand-in first on PATH that logs
+# its arguments and answers the HTTP code in $STUB_TMP/page_code (exit 0), or exits with the code in
+# $STUB_TMP/page_rc and prints 000, as curl does on a connection error.
+runner_server() {
+  local dir
+  dir="$(p "/opt/vps-apps/current/apps/$1")"
+  mkdir -p "$dir" "$(p "/opt/vps-apps-data/$1")" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p "/opt/vps-apps-data/$1/.env")"
+  cat >"$dir/app.sh" <<APP
+app_compose_files() { printf '%s\n' "$dir/compose.yml"; }
+app_domain_added() { :; }
+app_ready_check() { echo ready-check >>"\$STUB_TMP/ready.log"; return 1; }
+APP
+  printf 'APP=%s\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' "$1" >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
+if [ -f "$STUB_TMP/page_rc" ]; then printf 000; exit "$(cat "$STUB_TMP/page_rc")"; fi
+printf '%s' "$(cat "$STUB_TMP/page_code" 2>/dev/null || echo 200)"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc restart on a GitHub runner server waits for the page alone and names the runner's own unit" {
+  runner_server ghrunner
+  for code in 401 303 200; do
+    printf '%s' "$code" >"$STUB_TMP/page_code"
+    run env RC_RESTART_WAIT=2 RC_RESTART_INTERVAL=0 "$RC" restart
+    [ "$status" -eq 0 ]
+    [ "${lines[-1]}" = ready ]
+  done
+  [ ! -e "$STUB_TMP/ready.log" ]
+  grep -qE -- "--resolve app\.example\.com:443:127\.0\.0\.1 .*https://app\.example\.com/" "$STUB_TMP/curl.log"
+  [[ "$output" == *"the runner service itself was not restarted"* ]]
+  [[ "$output" == *"systemctl restart vps-apps-ghrunner.service"* ]]
+  grep -q ' restart$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart on a GitLab runner server restarts the runner's container and needs no unit" {
+  runner_server glrunner
+  printf 303 >"$STUB_TMP/page_code"
+  run env RC_RESTART_WAIT=2 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 0 ]
+  [ "${lines[-1]}" = ready ]
+  [ ! -e "$STUB_TMP/ready.log" ]
+  [[ "$output" != *"systemctl"* ]]
+}
+
+@test "rc restart on a runner server fails while the page answers a 5xx or not at all" {
+  runner_server ghrunner
+  printf 502 >"$STUB_TMP/page_code"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
+  printf 7 >"$STUB_TMP/page_rc"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [ ! -e "$STUB_TMP/ready.log" ]
+}
+
 @test "the rc usage names rc restart" {
   run "$RC"
   [ "$status" -eq 2 ]
