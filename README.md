@@ -110,6 +110,15 @@ WordPress on MariaDB. The site and its admin account (login `admin`, with your p
 
 WordPress itself does not limit wrong passwords, so the installer adds a small must-use plugin of its own: after 5 wrong passwords in 10 minutes from one address, logins from that address are refused (HTTP 429) for 10 minutes, and for 20, 40, then 60 minutes when it happens again within a day. Only an administrator's login clears the count; anyone else's login leaves it as it is. It covers `wp-login.php` and application passwords, has no settings, calls no outside service and cannot be turned off from the admin. Visitors who come over IPv6 all count as one address: see [IPv6 visitors share one address](#ipv6-visitors-share-one-address). If you lock yourself out, wait, or lift every lock with WP-CLI (below): `wp transient delete --all`, and then `wp cache flush` if you added an object cache plugin (Redis or Memcached, for example), which keeps the locks in its cache instead of the database. If WordPress refuses to start after you restore the data directory, run `rc update`: it writes the plugin file the container needs. WordPress has no two-factor login of its own; a plugin adds one.
 
+A new site has links like `https://<your host>/hello-world/` (**Settings** > **Permalinks**, **Post name**), and it comes without the Akismet and Hello Dolly plugins and the default themes it does not use, so Site Health has nothing to ask you to remove on the first day. The theme and plugin file editors in the admin are off, so a stolen admin login cannot write code into the site from the browser; installing and updating plugins, themes and WordPress works as usual. To turn the editors back on, set `WP_DISALLOW_FILE_EDIT=false` in `/opt/vps-apps-data/wordpress/.env` and run `rc update`. `rc update` changes none of this on a site that already runs: a site installed by an earlier release keeps its links, plugins, themes and editors.
+
+WordPress cannot send email from this server, because there is no mail server on it: "Lost your password?" answers "The email could not be sent", and new-user and comment emails do not go out either. Add an SMTP plugin and give it the details of a mail service you use. Until then, if you lose the admin password, set a new one with WP-CLI. It asks for the password and shows what you type:
+
+```bash
+cd /opt/vps-apps/current/apps/wordpress
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp user update admin --prompt=user_pass --skip-email
+```
+
 WordPress runs on PHP 8.4 (the `php8.4-apache` tag) and MariaDB 12.3, its long-term support series. The database passwords and WordPress's keys and salts are generated on the server, and uploads can be up to 64 MB.
 
 WP-CLI is included:

@@ -1370,6 +1370,23 @@ check_16_wordpress() {
     "https://$HOST/wp-login.php?action=register" 2>/dev/null)" || out=""
   [[ "$out" == 30[0-9]" "*"registration=disabled"* ]] ||
     { fail "/wp-login.php?action=register answered '$out', expected a redirect to registration=disabled"; return 1; }
+  # With plain links, /sample-page/ answers 200 with the home page; with /%postname%/ it is the
+  # page itself, whose head names its own address as canonical (rel_canonical, singular pages only).
+  say "wordpress: a pretty link opens its own page, not the home page"
+  out="$(curl_t -fsS --max-time 30 "https://$HOST/sample-page/" 2>/dev/null)" || out=""
+  grep -qF "rel=\"canonical\" href=\"https://$HOST/sample-page/\"" <<<"$out" ||
+    { fail "https://$HOST/sample-page/ is not the sample page (no canonical link to itself): the permalinks are plain"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd option get permalink_structure)" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = '/%postname%/' ] || { fail "permalink_structure is '$out', expected /%postname%/"; return 1; }
+  say "wordpress: no inactive plugin or theme is left for Site Health to flag"
+  out="$(vcmd_t 300 "$(wp_cli_cmd plugin list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive plugins left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd theme list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive themes left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  # DISALLOW_FILE_EDIT takes away the file editors only: the admin can still install plugins.
+  say "wordpress: the file editors are off, and the admin can still install plugins"
+  out="$(vcmd_t 300 "$(wp_cli_cmd --user=admin eval "'echo (current_user_can(\"edit_plugins\") ? 1 : 0) . (current_user_can(\"edit_themes\") ? 1 : 0) . (current_user_can(\"install_plugins\") ? 1 : 0);'")" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 001 ] || { fail "edit_plugins, edit_themes, install_plugins for admin are '$out', expected 001"; return 1; }
   # WordPress itself would answer an XML-RPC call with 200; the proxy refuses the path and below it.
   say "wordpress: xmlrpc.php is refused with 403"
   for path in /xmlrpc.php /xmlrpc.php/x; do

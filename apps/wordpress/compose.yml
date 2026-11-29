@@ -10,6 +10,15 @@ name: vps-apps-wordpress
 # The image's wp-config.php already sets $_SERVER['HTTPS'] when X-Forwarded-Proto is https, which
 # Caddy sends. WP_HOME and WP_SITEURL fix the one address WordPress uses for its links, and keep
 # Settings > General from moving the site to a name the proxy does not serve.
+# DISALLOW_FILE_EDIT removes the theme and plugin file editors from the admin, so a stolen admin
+# login cannot write PHP into the site from the browser. It takes away only the edit_themes,
+# edit_plugins and edit_files capabilities; installing and updating plugins, themes and WordPress
+# itself stays on, since that is DISALLOW_FILE_MODS, which is not set (map_meta_cap in
+# wp-includes/capabilities.php and wp_is_file_mod_allowed in wp-includes/load.php, WordPress 7.1.5;
+# https://developer.wordpress.org/advanced-administration/wordpress/wp-config/#disable-the-plugin-and-theme-file-editor).
+# A new install sets WP_DISALLOW_FILE_EDIT=true in its .env (env.tmpl); a server installed before
+# has no such line and keeps its editors. The image runs WORDPRESS_CONFIG_EXTRA on every request,
+# so a change to the .env applies once the container is recreated.
 x-wordpress-env: &wordpress-env
   WORDPRESS_DB_HOST: db
   WORDPRESS_DB_NAME: ${DB_NAME:-wordpress}
@@ -26,6 +35,7 @@ x-wordpress-env: &wordpress-env
   WORDPRESS_CONFIG_EXTRA: |
     define('WP_HOME', 'https://${WP_HOST:?WP_HOST is not set}');
     define('WP_SITEURL', 'https://${WP_HOST:?WP_HOST is not set}');
+    define('DISALLOW_FILE_EDIT', filter_var('${WP_DISALLOW_FILE_EDIT:-false}', FILTER_VALIDATE_BOOLEAN));
 
 services:
   db:
