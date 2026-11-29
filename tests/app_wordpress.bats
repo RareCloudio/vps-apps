@@ -29,6 +29,9 @@ setup() {
   # that come with it (the newest default theme is the active one).
   printf '%s\n' akismet hello >"$WP/plugin.inactive"
   printf '%s\n' twentytwentythree twentytwentyfour >"$WP/theme.inactive"
+  # The active theme (stylesheet) and its parent (template): the newest default theme, its own parent.
+  printf '%s' twentytwentyfive >"$WP/option.stylesheet"
+  printf '%s' twentytwentyfive >"$WP/option.template"
   # Every docker and curl call, in order, one line each.
   EVENTS="$BATS_TEST_TMPDIR/events"
   # Every docker argv entry on its own line, to look for the password in any single argument.
@@ -717,15 +720,78 @@ needs_php_and_docker() {
   [ "$(cat "$WP/plugin.inactive")" = some-plugin ]
 }
 
-@test "a retry finds nothing left to delete, deletes nothing and passes" {
+@test "a rerun after the cleanup finished changes no link and deletes nothing, and passes" {
   app_prepare
   stub_docker
   stub_curl
   app_create_admin "$PWF"
+  [ ! -e "$DATA/.new-site" ]
   app_create_admin "$PWF"
-  [ "$(wp_runs 'plugin delete ' | wc -l)" -eq 1 ]
-  [ "$(wp_runs 'theme delete ' | wc -l)" -eq 1 ]
-  [ "$(wp_runs 'rewrite structure ' | wc -l)" -eq 2 ]
+  [ "$(wp_runs 'plugin (list|delete) ' | wc -l)" -eq 2 ]
+  [ "$(wp_runs 'theme (list|delete) ' | wc -l)" -eq 2 ]
+  [ "$(wp_runs 'rewrite structure ' | wc -l)" -eq 1 ]
+}
+
+@test "a site that was installed before the step changes no permalink and loses no plugin or theme" {
+  # WordPress installed already, with its own links and plugins: someone else's site, or one an
+  # earlier run of this step finished with.
+  : >"$WP/installed"
+  printf '%s' 'x' >"$WP/admin_password"
+  printf '%s' '/%year%/%postname%/' >"$WP/option.permalink_structure"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  run wp_runs '(rewrite|plugin|theme) '
+  [ -z "$output" ]
+  [ "$(cat "$WP/option.permalink_structure")" = '/%year%/%postname%/' ]
+  [ "$(cat "$WP/plugin.inactive")" = $'akismet\nhello' ]
+  [ "$(cat "$WP/theme.inactive")" = $'twentytwentythree\ntwentytwentyfour' ]
+  [ ! -e "$DATA/.new-site" ]
+  # The admin password is still checked and repaired as before.
+  [ "$(cat "$WP/admin_password")" = "$(cat "$PWF")" ]
+}
+
+@test "a retry after a cut that came after the install still sets the links and cleans up" {
+  app_prepare
+  stub_docker
+  stub_curl
+  # The first run installs WordPress, then stops before the links are set.
+  WP_REWRITE_RC=1 run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ -e "$WP/installed" ]
+  [ -e "$DATA/.new-site" ]
+  # The retry sees an installed site, but the marker says this step installed it.
+  app_create_admin "$PWF"
+  [ "$(cat "$WP/option.permalink_structure")" = '/%postname%/' ]
+  [ ! -s "$WP/plugin.inactive" ]
+  [ ! -s "$WP/theme.inactive" ]
+  [ ! -e "$DATA/.new-site" ]
+}
+
+@test "the theme cleanup deletes only inactive default themes, never the active theme's parent" {
+  printf '%s\n' twentytwentythree my-theme twentytwentyfour >"$WP/theme.inactive"
+  # The active theme is a child of twentytwentyfour.
+  printf '%s' my-child >"$WP/option.stylesheet"
+  printf '%s' twentytwentyfour >"$WP/option.template"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  wp_runs 'theme delete twentytwentythree$'
+  [ "$(cat "$WP/theme.inactive")" = $'my-theme\ntwentytwentyfour' ]
+}
+
+@test "no theme is deleted when the active theme or its parent cannot be read" {
+  rm "$WP/option.template"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  run wp_runs 'theme delete '
+  [ -z "$output" ]
+  grep -qF 'wordpress: could not read the active theme, leaving the themes as they are' "$(p /var/log/vps-apps-install.log)"
+  wp_runs 'plugin delete akismet hello$'
 }
 
 @test "a cleanup that fails is logged and does not fail the install" {

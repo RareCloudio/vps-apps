@@ -247,19 +247,34 @@ wp_inactive() {
   done <<<"$out"
 }
 
+# wp_option <name> <stderr-file>: one option's value, checked to be a plain slug. Fails when WP-CLI
+# cannot read it.
+wp_option() {
+  local v
+  v="$(wp_cli option get "$1" </dev/null 2>"$2")" || return 1
+  v="${v%$'\r'}"
+  [[ "$v" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || return 1
+  printf '%s' "$v"
+}
+
 # wp_tidy_new_site <stderr-file>: on the new site, delete what Site Health asks to remove on its
 # first day ("You should remove inactive plugins" and "... inactive themes"): the two plugins
-# WordPress comes with, Akismet and Hello Dolly (slug hello), and the default themes it ships that
-# are not active. Site Health counts one theme as needed, the active one, plus its parent and a
+# WordPress comes with, Akismet and Hello Dolly (slug hello), and the inactive default themes it
+# ships (twenty*). Site Health counts one theme as needed, the active one, plus its parent and a
 # default theme when the active theme is not one (get_test_theme_version in
-# wp-admin/includes/class-wp-site-health.php, WordPress 7.1.5). A new site runs the default theme,
-# so every inactive theme can go; a parent theme is listed as "parent", never as inactive. Another
-# inactive plugin is left alone. Nothing here is needed for the site to work, so a failure is
-# logged and the install goes on; a retry finds what is left and deletes only that.
+# wp-admin/includes/class-wp-site-health.php, WordPress 7.1.5). The active theme (the stylesheet
+# option) and its parent (the template option) are never deleted, even when WP-CLI lists them as
+# inactive; when either cannot be read, no theme is. Another inactive plugin or theme is left
+# alone. Nothing here is needed for the site to work, so a failure is logged and the install goes
+# on; a retry finds what is left and deletes only that.
 wp_tidy_new_site() {
-  local kind names n
+  local kind names n active parent
   local -a del
   for kind in plugin theme; do
+    if [ "$kind" = theme ] && ! { active="$(wp_option stylesheet "$1")" && parent="$(wp_option template "$1")"; }; then
+      wp_log_error "could not read the active theme, leaving the themes as they are" "$1"
+      continue
+    fi
     if ! names="$(wp_inactive "$kind" "$1")"; then
       wp_log_error "could not list the inactive ${kind}s, leaving them as they are" "$1"
       continue
@@ -267,7 +282,9 @@ wp_tidy_new_site() {
     del=()
     while IFS= read -r n; do
       [ -n "$n" ] || continue
-      if [ "$kind" = theme ] || [ "$n" = akismet ] || [ "$n" = hello ]; then
+      if [ "$kind" = theme ]; then
+        [[ "$n" == twenty* ]] && [ "$n" != "$active" ] && [ "$n" != "$parent" ] && del+=("$n")
+      elif [ "$n" = akismet ] || [ "$n" = hello ]; then
         del+=("$n")
       fi
     done <<<"$names"
@@ -301,11 +318,19 @@ wp_tidy_new_site() {
 #     the .htaccess rules Apache needs, so no hard flush. A failure fails the step, which can run
 #     again.
 #   - Then wp_tidy_new_site.
-# All of this runs only here, in the install's admin step, before the site is reachable: rc update
-# never calls it, so the links, plugins and themes of a live site are never changed.
+# The links and the cleanup are only for a site this step installed itself: before wp core install,
+# a site that WordPress does not call installed gets the marker .new-site in the data directory,
+# and only with the marker there do they run. The marker goes once they are done, so a retry after
+# a cut in between still finishes them, and a rerun on a site that was installed already changes
+# nothing in it. All of this runs only here, in the install's admin step, before the site is
+# reachable: rc update never calls it.
 wp_install_admin() {
-  local pwfile="$1" err pw
+  local pwfile="$1" err pw marker
   wp_wait_for_web || return 1
+  marker="$(app_data_dir)/.new-site"
+  if [ ! -e "$marker" ] && ! wp_is_installed; then
+    : >"$marker" || return 1
+  fi
   err="$(mktemp)"
   pw="$(cat "$pwfile")"
   if ! wp_cli core install --url="https://$VA_HOST" --title="$VA_WP_TITLE" --admin_user="$VA_WP_ADMIN_USER" \
@@ -319,12 +344,15 @@ wp_install_admin() {
     rm -f "$err"
     return 1
   fi
-  if ! wp_cli rewrite structure "$VA_WP_PERMALINKS" </dev/null >/dev/null 2>"$err"; then
-    wp_log_error "cannot set the permalink structure" "$err"
-    rm -f "$err"
-    return 1
+  if [ -e "$marker" ]; then
+    if ! wp_cli rewrite structure "$VA_WP_PERMALINKS" </dev/null >/dev/null 2>"$err"; then
+      wp_log_error "cannot set the permalink structure" "$err"
+      rm -f "$err"
+      return 1
+    fi
+    wp_tidy_new_site "$err"
+    rm -f "$marker"
   fi
-  wp_tidy_new_site "$err"
   if ! wp_admin_login_ok "$pwfile" "$err"; then
     wp_log_error "the login check failed, setting the admin password again from the password file" "$err" "$pwfile"
     if ! wp_cli user update "$VA_WP_ADMIN_USER" --skip-email --prompt=user_pass <<<"$pw" >/dev/null 2>"$err"; then
