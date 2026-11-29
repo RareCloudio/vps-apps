@@ -160,3 +160,7 @@ the install finishes in normal time.
 | 2026-11-29 | f50287f | n8n starter | a VPS, 2 vCPU / 2 GB / 25 GB | 11/11 |
 | 2026-11-29 | f50287f | docker | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
 | 2026-11-29 | f50287f | nextcloud | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11 |
+| 2026-11-29 | 1bff629 | wordpress | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-29 | 1bff629 | forgejo | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11. By hand: a 3 MB Git LFS file pushed and cloned back over HTTPS with an access token, byte for byte |
+| 2026-11-29 | 1bff629 | grafana | a VPS, 2 vCPU / 4 GB / 40 GB | 11/11 |
+| 2026-11-29 | 1bff629 | openwebui | a VPS, 2 vCPU / 2 GB / 25 GB | 11/11 |
