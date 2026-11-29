@@ -134,16 +134,22 @@ the order password. Use the shared server page in `apps/_page-common/`:
   and `post_paths`, and write `app_get` and `app_post`; they run only with a session, and a form's CSRF
   value is checked before `app_post` sees it. Serve it under a path prefix that cannot collide with the
   app's own routes (Qdrant's is `/_server`), and send only that prefix to the page in the caddy labels
-  (`apps/qdrant/compose.expose.yml`).
+  (`apps/qdrant/compose.expose.yml`), with `request_buffers` on that reverse proxy so the page reads
+  bodies the proxy has whole.
 - The login is the server's root password, checked by `vps-apps-auth` (`auth.py`), which also keeps
   the limit on wrong passwords. Call `page_auth_prepare` (`page.sh`) in `app_prepare`, and
   `page_set_install_password` in `app_create_admin` for a server whose root has no password.
+- Anything an unprivileged user runs or reads on the host must be outside `/opt/vps-apps`, which only
+  root can enter on a real server: `vps-apps-auth` runs a root-owned copy of `auth.py` in
+  `/usr/local/lib/vps-apps-auth`. A container's bind mounts are made by Docker as root, so the page
+  reads its mounted code from the checkout without that.
 - Run the page like the existing ones: the user `vps-apps-page`, a read-only root file system, no
   capabilities, no Docker socket, `/run/vps-apps-auth` mounted read-only at `/auth`, and nothing
   writable but an inbox on `/run` when the page must ask root for something. A root unit on the host
   (a systemd path unit on that inbox) does the work, trusts nothing in the request, and writes a status
   file the page shows (`apps/_runner-common/register.sh`, `apps/qdrant/newkey.sh`).
-- `app_expose` refuses unless `page_login_enforced_inside` passes, and `app_ready_check` and
+- `app_expose` first checks that the password check answers (`page_auth_ready`), then refuses unless
+  `page_login_enforced_inside` passes, and `app_ready_check` and
   `app_update_check` prove the login over HTTPS (`page_login_enforced_https`). Give the app's smoke
   check the login through the form with `--root-password-file`, as checks 19, 20 and 22 do.
 

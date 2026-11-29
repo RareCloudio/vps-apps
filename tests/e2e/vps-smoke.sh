@@ -406,16 +406,18 @@ page_health_ok() {
 # page_login <password file>: a fresh login through the form, as a browser does it: GET the form
 # (its CSRF cookie into PAGE_JAR), POST it with the page's own Origin. The password is url-encoded by
 # curl from the file, never an argument. The answer is in BODY; prints the HTTP status (303 logged
-# in, 401 wrong, 429 locked).
+# in, 401 wrong, 429 locked or busy). PAGE_CURL_IP=-4 makes both requests over IPv4.
 page_login() {
   local code csrf
+  local -a ip=()
+  [ -z "${PAGE_CURL_IP:-}" ] || ip=("$PAGE_CURL_IP")
   rm -f "$PAGE_JAR"
   : >"$BODY"
-  curl_t -sS -o "$(winpath "$BODY")" -c "$(winpath "$PAGE_JAR")" --max-time 30 "https://$HOST$PAGE_PREFIX/login" \
+  curl_t -sS "${ip[@]}" -o "$(winpath "$BODY")" -c "$(winpath "$PAGE_JAR")" --max-time 30 "https://$HOST$PAGE_PREFIX/login" \
     >/dev/null 2>&1 || true
   csrf="$(sed -n 's/.*name="csrf" value="\([A-Za-z0-9_-]*\)".*/\1/p' "$BODY" | head -n 1)"
   : >"$BODY"
-  code="$(curl_t -sS -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -c "$(winpath "$PAGE_JAR")" \
+  code="$(curl_t -sS "${ip[@]}" -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -c "$(winpath "$PAGE_JAR")" \
     -w '%{http_code}' --max-time 60 -H "Origin: https://$HOST" --data-urlencode "csrf=$csrf" \
     --data-urlencode "password@$(winpath "$1")" "https://$HOST$PAGE_PREFIX/login" 2>/dev/null)" || code=000
   printf '%s' "${code:-000}"
@@ -423,6 +425,15 @@ page_login() {
 
 # page_logged_in: a login with the root password worked.
 page_logged_in() { [ "$(page_login "$ROOT_PW_FILE")" = 303 ]; }
+
+# page_auth_saw <ipv4> <epoch>: the password check's journal, since that time, has a wrong password
+# from that address.
+page_auth_saw() {
+  local n
+  n="$(vcmd "journalctl -u vps-apps-auth --since @$2 --no-pager -o cat | grep -cxF '$1 failed'" 2>/dev/null | tr -d '
+')"
+  [ "${n:-0}" -ge 1 ] 2>/dev/null
+}
 
 # page_get <path>: GET https://<host><path> with the session, the page in BODY; prints the status.
 page_get() {
@@ -455,18 +466,31 @@ page_csrf() {
 # refused, until the documented way out (systemctl restart vps-apps-auth over SSH) lifts the lock;
 # then on the server: the password check's socket, user, rights and hardening, the page's mount of
 # it read-only, no password in its journal or the page's log, and the page's port closed from
-# outside. Logged in at the end, so PAGE_JAR holds a session.
+# outside. The wrong password goes over IPv4, and the password check's journal must name this
+# machine's public IPv4 address for it (as the server sees the SSH connection): the page counts the
+# visitor's own address, never the proxy's. It starts with a restart of vps-apps-auth, so a run cut
+# off while this address was locked does not fail the next run at its first login; the lock it sets
+# on purpose is lifted the same way before it ends. Logged in at the end, so PAGE_JAR holds a session.
 check_page_login() {
-  local code r leak
+  local code r leak me since
   if [ -z "$ROOT_PW_FILE" ]; then
     fail "the page's login takes the server's root password: pass it with --root-password-file"
     return 1
   fi
+  vcmd 'systemctl restart vps-apps-auth.service' >/dev/null 2>&1 || { fail "systemctl restart vps-apps-auth failed"; return 1; }
   say "$APP: the page shows nothing without a session, only its login form"
   page_gate_closed "$HOST" || { fail "https://$HOST$PAGE_PREFIX/ does not send a visitor without a session to the login"; return 1; }
+  me="$(vcmd 'printf "%s" "${SSH_CLIENT%% *}"' 2>/dev/null | tr -d '\r\n')" || me=""
+  [[ "$me" =~ ^[0-9]+(\.[0-9]+){3}$ ]] ||
+    { fail "the server does not see this machine's SSH connection from an IPv4 address ('$me'), so the address check cannot run"; return 1; }
+  since="$(vcmd 'date +%s' 2>/dev/null | tr -d '\r\n')" || since=""
+  [[ "$since" =~ ^[0-9]+$ ]] || { fail "the server's clock could not be read over SSH"; return 1; }
   printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$PAGE_BAD_PW"
-  code="$(page_login "$PAGE_BAD_PW")"
+  code="$(PAGE_CURL_IP=-4 page_login "$PAGE_BAD_PW")"
   [ "$code" = 401 ] || { fail "a wrong password answered HTTP $code, expected 401"; return 1; }
+  say "$APP: the password check counts this machine's own address, $me"
+  retry 20 2 page_auth_saw "$me" "$since" ||
+    { fail "a wrong password from $me is not in journalctl -u vps-apps-auth as '$me failed': the password check does not see the visitor's real address ($(vcmd "journalctl -u vps-apps-auth --since @$since --no-pager -o cat | tail -n 1" 2>/dev/null | tr -d '\r'))"; return 1; }
   say "$APP: the server's root password logs in"
   code="$(page_login "$ROOT_PW_FILE")"
   [ "$code" = 303 ] || { fail "the root password answered HTTP $code, expected 303: $(head -c 300 "$BODY")"; return 1; }
@@ -1745,12 +1769,16 @@ check_22_qdrant() {
   say "qdrant: the dashboard page loads"
   out="$(curl_t -fsSL --max-time 30 "https://$HOST/dashboard/" 2>/dev/null)" || out=""
   grep -qi '<html' <<<"$out" || { fail "https://$HOST/dashboard/ is not a page"; return 1; }
-  say "qdrant: / sends a browser to the server page, and an API client still gets Qdrant's version"
-  head="$(curl_t -sS -o /dev/null -D - --max-time 15 -H 'Accept: text/html,application/xhtml+xml' "https://$HOST/" 2>/dev/null)" || head=""
+  say "qdrant: / sends a browser that opens it to the server page, and an API client still gets Qdrant's version"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 -H 'Sec-Fetch-Mode: navigate' -H 'Accept: text/html,application/xhtml+xml' "https://$HOST/" 2>/dev/null)" || head=""
   { [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /_server/'$'\r''\?$' <<<"$head"; } ||
-    { fail "GET / with Accept: text/html is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+    { fail "GET / as a browser navigation (Sec-Fetch-Mode: navigate) is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+  grep -qi '^vary:.*sec-fetch-mode' <<<"$head" || { fail "the redirect at / does not carry Vary: Sec-Fetch-Mode"; return 1; }
   out="$(curl_t -fsS --max-time 15 "https://$HOST/" 2>/dev/null)" || out=""
   jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / without text/html is not Qdrant's version: $(head -c 200 <<<"$out")"; return 1; }
+  # Java's default Accept header names text/html: an API client that sends it still gets Qdrant.
+  out="$(curl_t -fsS --max-time 15 -H 'Accept: text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2' "https://$HOST/" 2>/dev/null)" || out=""
+  jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / with Java's default Accept header is not Qdrant's version"; return 1; }
   out="$(curl_t -fsS --max-time 15 -H 'Accept: application/json' "https://$HOST/" 2>/dev/null)" || out=""
   jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / with Accept: application/json is not Qdrant's version"; return 1; }
   check_page_login || return 1
