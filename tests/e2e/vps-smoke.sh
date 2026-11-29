@@ -1729,9 +1729,17 @@ check_21_openwebui() {
     { fail "POST /api/v1/auths/signin as $OWNER_EMAIL answered HTTP $code"; return 1; }
   printf 'Authorization: Bearer %s\n' "$(jq -r .token "$BODY")" >"$tok"
   code="$(owui_req GET /api/v1/auths/ "" "$tok")"
-  rm -f "$tok"
   { [ "$code" = 200 ] && jq -e --arg e "$OWNER_EMAIL" '.role == "admin" and .email == $e' "$BODY" >/dev/null 2>&1; } ||
-    { fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+    { rm -f "$tok"; fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+  # Neither the dead Ollama default nor a keyless OpenAI connection is on at install (admin only).
+  say "openwebui: the Ollama and OpenAI connections start off"
+  code="$(owui_req GET /ollama/config "" "$tok")"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OLLAMA_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { rm -f "$tok"; fail "GET /ollama/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  code="$(owui_req GET /openai/config "" "$tok")"
+  rm -f "$tok"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OPENAI_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /openai/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   say "openwebui: a wrong password is refused"
   printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
   jq -cn --arg e "$OWNER_EMAIL" --rawfile p "$(winpath "$bad")" '{email: $e, password: $p}' >"$req"

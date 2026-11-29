@@ -251,9 +251,22 @@ Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prome
 
 ### openwebui
 
-Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own, and both of its connections, to an OpenAI-compatible API and to Ollama, start off until you set one up (below). The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
-Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+Once Open WebUI has started, it keeps sign-up, the default role for new accounts, the connections and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+
+To chat with a model from a provider (OpenAI, or any service with an OpenAI-compatible API), go to **Admin Panel** > **Settings** > **Connections**, turn on **OpenAI API**, open the connection, set the provider's address if it is not OpenAI, paste your API key and save.
+
+To run models on this server instead, start Ollama next to Open WebUI, on its network, pull a model (see [the Ollama library](https://ollama.com/library)), then turn on **Ollama API** in the same page with the address `http://ollama:11434`:
+
+```bash
+docker run -d --name ollama --restart unless-stopped --network vps-apps-openwebui_default -v ollama:/root/.ollama ollama/ollama
+docker exec ollama ollama pull <model>
+```
+
+Local models need at least 4 GB of memory and a 40 GB disk: the Ollama image takes about 8.5 GB and Open WebUI's about 6.5 GB, so a 25 GB disk has about 3 GB left for models. A small model with the default context of 2048 tokens gives an empty answer when you ask it about a file you uploaded: raise **Context Length** in the model's advanced parameters.
+
+An account you add sees no models until you give it access: in **Admin Panel** > **Settings** > **Models**, open the model and change who can use it.
 
 Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. That slows guessing down, and it also means someone who knows your email address can keep you signed out for a few minutes at a time. We recommend two-factor login, which is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
 
