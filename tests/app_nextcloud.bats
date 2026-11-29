@@ -112,11 +112,34 @@ fake_occ() {
         echo 'user not found'
         return 1
       fi
-      if [ -e "$NC/admin_group" ]; then
-        printf '{"user_id":"admin","display_name":"admin","enabled":true,"groups":["admin"]}\n'
-      else
-        printf '{"user_id":"admin","display_name":"admin","enabled":true,"groups":[]}\n'
+      jq -cn --argjson admin "$([ -e "$NC/admin_group" ] && echo true || echo false)" \
+        --arg email "$(cat "$NC/admin_email" 2>/dev/null)" \
+        '{user_id: "admin", display_name: "admin", email: $email, enabled: true, groups: (if $admin then ["admin"] else [] end)}'
+      ;;
+    *" user:setting admin settings email "*)
+      printf '%s' "${*: -1}" >"$NC/admin_email"
+      ;;
+    *" app:install "*)
+      if [ -e "$NC/appstore_down" ]; then
+        echo 'Error: Could not download app calendar, it was not found on the appstore'
+        return 1
       fi
+      printf enabled >"$NC/app_${*: -1}"
+      ;;
+    *" db:add-missing-indices")
+      [ ! -e "$NC/indices_fail" ] || return 1
+      echo 'Done.'
+      ;;
+    *" maintenance:repair --include-expensive")
+      [ ! -e "$NC/repair_fail" ] || return 1
+      echo ' - Repair mime types'
+      ;;
+    *" status --output=json")
+      if [ -e "$NC/occ_down" ]; then
+        echo 'Error response from daemon: container is restarting'
+        return 1
+      fi
+      fake_status
       ;;
     *" user:add --password-from-env --group admin admin")
       fake_password_from_env || return 1
@@ -145,11 +168,18 @@ fake_occ() {
       : >"$NC/admin_group"
       ;;
     *" app:list --output=json")
+      local base a s
       if [ -e "$NC/registration" ]; then
-        printf '{"enabled":{"files":"2.0","registration":"2.5"},"disabled":{}}\n'
+        base='{"enabled":{"files":"2.0","registration":"2.5"},"disabled":{}}'
       else
-        printf '{"enabled":{"files":"2.0","password_policy":"3.0"},"disabled":{"admin_audit":"1.0"}}\n'
+        base='{"enabled":{"files":"2.0","password_policy":"3.0"},"disabled":{"admin_audit":"1.0"}}'
       fi
+      # NC/app_<id> holds "enabled" or "disabled" for an app installed from the app store.
+      for a in calendar contacts; do
+        s="$(cat "$NC/app_$a" 2>/dev/null)" || continue
+        base="$(jq -c --arg a "$a" --arg s "$s" '.[$s][$a] = "6.0.0"' <<<"$base")"
+      done
+      printf '%s\n' "$base"
       ;;
     *" config:system:set "* | *" background:cron")
       [ ! -e "$NC/config_fail" ] || return 1
@@ -160,11 +190,12 @@ fake_occ() {
 
 # fake_status: what status.php answers.
 fake_status() {
-  local installed=false maintenance=false
+  local installed=false maintenance=false upgrade=false
   [ ! -e "$NC/installed" ] || installed=true
   [ ! -e "$NC/maintenance" ] || maintenance=true
-  printf '{"installed":%s,"maintenance":%s,"needsDbUpgrade":false,"version":"34.0.6.1","versionstring":"34.0.6","edition":"","productname":"Nextcloud","extendedSupport":false}\n' \
-    "$installed" "$maintenance"
+  [ ! -e "$NC/upgrade" ] || upgrade=true
+  printf '{"installed":%s,"maintenance":%s,"needsDbUpgrade":%s,"version":"34.0.6.1","versionstring":"34.0.6","edition":"","productname":"Nextcloud","extendedSupport":false}\n' \
+    "$installed" "$maintenance" "$upgrade"
 }
 
 # A curl that records every argv entry on its own line. The loopback status.php fails as many times
@@ -862,4 +893,175 @@ refused() {
   grep -qxF "NEXTCLOUD_IMAGE=nextcloud@sha256:$want" "$BATS_TEST_TMPDIR/out"
   grep -qxF 'NEXTCLOUD_IMAGE_REF=nextcloud:34-apache' "$BATS_TEST_TMPDIR/out"
   diff <(grep -v '_IMAGE=' "$BATS_TEST_TMPDIR/before") <(grep -v '_IMAGE=' "$BATS_TEST_TMPDIR/out")
+}
+
+# --- the apps, the admin email and the repair runs (setup and rc update) -------------------------
+
+# set_up: a full install, as install.sh runs it, up to and with the expose step.
+set_up() {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  app_expose
+}
+
+@test "setup installs and enables Calendar and Contacts from the app store, before exposure" {
+  set_up
+  [ "$(cat "$NC/app_calendar")" = enabled ]
+  [ "$(cat "$NC/app_contacts")" = enabled ]
+  add="$(line_of 'user:add --password-from-env --group admin admin')"
+  cal="$(line_of 'occ --no-interaction app:install calendar')"
+  con="$(line_of 'occ --no-interaction app:install contacts')"
+  expose_up="$(line_of "compose.expose.yml --env-file $DATA/.env up -d")"
+  [ "$add" -gt 0 ] && [ "$add" -lt "$cal" ] && [ "$cal" -lt "$con" ] && [ "$con" -lt "$expose_up" ]
+  # Only these two: Notes, Tasks and Deck stay a click away in the Apps page.
+  [ "$(occ_calls 'app:install')" -eq 2 ]
+}
+
+@test "an app store that cannot be reached never fails the install: it is logged and the install goes on" {
+  : >"$NC/appstore_down"
+  set_up
+  [ ! -e "$NC/app_calendar" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: could not install calendar from the app store' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: could not install contacts from the app store' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "an app already installed is not installed again, and one someone disabled stays disabled" {
+  printf disabled >"$NC/app_calendar"
+  printf enabled >"$NC/app_contacts"
+  set_up
+  [ "$(occ_calls 'app:install')" -eq 0 ]
+  [ "$(occ_calls 'app:enable')" -eq 0 ]
+  [ "$(cat "$NC/app_calendar")" = disabled ]
+}
+
+@test "the admin account gets the install's admin email, so Calendar and password reset can reach it" {
+  VA_ADMIN_EMAIL=owner@example.org set_up
+  [ "$(cat "$NC/admin_email")" = owner@example.org ]
+  grep -qE 'exec -T -u www-data nextcloud php occ --no-interaction user:setting admin settings email owner@example.org$' "$DLOG"
+  [ "$(line_of 'user:add --password-from-env')" -lt "$(line_of 'user:setting admin settings email')" ]
+}
+
+@test "the admin email is left alone when it is not a plain address or the admin already has one" {
+  VA_ADMIN_EMAIL='bad address@example.org' set_up
+  [ ! -e "$NC/admin_email" ]
+  [ "$(occ_calls 'user:setting')" -eq 0 ]
+  printf '%s' mine@example.net >"$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_create_admin "$PWF"
+  [ "$(cat "$NC/admin_email")" = mine@example.net ]
+  [ "$(occ_calls 'user:setting')" -eq 0 ]
+}
+
+@test "setup ends with the missing indices and the expensive repair, after the apps, and records the image" {
+  set_up
+  con="$(line_of 'app:install contacts')"
+  idx="$(line_of 'occ --no-interaction db:add-missing-indices')"
+  rep="$(line_of 'occ --no-interaction maintenance:repair --include-expensive')"
+  expose_up="$(line_of "compose.expose.yml --env-file $DATA/.env up -d")"
+  [ "$con" -gt 0 ] && [ "$con" -lt "$idx" ] && [ "$idx" -lt "$rep" ] && [ "$rep" -lt "$expose_up" ]
+  [ "$(cat "$DATA/maintained-image")" = "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" ]
+}
+
+@test "a failed repair never fails the install, and is not recorded, so rc update runs it again" {
+  : >"$NC/repair_fail"
+  set_up
+  [ -e "$DATA/exposed" ]
+  [ ! -e "$DATA/maintained-image" ]
+  grep -q 'nextcloud: maintenance:repair --include-expensive failed' "$(p /var/log/vps-apps-install.log)"
+  rm -f "$NC/repair_fail"
+  : >"$NC/indices_fail"
+  app_create_admin "$PWF"
+  [ ! -e "$DATA/maintained-image" ]
+  grep -q 'nextcloud: db:add-missing-indices failed' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a retry of the setup step does the apps, the email and the repair again without harm" {
+  VA_ADMIN_EMAIL=owner@example.org set_up
+  VA_ADMIN_EMAIL=owner@example.org app_create_admin "$PWF"
+  [ "$(occ_calls 'app:install')" -eq 2 ]
+  [ "$(occ_calls 'user:setting')" -eq 1 ]
+  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 2 ]
+}
+
+# exposed_server <recorded image>: an exposed Nextcloud with its admin, the apps in place, and the
+# image the repair last ran on recorded (none for an empty argument).
+exposed_server() {
+  app_prepare
+  installed_with_admin
+  : >"$DATA/exposed"
+  printf enabled >"$NC/app_calendar"
+  printf enabled >"$NC/app_contacts"
+  printf '%s' owner@example.org >"$NC/admin_email"
+  [ -z "$1" ] || printf '%s' "$1" >"$DATA/maintained-image"
+  : >"$DLOG"
+}
+
+@test "rc update on a new image: once occ says Nextcloud is up, the repair runs and the image is recorded" {
+  exposed_server "nextcloud@sha256:$(printf '1%.0s' $(seq 64))"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  st="$(line_of 'occ --no-interaction status --output=json')"
+  idx="$(line_of 'db:add-missing-indices')"
+  [ "$st" -gt 0 ] && [ "$st" -lt "$idx" ]
+  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 1 ]
+  [ "$(cat "$DATA/maintained-image")" = "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" ]
+  [[ "$output" == *"database indices"* ]]
+  # After exposure occ is the way in: the loopback port is gone.
+  refute_grep -q '127.0.0.1:8080' "$CURL_ARGV"
+}
+
+@test "rc update on the same image runs no repair, but installs an app that went missing" {
+  exposed_server ""
+  printf '%s' "$(sed -n 's/^NEXTCLOUD_IMAGE=//p' "$DATA/.env")" >"$DATA/maintained-image"
+  rm -f "$NC/app_contacts"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 1 ]
+  [ "$(cat "$NC/app_contacts")" = enabled ]
+}
+
+@test "rc update on a server installed before the repair was recorded runs it once" {
+  exposed_server ""
+  app_after_update
+  app_after_update
+  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 1 ]
+}
+
+@test "rc update sets the admin email when the admin has none yet, and never changes one" {
+  exposed_server ""
+  rm -f "$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_after_update
+  [ "$(cat "$NC/admin_email")" = owner@example.org ]
+  printf '%s' mine@example.net >"$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_after_update
+  [ "$(cat "$NC/admin_email")" = mine@example.net ]
+}
+
+@test "rc update while Nextcloud still upgrades waits, bounded, then says so and changes nothing" {
+  exposed_server ""
+  : >"$NC/upgrade"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Nextcloud is not ready yet"* ]]
+  [[ "$output" == *"rc update"* ]]
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 0 ]
+  [ ! -e "$DATA/maintained-image" ]
+  rm -f "$NC/upgrade"
+  : >"$NC/occ_down"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+}
+
+@test "a failed repair after rc update is said, not recorded, and does not fail rc update" {
+  exposed_server ""
+  : >"$NC/repair_fail"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update tries again"* ]]
+  [ ! -e "$DATA/maintained-image" ]
 }

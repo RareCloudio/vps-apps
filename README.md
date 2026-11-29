@@ -86,7 +86,17 @@ Nextcloud on Postgres, with Valkey for caching and file locking. Nextcloud is in
 
 While Nextcloud installs, `occ maintenance:install` takes the database password only as a command-line argument, so the Postgres superuser password from `/opt/vps-apps-data/nextcloud/.env` is on php's command line in the Nextcloud container for as long as that one command runs, visible in the server's process list. It is used only for the install, since Nextcloud then makes its own database login with a password of its own, and it is not your admin password.
 
-Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps find CalDAV and CardDAV on their own, through the standard well-known addresses.
+Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps on phones and computers find CalDAV and CardDAV on their own, through the standard well-known addresses.
+
+Before Nextcloud is reachable from the internet, setup also:
+
+- installs the Calendar and Contacts apps from Nextcloud's app store, in the newest release that supports the Nextcloud version the server runs. When the app store cannot be reached, the install still finishes; add them later on the **Apps** page, or with `rc occ app:install calendar` and `rc occ app:install contacts`. Notes, Tasks, Deck and the other apps are one click away on the same page;
+- gives the admin account your `--admin-email` (or `admin@<your host>`), so calendar invitations and the password reset can reach you;
+- adds the database indices Nextcloud asks for and runs its repair steps, so the **Administration** > **Overview** page has no index or mimetype warning on the first day.
+
+The overview still shows that no default phone region is set: that is your choice (it decides how phone numbers without a country code are read), set with `rc occ config:system:set default_phone_region --value=<country code>`, for example `DE`.
+
+`rc occ <args>` runs Nextcloud's command line, occ, in the Nextcloud container as the right user, for example `rc occ user:list` or `rc occ app:list`.
 
 Add more domains with `rc domain add <domain>`. Nextcloud trusts and serves every name, and the newest one becomes the address in the links that background jobs write (`overwrite.cli.url`).
 
@@ -216,6 +226,7 @@ rc status                       install status and the app's containers
 rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
 rc restart                      restart the app's containers and wait until the app answers
+rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports

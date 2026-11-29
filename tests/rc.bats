@@ -856,3 +856,73 @@ APP
   [ "$status" -eq 2 ]
   grep -qE '^  rc restart +restart' <<<"$output"
 }
+
+# nextcloud_server: rc on a Nextcloud server, with a docker stand-in first on PATH that writes each
+# argument of every call on a line of its own to $STUB_TMP/docker.args, so word boundaries show.
+nextcloud_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/nextcloud)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/nextcloud)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/nextcloud/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=nextcloud\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc occ runs occ in the Nextcloud container as www-data, with each argument as it was given" {
+  nextcloud_server
+  run "$RC" occ config:system:get 'a b;c' '$(id)' --output=json
+  [ "$status" -eq 0 ]
+  # Without a terminal, as here, no TTY is asked for.
+  diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
+exec
+-T
+-u
+www-data
+nextcloud
+php
+occ
+config:system:get
+a b;c
+$(id)
+--output=json
+---
+WANT
+  grep -qE '^compose -f .*/nextcloud/compose\.yml --env-file .*/opt/vps-apps-data/nextcloud/\.env exec ' "$STUB_TMP/docker.log"
+}
+
+@test "rc occ on any other app says it is Nextcloud's command and runs nothing" {
+  : >"$DATA/.env"
+  run "$RC" occ status
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Nextcloud"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc occ refuses while the install is still running" {
+  nextcloud_server
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" occ status
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "the rc usage names rc occ" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc occ <args\.\.\.> +Nextcloud' <<<"$output"
+}
+
+@test "rc occ ends with occ's own exit code" {
+  nextcloud_server
+  printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
+  run "$RC" occ status --exit-code
+  [ "$status" -eq 3 ]
+}

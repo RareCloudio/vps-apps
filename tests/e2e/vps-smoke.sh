@@ -944,6 +944,12 @@ EOF
     { c5_cleanup; fail "https://whoami.$HOST/ does not answer with the whoami reply"; return 1; }
   rm -f "$body"
 
+  say "docker: the landing page's example restarts after a reboot, and rc status lists the container"
+  https_has "https://$HOST/" 'restart: unless-stopped' ||
+    { c5_cleanup; fail "the landing page's compose example has no restart: unless-stopped"; return 1; }
+  vcmd 'rc status' 2>/dev/null | grep -qE '^ +smoke-whoami +traefik/whoami +Up' ||
+    { c5_cleanup; fail "rc status does not list the smoke-whoami container as running"; return 1; }
+
   say "docker: postgres published on 5432"
   vscript_t 600 <<'EOF' >/dev/null 2>&1 || { fail "cannot start the postgres container"; return 1; }
 set -e
@@ -1309,6 +1315,24 @@ check_14_nextcloud() {
   code="$(nc_propfind "$bad")"
   rm -f "$bad"
   [ "$code" = 401 ] || { fail "PROPFIND with a wrong password answered HTTP $code, expected 401"; return 1; }
+
+  say "nextcloud: Calendar and Contacts on, the admin's email set, no index or mimetype item on the overview"
+  r="$(vscript_t 300 <<'EOF'
+o() { rc occ "$@" --output=json </dev/null 2>/dev/null | tail -n 1; }
+apps="$(o app:list | jq -r '.enabled | (has("calendar") and has("contacts"))' 2>/dev/null)"
+email="$(o user:info admin | jq -r '.email' 2>/dev/null)"
+checks="$(o setupchecks)"
+sev="$(jq -r '[.[] | to_entries[] | select(.key | endswith("\\DatabaseHasMissingIndices") or endswith("\\MimeTypeMigrationAvailable")) | .value.severity] | sort | join(",")' <<<"$checks" 2>/dev/null)"
+other="$(jq -r '[.[] | to_entries[] | select(.value.severity == "warning" or .value.severity == "error") | .key | split("\\") | last] | join(",")' <<<"$checks" 2>/dev/null)"
+echo "apps=$apps email=$email checks=$sev other=${other:-none}"
+EOF
+  )" || { fail "cannot run occ through rc occ"; return 1; }
+  case "$r" in
+    "apps=true email=$OWNER_EMAIL checks=success,success other="*) ;;
+    *) fail "expected apps=true email=$OWNER_EMAIL checks=success,success, found: $r"; return 1 ;;
+  esac
+  [ "${r##*other=}" = none ] || NOTE="other overview warnings: ${r##*other=}"
+  return 0
 }
 
 check_15_forgejo() {

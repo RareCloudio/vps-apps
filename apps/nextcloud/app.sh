@@ -34,6 +34,13 @@ VA_NEXTCLOUD_VALKEY_IMAGE_REF="valkey/valkey:8-alpine"
 VA_NC_LOOPBACK="http://127.0.0.1:8080"
 # The minimum length of Nextcloud's default password policy (the password_policy app's minLength).
 VA_NC_MIN_PASSWORD=10
+# The apps every server gets from the app store on top of the ones Nextcloud ships: Calendar and
+# Contacts, which Nextcloud's web installer offers as recommended apps and occ maintenance:install
+# skips (https://github.com/nextcloud/server/blob/v34.0.6/core/src/components/setup/RecommendedApps.vue).
+# They are the pages for calendars and contacts in the browser; CalDAV and CardDAV themselves come
+# with the dav app Nextcloud ships. Notes, Tasks and Deck stay one click away on the Apps page:
+# each is one more app to keep updated, and not something everyone uses.
+VA_NC_STORE_APPS=(calendar contacts)
 
 app_data_dir() {
   p /opt/vps-apps-data/nextcloud
@@ -348,6 +355,128 @@ app_create_admin() {
   fi
   rm -f "$tmp"
   [ "$rc" -eq 0 ] || return 1
+  nc_finish_setup || true
+}
+
+# nc_admin_email: the admin account's email from VA_ADMIN_EMAIL (the customer's --admin-email, or
+# admin@<host>), set with occ user:setting when the admin has none yet and the address is a plain
+# one (https://docs.nextcloud.com/server/34/admin_manual/occ_users.html). An email set later, in
+# Nextcloud or by hand, is never changed. Calendar invitations and the password reset need it.
+# Never fails: a problem is logged.
+nc_admin_email() {
+  local email="${VA_ADMIN_EMAIL:-}" info
+  if [ -z "$email" ] || ! valid_email "$email"; then
+    log "nextcloud: no plain admin email to set"
+    return 0
+  fi
+  if ! info="$(nc_admin_info)"; then
+    log "nextcloud: cannot read the admin account, its email is not set"
+    return 0
+  fi
+  [ -z "$(jq -r '.email // empty' <<<"$info" 2>/dev/null)" ] || return 0
+  nc_occ user:setting admin settings email "$email" >/dev/null 2>&1 ||
+    log "nextcloud: could not set the admin's email"
+  return 0
+}
+
+# nc_store_apps: each app of VA_NC_STORE_APPS that is not installed yet is installed from the app
+# store and enabled (occ app:install, which picks the newest release that supports the Nextcloud
+# version this server runs: https://docs.nextcloud.com/server/34/admin_manual/occ_apps.html). An app
+# that is there but disabled is left so: someone turned it off. The app store is on the internet,
+# so a failure is logged and the next app tried; it never fails the caller, and the next rc update
+# tries again.
+nc_store_apps() {
+  local apps app out
+  if ! apps="$(nc_occ_json app:list)"; then
+    log "nextcloud: cannot read the app list, so ${VA_NC_STORE_APPS[*]} were not checked"
+    return 0
+  fi
+  for app in "${VA_NC_STORE_APPS[@]}"; do
+    if jq -e --arg a "$app" '((.enabled // {}) | has($a)) or ((.disabled // {}) | has($a))' <<<"$apps" >/dev/null 2>&1; then
+      continue
+    fi
+    if out="$(nc_occ app:install "$app" 2>&1)"; then
+      log "nextcloud: installed and enabled $app"
+    else
+      log "nextcloud: could not install $app from the app store, rc update tries again: $(head -n 1 <<<"$out" | head -c 200)"
+    fi
+  done
+  return 0
+}
+
+# nc_repair: the two runs the Administration overview asks for on a fresh install and after an
+# upgrade: the database indices the schema has and the database lacks (occ db:add-missing-indices,
+# https://docs.nextcloud.com/server/34/admin_manual/occ_database.html), then the repair steps,
+# the expensive ones too, such as the mimetype migrations (occ maintenance:repair
+# --include-expensive). Both are safe to run again. Fails when one of them failed, after logging it.
+nc_repair() {
+  local rc=0
+  nc_occ db:add-missing-indices >/dev/null 2>&1 || { log "nextcloud: db:add-missing-indices failed"; rc=1; }
+  nc_occ maintenance:repair --include-expensive >/dev/null 2>&1 ||
+    { log "nextcloud: maintenance:repair --include-expensive failed"; rc=1; }
+  return "$rc"
+}
+
+# nc_image: the Nextcloud image this server runs, from the .env.
+nc_image() {
+  sed -n 's/^NEXTCLOUD_IMAGE=//p' "$(app_data_dir)/.env" | tail -n 1
+}
+
+# nc_record_repair: remember the image the repair ran on (maintained-image), so rc update runs it
+# again only once the image changed.
+nc_record_repair() {
+  nc_image | write_atomic "$(app_data_dir)/maintained-image" 0644
+}
+
+# nc_finish_setup: the end of the setup, before exposure: the admin's email, Calendar and Contacts,
+# then the indices and the repair, so the Administration overview has nothing to ask on day one.
+# Nothing here fails the install.
+nc_finish_setup() {
+  nc_admin_email
+  nc_store_apps
+  if nc_repair; then
+    nc_record_repair
+  fi
+  return 0
+}
+
+# nc_wait_for_occ: wait, bounded, until occ status says Nextcloud is installed, out of maintenance
+# and with no upgrade pending. After rc update the image's entrypoint copies the new code and runs
+# the upgrade first (https://github.com/nextcloud/docker#update-to-a-newer-version), and once the
+# app is exposed occ is the way in, the loopback port being gone.
+nc_wait_for_occ() {
+  local deadline out
+  deadline=$((SECONDS + ${VA_NC_WAIT:-600}))
+  until out="$(nc_occ_json status)" &&
+    jq -e '.installed == true and .maintenance == false and .needsDbUpgrade == false' <<<"$out" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep "${VA_NC_INTERVAL:-3}"
+  done
+}
+
+# app_after_update: for rc update, once the stack runs the new images. When Nextcloud answers, the
+# admin's email and the store apps are made sure of as at setup, and the indices and the repair run
+# when the image is not the one they last ran on (a server installed before they were recorded
+# included). Says on stdout what it did or could not do, and never fails: what is left is done by
+# the next rc update.
+app_after_update() {
+  if ! nc_wait_for_occ; then
+    echo "rc update: Nextcloud is not ready yet, so its database indices and repair steps wait for the next rc update"
+    return 0
+  fi
+  nc_admin_email
+  nc_store_apps
+  if [ "$(cat "$(app_data_dir)/maintained-image" 2>/dev/null)" != "$(nc_image)" ]; then
+    echo "rc update: adding missing database indices and running Nextcloud's repair steps"
+    if nc_repair; then
+      nc_record_repair
+    else
+      echo "rc update: Nextcloud's repair did not finish (see /var/log/vps-apps-install.log), rc update tries again"
+    fi
+  fi
+  return 0
 }
 
 # nc_exposable: Nextcloud may face the internet: status.php says installed, not in maintenance and
