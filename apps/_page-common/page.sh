@@ -13,14 +13,29 @@
 #   - vps-apps-auth.service: auth.py as the system user vps-apps-auth, with the group shadow added
 #     for that process only (SupplementaryGroups=), so it can read /etc/shadow (root:shadow 0640),
 #     and nothing more: no network at all, no capabilities, a read-only file system, a narrow set of
-#     system calls (page_auth_units). It takes the socket from systemd on fd 3.
-#   - /etc/vps-apps/auth/install.hash (root:vps-apps-auth 0640): the install password's hash, the
-#     page's password only on a server whose root has no usable password (auth.py says why).
+#     system calls (page_auth_service_unit). It takes the socket from systemd on fd 3.
+#   - The service's own code is a copy of auth.py in /usr/local/lib/vps-apps-auth (root:root, the
+#     directory 0755, the file 0644), never the checkout: /opt/vps-apps and every
+#     /opt/vps-apps/<commit> are root's alone (0700, made by the recipe's bootstrap under umask 077),
+#     so the service's user could not even open a file there. The code is public; only its integrity
+#     matters, and only root can write it.
+#   - /etc/vps-apps-auth/install.hash (root:vps-apps-auth 0640, in a root:vps-apps-auth 0750
+#     directory): the install password's hash, the page's password only on a server whose root has
+#     no password hash at all (auth.py says why). It is outside /etc/vps-apps for the same reason as
+#     the code: that directory is root's alone (0700).
+#
+# What the page container reads needs no such care: Docker (root) makes its bind mounts, so the
+# page's user never walks /opt/vps-apps or /opt/vps-apps-data on the host. Inside the container it
+# opens the mounted file itself (0644 from the tarball, under directories Docker makes 0755) and the
+# mounted directories (the key's root:vps-apps-page 0750, the status 0755, the socket's
+# root:vps-apps-page 0750), which its uid and gid can read.
 
 VA_PAGE_USER="vps-apps-page"
 VA_AUTH_USER="vps-apps-auth"
 VA_AUTH_UNIT="vps-apps-auth"
 VA_PAGE_COMMON="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Where the service runs its code from, on the host (see above).
+VA_AUTH_CODE_DIR="/usr/local/lib/vps-apps-auth"
 # The page's image: it needs only Python's standard library. 3.14 is the current Python series
 # (bugfix releases until October 2027, security fixes until 2030), so rc update follows its patch
 # releases and stays on 3.14 (https://devguide.python.org/versions/).
@@ -40,7 +55,36 @@ page_ensure_user() {
 
 # page_auth_dir: where the install password's hash is kept.
 page_auth_dir() {
-  p /etc/vps-apps/auth
+  p /etc/vps-apps-auth
+}
+
+# page_auth_code: the service's copy of auth.py, on the host.
+page_auth_code() {
+  p "$VA_AUTH_CODE_DIR/auth.py"
+}
+
+# page_install_file <dest> <mode> <owner>: stdin as <dest>, through a temporary file in the same
+# directory that gets its owner and mode before the rename, so a cut at any point leaves either the
+# old file or the new one, each readable by whom it is for. A file that already has this content
+# is kept; its owner and mode are set again, which repairs one a cut left wrong. PAGE_CHANGED=yes
+# when the content changed.
+page_install_file() {
+  local dest="$1" tmp
+  tmp="$(mktemp "$(dirname "$dest")/.new.XXXXXX")" || return 1
+  if ! cat >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"
+    chown "$3" "$dest" && chmod "$2" "$dest"
+    return
+  fi
+  if ! { chown "$3" "$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$dest"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  PAGE_CHANGED=yes
 }
 
 # page_auth_socket_unit: the socket unit, on stdout. systemd.socket(5): SocketUser= and SocketGroup=
@@ -68,16 +112,26 @@ UNIT
 # leaves the process no network device; a unix socket in the file system still works, and this one
 # comes from systemd anyway. ProtectSystem=strict makes the whole file system read-only for it (it
 # writes nothing), and the system call filter is systemd's own set for services, without the
-# privileged and resource ones.
+# privileged and resource ones. The code runs from its own copy (page_auth_code), never from
+# /opt/vps-apps, which the service's user cannot read.
+#
+# Restarts: a crash restarts it after 2 seconds, so a passing failure heals by itself. A failure that
+# comes back on every start (code it cannot read, a broken library) stops after 5 starts within 60
+# seconds (systemd.unit(5), StartLimitIntervalSec= and StartLimitBurst=) instead of looping for
+# ever: the service and its socket are then failed, the page says the password check is not
+# available, and the journal keeps the reason. The install and rc update clear that state when they
+# set the service up (page_auth_prepare), and so does a reboot.
 page_auth_service_unit() {
   cat <<UNIT
 [Unit]
 Description=vps-apps: the server page's password check
 Requires=$VA_AUTH_UNIT.socket
 After=$VA_AUTH_UNIT.socket
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
-ExecStart=/usr/bin/python3 -I -B /opt/vps-apps/current/apps/_page-common/auth.py serve
+ExecStart=/usr/bin/python3 -I -B $VA_AUTH_CODE_DIR/auth.py serve
 User=$VA_AUTH_USER
 Group=$VA_AUTH_USER
 SupplementaryGroups=shadow
@@ -118,35 +172,47 @@ LimitNOFILE=64
 UNIT
 }
 
-# page_auth_prepare: the page's user, the password check's user, its directories, its units, and
-# the socket listening. Rewritten whole on every run, and a service already running is restarted, so
-# it runs the code this run installed (a restart forgets every lock: auth.py). Every step checks its
-# result, since callers run it inside a condition, where errexit is off.
+# page_auth_prepare: the page's user, the password check's user, its directories, its code, its
+# units, and the socket listening. Run by the install and by rc update. Every file is written again
+# with its owner and mode (page_install_file), so a run repairs whatever an earlier one left. When
+# the code or a unit changed, the service is stopped and its socket restarted, so the next check
+# runs this code (that forgets every lock and ends every page session at its next check: auth.py);
+# when nothing changed, a running service is left alone. A failed state from an earlier run (the
+# start limit) is cleared first. Every step checks its result, since callers run it inside a
+# condition, where errexit is off.
 page_auth_prepare() {
-  local uid gid run unit_dir tmpfiles
+  local uid gid run unit_dir tmpfiles code_dir
   page_ensure_user "$VA_PAGE_USER" --no-create-home --home-dir /nonexistent || return 1
   page_ensure_user "$VA_AUTH_USER" --no-create-home --home-dir /nonexistent || return 1
   uid="$(id -u "$VA_PAGE_USER")" || return 1
   gid="$(id -g "$VA_PAGE_USER")" || return 1
   [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || return 1
   run="$(p /run/vps-apps-auth)"
-  if ! { mkdir -p "$run" "$(page_auth_dir)" && chown "root:$VA_PAGE_USER" "$run" && chmod 0750 "$run" &&
-    chown "root:$VA_AUTH_USER" "$(page_auth_dir)" && chmod 0750 "$(page_auth_dir)"; }; then
+  code_dir="$(dirname "$(page_auth_code)")"
+  if ! { mkdir -p "$run" "$(page_auth_dir)" "$code_dir" && chown "root:$VA_PAGE_USER" "$run" &&
+    chmod 0750 "$run" && chown "root:$VA_AUTH_USER" "$(page_auth_dir)" && chmod 0750 "$(page_auth_dir)" &&
+    chown root:root "$code_dir" && chmod 0755 "$code_dir"; }; then
     log "page: cannot make the password check's directories"
     return 1
   fi
   tmpfiles="$(p /etc/tmpfiles.d)"
   unit_dir="$(p /etc/systemd/system)"
   mkdir -p "$tmpfiles" "$unit_dir" || return 1
-  write_atomic "$tmpfiles/vps-apps-auth.conf" 0644 <<CONF || return 1
+  PAGE_CHANGED=no
+  page_install_file "$(page_auth_code)" 0644 root:root <"$VA_PAGE_COMMON/auth.py" || return 1
+  page_install_file "$tmpfiles/vps-apps-auth.conf" 0644 root:root <<CONF || return 1
 # vps-apps: the directory of the server page's password check socket, for the page's user and root.
 d /run/vps-apps-auth 0750 root $VA_PAGE_USER -
 CONF
-  page_auth_socket_unit | write_atomic "$unit_dir/$VA_AUTH_UNIT.socket" 0644 || return 1
-  page_auth_service_unit | write_atomic "$unit_dir/$VA_AUTH_UNIT.service" 0644 || return 1
+  page_install_file "$unit_dir/$VA_AUTH_UNIT.socket" 0644 root:root < <(page_auth_socket_unit) || return 1
+  page_install_file "$unit_dir/$VA_AUTH_UNIT.service" 0644 root:root < <(page_auth_service_unit) || return 1
   systemctl daemon-reload || return 1
+  systemctl reset-failed "$VA_AUTH_UNIT.socket" "$VA_AUTH_UNIT.service" >/dev/null 2>&1 || true
   systemctl enable --now "$VA_AUTH_UNIT.socket" || return 1
-  systemctl try-restart "$VA_AUTH_UNIT.service" || return 1
+  if [ "$PAGE_CHANGED" = yes ]; then
+    systemctl stop "$VA_AUTH_UNIT.socket" "$VA_AUTH_UNIT.service" || return 1
+    systemctl start "$VA_AUTH_UNIT.socket" || return 1
+  fi
 }
 
 # page_password_ok <file>: the install password can be hashed for the page: 1 to 1024 bytes, none
@@ -158,14 +224,11 @@ page_password_ok() {
   [ "$(LC_ALL=C tr -d '\000\r\n' <"$1" | wc -c)" -eq "$size" ]
 }
 
-# page_write_install_hash <hash>: the hash into /etc/vps-apps/auth/install.hash, root:vps-apps-auth
-# 0640, replaced atomically.
+# page_write_install_hash <hash>: the hash into /etc/vps-apps-auth/install.hash, root:vps-apps-auth
+# 0640, replaced atomically with its owner and mode set before the rename (page_install_file).
 page_write_install_hash() {
-  local f
   [[ "$1" =~ ^\$[0-9a-z]+\$[./A-Za-z0-9\$=,]+$ ]] || return 1
-  f="$(page_auth_dir)/install.hash"
-  printf '%s\n' "$1" | write_atomic "$f" 0640 || return 1
-  chown "root:$VA_AUTH_USER" "$f"
+  printf '%s\n' "$1" | page_install_file "$(page_auth_dir)/install.hash" 0640 "root:$VA_AUTH_USER"
 }
 
 # page_set_install_password <password-file>: the install password's hash, made by auth.py hash
@@ -197,9 +260,34 @@ page_retry() {
   return 1
 }
 
-# page_auth_answers: the password check answers on its socket (a ping, which checks no password).
+# page_auth_answers: the password check answers on its socket (a ping, which checks no password),
+# within VA_PAGE_PING_TIMEOUT seconds (10).
 page_auth_answers() {
-  python3 -I -B "$VA_PAGE_COMMON/auth.py" ping --socket "$(p /run/vps-apps-auth/auth.sock)" >/dev/null 2>&1
+  python3 -I -B "$VA_PAGE_COMMON/auth.py" ping --socket "$(p /run/vps-apps-auth/auth.sock)" \
+    --timeout "${VA_PAGE_PING_TIMEOUT:-10}" >/dev/null 2>&1
+}
+
+# page_auth_ready: the password check answers a ping within VA_PAGE_AUTH_WAIT seconds (20). The
+# apps call it first in app_expose, so a service that cannot start fails the install in seconds,
+# with the reason in the install log, instead of after every retry of the page's own check. A
+# service that fails on every start hits its start limit within about 10 seconds
+# (page_auth_service_unit): the wait ends there, since systemd then starts it no more. The reason
+# logged is the service's own last error line, not systemd's.
+page_auth_ready() {
+  local deadline state reason
+  deadline=$((SECONDS + ${VA_PAGE_AUTH_WAIT:-20}))
+  while :; do
+    VA_PAGE_PING_TIMEOUT=5 page_auth_answers && return 0
+    [ "$SECONDS" -lt "$deadline" ] || break
+    ! systemctl is-failed --quiet "$VA_AUTH_UNIT.service" || break
+    sleep 1
+  done
+  state="$(systemctl show -p ActiveState -p SubState -p Result --value "$VA_AUTH_UNIT.service" 2>/dev/null | paste -sd ' ')"
+  reason="$(journalctl -u "$VA_AUTH_UNIT.service" -n 50 -o cat --no-pager 2>/dev/null |
+    grep -vE '^(vps-apps-auth\.service: |Started |Starting |Stopped |Stopping |Failed to start )' |
+    grep -iE 'error|denied|cannot|can.t|no such' | tail -n 1 | head -c 300)"
+  log "page: the password check does not answer on /run/vps-apps-auth/auth.sock (vps-apps-auth.service: ${state:-unknown})${reason:+, its journal says: $reason}; see journalctl -u vps-apps-auth"
+  return 1
 }
 
 # The two answers a page without a session gives, wherever they are asked: <prefix>/ sends to

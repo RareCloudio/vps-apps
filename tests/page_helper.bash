@@ -22,7 +22,7 @@ start_auth() {
   mkdir -p "$(dirname "$1")"
   rm -f "$1"
   python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" serve --listen "$1" --shadow "$BATS_TEST_TMPDIR/shadow" \
-    --install-hash "$(p /etc/vps-apps/auth/install.hash)" 2>"$BATS_TEST_TMPDIR/auth.log" 3>&- &
+    --install-hash "$(p /etc/vps-apps-auth/install.hash)" 2>"$BATS_TEST_TMPDIR/auth.log" 3>&- &
   AUTH_PID=$!
   for _ in $(seq 100); do
     [ -S "$1" ] && return 0
@@ -78,3 +78,6 @@ page_login() {
   session="$(cookie_of "$BATS_TEST_TMPDIR/login-post.head" __Host-vps_session)"
   COOKIE="__Host-vps_csrf=$csrf_cookie; __Host-vps_session=$session"
 }
+
+# The apps call page_auth_ready first in app_expose; the tests that want it to fail need no wait.
+export VA_PAGE_AUTH_WAIT=0

@@ -105,12 +105,15 @@ with_page_sh() {
   [ "$(stat -c %a "$(p /run/vps-apps-auth)")" = 750 ]
   grep -qxF "chown root:vps-apps-page $(p /run/vps-apps-auth)" "$STUB_TMP/calls.log"
   grep -qxF 'd /run/vps-apps-auth 0750 root vps-apps-page -' "$(p /etc/tmpfiles.d/vps-apps-auth.conf)"
-  [ "$(stat -c %a "$(p /etc/vps-apps/auth)")" = 750 ]
-  grep -qxF "chown root:vps-apps-auth $(p /etc/vps-apps/auth)" "$STUB_TMP/calls.log"
+  [ "$(stat -c %a "$(p /etc/vps-apps-auth)")" = 750 ]
+  grep -qxF "chown root:vps-apps-auth $(p /etc/vps-apps-auth)" "$STUB_TMP/calls.log"
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
-  # A service already running is restarted, so it runs this code.
-  grep -qxF 'try-restart vps-apps-auth.service' "$STUB_TMP/systemctl.log"
+  # A failed state from an earlier run is cleared, and the new code and units take over: the
+  # socket and the service are stopped, and the socket started again.
+  grep -qxF 'reset-failed vps-apps-auth.socket vps-apps-auth.service' "$STUB_TMP/systemctl.log"
+  grep -qxF 'stop vps-apps-auth.socket vps-apps-auth.service' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
   grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
 }
 
@@ -118,19 +121,102 @@ with_page_sh() {
   with_page_sh
   page_auth_prepare
   svc="$(p /etc/systemd/system/vps-apps-auth.service)"
-  grep -qxF 'ExecStart=/usr/bin/python3 -I -B /opt/vps-apps/current/apps/_page-common/auth.py serve' "$svc"
+  grep -qxF 'ExecStart=/usr/bin/python3 -I -B /usr/local/lib/vps-apps-auth/auth.py serve' "$svc"
   for line in User=vps-apps-auth Group=vps-apps-auth SupplementaryGroups=shadow Requires=vps-apps-auth.socket \
     NoNewPrivileges=yes CapabilityBoundingSet= AmbientCapabilities= PrivateNetwork=yes RestrictAddressFamilies=AF_UNIX \
     ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes \
     ProtectKernelModules=yes ProtectControlGroups=yes RestrictNamespaces=yes RestrictSUIDSGID=yes \
     LockPersonality=yes MemoryDenyWriteExecute=yes SystemCallFilter=@system-service \
-    'SystemCallFilter=~@privileged @resources' MemoryMax=64M TasksMax=4 Restart=always; do
+    'SystemCallFilter=~@privileged @resources' MemoryMax=64M TasksMax=4 Restart=always RestartSec=2 \
+    StartLimitIntervalSec=60 StartLimitBurst=5; do
     grep -qxF "$line" "$svc" || { echo "missing: $line"; return 1; }
   done
   # Nothing that would give it more: no root, no writable path, no network.
   refute_grep -qE '^(User=root|ReadWritePaths|StateDirectory|PrivateNetwork=no|IPAddressAllow)' "$svc"
   # The password reaches it through the socket only: nothing on its command line or in its environment.
   refute_grep -qE '^Environment' "$svc"
+}
+
+@test "page.sh: the service's code is never under /opt/vps-apps, which only root can read on a real server" {
+  with_page_sh
+  page_auth_prepare
+  svc="$(p /etc/systemd/system/vps-apps-auth.service)"
+  # Every path on the ExecStart line, and its directory, is one the service's user can reach.
+  exec_line="$(grep '^ExecStart=' "$svc")"
+  [ -n "$exec_line" ]
+  refute_grep -qE '/opt/vps-apps(/|$| )' <<<"$exec_line"
+  refute_grep -qE '^(ExecStart|ExecStartPre|WorkingDirectory|RootDirectory)=.*/opt/vps-apps' "$svc"
+  # The copy is auth.py byte for byte, root's, 0644 in a root 0755 directory, its owner set before it
+  # took the file's name.
+  code="$(p /usr/local/lib/vps-apps-auth/auth.py)"
+  cmp "$ROOT_DIR/apps/_page-common/auth.py" "$code"
+  [ "$(stat -c %a "$code")" = 644 ]
+  [ "$(stat -c %a "$(dirname "$code")")" = 755 ]
+  grep -qxF "chown root:root $(dirname "$code")" "$STUB_TMP/calls.log"
+  grep -qE "^chown root:root $(dirname "$code")/\.new\.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
+}
+
+@test "page.sh: a second run with nothing changed leaves the running service alone; a changed copy restarts it" {
+  with_page_sh
+  page_auth_prepare
+  : >"$STUB_TMP/systemctl.log"
+  page_auth_prepare
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  refute_grep -qE '^(stop|start|restart|try-restart) ' "$STUB_TMP/systemctl.log"
+  # A copy that differs from this code (an older release, or one changed by hand) is replaced and the
+  # service restarted on it; so is a unit file.
+  printf '# changed\n' >>"$(p /usr/local/lib/vps-apps-auth/auth.py)"
+  : >"$STUB_TMP/systemctl.log"
+  page_auth_prepare
+  cmp "$ROOT_DIR/apps/_page-common/auth.py" "$(p /usr/local/lib/vps-apps-auth/auth.py)"
+  grep -qxF 'stop vps-apps-auth.socket vps-apps-auth.service' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  sed -i 's/^MemoryMax=.*/MemoryMax=1G/' "$(p /etc/systemd/system/vps-apps-auth.service)"
+  : >"$STUB_TMP/systemctl.log"
+  page_auth_prepare
+  grep -qxF 'start vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  refute_grep -qxF 'MemoryMax=1G' "$(p /etc/systemd/system/vps-apps-auth.service)"
+}
+
+@test "page.sh: a copy whose owner or mode a cut left wrong is repaired, even when its content is right" {
+  with_page_sh
+  page_auth_prepare
+  code="$(p /usr/local/lib/vps-apps-auth/auth.py)"
+  chmod 0600 "$code"
+  : >"$STUB_TMP/calls.log"
+  page_auth_prepare
+  [ "$(stat -c %a "$code")" = 644 ]
+  grep -qxF "chown root:root $code" "$STUB_TMP/calls.log"
+}
+
+@test "page.sh: page_auth_ready fails at once, saying why in the install log, when the check does not answer" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  journalctl() {
+    printf '%s\n' "vps-apps-auth.service: Main process exited, code=exited, status=2/INVALIDARGUMENT" \
+      "/usr/bin/python3: can't open file '/x/auth.py': [Errno 13] Permission denied"
+  }
+  start=$SECONDS
+  VA_PAGE_AUTH_WAIT=0 run page_auth_ready
+  [ "$status" -ne 0 ]
+  [ $((SECONDS - start)) -lt 5 ]
+  grep -qF 'page: the password check does not answer on /run/vps-apps-auth/auth.sock' "$(p /var/log/vps-apps-install.log)"
+  grep -qF "its journal says: /usr/bin/python3: can't open file '/x/auth.py': [Errno 13] Permission denied" \
+    "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "page.sh: page_auth_ready passes as soon as the real service answers its ping" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  mkdir -p "$(p /run/vps-apps-auth)"
+  printf 'root:!:1::::::\n' >"$BATS_TEST_TMPDIR/shadow"
+  python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" serve --listen "$(p /run/vps-apps-auth/auth.sock)" \
+    --shadow "$BATS_TEST_TMPDIR/shadow" 2>/dev/null 3>&- &
+  pid=$!
+  for _ in $(seq 100); do [ -S "$(p /run/vps-apps-auth/auth.sock)" ] && break; sleep 0.05; done
+  VA_PAGE_AUTH_WAIT=10 run page_auth_ready
+  kill "$pid"
+  [ "$status" -eq 0 ]
 }
 
 @test "page.sh: the units pass systemd-analyze verify" {
@@ -160,10 +246,10 @@ with_page_sh() {
     command python3 "$@"
   }
   page_set_install_password "$BATS_TEST_TMPDIR/pw"
-  f="$(p /etc/vps-apps/auth/install.hash)"
+  f="$(p /etc/vps-apps-auth/install.hash)"
   grep -qE '^\$y\$[./A-Za-z0-9$]+$' "$f"
   [ "$(stat -c %a "$f")" = 640 ]
-  grep -qxF "chown root:vps-apps-auth $f" "$STUB_TMP/calls.log"
+  grep -qE "^chown root:vps-apps-auth $(dirname "$f")/.new.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
   refute_grep -qF 'Install-pass-1' "$STUB_TMP/python-argv.log" "$f" "$STUB_TMP/calls.log" "$STUB_TMP/systemctl.log"
   [ ! -e "$(p /var/log/vps-apps-install.log)" ] || refute_grep -qF 'Install-pass-1' "$(p /var/log/vps-apps-install.log)"
 }
@@ -189,12 +275,12 @@ with_page_sh() {
 
 @test "page.sh: only a hash of crypt's shape is written as the install hash" {
   with_page_sh
-  mkdir -p "$(p /etc/vps-apps/auth)"
+  mkdir -p "$(p /etc/vps-apps-auth)"
   for bad in '' 'plain' 'x$y$z' $'$y$abc\n$y$def' '$y$ab c' '$2a$10$x;rm'; do
     run page_write_install_hash "$bad"
     [ "$status" -ne 0 ] || { echo "taken: $bad"; return 1; }
   done
-  [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
   page_write_install_hash '$2a$10$mehBPkh4eStFxjoDPhBLJuNo8FQCZv34eAgAUxPFiSFsTWfU/MplG'
   page_write_install_hash '$y$j9T$EEdjgMAkoGBVd59a5pksZ.$RAjbeOTWMiE19WPsyece8ZSAJlhnVdhZv6wgcvntfAD'
 }

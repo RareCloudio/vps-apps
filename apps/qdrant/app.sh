@@ -450,14 +450,20 @@ qdrant_page_exec() {
   app_compose exec -T page "$@"
 }
 
-# app_expose: first puts the stack back into setup state (marker removed, Qdrant on the loopback port
-# only, the page on no proxy network) and waits for it. That makes a retry after a failed or
-# interrupted expose recover on its own, and it is where the checks can be made. Then it refuses
-# unless qdrant_exposable holds, so a Qdrant that answers without its key is never put on the
-# internet, and unless the page, asked in its own container, answers a request without a session
-# with the login and nothing else, and the password check answers.
+# app_expose: first the password check must answer (page_auth_ready: a service that cannot start
+# fails here in seconds, with its reason in the install log). Then it puts the stack back into setup
+# state (marker removed, Qdrant on the loopback port only, the page on no proxy network) and waits
+# for it. That makes a retry after a failed or interrupted expose recover on its own, and it is where
+# the checks can be made. Then it refuses unless qdrant_exposable holds, so a Qdrant that answers
+# without its key is never put on the internet, and unless the page, asked in its own container,
+# answers a request without a session with the login and nothing else, and the password check
+# answers.
 app_expose() {
   local work rc=0
+  if ! page_auth_ready; then
+    log "qdrant: refusing to expose, the password check does not answer"
+    return 1
+  fi
   rm -f "$(app_data_dir)/exposed"
   if ! app_compose up -d; then
     log "qdrant: cannot bring the setup stack up before exposing"

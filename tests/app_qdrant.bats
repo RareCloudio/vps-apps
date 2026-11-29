@@ -464,7 +464,7 @@ merged_config() {
     [ "$key" != "$pw" ]
     grep -qxF "API key: $key" "$CRED"
     refute_grep -qF "$pw" "$CONF" "$CRED" "$DATA/.env" "$CURL_ARGV" "$STUB_TMP/docker.log" "$DATA/page-key/api-key" \
-      "$(p /etc/vps-apps/auth/install.hash)"
+      "$(p /etc/vps-apps-auth/install.hash)"
     [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$pw" "$INSTALL_LOG"
   done
 }
@@ -473,7 +473,7 @@ merged_config() {
   command -v python3 >/dev/null || skip "no python3 on this machine"
   app_prepare
   app_create_admin "$PWF"
-  h="$(cat "$(p /etc/vps-apps/auth/install.hash)")"
+  h="$(cat "$(p /etc/vps-apps-auth/install.hash)")"
   [[ "$h" == '$y$'* ]]
   run python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import auth
 sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "$ROOT_DIR/apps/_page-common" "$KEY32" "$h"
@@ -481,7 +481,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   rm -f "$CRED"
   app_create_admin "$BATS_TEST_TMPDIR/no-such-file"
   [[ "$(yaml_key "$CONF")" =~ ^[0-9a-f]{64}$ ]]
-  [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
   refute_grep -q 'qdrant_key_ok' "$APP_DIR/app.sh"
 }
 
@@ -1112,7 +1112,7 @@ pre_page_server() {
   app_create_admin "$PWF"
   : >"$DATA/exposed"
   rm -rf "$DATA/page-key" "$DATA/page-status" "$(p /run/vps-apps-qdrant)" "$(p /run/vps-apps-auth)" \
-    "$(p /etc/systemd/system)"/vps-apps-* "$(p /etc/vps-apps/auth)"
+    "$(p /etc/systemd/system)"/vps-apps-* "$(p /etc/vps-apps-auth)"
   grep -v '^PAGE_' "$DATA/.env" >"$BATS_TEST_TMPDIR/env" && cat "$BATS_TEST_TMPDIR/env" >"$DATA/.env"
   : >"$STUB_TMP/systemctl.log"
 }
@@ -1126,7 +1126,7 @@ pre_page_server() {
   grep -qxF 'enable --now vps-apps-qdrant-newkey.path' "$STUB_TMP/systemctl.log"
   [ "$(cat "$DATA/page-key/api-key")" = "$(yaml_key "$CONF")" ]
   # No password file is left on such a server: the page takes the root password only.
-  [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
 }
 
 @test "rc update adds the page's keys to an older .env, keeps every other line, and resolves the page image" {

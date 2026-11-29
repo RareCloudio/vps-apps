@@ -495,8 +495,8 @@ grep -qx 'NoNewPrivs:	1' "/proc/$pid/status" || { echo "the password check may g
 [ "$(nsenter -t "$pid" -n cat /proc/net/dev | grep -vc '^ *lo:\|Inter-\|face')" = 0 ] || { echo "the password check has a network device"; exit 1; }
 id -nG vps-apps-auth | tr ' ' '\n' | grep -qx shadow && { echo "vps-apps-auth is in the shadow group for good"; exit 1; }
 setpriv --reuid=vps-apps-page --regid=vps-apps-page --init-groups cat /etc/shadow >/dev/null 2>&1 && { echo "the page user reads /etc/shadow"; exit 1; }
-if [ -e /etc/vps-apps/auth/install.hash ]; then
-  setpriv --reuid=vps-apps-page --regid=vps-apps-page --init-groups cat /etc/vps-apps/auth/install.hash >/dev/null 2>&1 &&
+if [ -e /etc/vps-apps-auth/install.hash ]; then
+  setpriv --reuid=vps-apps-page --regid=vps-apps-page --init-groups cat /etc/vps-apps-auth/install.hash >/dev/null 2>&1 &&
     { echo "the page user reads the install password's hash"; exit 1; }
 fi
 c="$(docker ps -q --filter "label=com.docker.compose.project=vps-apps-$app" --filter label=com.docker.compose.service=page | head -n 1)"

@@ -13,7 +13,7 @@ Which password opens the page:
   - the root password, read from /etc/shadow on every check, so a password changed with passwd or
     reset from the hosting panel applies at once;
   - only when root has no usable password (a locked or empty hash: "!", "*", "!$y$...", ""), the
-    install password, whose hash the install wrote to /etc/vps-apps/auth/install.hash
+    install password, whose hash the install wrote to /etc/vps-apps-auth/install.hash
     (root:vps-apps-auth 0640). While root has a password, the install password is refused.
 Both are checked with libxcrypt's crypt(3) through ctypes, which takes every hash Ubuntu writes
 (yescrypt "$y$", Ubuntu 24.04's default, SHA-512 "$6$") and bcrypt "$2a$" (the hash older runner
@@ -35,7 +35,7 @@ nothing else. The password is never logged, written or put in argv or the enviro
 Command line (as root on the host, or by the service unit):
   auth.py serve [--listen PATH] [--shadow PATH] [--install-hash PATH]
   auth.py hash          the password on stdin, a new yescrypt hash on stdout
-  auth.py ping [--socket PATH]
+  auth.py ping [--socket PATH] [--timeout SECONDS]
 Standard library only.
 """
 
@@ -79,7 +79,7 @@ MAX_PASSWORD = 1024
 READ_TIMEOUT = 5
 
 SHADOW = "/etc/shadow"
-INSTALL_HASH = "/etc/vps-apps/auth/install.hash"
+INSTALL_HASH = "/etc/vps-apps-auth/install.hash"
 SOCKET = "/run/vps-apps-auth/auth.sock"
 MAX_FILE = 1 << 20
 
@@ -391,6 +391,7 @@ def main(argv):
     sub.add_parser("hash")
     p = sub.add_parser("ping")
     p.add_argument("--socket", default=SOCKET)
+    p.add_argument("--timeout", type=float, default=10)
     args = parser.parse_args(argv)
 
     if args.cmd == "hash":
@@ -403,7 +404,7 @@ def main(argv):
         print(hashed)
         return 0
     if args.cmd == "ping":
-        return 0 if ask(args.socket, {"op": "ping"}, timeout=10) == {"result": "pong"} else 1
+        return 0 if ask(args.socket, {"op": "ping"}, timeout=args.timeout) == {"result": "pong"} else 1
 
     listener = systemd_listener()
     if listener is None:

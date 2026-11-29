@@ -398,7 +398,7 @@ with_login() {
   [ "$(jq -r '.services.page.volumes[4] | "\(.source) \(.target) \(.read_only)"' <<<"$cfg")" = \
     "/run/vps-apps-auth /auth true" ]
   # Nothing of the password check's but its socket's directory: no shadow file, no hash.
-  refute_grep -qE '/etc/shadow|/etc/vps-apps/auth' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
+  refute_grep -qE '/etc/shadow|/etc/vps-apps-auth' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
   # A missing host path fails the start instead of being made as root.
   # Compose prints create_host_path only when it is true (false is the long-syntax default and some
   # compose releases omit it), so a missing key counts as false: no mount may create its host path.
@@ -427,9 +427,9 @@ with_login() {
   prepared
   printf '%s' 'P@ss"w\0rd $x`y;1A' >"$PWF"
   app_create_admin "$PWF"
-  f="$(p /etc/vps-apps/auth/install.hash)"
+  f="$(p /etc/vps-apps-auth/install.hash)"
   [ "$(stat -c %a "$f")" = 640 ]
-  grep -qxF "chown root:vps-apps-auth $f" "$STUB_TMP/calls.log"
+  grep -qE "^chown root:vps-apps-auth $(dirname "$f")/.new.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
   [ "$(wc -l <"$f")" -eq 1 ]
   grep -qE '^\$y\$' "$f"
   # The hash opens with the password, through the same check the service makes.
@@ -450,22 +450,22 @@ print(json.dumps(auth.ask(sys.argv[2], {"op": "check", "address": "203.0.113.1",
   for pw in Abcdefg1 'Zz9!@#$%^&*()_+-=[]{};:,.<>/?~' "$(printf 'A1%.0s' $(seq 32))"; do
     printf '%s' "$pw" >"$PWF"
     app_create_admin "$PWF"
-    h="$(cat "$(p /etc/vps-apps/auth/install.hash)")"
+    h="$(cat "$(p /etc/vps-apps-auth/install.hash)")"
     run python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import auth
 sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "$ROOT_DIR/apps/_page-common" "$pw" "$h"
     [ "$status" -eq 0 ]
   done
   first="$h"
   app_create_admin "$PWF"
-  [ "$(cat "$(p /etc/vps-apps/auth/install.hash)")" != "$first" ]
-  [ "$(wc -l <"$(p /etc/vps-apps/auth/install.hash)")" -eq 1 ]
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" != "$first" ]
+  [ "$(wc -l <"$(p /etc/vps-apps-auth/install.hash)")" -eq 1 ]
 }
 
 @test "an install password the hash cannot take leaves no hash, and the page takes the root password only" {
   prepared
   for fmt in '' 'two\nlines' 'nul\000byte' 'cr\rpass' big; do
-    mkdir -p "$(p /etc/vps-apps/auth)"
-    printf 'old\n' >"$(p /etc/vps-apps/auth/install.hash)"
+    mkdir -p "$(p /etc/vps-apps-auth)"
+    printf 'old\n' >"$(p /etc/vps-apps-auth/install.hash)"
     if [ "$fmt" = big ]; then
       head -c 1025 /dev/zero | tr '\0' a >"$PWF"
     else
@@ -473,7 +473,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
       printf "$fmt" >"$PWF"
     fi
     app_create_admin "$PWF"
-    [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+    [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
   done
   grep -qF 'the page takes the server'"'"'s root password only' "$(p /var/log/vps-apps-install.log)"
 }
@@ -482,12 +482,23 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   prepared
   export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
   : >"$STUB_TMP/docker.log"
-  # The stub's exec answers nothing: no login, so no expose.
+  # No password check answers: refused first, before the stack is touched.
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+  grep -qF 'ghrunner: refusing to expose, the password check does not answer' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'page: the password check does not answer on /run/vps-apps-auth/auth.sock' "$(p /var/log/vps-apps-install.log)"
+  # The check answers, but the stub's exec answers nothing: no login, so no expose.
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
   run app_expose
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
   refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
+  grep -qF 'refusing to expose, the page does not enforce its login' "$(p /var/log/vps-apps-install.log)"
+  stop_auth
   # A page that enforces its login, but no password check behind it: no expose either.
   start_page github
   stop_auth
@@ -496,7 +507,6 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
-  grep -qF 'refusing to expose, the page does not enforce its login' "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "app_expose refuses a page that shows its content without a session" {
@@ -658,7 +668,7 @@ ready_curl() {
 # the .env carries the bcrypt hash of the order password, and nothing of the password check exists.
 old_server() {
   prepared
-  rm -rf "$(p /etc/vps-apps/auth)" "$(p /etc/systemd/system)/vps-apps-auth."*
+  rm -rf "$(p /etc/vps-apps-auth)" "$(p /etc/systemd/system)/vps-apps-auth."*
   printf "RUNNER_PAGE_AUTH_HASH='%s'\n" "$OLD_HASH" >>"$DATA/.env"
   : >"$DATA/exposed"
   : >"$STUB_TMP/systemctl.log"
@@ -674,8 +684,8 @@ old_server() {
   grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
   # The old login's hash is now the install password's: on a server whose root has no password, the
   # page still opens with the old password.
-  [ "$(cat "$(p /etc/vps-apps/auth/install.hash)")" = "$OLD_HASH" ]
-  [ "$(stat -c %a "$(p /etc/vps-apps/auth/install.hash)")" = 640 ]
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = "$OLD_HASH" ]
+  [ "$(stat -c %a "$(p /etc/vps-apps-auth/install.hash)")" = 640 ]
   # It leaves the .env, and every other line stays.
   refute_grep -q '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env"
   diff <(grep -v '^RUNNER_PAGE_AUTH_HASH=' "$BATS_TEST_TMPDIR/before") "$DATA/.env"
@@ -684,7 +694,7 @@ old_server() {
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
   app_update_host
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
-  [ "$(cat "$(p /etc/vps-apps/auth/install.hash)")" = "$OLD_HASH" ]
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = "$OLD_HASH" ]
 }
 
 @test "the old hash opens the page where root has no password, and never where root has one" {
@@ -705,14 +715,14 @@ print(auth.ask(sys.argv[2], {"op": "check", "address": "203.0.113.1", "password"
 
 @test "rc update keeps an install hash that exists, and ignores an old hash that is not one" {
   old_server
-  mkdir -p "$(p /etc/vps-apps/auth)"
-  printf '%s\n' '$y$j9T$abc$def' >"$(p /etc/vps-apps/auth/install.hash)"
+  mkdir -p "$(p /etc/vps-apps-auth)"
+  printf '%s\n' '$y$j9T$abc$def' >"$(p /etc/vps-apps-auth/install.hash)"
   app_update_host
-  [ "$(cat "$(p /etc/vps-apps/auth/install.hash)")" = '$y$j9T$abc$def' ]
-  rm -f "$(p /etc/vps-apps/auth/install.hash)"
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = '$y$j9T$abc$def' ]
+  rm -f "$(p /etc/vps-apps-auth/install.hash)"
   printf "RUNNER_PAGE_AUTH_HASH='plain'\n" >>"$DATA/.env"
   app_update_host
-  [ ! -e "$(p /etc/vps-apps/auth/install.hash)" ]
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
   refute_grep -q '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env"
 }
 
