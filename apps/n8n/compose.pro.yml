@@ -48,6 +48,12 @@ services:
   # and on a server installed earlier that mount is n8n's shared volume. A worker that starts
   # without a package installs it again (N8N_REINSTALL_MISSING_PACKAGES). In queue mode binary
   # data lives in the database, not in this folder.
+  # The volume hides whatever a later n8n image ships under /home/node (docker fills an anonymous
+  # volume from the image only when it is created), and it survives image updates, since compose
+  # hands it to the recreated container. Nothing n8n needs lives there but ~/.n8n. A worker
+  # container that is removed (docker compose down, or the rollback in app_expose) leaves its
+  # volume dangling: docker compose down -v would remove it, but also n8n_data and postgres_data,
+  # so it is never used here. docker volume prune removes the dangling ones (README).
   n8n-worker:
     extends:
       file: compose.yml
