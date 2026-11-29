@@ -40,13 +40,21 @@ compactor:
   retention_enabled: true
   delete_request_store: filesystem
 
-# Retention bounds logs by age only; Loki has no size-based retention. The ingestion limits bound
-# how fast logs can arrive, not how much disk they take: what is kept grows with what is sent, for
-# up to 15 days (README). A push over a limit gets HTTP 429 and the client retries
-# (https://grafana.com/docs/loki/v3.7.x/configure/#limits_config).
+# Retention bounds logs by age only; Loki has no size-based retention
+# (https://grafana.com/docs/loki/v3.7.x/operations/storage/retention/). The ingestion rate is what
+# bounds the disk: what is kept grows with what is sent, for up to 15 days (README). A push over a
+# limit gets HTTP 429 and the client retries (https://grafana.com/docs/loki/v3.7.x/configure/#limits_config).
+# The rate comes from LOKI_INGESTION_RATE_MB in the app .env (Loki runs with -config.expand-env).
+# A new install sets 0.25 MB/s (env.tmpl): at most about 21 GB of log text a day, which Loki stores
+# gzip-compressed (its default chunk encoding), so a sender stuck in a loop takes days, not hours,
+# to fill a small server's disk, while a server's journal and container logs are usually well under
+# 1 GB a day. 4 MB/s, Loki's own default and this file's earlier value, is up to 345 GB a day; an
+# .env without the line keeps it. The burst stays at 8 MB, above the 1 MiB batch Alloy's loki.write
+# sends (https://grafana.com/docs/alloy/latest/reference/components/loki/loki.write/): a push
+# bigger than the burst is refused whatever the rate.
 limits_config:
   retention_period: 360h
-  ingestion_rate_mb: 4
+  ingestion_rate_mb: ${LOKI_INGESTION_RATE_MB:-4}
   ingestion_burst_size_mb: 8
   per_stream_rate_limit: 3MB
   per_stream_rate_limit_burst: 6MB

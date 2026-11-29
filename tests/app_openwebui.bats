@@ -184,7 +184,9 @@ signups() {
   [ "$VA_OPENWEBUI_IMAGE_REF" = "$OWUI_REPO:0.13" ]
   grep -qxF "buildx imagetools inspect $OWUI_REPO:0.13 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
   grep -qF 'image: ${OPENWEBUI_IMAGE:-ghcr.io/open-webui/open-webui:0.13}' "$APP_DIR/compose.yml"
-  refute_grep -qE 'open-webui:(latest|main|dev|ollama|cuda)|-(ollama|cuda|slim)\b|OLLAMA' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+  # The one OLLAMA setting allowed turns the Ollama connection off (comments aside).
+  refute_grep -qE 'open-webui:(latest|main|dev|ollama|cuda)|-(ollama|cuda|slim)\b|OLLAMA' \
+    <(grep -hvE '^\s*#|^\s+ENABLE_OLLAMA_API: "false"$' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl")
   refute_grep -qE 'open-webui:(latest|main|dev)|:0\.13-' "$APP_DIR/app.sh"
 }
 
@@ -277,6 +279,19 @@ signups() {
   [ "$(jq -r .WEBUI_SECRET_KEY <<<"$env")" = "$(sed -n 's/^OPENWEBUI_SECRET_KEY=//p' "$DATA/.env")" ]
   [ "$(jq -r .CORS_ALLOW_ORIGIN <<<"$env")" = "https://w.example.com" ]
   [ "$(jq -r '.services.openwebui.volumes[0] | "\(.source):\(.target)"' <<<"$cfg")" = "openwebui_data:/app/backend/data" ]
+}
+
+@test "a new install starts with the Ollama and OpenAI connections off, so nothing calls a dead address" {
+  f="$APP_DIR/compose.yml"
+  grep -qE '^\s+ENABLE_OLLAMA_API: "false"$' "$f"
+  grep -qE '^\s+ENABLE_OPENAI_API: "false"$' "$f"
+  app_prepare
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
+  [ "$(jq -r .ENABLE_OLLAMA_API <<<"$env")" = false ]
+  [ "$(jq -r .ENABLE_OPENAI_API <<<"$env")" = false ]
+  # No address or key is set from here: the admin adds them in Admin Panel > Settings > Connections.
+  [ "$(jq -r 'keys[] | select(test("^(OLLAMA_BASE_URLS?|OPENAI_API_(BASE_URLS?|KEYS?))$"))' <<<"$env")" = "" ]
 }
 
 @test "two-factor sign-in is left to the admin: nothing here turns it on" {

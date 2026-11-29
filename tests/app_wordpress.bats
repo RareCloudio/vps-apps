@@ -25,6 +25,13 @@ setup() {
   export VA_WP_WAIT=2 VA_WP_INTERVAL=0
   WP="$BATS_TEST_TMPDIR/wp"
   mkdir -p "$WP"
+  # What a new WordPress 7.1 site has inactive: the two plugins and the two older default themes
+  # that come with it (the newest default theme is the active one).
+  printf '%s\n' akismet hello >"$WP/plugin.inactive"
+  printf '%s\n' twentytwentythree twentytwentyfour >"$WP/theme.inactive"
+  # The active theme (stylesheet) and its parent (template): the newest default theme, its own parent.
+  printf '%s' twentytwentyfive >"$WP/option.stylesheet"
+  printf '%s' twentytwentyfive >"$WP/option.template"
   # Every docker and curl call, in order, one line each.
   EVENTS="$BATS_TEST_TMPDIR/events"
   # Every docker argv entry on its own line, to look for the password in any single argument.
@@ -43,7 +50,11 @@ setup() {
 #   eval                0 when its stdin is, byte for byte, the stored password
 #   user update         on an installed site, reads the password as the prompt does (one line),
 #                       stores it and echoes the line to stdout; "No valid users found." otherwise
-# WP_INSTALL_RC, WP_EVAL_RC, WP_UPDATE_RC and WP_OPTION_GET override an answer; DOCKER_FAIL_MATCH
+#   rewrite structure   stores the structure as the permalink_structure option
+#   plugin|theme list   the names in $WP/plugin.inactive or $WP/theme.inactive, one per line
+#   plugin|theme delete removes each name given from that file, and fails for a name not in it
+# WP_INSTALL_RC, WP_EVAL_RC, WP_UPDATE_RC, WP_REWRITE_RC, WP_LIST_RC and WP_OPTION_GET override an
+# answer; DOCKER_FAIL_MATCH
 # fails any call whose command line contains it. The stdin of each run call is kept in $WP/stdin.<n>.
 stub_docker() {
   docker() {
@@ -126,6 +137,26 @@ stub_docker() {
         printf '1/1 [--user_pass=<password>]: %s\n' "$line"
         printf '%s' "$line" >"$WP/admin_password"
         echo "Success: Updated user 1."
+        ;;
+      "rewrite structure")
+        [ -z "${WP_REWRITE_RC:-}" ] || return "$WP_REWRITE_RC"
+        printf '%s' "${wp[2]}" >"$WP/option.permalink_structure"
+        echo "Success: Rewrite structure set."
+        ;;
+      "plugin list" | "theme list")
+        [ -z "${WP_LIST_RC:-}" ] || return "$WP_LIST_RC"
+        cat "$WP/${wp[0]}.inactive"
+        ;;
+      "plugin delete" | "theme delete")
+        for line in "${wp[@]:2}"; do
+          grep -qxF -- "$line" "$WP/${wp[0]}.inactive" || {
+            echo "Warning: The '$line' ${wp[0]} could not be found." >&2
+            return 1
+          }
+          grep -vxF -- "$line" "$WP/${wp[0]}.inactive" >"$WP/left" || true
+          mv "$WP/left" "$WP/${wp[0]}.inactive"
+          echo "Deleted '$line' ${wp[0]}."
+        done
         ;;
     esac
   }
@@ -535,6 +566,77 @@ EOF
   [ "$(jq -r '.services.cli.volumes[0].source' <<<"$cfg")" = "$(jq -r '.services.wordpress.volumes[0].source' <<<"$cfg")" ]
 }
 
+@test "a new install turns off the theme and plugin file editors (DISALLOW_FILE_EDIT), for WP-CLI too" {
+  app_prepare
+  grep -qxF 'WP_DISALLOW_FILE_EDIT=true' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
+  grep -qxF "if (filter_var('true', FILTER_VALIDATE_BOOLEAN) && !defined('DISALLOW_FILE_EDIT')) { define('DISALLOW_FILE_EDIT', true); }" <<<"$extra"
+  [ "$(jq -r '.services.cli.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")" = "$extra" ]
+  # Not DISALLOW_FILE_MODS: that one would also stop plugin, theme and core installs and updates.
+  refute_grep -qF DISALLOW_FILE_MODS <(grep -hv '^[[:space:]]*#' "$APP_DIR/compose.yml" "$APP_DIR/env.tmpl")
+}
+
+@test "a server installed before keeps its file editors: no WP_DISALLOW_FILE_EDIT line defines nothing" {
+  app_prepare
+  grep -vE '^WP_DISALLOW_FILE_EDIT=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old.env"
+  cat "$BATS_TEST_TMPDIR/old.env" >"$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
+  grep -qxF "if (filter_var('false', FILTER_VALIDATE_BOOLEAN) && !defined('DISALLOW_FILE_EDIT')) { define('DISALLOW_FILE_EDIT', true); }" <<<"$extra"
+  # The constant is only ever defined as true: a define with false would win over the site owner's
+  # own define('DISALLOW_FILE_EDIT', true) further down wp-config.php, and over a hardening plugin's.
+  refute_grep -qE "define\('DISALLOW_FILE_EDIT', *[^ t]" <<<"$extra"
+  # And rc update adds nothing to the .env of such a server.
+  stub_docker
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/old.env"
+}
+
+# wp_config_extra_eval <env-value|-> <php-before> <php-after>: the WORDPRESS_CONFIG_EXTRA compose
+# makes from the .env (WP_DISALLOW_FILE_EDIT set to <env-value>, or no line for -), run by PHP
+# between <php-before> (what wp-config.php defined above it) and <php-after> (the owner's own lines
+# below it), with every warning shown. Prints the warnings, then DISALLOW_FILE_EDIT as PHP sees it.
+# The test checks for php and docker first: a skip inside "run" would not skip the test.
+wp_config_extra_eval() {
+  local extra
+  [ -f "$DATA/.env" ] || app_prepare
+  grep -vE '^WP_DISALLOW_FILE_EDIT=' "$DATA/.env" >"$BATS_TEST_TMPDIR/env.base"
+  cat "$BATS_TEST_TMPDIR/env.base" >"$DATA/.env"
+  [ "$1" = - ] || printf 'WP_DISALLOW_FILE_EDIT=%s\n' "$1" >>"$DATA/.env"
+  extra="$(merged_config compose.yml compose.expose.yml | jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA')"
+  printf '%s\n%s\n%s\n' "$2" "$extra" "$3" | php -d display_errors=stderr -d error_reporting=-1 -r \
+    'eval(stream_get_contents(STDIN)); echo defined("DISALLOW_FILE_EDIT") ? var_export(DISALLOW_FILE_EDIT, true) : "undefined", "\n";' 2>&1
+}
+
+# needs_php_and_docker: skip the test unless both are here (CI has both).
+needs_php_and_docker() {
+  command -v php >/dev/null || skip "php is not installed"
+  real_docker >/dev/null || skip "no real docker on this machine"
+}
+
+@test "PHP: DISALLOW_FILE_EDIT is true with true in the .env, and undefined with false or no line" {
+  needs_php_and_docker
+  run wp_config_extra_eval true '' ''
+  [ "$output" = true ]
+  run wp_config_extra_eval false '' ''
+  [ "$output" = undefined ]
+  run wp_config_extra_eval - '' ''
+  [ "$output" = undefined ]
+}
+
+@test "PHP: the site owner's own DISALLOW_FILE_EDIT wins, above or below ours, without a warning" {
+  needs_php_and_docker
+  # A define above ours (or a hardening plugin's) is kept as it is.
+  run wp_config_extra_eval true "define('DISALLOW_FILE_EDIT', false);" ''
+  [ "$output" = false ]
+  # Below ours, with false or no line in the .env: theirs is the only define.
+  run wp_config_extra_eval false '' "define('DISALLOW_FILE_EDIT', true);"
+  [ "$output" = true ]
+  run wp_config_extra_eval - '' "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', true);"
+  [ "$output" = true ]
+}
+
 @test "merged config: MariaDB root stays on localhost, upgrades itself and has a real healthcheck" {
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
@@ -564,6 +666,153 @@ EOF
   app_create_admin "$PWF"
   wp_runs 'option update users_can_register 0$'
   [ "$(cat "$WP/option.users_can_register")" = 0 ]
+}
+
+@test "a new site gets /%postname%/ links, set by WP-CLI after the install and before the login check" {
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  run wp_runs 'rewrite structure '
+  [ "${#lines[@]}" -eq 1 ]
+  [[ "$output" == *" run --rm -T cli wp rewrite structure /%postname%/" ]]
+  [ "$(cat "$WP/option.permalink_structure")" = '/%postname%/' ]
+  # A soft flush only: the image ships the .htaccess rules, and WP-CLI cannot see Apache's modules.
+  refute_grep -qxF -- --hard "$DOCKER_ARGV"
+  [ "$(line_of 'cli wp core install ')" -lt "$(line_of 'cli wp rewrite structure ')" ]
+  [ "$(line_of 'cli wp rewrite structure ')" -lt "$(line_of 'cli wp eval ')" ]
+}
+
+@test "a permalink structure WP-CLI cannot set fails the step, before the login check" {
+  app_prepare
+  stub_docker
+  stub_curl
+  WP_REWRITE_RC=1 run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  grep -qF 'wordpress: cannot set the permalink structure' "$(p /var/log/vps-apps-install.log)"
+  run wp_runs 'eval '
+  [ -z "$output" ]
+}
+
+@test "a new site starts without the inactive plugins and themes Site Health asks to remove" {
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  wp_runs 'plugin list --status=inactive --field=name$'
+  wp_runs 'theme list --status=inactive --field=name$'
+  wp_runs 'plugin delete akismet hello$'
+  wp_runs 'theme delete twentytwentythree twentytwentyfour$'
+  [ ! -s "$WP/plugin.inactive" ]
+  [ ! -s "$WP/theme.inactive" ]
+  # The cleanup comes after the install and the permalinks, and before the login check.
+  [ "$(line_of 'cli wp rewrite structure ')" -lt "$(line_of 'cli wp plugin list ')" ]
+  [ "$(line_of 'cli wp theme delete ')" -lt "$(line_of 'cli wp eval ')" ]
+}
+
+@test "only Akismet and Hello Dolly are deleted from the plugins, never another inactive plugin" {
+  printf '%s\n' akismet some-plugin hello >"$WP/plugin.inactive"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  wp_runs 'plugin delete akismet hello$'
+  [ "$(cat "$WP/plugin.inactive")" = some-plugin ]
+}
+
+@test "a rerun after the cleanup finished changes no link and deletes nothing, and passes" {
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  [ ! -e "$DATA/.new-site" ]
+  app_create_admin "$PWF"
+  [ "$(wp_runs 'plugin (list|delete) ' | wc -l)" -eq 2 ]
+  [ "$(wp_runs 'theme (list|delete) ' | wc -l)" -eq 2 ]
+  [ "$(wp_runs 'rewrite structure ' | wc -l)" -eq 1 ]
+}
+
+@test "a site that was installed before the step changes no permalink and loses no plugin or theme" {
+  # WordPress installed already, with its own links and plugins: someone else's site, or one an
+  # earlier run of this step finished with.
+  : >"$WP/installed"
+  printf '%s' 'x' >"$WP/admin_password"
+  printf '%s' '/%year%/%postname%/' >"$WP/option.permalink_structure"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  run wp_runs '(rewrite|plugin|theme) '
+  [ -z "$output" ]
+  [ "$(cat "$WP/option.permalink_structure")" = '/%year%/%postname%/' ]
+  [ "$(cat "$WP/plugin.inactive")" = $'akismet\nhello' ]
+  [ "$(cat "$WP/theme.inactive")" = $'twentytwentythree\ntwentytwentyfour' ]
+  [ ! -e "$DATA/.new-site" ]
+  # The admin password is still checked and repaired as before.
+  [ "$(cat "$WP/admin_password")" = "$(cat "$PWF")" ]
+}
+
+@test "a retry after a cut that came after the install still sets the links and cleans up" {
+  app_prepare
+  stub_docker
+  stub_curl
+  # The first run installs WordPress, then stops before the links are set.
+  WP_REWRITE_RC=1 run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ -e "$WP/installed" ]
+  [ -e "$DATA/.new-site" ]
+  # The retry sees an installed site, but the marker says this step installed it.
+  app_create_admin "$PWF"
+  [ "$(cat "$WP/option.permalink_structure")" = '/%postname%/' ]
+  [ ! -s "$WP/plugin.inactive" ]
+  [ ! -s "$WP/theme.inactive" ]
+  [ ! -e "$DATA/.new-site" ]
+}
+
+@test "the theme cleanup deletes only inactive default themes, never the active theme's parent" {
+  printf '%s\n' twentytwentythree my-theme twentytwentyfour >"$WP/theme.inactive"
+  # The active theme is a child of twentytwentyfour.
+  printf '%s' my-child >"$WP/option.stylesheet"
+  printf '%s' twentytwentyfour >"$WP/option.template"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  wp_runs 'theme delete twentytwentythree$'
+  [ "$(cat "$WP/theme.inactive")" = $'my-theme\ntwentytwentyfour' ]
+}
+
+@test "no theme is deleted when the active theme or its parent cannot be read" {
+  rm "$WP/option.template"
+  app_prepare
+  stub_docker
+  stub_curl
+  app_create_admin "$PWF"
+  run wp_runs 'theme delete '
+  [ -z "$output" ]
+  grep -qF 'wordpress: could not read the active theme, leaving the themes as they are' "$(p /var/log/vps-apps-install.log)"
+  wp_runs 'plugin delete akismet hello$'
+}
+
+@test "a cleanup that fails is logged and does not fail the install" {
+  app_prepare
+  stub_docker
+  stub_curl
+  WP_LIST_RC=1 app_create_admin "$PWF"
+  grep -qF 'wordpress: could not list the inactive plugins, leaving them as they are' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'wordpress: could not list the inactive themes, leaving them as they are' "$(p /var/log/vps-apps-install.log)"
+  run wp_runs '(plugin|theme) delete '
+  [ -z "$output" ]
+  wp_runs 'eval '
+}
+
+@test "rc update never changes a live site's links, plugins or themes: app_fill_env runs no WP-CLI" {
+  app_prepare
+  stub_docker
+  app_fill_env "$DATA/.env"
+  run grep -F ' run ' "$EVENTS"
+  [ -z "$output" ]
+  refute_grep -qE 'rewrite|plugin (list|delete)|theme (list|delete)' <(sed -n '/^app_fill_env()/,/^}/p' "$APP_DIR/app.sh")
 }
 
 @test "app_up_setup starts the stack with the setup file" {

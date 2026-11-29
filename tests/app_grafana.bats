@@ -589,12 +589,38 @@ env_get() {
 @test "Loki's ingestion limits keep one customer's servers from filling a small disk" {
   # Each key once, in limits_config, with the value sized for a small VPS.
   limits="$(sed -n '/^limits_config:$/,/^[^ ]/p' "$APP_DIR/loki.yaml")"
-  for want in '  ingestion_rate_mb: 4' '  ingestion_burst_size_mb: 8' '  per_stream_rate_limit: 3MB' \
-    '  per_stream_rate_limit_burst: 6MB' '  max_global_streams_per_user: 5000' '  retention_period: 360h'; do
+  # shellcheck disable=SC2016 # Loki's own ${VAR:-default}, expanded by Loki
+  for want in '  ingestion_rate_mb: ${LOKI_INGESTION_RATE_MB:-4}' '  ingestion_burst_size_mb: 8' \
+    '  per_stream_rate_limit: 3MB' '  per_stream_rate_limit_burst: 6MB' '  max_global_streams_per_user: 5000' \
+    '  retention_period: 360h'; do
     [ "$(grep -cxF "$want" <<<"$limits")" -eq 1 ]
     key="${want#  }"
     [ "$(grep -c "^  ${key%%:*}:" "$APP_DIR/loki.yaml")" -eq 1 ]
   done
+  # Loki expands ${...} in its config only with this flag.
+  grep -qF '"-config.expand-env=true"' "$APP_DIR/compose.yml"
+}
+
+@test "a new install takes 0.25 MB of logs a second; a server installed before keeps 4" {
+  app_prepare
+  grep -qxF 'LOKI_INGESTION_RATE_MB=0.25' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.loki.environment.LOKI_INGESTION_RATE_MB' <<<"$cfg")" = 0.25 ]
+  [ "$(jq -c '.services.loki.command' <<<"$cfg")" = '["-config.file=/etc/loki/vps-apps/loki.yaml","-config.expand-env=true"]' ]
+  # An .env without the line, from an earlier release: Loki's earlier rate, so rc update never
+  # makes it refuse logs a server sends today.
+  sed -i '/^LOKI_INGESTION_RATE_MB=/d' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.loki.environment.LOKI_INGESTION_RATE_MB' <<<"$cfg")" = 4 ]
+}
+
+@test "rc update adds no rate to the .env and does not rewrite loki.yaml" {
+  run declare -F app_fill_env
+  [ "$status" -ne 0 ]
+  # The config files are written by app_prepare only.
+  [ "$(grep -c 'grafana_write_configs' "$APP_DIR/app.sh")" -eq 3 ]
+  [ "$(sed -n '/^app_prepare()/,/^}/p' "$APP_DIR/app.sh" | grep -c 'grafana_write_configs')" -eq 1 ]
+  refute_grep -q 'grafana_write_configs' <(sed -n '/^app_update_env()/,/^}/p' "$APP_DIR/app.sh")
 }
 
 @test "Prometheus keeps 15 days and at most 4 GB, scrapes itself, and the agent sends node-exporter's metrics to it" {
