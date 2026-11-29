@@ -41,7 +41,7 @@ Arguments:
 | `--ip` | The server's public IPv4 address |
 | `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps and Qdrant have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key is always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
-| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
+| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 
@@ -59,14 +59,20 @@ labels:
   caddy.reverse_proxy: "{{upstreams 3000}}"
 ```
 
+The landing page walks through it step by step: a folder for the app, a `compose.yml` in it with `restart: unless-stopped` so the app starts again after a reboot, then `docker compose up -d`. `rc status` lists your containers next to the server's own and marks the ones that stopped, and `rc logs <container>` follows one container's logs.
+
 ### n8n
 
 n8n on Postgres, behind HTTPS on your domain. The owner account (your `--admin-email`, or `admin@<your host>`, with your password) is created before n8n is reachable from the internet, so nobody else can claim it. The login message over SSH shows the owner email. If your password does not meet n8n's rules (8 to 64 characters, one capital letter, one digit), a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 - `--mode starter`: n8n and Postgres.
-- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server.
+- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server. Community nodes you install in **Settings** > **Community nodes** work on the workers too: each worker keeps its own copy of the packages, and a worker that starts without one installs it again. The workers have a health check, so `rc status` shows when they are ready. Nodes you copy by hand into n8n's `custom` folder are not on the workers, so in pro mode install nodes from **Settings** > **Community nodes** instead. Each worker keeps its packages in a volume of its own, without a name; a worker removed with `docker compose down` leaves its volume behind, and `docker volume prune` removes those safely: it only removes volumes that have no name and that no container uses, never the named `vps-apps-n8n_n8n_data` or `vps-apps-n8n_postgres_data`.
 
-n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file.
+n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file. The same file keeps the settings n8n says will get a new default in a later version (unverified community nodes allowed, a 5 minute Code node timeout, the Compression node's limits) at the values they have today, so an n8n update does not change them for you. To allow only the community nodes n8n has verified, set `N8N_UNVERIFIED_PACKAGES_ENABLED=false` in that file and run `rc update`, which starts n8n again with it (`rc restart` keeps the containers as they are, so it does not read the file again).
+
+The first login goes straight to your workflows, without n8n's "Customize n8n to you" survey. The free registration n8n offers (some paid features for free) stays in **Settings** > **Usage and plan**.
+
+The Code node runs JavaScript. Python in the Code node needs n8n's separate task runner image, which is not installed, so n8n says at each start that it cannot start its Python task runner.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes n8n's main address, used in webhook URLs and editor links, and every earlier name keeps working.
 
@@ -80,7 +86,17 @@ Nextcloud on Postgres, with Valkey for caching and file locking. Nextcloud is in
 
 While Nextcloud installs, `occ maintenance:install` takes the database password only as a command-line argument, so the Postgres superuser password from `/opt/vps-apps-data/nextcloud/.env` is on php's command line in the Nextcloud container for as long as that one command runs, visible in the server's process list. It is used only for the install, since Nextcloud then makes its own database login with a password of its own, and it is not your admin password.
 
-Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps find CalDAV and CardDAV on their own, through the standard well-known addresses.
+Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps on phones and computers find CalDAV and CardDAV on their own, through the standard well-known addresses.
+
+Before Nextcloud is reachable from the internet, setup also:
+
+- installs the Calendar and Contacts apps from Nextcloud's app store, in the newest release that supports the Nextcloud version the server runs. When the app store cannot be reached, the install still finishes; add them later on the **Apps** page, or with `rc occ app:install calendar` and `rc occ app:install contacts`. Notes, Tasks, Deck and the other apps are one click away on the same page;
+- gives the admin account your `--admin-email` (or `admin@<your host>`), so calendar invitations and the password reset can reach you;
+- adds the database indices Nextcloud asks for and runs its repair steps, so the **Administration** > **Overview** page has no index or mimetype warning on the first day.
+
+The overview still shows that no default phone region is set: that is your choice (it decides how phone numbers without a country code are read), set with `rc occ config:system:set default_phone_region --value=<country code>`, for example `DE`.
+
+`rc occ <args>` runs Nextcloud's command line, occ, in the Nextcloud container as the right user, for example `rc occ user:list` or `rc occ app:list`.
 
 Add more domains with `rc domain add <domain>`. Nextcloud trusts and serves every name, and the newest one becomes the address in the links that background jobs write (`overwrite.cli.url`).
 
@@ -235,13 +251,17 @@ Qdrant and the runner apps serve a page of their own, for what the app has no we
 rc status                       install status and the app's containers
 rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
+rc restart                      restart the app's containers and wait until the app answers
+rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-On the Docker server, extra domains go on your own containers with the labels above. WordPress serves one address only, so `rc domain add` refuses there.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+
+On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there.
 
 ## How it works
 

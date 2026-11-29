@@ -856,7 +856,35 @@ echo "anon=$anon auth=$auth seen=$seen"
 EOF
     )" || { fail "cannot check Valkey"; return 1; }
     [ "$r" = "anon=NOAUTH auth=PONG seen=0" ] || { fail "Valkey: expected anon=NOAUTH auth=PONG seen=0, found: $r"; return 1; }
+
+    say "n8n: each worker is healthy and has an n8n folder of its own, not n8n's volume"
+    r="$(vscript_t 300 <<'EOF'
+ok=0
+for i in $(seq 40); do
+  ok=0
+  for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$c")" = healthy ] && ok=$((ok+1))
+  done
+  [ "$ok" -lt 2 ] || break
+  sleep 5
+done
+m="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/node"}}{{.Name}}{{println}}{{end}}{{end}}' "$c"
+done | sort -u | grep -c .)"
+shared="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{println .Name}}{{end}}' "$c"
+done | grep -cx 'vps-apps-n8n_n8n_data')"
+echo "healthy=$ok folders=$m shared=$shared"
+EOF
+    )" || { fail "cannot inspect the workers"; return 1; }
+    [ "$r" = "healthy=2 folders=2 shared=0" ] || { fail "workers: expected healthy=2 folders=2 shared=0, found: $r"; return 1; }
   fi
+
+  say "n8n: the first login shows no personalization survey"
+  n8n_req GET /rest/settings
+  [ "$CODE" = 200 ] || { fail "GET /rest/settings answered HTTP $CODE"; return 1; }
+  [ "$(jq -r '(.data // .) | .personalizationSurveyEnabled' "$BODY" 2>/dev/null)" = false ] ||
+    { fail "/rest/settings does not say personalizationSurveyEnabled false"; return 1; }
 
   say "n8n: n8n and its workers run on UTC"
   r="$(vscript <<'EOF'
@@ -1071,6 +1099,12 @@ EOF
     { c5_cleanup; fail "https://whoami.$HOST/ does not answer with the whoami reply"; return 1; }
   rm -f "$body"
 
+  say "docker: the landing page's example restarts after a reboot, and rc status lists the container"
+  https_has "https://$HOST/" 'restart: unless-stopped' ||
+    { c5_cleanup; fail "the landing page's compose example has no restart: unless-stopped"; return 1; }
+  vcmd 'rc status' 2>/dev/null | grep -qE '^ +smoke-whoami +traefik/whoami +Up' ||
+    { c5_cleanup; fail "rc status does not list the smoke-whoami container as running"; return 1; }
+
   say "docker: postgres published on 5432"
   vscript_t 600 <<'EOF' >/dev/null 2>&1 || { fail "cannot start the postgres container"; return 1; }
 set -e
@@ -1170,7 +1204,8 @@ for c in $(docker ps -q); do
     n8n | n8n-worker)
       n=$((n+1))
       e="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")"
-      printf '%s\n' "$e" | grep -qxF "WEBHOOK_URL=https://$2/" || { echo "container $s WEBHOOK_URL"; exit 1; }
+      printf '%s\n' "$e" | grep -qxF "N8N_WEBHOOK_URL=https://$2/" || { echo "container $s N8N_WEBHOOK_URL"; exit 1; }
+      ! printf '%s\n' "$e" | grep -q '^WEBHOOK_URL=' || { echo "container $s still gets WEBHOOK_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_EDITOR_BASE_URL=https://$2" || { echo "container $s N8N_EDITOR_BASE_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_HOST=$2" || { echo "container $s N8N_HOST"; exit 1; }
       ;;
@@ -1435,6 +1470,24 @@ check_14_nextcloud() {
   code="$(nc_propfind "$bad")"
   rm -f "$bad"
   [ "$code" = 401 ] || { fail "PROPFIND with a wrong password answered HTTP $code, expected 401"; return 1; }
+
+  say "nextcloud: Calendar and Contacts on, the admin's email set, no index or mimetype item on the overview"
+  r="$(vscript_t 300 <<'EOF'
+o() { rc occ "$@" --output=json </dev/null 2>/dev/null | tail -n 1; }
+apps="$(o app:list | jq -r '.enabled | (has("calendar") and has("contacts"))' 2>/dev/null)"
+email="$(o user:info admin | jq -r '.email' 2>/dev/null)"
+checks="$(o setupchecks)"
+sev="$(jq -r '[.[] | to_entries[] | select(.key | endswith("\\DatabaseHasMissingIndices") or endswith("\\MimeTypeMigrationAvailable")) | .value.severity] | sort | join(",")' <<<"$checks" 2>/dev/null)"
+other="$(jq -r '[.[] | to_entries[] | select(.value.severity == "warning" or .value.severity == "error") | .key | split("\\") | last] | join(",")' <<<"$checks" 2>/dev/null)"
+echo "apps=$apps email=$email checks=$sev other=${other:-none}"
+EOF
+  )" || { fail "cannot run occ through rc occ"; return 1; }
+  case "$r" in
+    "apps=true email=$OWNER_EMAIL checks=success,success other="*) ;;
+    *) fail "expected apps=true email=$OWNER_EMAIL checks=success,success, found: $r"; return 1 ;;
+  esac
+  [ "${r##*other=}" = none ] || NOTE="other overview warnings: ${r##*other=}"
+  return 0
 }
 
 # fj_cmd <forgejo args>: the remote command that runs Forgejo's CLI in the exposed app container.

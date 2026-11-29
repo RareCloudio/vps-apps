@@ -93,7 +93,30 @@ fake_password_from_env() {
 #   NC/add_fail     user:add fails with a generic error; NC/config_fail: config:system:set fails
 #   NC/registration the registration app is enabled
 #   NC/noise        a PHP notice line comes before every JSON answer
+#   NC/hang_<name> the occ command (appinstall, indices, repair, setupchecks) hangs; the fake runs a
+#                  real timeout with the limit the call gives, around a sleep that outlasts it
+#   NC/missing_indices, NC/mimetypes: occ setupchecks reports them
 fake_occ() {
+  local -a argv=("$@")
+  local i limit="" hang=""
+  for i in "${!argv[@]}"; do
+    if [ "${argv[i]}" = timeout ] && [ "${argv[i + 1]}" = -k ]; then
+      limit="${argv[i + 3]}"
+      break
+    fi
+  done
+  case "$*" in
+    *" app:install "*) hang=appinstall ;;
+    *" db:add-missing-indices") hang=indices ;;
+    *" maintenance:repair --include-expensive") hang=repair ;;
+    *" setupchecks --output=json") hang=setupchecks ;;
+  esac
+  if [ -n "$hang" ] && [ -e "$NC/hang_$hang" ]; then
+    # Without a limit in the call, the hang would last forever: the test fails instead.
+    [ -n "$limit" ] || { echo "no limit on $hang" >>"$NC/unlimited"; return 99; }
+    timeout -k 1 "$limit" sleep 30
+    return
+  fi
   if [ -e "$NC/noise" ] && [[ "$*" == *"--output=json" ]]; then
     echo 'PHP Deprecated:  Something is deprecated in /var/www/html/lib/base.php on line 1'
   fi
@@ -112,11 +135,47 @@ fake_occ() {
         echo 'user not found'
         return 1
       fi
-      if [ -e "$NC/admin_group" ]; then
-        printf '{"user_id":"admin","display_name":"admin","enabled":true,"groups":["admin"]}\n'
-      else
-        printf '{"user_id":"admin","display_name":"admin","enabled":true,"groups":[]}\n'
+      jq -cn --argjson admin "$([ -e "$NC/admin_group" ] && echo true || echo false)" \
+        --arg email "$(cat "$NC/admin_email" 2>/dev/null)" \
+        '{user_id: "admin", display_name: "admin", email: $email, enabled: true, groups: (if $admin then ["admin"] else [] end)}'
+      ;;
+    *" user:setting admin settings email "*)
+      printf '%s' "${*: -1}" >"$NC/admin_email"
+      ;;
+    *" app:install "*)
+      if [ -e "$NC/appstore_down" ]; then
+        echo 'Error: Could not download app calendar, it was not found on the appstore'
+        return 1
       fi
+      printf enabled >"$NC/app_${*: -1}"
+      ;;
+    *" db:add-missing-indices")
+      [ ! -e "$NC/indices_fail" ] || return 1
+      echo 'Done.'
+      ;;
+    *" maintenance:repair --include-expensive")
+      [ ! -e "$NC/repair_fail" ] || return 1
+      echo ' - Repair mime types'
+      ;;
+    *" setupchecks --output=json")
+      local idx=success mime=success
+      [ ! -e "$NC/missing_indices" ] || idx=warning
+      [ ! -e "$NC/mimetypes" ] || mime=warning
+      [ ! -e "$NC/setupchecks_garbage" ] || { echo 'not json'; return 1; }
+      jq -cn --arg idx "$idx" --arg mime "$mime" '{
+        "database": {"OCA\\Settings\\SetupChecks\\DatabaseHasMissingIndices": {"name": "Database missing indices", "severity": $idx, "description": "x", "descriptionParameters": [], "linkToDoc": null}},
+        "files": {"OCA\\Settings\\SetupChecks\\MimeTypeMigrationAvailable": {"name": "Mimetype migrations available", "severity": $mime, "description": "x", "descriptionParameters": [], "linkToDoc": null}},
+        "security": {"OCA\\Settings\\SetupChecks\\Other": {"name": "Other", "severity": "warning", "description": "x", "descriptionParameters": [], "linkToDoc": null}}
+      }'
+      # occ setupchecks exits 1 when any check is not a success.
+      return 1
+      ;;
+    *" status --output=json")
+      if [ -e "$NC/occ_down" ]; then
+        echo 'Error response from daemon: container is restarting'
+        return 1
+      fi
+      fake_status
       ;;
     *" user:add --password-from-env --group admin admin")
       fake_password_from_env || return 1
@@ -145,11 +204,20 @@ fake_occ() {
       : >"$NC/admin_group"
       ;;
     *" app:list --output=json")
+      local base a s
       if [ -e "$NC/registration" ]; then
-        printf '{"enabled":{"files":"2.0","registration":"2.5"},"disabled":{}}\n'
+        base='{"enabled":{"files":"2.0","registration":"2.5"},"disabled":{}}'
       else
-        printf '{"enabled":{"files":"2.0","password_policy":"3.0"},"disabled":{"admin_audit":"1.0"}}\n'
+        base='{"enabled":{"files":"2.0","password_policy":"3.0"},"disabled":{"admin_audit":"1.0"}}'
       fi
+      # NC/app_<id> holds "enabled" or "disabled" for an app installed from the app store.
+      for a in calendar contacts; do
+        s="$(cat "$NC/app_$a" 2>/dev/null)" || continue
+        base="$(jq -c --arg a "$a" --arg s "$s" '.[$s][$a] = "6.0.0"' <<<"$base")"
+      done
+      # NC/no_disabled: nothing is disabled, which PHP encodes as an empty array.
+      [ ! -e "$NC/no_disabled" ] || base="$(jq -c '.disabled = []' <<<"$base")"
+      printf '%s\n' "$base"
       ;;
     *" config:system:set "* | *" background:cron")
       [ ! -e "$NC/config_fail" ] || return 1
@@ -160,11 +228,12 @@ fake_occ() {
 
 # fake_status: what status.php answers.
 fake_status() {
-  local installed=false maintenance=false
+  local installed=false maintenance=false upgrade=false
   [ ! -e "$NC/installed" ] || installed=true
   [ ! -e "$NC/maintenance" ] || maintenance=true
-  printf '{"installed":%s,"maintenance":%s,"needsDbUpgrade":false,"version":"34.0.6.1","versionstring":"34.0.6","edition":"","productname":"Nextcloud","extendedSupport":false}\n' \
-    "$installed" "$maintenance"
+  [ ! -e "$NC/upgrade" ] || upgrade=true
+  printf '{"installed":%s,"maintenance":%s,"needsDbUpgrade":%s,"version":"34.0.6.1","versionstring":"34.0.6","edition":"","productname":"Nextcloud","extendedSupport":false}\n' \
+    "$installed" "$maintenance" "$upgrade"
 }
 
 # A curl that records every argv entry on its own line. The loopback status.php fails as many times
@@ -862,4 +931,260 @@ refused() {
   grep -qxF "NEXTCLOUD_IMAGE=nextcloud@sha256:$want" "$BATS_TEST_TMPDIR/out"
   grep -qxF 'NEXTCLOUD_IMAGE_REF=nextcloud:34-apache' "$BATS_TEST_TMPDIR/out"
   diff <(grep -v '_IMAGE=' "$BATS_TEST_TMPDIR/before") <(grep -v '_IMAGE=' "$BATS_TEST_TMPDIR/out")
+}
+
+# --- the apps, the admin email and the repair runs (setup and rc update) -------------------------
+
+# set_up: a full install, as install.sh runs it, up to and with the expose step.
+set_up() {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  app_expose
+}
+
+@test "setup installs and enables Calendar and Contacts from the app store, before exposure" {
+  set_up
+  [ "$(cat "$NC/app_calendar")" = enabled ]
+  [ "$(cat "$NC/app_contacts")" = enabled ]
+  add="$(line_of 'user:add --password-from-env --group admin admin')"
+  cal="$(line_of 'occ --no-interaction app:install calendar')"
+  con="$(line_of 'occ --no-interaction app:install contacts')"
+  expose_up="$(line_of "compose.expose.yml --env-file $DATA/.env up -d")"
+  [ "$add" -gt 0 ] && [ "$add" -lt "$cal" ] && [ "$cal" -lt "$con" ] && [ "$con" -lt "$expose_up" ]
+  # Only these two: Notes, Tasks and Deck stay a click away in the Apps page.
+  [ "$(occ_calls 'app:install')" -eq 2 ]
+}
+
+@test "an app store that cannot be reached never fails the install: it is logged and the install goes on" {
+  : >"$NC/appstore_down"
+  set_up
+  [ ! -e "$NC/app_calendar" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: could not install calendar from the app store' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: could not install contacts from the app store' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "an app already installed is not installed again, and one someone disabled stays disabled" {
+  printf disabled >"$NC/app_calendar"
+  printf enabled >"$NC/app_contacts"
+  set_up
+  [ "$(occ_calls 'app:install')" -eq 0 ]
+  [ "$(occ_calls 'app:enable')" -eq 0 ]
+  [ "$(cat "$NC/app_calendar")" = disabled ]
+}
+
+@test "the admin account gets the install's admin email, so Calendar and password reset can reach it" {
+  VA_ADMIN_EMAIL=owner@example.org set_up
+  [ "$(cat "$NC/admin_email")" = owner@example.org ]
+  grep -qE 'exec -T -u www-data nextcloud php occ --no-interaction user:setting admin settings email owner@example.org$' "$DLOG"
+  [ "$(line_of 'user:add --password-from-env')" -lt "$(line_of 'user:setting admin settings email')" ]
+}
+
+@test "the admin email is left alone when it is not a plain address or the admin already has one" {
+  VA_ADMIN_EMAIL='bad address@example.org' set_up
+  [ ! -e "$NC/admin_email" ]
+  [ "$(occ_calls 'user:setting')" -eq 0 ]
+  printf '%s' mine@example.net >"$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_create_admin "$PWF"
+  [ "$(cat "$NC/admin_email")" = mine@example.net ]
+  [ "$(occ_calls 'user:setting')" -eq 0 ]
+}
+
+@test "setup ends with the missing indices and the expensive repair, after the apps" {
+  set_up
+  con="$(line_of 'app:install contacts')"
+  idx="$(line_of 'occ --no-interaction db:add-missing-indices')"
+  rep="$(line_of 'occ --no-interaction maintenance:repair --include-expensive')"
+  expose_up="$(line_of "compose.expose.yml --env-file $DATA/.env up -d")"
+  [ "$con" -gt 0 ] && [ "$con" -lt "$idx" ] && [ "$idx" -lt "$rep" ] && [ "$rep" -lt "$expose_up" ]
+}
+
+@test "every occ run that can hang has its limit inside the container, not on docker compose exec" {
+  set_up
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 180 php occ --no-interaction app:install calendar$' "$DLOG"
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 600 php occ --no-interaction db:add-missing-indices$' "$DLOG"
+  grep -qE 'exec -T -u www-data nextcloud timeout -k 10 600 php occ --no-interaction maintenance:repair --include-expensive$' "$DLOG"
+}
+
+@test "an app store install that hangs is stopped at its limit, logged, and the install goes on" {
+  : >"$NC/hang_appinstall"
+  VA_NC_APP_INSTALL_LIMIT=1 set_up
+  [ ! -e "$NC/unlimited" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: installing calendar from the app store timed out after 1 seconds, rc update tries again' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: installing contacts from the app store timed out' "$(p /var/log/vps-apps-install.log)"
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 1 ]
+}
+
+@test "a repair run that hangs at setup is stopped at its limit, logged, and the install goes on" {
+  : >"$NC/hang_indices"
+  : >"$NC/hang_repair"
+  VA_NC_SETUP_REPAIR_LIMIT=1 set_up
+  [ ! -e "$NC/unlimited" ]
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: db:add-missing-indices timed out after 1 seconds' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'nextcloud: maintenance:repair --include-expensive timed out after 1 seconds' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a failed repair never fails the install" {
+  : >"$NC/repair_fail"
+  set_up
+  [ -e "$DATA/exposed" ]
+  grep -q 'nextcloud: maintenance:repair --include-expensive failed' "$(p /var/log/vps-apps-install.log)"
+  rm -f "$NC/repair_fail"
+  : >"$NC/indices_fail"
+  app_create_admin "$PWF"
+  grep -q 'nextcloud: db:add-missing-indices failed' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a retry of the setup step does the apps, the email and the repair again without harm" {
+  VA_ADMIN_EMAIL=owner@example.org set_up
+  VA_ADMIN_EMAIL=owner@example.org app_create_admin "$PWF"
+  [ "$(occ_calls 'app:install')" -eq 2 ]
+  [ "$(occ_calls 'user:setting')" -eq 1 ]
+  [ "$(occ_calls 'maintenance:repair --include-expensive')" -eq 2 ]
+}
+
+# exposed_server: an exposed Nextcloud with its admin and the apps in place.
+exposed_server() {
+  app_prepare
+  installed_with_admin
+  : >"$DATA/exposed"
+  printf enabled >"$NC/app_calendar"
+  printf enabled >"$NC/app_contacts"
+  printf '%s' owner@example.org >"$NC/admin_email"
+  : >"$DLOG"
+}
+
+@test "rc update with nothing reported by the setup checks runs neither the indices nor the repair" {
+  exposed_server
+  run app_after_update
+  [ "$status" -eq 0 ]
+  st="$(line_of 'occ --no-interaction status --output=json')"
+  sc="$(line_of 'occ --no-interaction setupchecks --output=json')"
+  [ "$st" -gt 0 ] && [ "$st" -lt "$sc" ]
+  grep -qE 'nextcloud timeout -k 10 [0-9]+ php occ --no-interaction setupchecks --output=json$' "$DLOG"
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud reports no missing database indices and no mimetype migrations, so neither ran" ]
+  # After exposure occ is the way in: the loopback port is gone.
+  refute_grep -q '127.0.0.1:8080' "$CURL_ARGV"
+}
+
+@test "rc update adds the missing indices when the setup checks report them, and only those" {
+  exposed_server
+  : >"$NC/missing_indices"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 1 ]
+  grep -qE 'nextcloud timeout -k 10 3600 php occ --no-interaction db:add-missing-indices$' "$DLOG"
+  [ "$(occ_calls 'maintenance:repair')" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: added the missing database indices; no mimetype migrations to run" ]
+}
+
+@test "rc update runs the expensive repair when the setup checks report mimetype migrations, and only that" {
+  exposed_server
+  : >"$NC/mimetypes"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  grep -qE 'nextcloud timeout -k 10 3600 php occ --no-interaction maintenance:repair --include-expensive$' "$DLOG"
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: no missing database indices; ran the mimetype migrations" ]
+}
+
+@test "rc update with both reported runs both, the indices first" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/mimetypes"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(line_of 'db:add-missing-indices')" -lt "$(line_of 'maintenance:repair --include-expensive')" ]
+  [ "$output" = "rc update: Nextcloud: added the missing database indices; ran the mimetype migrations" ]
+}
+
+@test "a repair run that hangs after rc update is stopped at its limit, said in one line, and never fails rc update" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/mimetypes"
+  : >"$NC/hang_indices"
+  VA_NC_UPDATE_REPAIR_LIMIT=1 run app_after_update
+  [ "$status" -eq 0 ]
+  [ ! -e "$NC/unlimited" ]
+  [ "${#lines[@]}" -eq 1 ]
+  [ "$output" = "rc update: Nextcloud: adding the missing database indices timed out after 1 seconds, the next rc update tries again; ran the mimetype migrations" ]
+}
+
+@test "a failed repair after rc update is said and does not fail rc update" {
+  exposed_server
+  : >"$NC/mimetypes"
+  : >"$NC/repair_fail"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the mimetype migrations failed, the next rc update tries again"* ]]
+}
+
+@test "setup checks that hang or cannot be read skip both runs and say so" {
+  exposed_server
+  : >"$NC/missing_indices"
+  : >"$NC/hang_setupchecks"
+  VA_NC_SETUPCHECKS_LIMIT=1 run app_after_update
+  [ "$status" -eq 0 ]
+  [ ! -e "$NC/unlimited" ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$output" = "rc update: cannot read Nextcloud's setup checks, so the database indices and the mimetype migrations wait for the next rc update" ]
+  rm -f "$NC/hang_setupchecks"
+  : >"$NC/setupchecks_garbage"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [[ "$output" == *"cannot read Nextcloud's setup checks"* ]]
+}
+
+@test "rc update installs an app that went missing" {
+  exposed_server
+  rm -f "$NC/app_contacts"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 1 ]
+  [ "$(cat "$NC/app_contacts")" = enabled ]
+}
+
+@test "rc update sets the admin email when the admin has none yet, and never changes one" {
+  exposed_server
+  rm -f "$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_after_update
+  [ "$(cat "$NC/admin_email")" = owner@example.org ]
+  printf '%s' mine@example.net >"$NC/admin_email"
+  VA_ADMIN_EMAIL=owner@example.org app_after_update
+  [ "$(cat "$NC/admin_email")" = mine@example.net ]
+}
+
+@test "rc update while Nextcloud still upgrades waits, bounded, then says so and changes nothing" {
+  exposed_server
+  : >"$NC/upgrade"
+  : >"$NC/missing_indices"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Nextcloud is not ready yet"* ]]
+  [[ "$output" == *"rc update"* ]]
+  [ "$(occ_calls 'setupchecks')" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 0 ]
+  rm -f "$NC/upgrade"
+  : >"$NC/occ_down"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'db:add-missing-indices')" -eq 0 ]
+}
+
+@test "an app list with no disabled app (an empty JSON array) still shows an installed app as installed" {
+  exposed_server
+  : >"$NC/no_disabled"
+  run app_after_update
+  [ "$status" -eq 0 ]
+  [ "$(occ_calls 'app:install')" -eq 0 ]
 }
