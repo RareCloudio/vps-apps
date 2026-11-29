@@ -568,23 +568,70 @@ EOF
   grep -qxF 'WP_DISALLOW_FILE_EDIT=true' "$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"
   extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
-  grep -qxF "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', filter_var('true', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
+  grep -qxF "if (filter_var('true', FILTER_VALIDATE_BOOLEAN) && !defined('DISALLOW_FILE_EDIT')) { define('DISALLOW_FILE_EDIT', true); }" <<<"$extra"
   [ "$(jq -r '.services.cli.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")" = "$extra" ]
   # Not DISALLOW_FILE_MODS: that one would also stop plugin, theme and core installs and updates.
   refute_grep -qF DISALLOW_FILE_MODS <(grep -hv '^[[:space:]]*#' "$APP_DIR/compose.yml" "$APP_DIR/env.tmpl")
 }
 
-@test "a server installed before keeps its file editors: no WP_DISALLOW_FILE_EDIT means false" {
+@test "a server installed before keeps its file editors: no WP_DISALLOW_FILE_EDIT line defines nothing" {
   app_prepare
   grep -vE '^WP_DISALLOW_FILE_EDIT=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old.env"
   cat "$BATS_TEST_TMPDIR/old.env" >"$DATA/.env"
   cfg="$(merged_config compose.yml compose.expose.yml)"
   extra="$(jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA' <<<"$cfg")"
-  grep -qxF "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', filter_var('false', FILTER_VALIDATE_BOOLEAN));" <<<"$extra"
+  grep -qxF "if (filter_var('false', FILTER_VALIDATE_BOOLEAN) && !defined('DISALLOW_FILE_EDIT')) { define('DISALLOW_FILE_EDIT', true); }" <<<"$extra"
+  # The constant is only ever defined as true: a define with false would win over the site owner's
+  # own define('DISALLOW_FILE_EDIT', true) further down wp-config.php, and over a hardening plugin's.
+  refute_grep -qE "define\('DISALLOW_FILE_EDIT', *[^ t]" <<<"$extra"
   # And rc update adds nothing to the .env of such a server.
   stub_docker
   app_fill_env "$DATA/.env"
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/old.env"
+}
+
+# wp_config_extra_eval <env-value|-> <php-before> <php-after>: the WORDPRESS_CONFIG_EXTRA compose
+# makes from the .env (WP_DISALLOW_FILE_EDIT set to <env-value>, or no line for -), run by PHP
+# between <php-before> (what wp-config.php defined above it) and <php-after> (the owner's own lines
+# below it), with every warning shown. Prints the warnings, then DISALLOW_FILE_EDIT as PHP sees it.
+# The test checks for php and docker first: a skip inside "run" would not skip the test.
+wp_config_extra_eval() {
+  local extra
+  [ -f "$DATA/.env" ] || app_prepare
+  grep -vE '^WP_DISALLOW_FILE_EDIT=' "$DATA/.env" >"$BATS_TEST_TMPDIR/env.base"
+  cat "$BATS_TEST_TMPDIR/env.base" >"$DATA/.env"
+  [ "$1" = - ] || printf 'WP_DISALLOW_FILE_EDIT=%s\n' "$1" >>"$DATA/.env"
+  extra="$(merged_config compose.yml compose.expose.yml | jq -r '.services.wordpress.environment.WORDPRESS_CONFIG_EXTRA')"
+  printf '%s\n%s\n%s\n' "$2" "$extra" "$3" | php -d display_errors=stderr -d error_reporting=-1 -r \
+    'eval(stream_get_contents(STDIN)); echo defined("DISALLOW_FILE_EDIT") ? var_export(DISALLOW_FILE_EDIT, true) : "undefined", "\n";' 2>&1
+}
+
+# needs_php_and_docker: skip the test unless both are here (CI has both).
+needs_php_and_docker() {
+  command -v php >/dev/null || skip "php is not installed"
+  real_docker >/dev/null || skip "no real docker on this machine"
+}
+
+@test "PHP: DISALLOW_FILE_EDIT is true with true in the .env, and undefined with false or no line" {
+  needs_php_and_docker
+  run wp_config_extra_eval true '' ''
+  [ "$output" = true ]
+  run wp_config_extra_eval false '' ''
+  [ "$output" = undefined ]
+  run wp_config_extra_eval - '' ''
+  [ "$output" = undefined ]
+}
+
+@test "PHP: the site owner's own DISALLOW_FILE_EDIT wins, above or below ours, without a warning" {
+  needs_php_and_docker
+  # A define above ours (or a hardening plugin's) is kept as it is.
+  run wp_config_extra_eval true "define('DISALLOW_FILE_EDIT', false);" ''
+  [ "$output" = false ]
+  # Below ours, with false or no line in the .env: theirs is the only define.
+  run wp_config_extra_eval false '' "define('DISALLOW_FILE_EDIT', true);"
+  [ "$output" = true ]
+  run wp_config_extra_eval - '' "defined('DISALLOW_FILE_EDIT') || define('DISALLOW_FILE_EDIT', true);"
+  [ "$output" = true ]
 }
 
 @test "merged config: MariaDB root stays on localhost, upgrades itself and has a real healthcheck" {
