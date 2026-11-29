@@ -8,6 +8,8 @@
 #   app_create_admin <pwfile>   create the first account from the password file
 #   app_expose                  write the marker "exposed", set_site_mode app, start with the labels
 #   app_ready_check             0 when the app answers healthy on its own HTTPS name
+#   app_restart_check           optional: the same, for rc restart, which has no password file;
+#                               without it rc restart waits for app_ready_check (bin/rc.d/restart.sh)
 #   app_compose_files           print absolute compose file paths, one per line; the expose file only
 #                               once the marker exists
 #   app_domain_added <domain>   apply /etc/vps-apps/domains to the labels
