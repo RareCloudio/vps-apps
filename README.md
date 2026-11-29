@@ -14,6 +14,8 @@ You get:
 
 One command gives you all of it, with the same result on every server.
 
+There are two ways to use it. [Run it](#run-it) by hand on a server you already have. Or let a hosting panel run it when it creates the server, so the person who orders a server gets the app without typing anything: see [Install at first boot](#install-at-first-boot). That second way is what this repo was built for.
+
 ## Run it
 
 On any Ubuntu 24.04 server, as root. Pick a release commit from this repo and use its full SHA.
@@ -61,13 +63,36 @@ If the proxy is not up yet, read the status file directly on the server:
 cat /var/lib/vps-apps/public/.well-known/rarecloud-app-status
 ```
 
-Once the app's containers have started, `rc status` shows their state and `rc logs`
-follows their logs. These are separate from the install log above.
+`rc status` prints the same status from the firewall step on and, once the app's containers exist, their state; `rc logs` follows the app's logs. Both are separate from the install log above.
 
-After fixing the reported problem, rerun the original `install.sh` command with the same
-release, arguments and password file. Finished steps are skipped. A `failed:ready-check`
-status means the final HTTPS health check failed; that check runs again on a retry even
-when every step has finished.
+After fixing the reported problem, rerun the original `install.sh` command with the same release, arguments and password file. Finished steps are skipped. A `failed:ready-check` status means the final HTTPS health check failed; that check runs again on a retry even when every step has finished.
+
+On a server that installed itself at first boot, the installer retries on its own every minute, for up to 45 minutes or 30 attempts. Its own messages are in `journalctl -u vps-apps-install.service`. When it finishes or gives up it deletes the password file, so you cannot rerun it with the same arguments: reinstall the server with the app from your hosting panel, or contact your provider with the end of the install log.
+
+## Install at first boot
+
+A hosting panel can install the app while it creates the server. `bin/render-recipe` prints the script for that, a first-boot recipe:
+
+```bash
+bin/render-recipe --app nextcloud --version <full commit sha> > nextcloud-recipe.sh
+bin/render-recipe --app n8n --mode pro --version <full commit sha> > n8n-pro-recipe.sh
+```
+
+The recipe is a POSIX `sh` script, written for [Virtualizor](https://www.virtualizor.com/) recipes, where the panel runs it once as root on the new server. Three values are left in it for the panel to fill in when it creates the server:
+
+| Token | What the panel puts there |
+| --- | --- |
+| `{{vps_hostname}}` | The server's name, which becomes `--host`. Its A record must point at the server |
+| `{{root_pass}}` | The password chosen for the server, which becomes the content of `--password-file` |
+| `{{username}}` | The customer's email, which becomes `--admin-email` when it is a plain address |
+
+The recipe itself needs no internet and installs nothing. It writes those values to root-only files and leaves a systemd timer behind. The timer runs a bootstrap that downloads the one commit of this repo that the recipe names, never a branch, and runs `install.sh` from it with the arguments above and the server's own IPv4 address. A failed run is tried again every minute, for up to 45 minutes or 30 attempts. When the install is ready, or when it gives up, the bootstrap destroys the password file and switches the timer off.
+
+The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (the commit could not be downloaded), `failed:args` (a value from the panel is not valid), `failed:os` (not Ubuntu 24.04) and `failed:timeout`. A `failed` status can still turn into `ready` while the bootstrap retries.
+
+To release a newer version to your customers, render the recipes again from the new commit and point the panel at them. Servers already installed keep the code they were installed with until [they are moved](#move-a-server-to-newer-code).
+
+Another provisioning system can run the same script if it fills in the three values first. That includes cloud-init user data, where the script also needs a `#!/bin/sh` first line. Only the Virtualizor path is tested here.
 
 ## The apps
 
