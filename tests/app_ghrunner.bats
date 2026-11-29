@@ -1090,9 +1090,10 @@ no_token_anywhere() {
     sleep 0.05
   done
   [ -e "$F/hung" ]
-  # systemd sends SIGTERM to every process of the unit.
-  kill -TERM "$pid"
-  pkill -TERM -P "$pid" || true
+  # systemd sends SIGTERM to every process of the unit at once: the ones there at that moment, not
+  # the jq the EXIT trap starts after it. A pkill after the kill could stop that jq too.
+  # shellcheck disable=SC2046 # one pid per word
+  kill -TERM "$pid" $(pgrep -P "$pid")
   wait "$pid" || true
   [ "$(jq -r .state "$DATA/status/status.json")" = failed ]
   [ "$(jq -r .message "$DATA/status/status.json")" = "The registration was interrupted. Send the form again." ]
