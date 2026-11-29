@@ -245,7 +245,8 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
   resolve_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   [ "$(grep -c '_IMAGE_REF=' "$BATS_TEST_TMPDIR/out")" -eq 3 ]
   diff <(grep '_IMAGE_REF=' "$DATA/.env") <(grep '_IMAGE_REF=' "$BATS_TEST_TMPDIR/out")
-  # The default re-resolution is enough: no app hook changes what rc update does.
+  # The default re-resolution is enough: no app_update_env changes what rc update does with the
+  # images (app_fill_env only writes the mounted files).
   run declare -F app_update_env
   [ "$status" -ne 0 ]
 }
@@ -283,13 +284,167 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
   [ "$(stat -c %a "$DATA/php.ini")" = 644 ]
   grep -qxF 'upload_max_filesize = 64M' "$DATA/php.ini"
   grep -qxF 'post_max_size = 64M' "$DATA/php.ini"
-  grep -qF -- '- /opt/vps-apps-data/wordpress/php.ini:/usr/local/etc/php/conf.d/vps-apps.ini:ro' "$APP_DIR/compose.yml"
   # It is written again on every run, without touching the .env.
   printf 'broken\n' >"$DATA/php.ini"
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
   app_prepare
   grep -qxF 'upload_max_filesize = 64M' "$DATA/php.ini"
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  # Mounted read-only, and never as a directory Docker makes when the file is missing.
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    [ "$(jq -r '[.services.wordpress.volumes[] | select(.target == "/usr/local/etc/php/conf.d/vps-apps.ini") | "\(.type) \(.source) \(.read_only) \(.bind.create_host_path // false)"] | join(",")' <<<"$cfg")" = \
+      "bind /opt/vps-apps-data/wordpress/php.ini true false" ]
+  done
+}
+
+# The two files compose.yml mounts from the data directory. Docker's short bind syntax would make an
+# empty directory at a missing source path and mount that; the long syntax with create_host_path:
+# false makes the start fail instead. compose config prints a false create_host_path on some
+# releases and leaves it out on others (the checks above read a missing one as false), so the syntax
+# is pinned here, in compose.yml itself.
+@test "compose.yml mounts php.ini and the plugin only as files that exist, never as a directory Docker makes" {
+  [ "$(grep -c '^ *create_host_path: false$' "$APP_DIR/compose.yml")" -eq 3 ]
+  refute_grep -qE '^ *- /opt/vps-apps-data/' "$APP_DIR/compose.yml"
+}
+
+@test "the login limit plugin is written on every run and mounted read-only as a must-use plugin" {
+  app_prepare
+  [ "$(stat -c %a "$DATA/vps-apps-login-limit.php")" = 644 ]
+  cmp "$DATA/vps-apps-login-limit.php" "$APP_DIR/vps-apps-login-limit.php"
+  # Written again on every run, without touching the .env.
+  printf 'broken\n' >"$DATA/vps-apps-login-limit.php"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  app_prepare
+  cmp "$DATA/vps-apps-login-limit.php" "$APP_DIR/vps-apps-login-limit.php"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  # In compose.yml, so every start mounts it: setup, exposure, rc update and rc domain add alike.
+  # WordPress and WP-CLI load the same site.
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    for s in wordpress cli; do
+      [ "$(jq -r --arg s "$s" '[.services[$s].volumes[] | select(.target == "/var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php") | "\(.type) \(.source) \(.read_only) \(.bind.create_host_path // false)"] | join(",")' <<<"$cfg")" = \
+        "bind /opt/vps-apps-data/wordpress/vps-apps-login-limit.php true false" ]
+    done
+  done
+}
+
+# moved_server: an exposed WordPress server that was installed by an earlier release and then moved
+# to this code, as the README's "Move a server to newer code" leaves it right before rc update: its
+# .env and the proxy's .env in place, this release's app under /opt/vps-apps/current, and neither
+# the plugin nor (for a server older still) php.ini in the data directory.
+moved_server() {
+  local etc state proxy
+  etc="$(p /etc/vps-apps)"
+  state="$(p /var/lib/vps-apps)"
+  proxy="$(p /opt/vps-apps-data/proxy)"
+  CURRENT="$(p /opt/vps-apps/current/apps/wordpress)"
+  mkdir -p "$etc" "$state" "$proxy" "$CURRENT"
+  printf 'APP=wordpress\nVA_IP=203.0.113.7\nVA_HOST=wp.example.com\n' >"$etc/app.env"
+  printf '%s' app >"$state/site-mode"
+  printf 'CADDY_IMAGE=c@sha256:%s\nCADDY_IMAGE_REF=c/c:1\n' "$(printf '0%.0s' $(seq 64))" >"$proxy/.env"
+  cp "$APP_DIR"/* "$CURRENT/"
+  app_prepare
+  rm -f "$DATA/vps-apps-login-limit.php" "$DATA/php.ini"
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/docker.log"
+}
+
+# files_in_place: php.ini and the plugin are this release's, as regular files of mode 644.
+files_in_place() {
+  local f
+  for f in php.ini vps-apps-login-limit.php; do
+    [ -f "$DATA/$f" ] && [ ! -L "$DATA/$f" ] || return 1
+    [ "$(stat -c %a "$DATA/$f")" = 644 ] || return 1
+    cmp -s "$DATA/$f" "$APP_DIR/$f" || return 1
+  done
+}
+
+@test "rc update on a server moved to newer code writes the plugin and php.ini, before the stack is recreated" {
+  moved_server
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  # A docker in front of the stub notes, at every "up -d", whether the plugin is in place.
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<EOF
+#!/usr/bin/env bash
+case " \$* " in *" up -d "*) if [ -f "$DATA/vps-apps-login-limit.php" ]; then echo present; else echo missing; fi >>"$STUB_TMP/at_up" ;; esac
+exec "$ROOT_DIR/tests/stubs/docker" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run "$ROOT_DIR/bin/rc" update
+  echo "$output"
+  [ "$status" -eq 0 ]
+  files_in_place
+  [ "$(sort -u "$STUB_TMP/at_up")" = present ]
+  # The .env keeps every secret (the stub resolves the same digests again).
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  grep -qE '^compose -f .*/wordpress/compose\.yml -f .*/wordpress/compose\.expose\.yml .* up -d$' "$STUB_TMP/docker.log"
+}
+
+@test "rc update replaces the empty directory Docker made at the plugin's path with the plugin" {
+  moved_server
+  mkdir "$DATA/vps-apps-login-limit.php" "$DATA/php.ini"
+  run "$ROOT_DIR/bin/rc" update
+  echo "$output"
+  [ "$status" -eq 0 ]
+  files_in_place
+  # Nothing was written inside a directory on the way.
+  [ -z "$(find "$DATA" -name '.tmp.*')" ]
+}
+
+@test "rc update refuses a directory with files in it at the plugin's path, keeps it, and pulls nothing" {
+  moved_server
+  mkdir "$DATA/vps-apps-login-limit.php"
+  printf 'mine\n' >"$DATA/vps-apps-login-limit.php/notes.txt"
+  run "$ROOT_DIR/bin/rc" update
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"$DATA/vps-apps-login-limit.php is a directory with files in it"* ]]
+  [ "$(cat "$DATA/vps-apps-login-limit.php/notes.txt")" = mine ]
+  refute_grep -qE ' (pull|up -d)$' "$STUB_TMP/docker.log"
+}
+
+@test "app_fill_env is safe to run again: the same files, the .env untouched, and app_prepare uses the same code" {
+  moved_server
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  app_fill_env "$DATA/.env"
+  files_in_place
+  printf 'broken\n' >"$DATA/vps-apps-login-limit.php"
+  app_fill_env "$DATA/.env"
+  app_fill_env "$DATA/.env"
+  files_in_place
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  # app_prepare on a server where Docker made the directory puts the file there too.
+  rm "$DATA/vps-apps-login-limit.php"
+  mkdir "$DATA/vps-apps-login-limit.php"
+  app_prepare
+  files_in_place
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+}
+
+@test "the login limit plugin passes its unit test" {
+  command -v php >/dev/null || skip "php is not installed"
+  run php "$ROOT_DIR/tests/php/login-limit-test.php"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [ "${lines[-1]}" = "all cases passed" ]
+}
+
+@test "the login limit plugin keeps to itself: no settings, no outside call, no way to turn it off from the admin" {
+  f="$APP_DIR/vps-apps-login-limit.php"
+  head -n 1 "$f" | grep -qxF '<?php'
+  grep -qE '^ \* Plugin Name: ' "$f"
+  grep -qxF ' * License: MIT' "$f"
+  grep -qxF "defined( 'ABSPATH' ) || exit;" "$f"
+  refute_grep -qE 'wp_remote_|curl_|fsockopen|file_get_contents|stream_socket|add_option|update_option|register_setting|add_menu_page|add_options_page|add_submenu_page|error_log|mail\(' "$f"
+  # The limits it documents are the ones it applies.
+  grep -qxF 'const VPS_APPS_LL_MAX_FAILS = 5;' "$f"
+  grep -qxF 'const VPS_APPS_LL_WINDOW    = 10 * MINUTE_IN_SECONDS;' "$f"
+  grep -qxF 'const VPS_APPS_LL_FIRST     = 10 * MINUTE_IN_SECONDS;' "$f"
+  grep -qxF 'const VPS_APPS_LL_CAP       = HOUR_IN_SECONDS;' "$f"
+  grep -qF "array( 'response' => 429 )" "$f"
 }
 
 @test "the compose files are base and setup, then base and expose once the marker exists" {

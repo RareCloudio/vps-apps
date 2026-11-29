@@ -16,6 +16,10 @@
 # password file and curl sends on stdin. The token and the login check's credential travel in 0600
 # header files (curl -H @file), never as an argument, and the token is deleted once the password
 # logs in. The password is in no compose file, env file or container environment.
+#
+# Once exposed, Forgejo takes the password only in its web sign-in form, behind a captcha: the API
+# and git over HTTPS take tokens (compose.expose.yml). So every check that logs in with the password
+# runs before exposure, on loopback.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 15 is Forgejo's current LTS major, supported until 15 July 2027 (the newest stable, 17, until

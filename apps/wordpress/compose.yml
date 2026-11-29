@@ -61,8 +61,24 @@ services:
     environment: *wordpress-env
     volumes:
       - wordpress_data:/var/www/html
+      # The two files from the data directory (apps/wordpress/app.sh, wp_write_mounted_files). The
+      # long syntax with create_host_path: false makes a start fail when a file is missing; the
+      # short syntax would make an empty directory there and mount it, and the limit would be
+      # silently gone.
       # PHP's own 2M upload limit refuses a phone photo or a theme zip.
-      - /opt/vps-apps-data/wordpress/php.ini:/usr/local/etc/php/conf.d/vps-apps.ini:ro
+      - type: bind
+        source: /opt/vps-apps-data/wordpress/php.ini
+        target: /usr/local/etc/php/conf.d/vps-apps.ini
+        read_only: true
+        bind:
+          create_host_path: false
+      # The login limit, a must-use plugin.
+      - type: bind
+        source: /opt/vps-apps-data/wordpress/vps-apps-login-limit.php
+        target: /var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php
+        read_only: true
+        bind:
+          create_host_path: false
 
   # WP-CLI, run one-off with "run --rm cli wp ...", never started by "up" (profile). It shares the
   # site files and the database network. The image runs as Alpine's www-data (uid 82); the site's
@@ -80,6 +96,12 @@ services:
       HOME: /tmp
     volumes:
       - wordpress_data:/var/www/html
+      - type: bind
+        source: /opt/vps-apps-data/wordpress/vps-apps-login-limit.php
+        target: /var/www/html/wp-content/mu-plugins/vps-apps-login-limit.php
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   db_data:
