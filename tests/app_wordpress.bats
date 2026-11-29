@@ -245,7 +245,7 @@ NASTY_PW=$'Ab1$"\x60\x27\\ x;&|<>(){}[]*?!#~%^=+,./:@'
   resolve_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   [ "$(grep -c '_IMAGE_REF=' "$BATS_TEST_TMPDIR/out")" -eq 3 ]
   diff <(grep '_IMAGE_REF=' "$DATA/.env") <(grep '_IMAGE_REF=' "$BATS_TEST_TMPDIR/out")
-  # The default re-resolution is enough: no app hook changes what rc update does.
+  # The default re-resolution is enough: no app_update_env changes what rc update does with the images (app_fill_env only writes the mounted files).
   run declare -F app_update_env
   [ "$status" -ne 0 ]
 }

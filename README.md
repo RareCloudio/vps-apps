@@ -96,7 +96,7 @@ Git over SSH runs on port 2222, which the installer opens in the firewall:
 git clone ssh://git@<your host>:2222/<owner>/<repo>.git
 ```
 
-Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. For the same reason your password works only on that page: git over HTTPS, the API and the package registries take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. Two-factor login is in **Settings** > **Security**.
+Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. The captcha slows guessing down but does not stop it, so turn on two-factor login for the admin account in **Settings** > **Security**: then a guessed password alone does not get in. For the same reason your password works only on that page: git over HTTPS, Git LFS, the API and the package registries (their login included) take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. On a server installed by an earlier release, this starts with the `rc update` that [moves it to newer code](#move-a-server-to-newer-code).
 
 Every page needs a login. To show public repositories to visitors, set `FORGEJO_REQUIRE_SIGNIN_VIEW=false` in `/opt/vps-apps-data/forgejo/.env` and run `rc update`.
 
@@ -108,7 +108,7 @@ Forgejo runs from its `15-rootless` tag, the long-term support release (supporte
 
 WordPress on MariaDB. The site and its admin account (login `admin`, with your password) are set up before WordPress is reachable from the internet, so nobody else can run its installer. The admin email is your `--admin-email`, or `admin@<your host>`. Registration stays off. The proxy answers `/xmlrpc.php` with 403, because XML-RPC lets one request try hundreds of passwords; apps and plugins that use XML-RPC do not work. Log in at `https://<your host>/wp-admin/`. If your password is not 1 to 255 printable ASCII characters without a space at either end, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
-WordPress itself does not limit wrong passwords, so the installer adds a small must-use plugin of its own: after 5 wrong passwords in 10 minutes from one address, logins from that address are refused (HTTP 429) for 10 minutes, and for 20, 40, then 60 minutes when it happens again within a day. It covers `wp-login.php` and application passwords, has no settings, calls no outside service and cannot be turned off from the admin. If you lock yourself out, wait, or lift every lock with WP-CLI (below): `wp transient delete --all`. WordPress has no two-factor login of its own; a plugin adds one.
+WordPress itself does not limit wrong passwords, so the installer adds a small must-use plugin of its own: after 5 wrong passwords in 10 minutes from one address, logins from that address are refused (HTTP 429) for 10 minutes, and for 20, 40, then 60 minutes when it happens again within a day. Only an administrator's login clears the count; anyone else's login leaves it as it is. It covers `wp-login.php` and application passwords, has no settings, calls no outside service and cannot be turned off from the admin. Visitors who come over IPv6 all count as one address: see [IPv6 visitors share one address](#ipv6-visitors-share-one-address). If you lock yourself out, wait, or lift every lock with WP-CLI (below): `wp transient delete --all`, and then `wp cache flush` if you added an object cache plugin (Redis or Memcached, for example), which keeps the locks in its cache instead of the database. WordPress has no two-factor login of its own; a plugin adds one.
 
 WordPress runs on PHP 8.4 (the `php8.4-apache` tag) and MariaDB 12.3, its long-term support series. The database passwords and WordPress's keys and salts are generated on the server, and uploads can be up to 64 MB.
 
@@ -119,7 +119,7 @@ cd /opt/vps-apps/current/apps/wordpress
 docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp <command>
 ```
 
-WordPress updates itself. `rc update` keeps PHP 8.4, MariaDB 12.3 and WP-CLI 2.x on their newest patch releases.
+WordPress updates itself. `rc update` keeps PHP 8.4, MariaDB 12.3 and WP-CLI 2.x on their newest patch releases, and on a server installed by an earlier release it puts the login limit plugin in place.
 
 WordPress has one address, your host. Moving a site to another domain changes the links stored in its database, so `rc domain add` refuses on a WordPress server. Back up the `vps-apps-wordpress_wordpress_data` and `vps-apps-wordpress_db_data` volumes.
 
@@ -139,7 +139,7 @@ Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a
 
 Grafana with Loki for logs and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
-After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name, and from the address they came from, for up to 5 minutes. Grafana has no two-factor login of its own.
+After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name, and from the address they came from, for up to 5 minutes. So someone who keeps trying `admin` can keep you signed out for up to 5 minutes at a time, and visitors who come over IPv6 all count as one address (see [IPv6 visitors share one address](#ipv6-visitors-share-one-address)). Grafana has no two-factor login of its own, so that limit and your password are what protect the admin account: keep the password long and used nowhere else.
 
 Grafana comes with its Prometheus and Loki data sources and a dashboard for this server, which is also its home page.
 
@@ -169,7 +169,7 @@ Open WebUI, a chat interface for AI models, on its built-in SQLite database. It 
 
 Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
 
-Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. Two-factor login is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
+Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. That slows guessing down, and it also means someone who knows your email address can keep you signed out for a few minutes at a time. We recommend two-factor login, which is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
 
 Add more domains with `rc domain add <domain>`. Open WebUI answers on every name, and the chat works on each. If you set up sign-in with another provider (OAuth), first set **WebUI URL** in **Admin Panel** > **Settings** > **General** to the address people use.
 
@@ -235,6 +235,10 @@ A package upgrade never restarts the installer. needrestart, which restarts serv
 
 Images are pinned by digest at install. `rc update` looks each image's tag up again and moves to the digest it points to now, so the proxy stays on its pinned release tag and Postgres on version 16, while n8n follows its `stable` tag within its major version. On n8n, the database password, the encryption key and the Valkey password are generated on the server, once, and stay there. On an n8n server installed by an earlier release, `rc update` also adds the settings that release did not have to the `.env`, and keeps every value already there. App data and the proxy's certificates live in Docker named volumes, so back those up.
 
+### IPv6 visitors share one address
+
+The proxy's Docker network is IPv4 only. Docker passes a connection that arrives over IPv6 on to the proxy from an address of its own (its userland proxy: see Docker's [port publishing](https://docs.docker.com/engine/network/port-publishing/)), so the apps see every visitor who comes over IPv6 as that one address. Visitors over IPv4 keep their own. The login limits that count per address, in WordPress and Grafana, therefore count all IPv6 visitors together: someone guessing passwords over IPv6 gets no extra tries from it, but can keep everyone who signs in over IPv6 refused for as long as the lock lasts. The way out is to give your domain an A record only, without an AAAA record, so every visitor connects over IPv4 and is counted by their own address.
+
 ## Move a server to newer code
 
 A server keeps the code it was installed with. To move it to a newer release commit, as root:
@@ -249,6 +253,8 @@ rc update
 ```
 
 Run `rc update` in the same session, right after the link: it adds the settings the newer code needs to the app's `.env` (a pro n8n server needs them before `rc status` or `rc logs` work again), then updates the images. This moves `rc` and the app to the new code; the installer's base steps do not run again.
+
+On a Forgejo server installed by an earlier release, once `rc update` has run, your account password works only in the web sign-in. Git over HTTPS, Git LFS, the package registry login and API clients need an access token instead, made in **Settings** > **Applications**, or use git over SSH with your key.
 
 ## Made for RareCloud
 
