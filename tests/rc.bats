@@ -777,6 +777,49 @@ STUB
   refute_grep -qx 'logs --tail 200 -f landing' "$STUB_TMP/docker.log"
 }
 
+@test "rc logs container:<name> on a Docker server reaches the customer's container even when it is named landing" {
+  docker_server
+  printf '%s\t%s\t%s\t%s\t%s\n' landing nginx:1 running 'Up 1 hour' '' >>"$STUB_TMP/ps"
+  run "$RC" logs container:landing
+  [ "$status" -eq 0 ]
+  grep -qxF 'logs --tail 200 -f landing' "$STUB_TMP/docker.log"
+  refute_grep -q 'compose .* logs' "$STUB_TMP/docker.log"
+  run "$RC" logs container:nosuch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no container named nosuch"* ]]
+}
+
+@test "rc logs alone on a Docker server says that landing is the installer's page and how to reach a container of that name" {
+  docker_server
+  run "$RC" logs
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc logs landing"*"the installer's page"* ]]
+  [[ "$output" == *"rc logs container:<name>"* ]]
+}
+
+@test "rc logs refuses a container: form without a valid name, and on a server that is not a Docker server" {
+  docker_server
+  for bad in container: container:-x 'container:a;b'; do
+    run "$RC" logs "$bad"
+    [ "$status" -eq 2 ]
+  done
+  printf 'APP=n8n\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  : >"$DATA/.env"
+  run "$RC" logs container:x
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"only on a Docker server"* ]]
+  refute_grep -q 'logs' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs refuses extra arguments with the usage line" {
+  docker_server
+  run "$RC" logs myapp-app-1 worker
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"usage: rc"* ]]
+  [[ "$output" == *"rc logs [service]"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
 @test "rc logs on a Docker server says so when no container has that name" {
   docker_server
   run "$RC" logs nosuch
