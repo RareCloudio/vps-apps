@@ -1,14 +1,16 @@
 #!/usr/bin/env bats
 # The ghrunner app, and the parts it shares with glrunner (apps/_runner-common): the registration
-# page, its login, and the root unit that registers the runner. tests/app_glrunner.bats covers what
-# differs for GitLab.
+# page, its login (the shared server page, apps/_page-common), and the root unit that registers the
+# runner. tests/app_glrunner.bats covers what differs for GitLab.
 load test_helper
+load page_helper
 
 # Token prefixes kept out of the fixtures' text, so the CI gitleaks step does not read a test
 # token as a real one: the fixtures that carry a prefix are built from these at run time.
 GLRT=glrt- GLPAT=glpat- GRRT=GR1348941
 
 setup() {
+  root_shadow '!'
   ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   APP_DIR="$ROOT_DIR/apps/ghrunner"
   COMMON_DIR="$ROOT_DIR/apps/_runner-common"
@@ -39,10 +41,10 @@ setup() {
   TOKEN="$(printf '%s%s' AABBCCDDEEFF GGHHIIJJKKLLMM0)"
   OTHER_TOKEN="$(printf '%s%s' ZZYYXXWWVVU UTTSSRRQQPP0)"
   fake_host
-  mkdir -p "$(p /opt/vps-apps-data/proxy)"
-  CADDY_IMAGE="lucaslorentz/caddy-docker-proxy@sha256:$(printf 'c%.0s' $(seq 64))"
-  printf 'CADDY_IMAGE=%s\nCADDY_IMAGE_REF=lucaslorentz/caddy-docker-proxy:2.13.1-alpine\n' "$CADDY_IMAGE" \
-    >"$(p /opt/vps-apps-data/proxy/.env)"
+  PAGE_HOST=runner.example.com
+  # A bcrypt hash of "Secret123" from `caddy hash-password` (tests/py/test_auth.py, CADDY_BCRYPT):
+  # what RUNNER_PAGE_AUTH_HASH held on a server installed when Caddy's basic auth was the login.
+  OLD_HASH='$2a$10$mehBPkh4eStFxjoDPhBLJuNo8FQCZv34eAgAUxPFiSFsTWfU/MplG'
 }
 
 teardown() {
@@ -50,6 +52,7 @@ teardown() {
     kill "$PAGE_PID" 2>/dev/null || true
     wait "$PAGE_PID" 2>/dev/null || true
   fi
+  stop_auth
 }
 
 # fake_host: users, ownership and privilege changes as functions, since the tests do not run as
@@ -82,22 +85,35 @@ fake_host() {
   }
 }
 
-FAKE_HASH='$2a$14$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0'
-
-# stub_docker: "docker run" (the hash-password call) keeps its stdin in $F/hash_stdin and prints
-# HASH_OUT (FAKE_HASH), or fails when $F/hash_fail exists; every other call goes to the stub on
-# PATH, which logs it.
+# stub_docker: docker is the stub on PATH, which logs every call. A step of its own, so a test that
+# replaced docker can put the stub back.
 stub_docker() {
+  unset -f docker
+}
+
+# page_exec_here: "docker compose ... exec -T page <command...>" runs the command here, against the
+# page start_page started (VA_PAGE_PORT is its port), as it runs in the page's container; every
+# other call goes to the stub on PATH.
+page_exec_here() {
   docker() {
-    if [ "${1:-}" = run ]; then
-      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
-      cat >"$F/hash_stdin"
-      [ ! -e "$F/hash_fail" ] || return 1
-      printf '%s\n' "${HASH_OUT-$FAKE_HASH}"
-      return 0
+    if is_page_exec "$@"; then
+      exec_here "$@"
+      return
     fi
     command docker "$@"
   }
+}
+
+is_page_exec() {
+  [[ " $* " == *" exec -T page "* ]]
+}
+
+# exec_here <docker compose ... exec -T page command...>: the command after "page", run here.
+exec_here() {
+  local -a rest=("$@")
+  printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+  while [ "${#rest[@]}" -gt 0 ] && [ "${rest[0]}" != page ]; do rest=("${rest[@]:1}"); done
+  "${rest[@]:1}"
 }
 
 # make_runner_tarball: a fake actions/runner release in $TARBALL, its SHA-256 in RUNNER_SHA. Its
@@ -217,7 +233,7 @@ with_login() {
   refute_grep -q '@[A-Z_]*@' "$DATA/.env"
 }
 
-@test "a second app_prepare keeps the .env byte for byte, login hash included, and resolves nothing" {
+@test "a second app_prepare keeps the .env byte for byte and resolves nothing" {
   with_login
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
   : >"$STUB_TMP/docker.log"
@@ -253,10 +269,13 @@ with_login() {
 @test "app_prepare makes the page user and the runner user, the runner in the docker group, nobody with a login shell" {
   prepared
   grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-page' "$STUB_TMP/calls.log"
+  grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
   grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --create-home --home-dir /home/ghrunner ghrunner' "$STUB_TMP/calls.log"
   grep -qxF 'usermod -aG docker ghrunner' "$STUB_TMP/calls.log"
-  # The page user is not in the docker group.
+  # The page user is not in the docker group, and the password check's user is in no group for
+  # good: its service alone gets the shadow group.
   refute_grep -q 'usermod.*vps-apps-page' "$STUB_TMP/calls.log"
+  refute_grep -q 'usermod.*vps-apps-auth' "$STUB_TMP/calls.log"
   # A second run makes no user again.
   : >"$STUB_TMP/calls.log"
   app_prepare
@@ -305,6 +324,15 @@ with_login() {
   [ -f "$COMMON_DIR/register.sh" ]
 }
 
+@test "app_prepare sets up the page's password check: its socket listening, its service, the socket's directory" {
+  prepared
+  [ -f "$(p /etc/systemd/system/vps-apps-auth.socket)" ]
+  grep -qxF 'User=vps-apps-auth' "$(p /etc/systemd/system/vps-apps-auth.service)"
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  [ "$(stat -c %a "$(p /run/vps-apps-auth)")" = 750 ]
+  grep -qxF "chown root:vps-apps-page $(p /run/vps-apps-auth)" "$STUB_TMP/calls.log"
+}
+
 @test "the runner's unit is the one svc.sh writes, as ghrunner, and is not enabled before a registration" {
   prepared
   unit="$(p /etc/systemd/system/vps-apps-ghrunner.service)"
@@ -350,21 +378,28 @@ with_login() {
   [ "$(jq -r .services.page.pids_limit <<<"$cfg")" = 32 ]
   [ "$(jq -r '.services.page.privileged // false' <<<"$cfg")" = false ]
   [ "$(jq -r '.services.page.environment.RUNNER_KIND' <<<"$cfg")" = github ]
-  [ "$(jq -r '.services.page.command | join(" ")' <<<"$cfg")" = "python3 -I /app/page.py" ]
+  [ "$(jq -r '.services.page.command | join(" ")' <<<"$cfg")" = "python3 -I /app/_runner-common/page.py" ]
 }
 
-@test "the page has no Docker socket: its only mounts are page.py and the status read-only, and the inbox" {
+@test "the page has no Docker socket: its only mounts are its code, the status and the auth socket read-only, and the inbox" {
   prepared
   refute_grep -q 'docker.sock' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
   cfg="$(merged_config compose.yml)"
-  [ "$(jq -r '.services.page.volumes | length' <<<"$cfg")" = 3 ]
+  [ "$(jq -r '.services.page.volumes | length' <<<"$cfg")" = 5 ]
   src="$(jq -r '.services.page.volumes[0].source' <<<"$cfg")"
   [[ "${src//\\//}" == */apps/_runner-common/page.py ]]
-  [ "$(jq -r '.services.page.volumes[0] | "\(.target) \(.read_only)"' <<<"$cfg")" = "/app/page.py true" ]
-  [ "$(jq -r '.services.page.volumes[1] | "\(.source) \(.target) \(.read_only // false)"' <<<"$cfg")" = \
+  [ "$(jq -r '.services.page.volumes[0] | "\(.target) \(.read_only)"' <<<"$cfg")" = "/app/_runner-common/page.py true" ]
+  src="$(jq -r '.services.page.volumes[1].source' <<<"$cfg")"
+  [[ "${src//\\//}" == */apps/_page-common/pagelib.py ]]
+  [ "$(jq -r '.services.page.volumes[1] | "\(.target) \(.read_only)"' <<<"$cfg")" = "/app/_page-common/pagelib.py true" ]
+  [ "$(jq -r '.services.page.volumes[2] | "\(.source) \(.target) \(.read_only // false)"' <<<"$cfg")" = \
     "/run/vps-apps-ghrunner/inbox /inbox false" ]
-  [ "$(jq -r '.services.page.volumes[2] | "\(.source) \(.target) \(.read_only)"' <<<"$cfg")" = \
+  [ "$(jq -r '.services.page.volumes[3] | "\(.source) \(.target) \(.read_only)"' <<<"$cfg")" = \
     "/opt/vps-apps-data/ghrunner/status /status true" ]
+  [ "$(jq -r '.services.page.volumes[4] | "\(.source) \(.target) \(.read_only)"' <<<"$cfg")" = \
+    "/run/vps-apps-auth /auth true" ]
+  # Nothing of the password check's but its socket's directory: no shadow file, no hash.
+  refute_grep -qE '/etc/shadow|/etc/vps-apps-auth' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
   # A missing host path fails the start instead of being made as root.
   # Compose prints create_host_path only when it is true (false is the long-syntax default and some
   # compose releases omit it), so a missing key counts as false: no mount may create its host path.
@@ -372,7 +407,7 @@ with_login() {
   [ "$(jq -r '[.services.page.volumes[].source | select(test("docker"))] | length' <<<"$cfg")" = 0 ]
 }
 
-@test "after exposure the page is on the proxy network only, behind basic auth as admin, and publishes no port" {
+@test "after exposure the page is on the proxy network only, with two caddy labels and no basic auth, and publishes no port" {
   mkdir -p "$(p /etc/vps-apps)"
   printf 'ci.example.org\n' >"$(p /etc/vps-apps/domains)"
   with_login
@@ -380,144 +415,136 @@ with_login() {
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
   [ "$(jq -r '.networks.web.external' <<<"$cfg")" = true ]
   [ "$(label "$cfg" caddy)" = "ghrunner-ab12cd.example.com ci.example.org" ]
-  [ "$(label "$cfg" caddy.basic_auth.admin)" = "$FAKE_HASH" ]
   [ "$(label "$cfg" caddy.reverse_proxy)" = "{{upstreams 8080}}" ]
-  # The login stops at Caddy: the page never sees the password.
-  [ "$(label "$cfg" caddy.reverse_proxy.header_up)" = "-Authorization" ]
-  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = \
-    "caddy,caddy.basic_auth.admin,caddy.reverse_proxy,caddy.reverse_proxy.header_up" ]
+  # The login is the page's own; the proxy adds none.
+  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy,caddy.reverse_proxy.request_buffers" ]
+  # The proxy reads a request body whole before the page sees it, so a slow client holds no page slot.
+  [ "$(label "$cfg" caddy.reverse_proxy.request_buffers)" = 16KiB ]
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
-}
-
-@test "compose refuses to expose the page without the login hash" {
-  prepared
-  grep -qF 'caddy.basic_auth.admin: ${RUNNER_PAGE_AUTH_HASH:?RUNNER_PAGE_AUTH_HASH is not set}' "$APP_DIR/compose.expose.yml"
+  refute_grep -qi 'basic_auth\|RUNNER_PAGE_AUTH_HASH' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
   grep -qF 'caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}' "$APP_DIR/compose.expose.yml"
-  refute_grep -qE 'https?://|:443' "$APP_DIR/compose.expose.yml"
-  run merged_config compose.yml compose.expose.yml
-  [ "$status" -ne 0 ]
-  [[ "$output" == *RUNNER_PAGE_AUTH_HASH* ]]
 }
 
-@test "the login is hashed by the proxy's pinned Caddy image, offline, with the password on stdin and one newline" {
+@test "app_create_admin keeps the install password's hash for the password check, and the password nowhere" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
   prepared
   printf '%s' 'P@ss"w\0rd $x`y;1A' >"$PWF"
   app_create_admin "$PWF"
-  grep -qxF "run --rm -i --network none --entrypoint caddy $CADDY_IMAGE hash-password --algorithm bcrypt --bcrypt-cost 10" "$STUB_TMP/docker.log"
-  { cat "$PWF"; printf '\n'; } >"$BATS_TEST_TMPDIR/want"
-  cmp "$F/hash_stdin" "$BATS_TEST_TMPDIR/want"
-  grep -qxF "RUNNER_PAGE_AUTH_HASH='$FAKE_HASH'" "$DATA/.env"
-  [ "$(grep -c '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env")" -eq 1 ]
-  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  f="$(p /etc/vps-apps-auth/install.hash)"
+  [ "$(stat -c %a "$f")" = 640 ]
+  grep -qE "^chown root:vps-apps-auth $(dirname "$f")/.new.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
+  [ "$(wc -l <"$f")" -eq 1 ]
+  grep -qE '^\$y\$' "$f"
+  # The hash opens with the password, through the same check the service makes.
+  start_auth "$BATS_TEST_TMPDIR/a.sock"
+  fake_shadow '!'
+  run python3 -I -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import auth
+print(json.dumps(auth.ask(sys.argv[2], {"op": "check", "address": "203.0.113.1", "password": sys.argv[3]})))' \
+    "$ROOT_DIR/apps/_page-common" "$BATS_TEST_TMPDIR/a.sock" 'P@ss"w\0rd $x`y;1A'
+  [ "$(jq -r .result <<<"$output")" = ok ]
+  refute_grep -rqF 'P@ss"w' "$DATA" "$(p /etc)" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log" "$(p /var/log)" \
+    "$BATS_TEST_TMPDIR/auth.log"
   [ ! -e "$(p /root/vps-apps-credentials.txt)" ]
-  [ "$(find "$DATA" -name '.login-pw.*' | wc -l)" -eq 0 ]
 }
 
-@test "the password lands in no .env, compose file, docker argument or status" {
-  with_login
-  refute_grep -qF 'Secret123' "$DATA/.env" "$STUB_TMP/docker.log" "$APP_DIR"/compose*.yml "$DATA/status/status.json"
-  [ "$(head -c -1 "$F/hash_stdin")" = Secret123 ]
-}
-
-@test "the rest of the .env is kept when the login is added" {
-  prepared
-  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
-  app_create_admin "$PWF"
-  diff "$BATS_TEST_TMPDIR/before" <(grep -v '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env")
-}
-
-@test "a hashing call that fails, or answers anything but a bcrypt hash, fails the step and writes no hash" {
-  prepared
-  : >"$F/hash_fail"
-  run app_create_admin "$PWF"
-  [ "$status" -ne 0 ]
-  rm -f "$F/hash_fail"
-  for bad in '' 'Error: something' '$2a$14$short' "${FAKE_HASH}x" '$argon2id$v=19$m=47104,t=1,p=1$abc'; do
-    HASH_OUT="$bad" run app_create_admin "$PWF"
-    [ "$status" -ne 0 ]
-  done
-  refute_grep -q '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env"
-}
-
-@test "a missing or unpinned Caddy image in the proxy .env fails the step without a docker call" {
-  prepared
-  : >"$STUB_TMP/docker.log"
-  printf 'CADDY_IMAGE=lucaslorentz/caddy-docker-proxy:2.13.1-alpine\n' >"$(p /opt/vps-apps-data/proxy/.env)"
-  run app_create_admin "$PWF"
-  [ "$status" -ne 0 ]
-  rm -f "$(p /opt/vps-apps-data/proxy/.env)"
-  run app_create_admin "$PWF"
-  [ "$status" -ne 0 ]
-  refute_grep -q '^run ' "$STUB_TMP/docker.log"
-}
-
-@test "a retry hashes again and keeps one hash line" {
-  prepared
-  HASH_OUT='$2b$14$0000000000000000000000000000000000000000000000000000a' app_create_admin "$PWF"
-  app_create_admin "$PWF"
-  [ "$(grep -c '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env")" -eq 1 ]
-  grep -qxF "RUNNER_PAGE_AUTH_HASH='$FAKE_HASH'" "$DATA/.env"
-}
-
-@test "every order-form password is used as it is, from 8 to 64 characters" {
+@test "a retry of app_create_admin hashes again, one line, and every order-form password is taken as it is" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
   prepared
   for pw in Abcdefg1 'Zz9!@#$%^&*()_+-=[]{};:,.<>/?~' "$(printf 'A1%.0s' $(seq 32))"; do
     printf '%s' "$pw" >"$PWF"
     app_create_admin "$PWF"
-    [ "$(head -c -1 "$F/hash_stdin")" = "$pw" ]
+    h="$(cat "$(p /etc/vps-apps-auth/install.hash)")"
+    run python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import auth
+sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "$ROOT_DIR/apps/_page-common" "$pw" "$h"
+    [ "$status" -eq 0 ]
   done
-  [ ! -e "$(p /root/vps-apps-credentials.txt)" ]
-}
-
-@test "a password the login cannot take falls back to a generated one in the credentials file, reused on a retry" {
-  prepared
-  for bad in "$(printf 'A1%.0s' $(seq 37))" 'Pässword1' $'Tab\tPass1' ''; do
-    rm -f "$(p /root/vps-apps-credentials.txt)"
-    printf '%s' "$bad" >"$PWF"
-    app_create_admin "$PWF"
-    cred="$(p /root/vps-apps-credentials.txt)"
-    [ "$(stat -c %a "$cred")" = 600 ]
-    sent="$(head -c -1 "$F/hash_stdin")"
-    [ "$sent" != "$bad" ]
-    [[ "$sent" =~ ^Rc9[0-9a-f]{32}$ ]]
-    grep -qxF "Password: $sent" "$cred"
-    grep -qxF 'Username: admin' "$cred"
-  done
+  first="$h"
   app_create_admin "$PWF"
-  [ "$(head -c -1 "$F/hash_stdin")" = "$sent" ]
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" != "$first" ]
+  [ "$(wc -l <"$(p /etc/vps-apps-auth/install.hash)")" -eq 1 ]
 }
 
-@test "app_expose refuses without the login, and changes nothing" {
+@test "an install password the hash cannot take leaves no hash, and the page takes the root password only" {
   prepared
+  for fmt in '' 'two\nlines' 'nul\000byte' 'cr\rpass' big; do
+    mkdir -p "$(p /etc/vps-apps-auth)"
+    printf 'old\n' >"$(p /etc/vps-apps-auth/install.hash)"
+    if [ "$fmt" = big ]; then
+      head -c 1025 /dev/zero | tr '\0' a >"$PWF"
+    else
+      # shellcheck disable=SC2059 # the format is the fixture
+      printf "$fmt" >"$PWF"
+    fi
+    app_create_admin "$PWF"
+    [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
+  done
+  grep -qF 'the page takes the server'"'"'s root password only' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "app_expose refuses while the page does not enforce its login or the password check does not answer" {
+  prepared
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
   : >"$STUB_TMP/docker.log"
+  # No password check answers: refused first, before the stack is touched.
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+  grep -qF 'ghrunner: refusing to expose, the password check does not answer' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'page: the password check does not answer on /run/vps-apps-auth/auth.sock' "$(p /var/log/vps-apps-install.log)"
+  # The check answers, but the stub's exec answers nothing: no login, so no expose.
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
   run app_expose
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
   refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
-  # A hash that is not single-quoted, or not a bcrypt hash, is no login either.
-  printf 'RUNNER_PAGE_AUTH_HASH=%s\n' "$FAKE_HASH" >>"$DATA/.env"
-  run app_expose
-  [ "$status" -ne 0 ]
-  sed -i '/^RUNNER_PAGE_AUTH_HASH=/d' "$DATA/.env"
-  printf "RUNNER_PAGE_AUTH_HASH='plain'\n" >>"$DATA/.env"
+  grep -qF 'refusing to expose, the page does not enforce its login' "$(p /var/log/vps-apps-install.log)"
+  stop_auth
+  # A page that enforces its login, but no password check behind it: no expose either.
+  start_page github
+  stop_auth
+  page_exec_here
   run app_expose
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
 }
 
-@test "app_expose brings the setup stack up, checks the login, then exposes with the labels" {
+@test "app_expose refuses a page that shows its content without a session" {
+  prepared
+  export VA_PAGE_CHECK_TRIES=1 VA_PAGE_CHECK_INTERVAL=0
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  # The page as it was behind Caddy's basic auth: / answers the form itself.
+  docker() {
+    if [[ " $* " == *" exec -T page "* ]]; then
+      printf 'HTTP/1.1 200 x\nLocation: \n\n<form action="/login"><input name="password"></form>'
+      return 0
+    fi
+    command docker "$@"
+  }
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+}
+
+@test "app_expose brings the setup stack up, proves the login in the page's container, then exposes with the labels" {
   with_login
+  start_page github
+  page_exec_here
   : >"$STUB_TMP/docker.log"
   app_expose
   [ -f "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
   setup="$(grep -nxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | cut -d: -f1)"
+  probe="$(grep -nF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T page python3 -I -c" "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
   expose="$(grep -nxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | cut -d: -f1)"
   [ -n "$setup" ]
+  [ -n "$probe" ]
   [ -n "$expose" ]
-  [ "$setup" -lt "$expose" ]
+  [ "$setup" -lt "$probe" ]
+  [ "$probe" -lt "$expose" ]
 }
 
 @test "app_up_setup installs the runner and starts the page without exposure" {
@@ -534,7 +561,12 @@ with_login() {
 
 @test "a failed start in app_expose takes the stack down, drops the marker and shows the failed page" {
   with_login
+  start_page github
   docker() {
+    if is_page_exec "$@"; then
+      exec_here "$@"
+      return
+    fi
     if [[ "$*" == *compose.expose.yml*" up"* ]]; then
       return 1
     fi
@@ -546,81 +578,63 @@ with_login() {
   [ -s "$F/docker_down" ]
   [ ! -e "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
-  unset -f docker
-  stub_docker
+  page_exec_here
   app_expose
   [ -f "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
 }
 
-# ready_curl: a curl for app_ready_check. The unauthenticated call answers READY_HEAD (a 401 with a
-# Basic challenge); the authenticated one checks the header file's credential against admin and the
-# password file and answers READY_BODY (ok). Every argv goes to $F/ready_argv, every header file the
-# call read to $F/ready_headers.
+# ready_curl: a curl for app_ready_check over HTTPS: /healthz answers READY_HEALTH (ok), / answers
+# READY_HEAD (a 303 to /login), /login answers READY_LOGIN (the login form). Every argv goes to
+# $F/ready_argv. The password check is the real one, on the test root's socket.
 ready_curl() {
   curl() {
-    local a prev="" hdr=""
     printf '%s\n' "$*" >>"$F/ready_argv"
-    for a in "$@"; do
-      if [ "$prev" = -H ] && [[ "$a" == @* ]]; then hdr="${a#@}"; fi
-      prev="$a"
-    done
     [ -z "${READY_RC:-}" ] || return "$READY_RC"
-    if [ -z "$hdr" ]; then
-      printf '%s' "${READY_HEAD-$'HTTP/2 401 \r\nwww-authenticate: Basic realm="restricted"\r\n\r\n'}"
-      return 0
-    fi
-    cat "$hdr" >>"$F/ready_headers"
-    want="Authorization: Basic $(printf 'admin:%s' "$(cat "$PWF")" | base64 -w0)"
-    [ "$(cat "$hdr")" = "$want" ] || return 22
-    printf '%s' "${READY_BODY-ok}"
+    case "${*: -1}" in
+      */healthz) printf '%s' "${READY_HEALTH-ok}" ;;
+      */login) printf '%s' "${READY_LOGIN-<form method=\"post\" action=\"/login\"><input name=\"password\" type=\"password\"></form>}" ;;
+      */) printf '%s' "${READY_HEAD-$'HTTP/1.1 303 See Other\r\nLocation: /login\r\n\r\n'}" ;;
+      *) return 22 ;;
+    esac
   }
 }
 
-@test "app_ready_check needs the login gate closed and the login opening it, over HTTPS with a valid certificate" {
+@test "app_ready_check needs /healthz, the login for a visitor without a session, and the password check, over HTTPS" {
   prepared
   ready_curl
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
   app_ready_check
+  grep -qF -- "--resolve ghrunner-ab12cd.example.com:443:127.0.0.1 https://ghrunner-ab12cd.example.com/healthz" "$F/ready_argv"
   grep -qF -- "--resolve ghrunner-ab12cd.example.com:443:127.0.0.1 https://ghrunner-ab12cd.example.com/" "$F/ready_argv"
-  grep -qF -- "https://ghrunner-ab12cd.example.com/healthz" "$F/ready_argv"
+  grep -qF -- "https://ghrunner-ab12cd.example.com/login" "$F/ready_argv"
   refute_grep -qE -- '(^| )(-k|--insecure)( |$)' "$F/ready_argv"
-  # The credential is in a header file, on no argv, and the file is gone afterwards.
+  # It never logs in: no password on any argv.
+  refute_grep -qF "$PAGE_ROOT_PW" "$F/ready_argv"
   refute_grep -qF 'Secret123' "$F/ready_argv"
-  refute_grep -qF "$(printf 'admin:Secret123' | base64 -w0)" "$F/ready_argv"
-  [ -s "$F/ready_headers" ]
-  [ "$(find "$DATA" -name '.ready.*' | wc -l)" -eq 0 ]
 }
 
-@test "app_ready_check fails when the page answers without the login, the login fails, or TLS fails" {
+@test "app_ready_check fails when the page shows anything without a session, has no login form, the check is down, or TLS fails" {
   prepared
   ready_curl
-  # Served without the gate: never ready.
-  READY_HEAD=$'HTTP/2 200 \r\ncontent-type: text/html\r\n\r\n' run app_ready_check
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  # Served without the login, as behind no gate at all: never ready.
+  READY_HEAD=$'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n' run app_ready_check
   [ "$status" -ne 0 ]
-  # A 401 without a Basic challenge is not Caddy's gate.
-  READY_HEAD=$'HTTP/2 401 \r\n\r\n' run app_ready_check
+  # A redirect elsewhere is not the login.
+  READY_HEAD=$'HTTP/1.1 303 See Other\r\nLocation: /other\r\n\r\n' run app_ready_check
   [ "$status" -ne 0 ]
-  READY_HEAD=$'HTTP/2 502 \r\n\r\n' run app_ready_check
+  READY_HEAD=$'HTTP/2 401 \r\nwww-authenticate: Basic realm="restricted"\r\n\r\n' run app_ready_check
   [ "$status" -ne 0 ]
-  READY_BODY='not found' run app_ready_check
+  READY_LOGIN='<p>no form</p>' run app_ready_check
+  [ "$status" -ne 0 ]
+  READY_HEALTH='not found' run app_ready_check
   [ "$status" -ne 0 ]
   READY_RC=60 run app_ready_check
   [ "$status" -ne 0 ]
-  # The wrong password does not open it.
-  printf '%s' 'Other123' >"$BATS_TEST_TMPDIR/other"
-  VA_PASSWORD_FILE="$BATS_TEST_TMPDIR/other" run app_ready_check
+  stop_auth
+  run app_ready_check
   [ "$status" -ne 0 ]
-  VA_PASSWORD_FILE="" run app_ready_check
-  [ "$status" -ne 0 ]
-}
-
-@test "app_ready_check logs in with the generated password when there is one" {
-  prepared
-  ready_curl
-  mkdir -p "$(p /root)"
-  printf 'Runner page login\nUsername: admin\nPassword: Rc9abc\n' >"$(p /root/vps-apps-credentials.txt)"
-  printf '%s' 'Rc9abc' >"$BATS_TEST_TMPDIR/generated"
-  PWF="$BATS_TEST_TMPDIR/generated" VA_PASSWORD_FILE=/nonexistent app_ready_check
 }
 
 @test "app_domain_added serves every name, keeps every other line of the .env and recreates the page" {
@@ -651,6 +665,96 @@ ready_curl() {
   want="$(printf '%s' python:3.14-alpine | sha256sum | cut -d' ' -f1)"
   grep -qxF "PAGE_IMAGE=python@sha256:$want" "$BATS_TEST_TMPDIR/out"
   diff <(grep -v '^PAGE_IMAGE=' "$BATS_TEST_TMPDIR/before") <(grep -v '^PAGE_IMAGE=' "$BATS_TEST_TMPDIR/out")
+}
+
+# old_server: a server as an earlier release installed it, with the page behind Caddy's basic auth:
+# the .env carries the bcrypt hash of the order password, and nothing of the password check exists.
+old_server() {
+  prepared
+  rm -rf "$(p /etc/vps-apps-auth)" "$(p /etc/systemd/system)/vps-apps-auth."*
+  printf "RUNNER_PAGE_AUTH_HASH='%s'\n" "$OLD_HASH" >>"$DATA/.env"
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/systemctl.log"
+}
+
+@test "rc update moves a basic-auth server to the shared login: the password check set up, the old hash kept" {
+  old_server
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_update_host
+  # The password check, its units and the socket listening.
+  [ -f "$(p /etc/systemd/system/vps-apps-auth.socket)" ]
+  [ -f "$(p /etc/systemd/system/vps-apps-auth.service)" ]
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+  # The old login's hash is now the install password's: on a server whose root has no password, the
+  # page still opens with the old password.
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = "$OLD_HASH" ]
+  [ "$(stat -c %a "$(p /etc/vps-apps-auth/install.hash)")" = 640 ]
+  # It leaves the .env, and every other line stays.
+  refute_grep -q '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env"
+  diff <(grep -v '^RUNNER_PAGE_AUTH_HASH=' "$BATS_TEST_TMPDIR/before") "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # A second run changes nothing.
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
+  app_update_host
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = "$OLD_HASH" ]
+}
+
+@test "the old hash opens the page where root has no password, and never where root has one" {
+  old_server
+  app_update_host
+  fake_shadow '!'
+  start_auth "$BATS_TEST_TMPDIR/a.sock"
+  ask() {
+    python3 -I -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import auth
+print(auth.ask(sys.argv[2], {"op": "check", "address": "203.0.113.1", "password": sys.argv[3]})["result"])' \
+      "$ROOT_DIR/apps/_page-common" "$BATS_TEST_TMPDIR/a.sock" "$1"
+  }
+  [ "$(ask Secret123)" = ok ]
+  fake_shadow
+  [ "$(ask Secret123)" = failed ]
+  [ "$(ask "$PAGE_ROOT_PW")" = ok ]
+}
+
+@test "rc update keeps an install hash that exists, and ignores an old hash that is not one" {
+  old_server
+  mkdir -p "$(p /etc/vps-apps-auth)"
+  printf '%s\n' '$y$j9T$abc$def' >"$(p /etc/vps-apps-auth/install.hash)"
+  app_update_host
+  [ "$(cat "$(p /etc/vps-apps-auth/install.hash)")" = '$y$j9T$abc$def' ]
+  rm -f "$(p /etc/vps-apps-auth/install.hash)"
+  printf "RUNNER_PAGE_AUTH_HASH='plain'\n" >>"$DATA/.env"
+  app_update_host
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
+  refute_grep -q '^RUNNER_PAGE_AUTH_HASH=' "$DATA/.env"
+}
+
+@test "a host side that cannot be set up fails app_update_host" {
+  old_server
+  systemctl() { [ "$1" != enable ] || return 1; }
+  run app_update_host
+  [ "$status" -ne 0 ]
+}
+
+@test "after rc update, the login proven over HTTPS passes; one that cannot be proven stops the page" {
+  old_server
+  app_update_host
+  ready_curl
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  : >"$STUB_TMP/docker.log"
+  app_update_check
+  refute_grep -q ' stop page' "$STUB_TMP/docker.log"
+  # The old gate still answering (Caddy's basic auth) is not the login: the page is stopped.
+  READY_HEAD=$'HTTP/2 401 \r\nwww-authenticate: Basic realm="restricted"\r\n\r\n' run app_update_check
+  [ "$status" -ne 0 ]
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env stop page" "$STUB_TMP/docker.log"
+  # So does a password check that does not answer.
+  : >"$STUB_TMP/docker.log"
+  stop_auth
+  run app_update_check
+  [ "$status" -ne 0 ]
+  grep -qF ' stop page' "$STUB_TMP/docker.log"
 }
 
 # --- The runner install ----------------------------------------------------------------------
@@ -1136,55 +1240,78 @@ real_curl() {
   return 127
 }
 
-# start_page <kind>: page.py on a free loopback port, with its inbox and status in the test dir.
-# PAGE_URL is its address. The process closes fd 3, which bats waits on.
+# start_page <kind>: the password check on the test root's socket, and page.py on a free loopback
+# port asking it, with its inbox and status in the test dir. PAGE_URL is its address, VA_PAGE_PORT
+# its port. The processes close fd 3, which bats waits on.
 start_page() {
   command -v python3 >/dev/null || skip "no python3 on this machine"
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
   PAGE_INBOX="$BATS_TEST_TMPDIR/inbox"
   PAGE_STATUS="$BATS_TEST_TMPDIR/status.json"
   PAGE_LOG="$BATS_TEST_TMPDIR/page.log"
   mkdir -p "$PAGE_INBOX"
   [ -f "$PAGE_STATUS" ] || printf '{"state":"none","message":"Not registered yet.","url":"","updated":""}' >"$PAGE_STATUS"
   RUNNER_KIND="$1" RUNNER_PAGE_INBOX="$PAGE_INBOX" RUNNER_PAGE_STATUS="$PAGE_STATUS" RUNNER_PAGE_BIND=127.0.0.1 \
-    RUNNER_PAGE_PORT=0 python3 -I "$COMMON_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
+    RUNNER_PAGE_PORT=0 PAGE_AUTH_SOCKET="$(p /run/vps-apps-auth/auth.sock)" \
+    python3 -I "$COMMON_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
   PAGE_PID=$!
-  for _ in $(seq 100); do
-    port="$(sed -n 's/^listening on \([0-9]*\)$/\1/p' "$PAGE_LOG")"
-    [ -z "$port" ] || break
-    sleep 0.05
-  done
-  [ -n "$port" ]
-  PAGE_URL="http://127.0.0.1:$port"
+  wait_listening "$PAGE_LOG"
+  PAGE_URL="http://127.0.0.1:$PAGE_PORT"
+  VA_PAGE_PORT="$PAGE_PORT"
+  export VA_PAGE_PORT
 }
 
-# csrf_of <html-file>: the form's CSRF value.
-csrf_of() {
-  sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' "$1"
+# logged_in_page <kind>: start_page, then a login with the root password; COOKIE holds the session.
+logged_in_page() {
+  start_page "$1"
+  page_login "$PAGE_URL" ""
+  [ "$LOGIN_CODE" = 303 ]
 }
 
-# page_get: GET / into $F/page.html, headers into $F/page.head, and the cookie the page set into
-# COOKIE (name=value). The tests talk plain HTTP to the page, where curl never sends a Secure
-# cookie from its jar, so it is passed by value.
+# page_get: GET / with the session into $F/page.html, headers into $F/page.head.
 page_get() {
-  real_curl -sS -D "$F/page.head" -o "$F/page.html" "$PAGE_URL/"
-  COOKIE="$(sed -n 's/^[Ss]et-[Cc]ookie: \(rc_csrf=[^;]*\);.*/\1/p' "$F/page.head")"
+  real_curl -sS -D "$F/page.head" -o "$F/page.html" -b "$COOKIE" -H "Host: $PAGE_HOST" "$PAGE_URL/"
 }
 
-# page_post <curl args...>: POST / with the page's cookie and its own Origin (or ORIGIN), plus the
+# page_post <curl args...>: POST / with the session and the page's own Origin (or ORIGIN), plus the
 # arguments; prints the HTTP status. The body is in $F/post.html.
 page_post() {
-  real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "$COOKIE" -H "Host: runner.example.com" \
-    -H "Origin: ${ORIGIN:-https://runner.example.com}" "$@" "$PAGE_URL/"
+  real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "$COOKIE" -H "Host: $PAGE_HOST" \
+    -H "Origin: ${ORIGIN:-https://$PAGE_HOST}" "$@" "$PAGE_URL/"
 }
 
-@test "the page shows the status, one form with a CSRF value and a strict cookie, and the GitHub help" {
+@test "without a session the page shows nothing but its login form, which takes the root password" {
   start_page github
+  head="$(real_curl -sS -D - -o "$F/page.html" -H "Host: $PAGE_HOST" "$PAGE_URL/")"
+  [[ "$head" == "HTTP/1.0 303 "* ]]
+  grep -qi '^location: /login' <<<"$head"
+  refute_grep -qF 'Register' "$F/page.html"
+  real_curl -sS -o "$F/login.html" -H "Host: $PAGE_HOST" "$PAGE_URL/login"
+  grep -qF '<form method="post" action="/login">' "$F/login.html"
+  grep -qF "The server's root password" "$F/login.html"
+  refute_grep -qF 'Registration token' "$F/login.html"
+  # A form POST without a session queues nothing.
+  code="$(real_curl -sS -o /dev/null -w '%{http_code}' -H "Host: $PAGE_HOST" -H "Origin: https://$PAGE_HOST" \
+    --data-urlencode 'csrf=x' --data-urlencode 'url=https://github.com/octo/repo' --data-urlencode "token=$TOKEN" "$PAGE_URL/")"
+  [ "$code" = 303 ]
+  [ -z "$(ls -A "$PAGE_INBOX")" ]
+  # A wrong password opens nothing; the root password does.
+  page_login "$PAGE_URL" "" wrong-password
+  [ "$LOGIN_CODE" = 401 ]
+  page_login "$PAGE_URL" ""
+  [ "$LOGIN_CODE" = 303 ]
+  page_get
+  grep -qF '<h2>Register</h2>' "$F/page.html"
+}
+
+@test "the page shows the status, one registration form with the session's CSRF value, and the GitHub help" {
+  logged_in_page github
   page_get
   grep -qi '^HTTP/1.0 200' "$F/page.head"
   grep -qF '<form method="post" action="/">' "$F/page.html"
-  [ "$(grep -c '<form' "$F/page.html")" -eq 1 ]
+  [ "$(grep -c '<form method="post" action="/">' "$F/page.html")" -eq 1 ]
+  grep -qF '<form method="post" action="/logout">' "$F/page.html"
   [ -n "$(csrf_of "$F/page.html")" ]
-  grep -qi "^set-cookie: rc_csrf=$(csrf_of "$F/page.html"); Path=/; Secure; HttpOnly; SameSite=Strict" "$F/page.head"
   grep -qF 'Not registered yet.' "$F/page.html"
   grep -qF 'New self-hosted runner' "$F/page.html"
   grep -qF 'runs-on: self-hosted' "$F/page.html"
@@ -1193,6 +1320,7 @@ page_post() {
   # No script at all, and the headers forbid one, framing and caching.
   refute_grep -qi '<script' "$F/page.html"
   grep -qi "^content-security-policy: default-src 'none'; style-src 'sha256-" "$F/page.head"
+  refute_grep -qi 'script-src' "$F/page.head"
   grep -qi "frame-ancestors 'none'" "$F/page.head"
   grep -qi '^x-frame-options: DENY' "$F/page.head"
   grep -qi '^cache-control: no-store' "$F/page.head"
@@ -1209,7 +1337,7 @@ page_post() {
 }
 
 @test "a valid form writes one 0600 request with the exact URL and token, then redirects to the page" {
-  start_page github
+  logged_in_page github
   page_get
   code="$(page_post --data-urlencode "csrf=$(csrf_of "$F/page.html")" \
     --data-urlencode 'url= https://GitHub.com/octo/repo/ ' --data-urlencode "token= $TOKEN ")"
@@ -1231,17 +1359,18 @@ page_post() {
   grep -qxF 'POST / 303' "$PAGE_LOG"
 }
 
-@test "a form without the CSRF value and cookie, or from another origin, is refused and writes nothing" {
-  start_page github
+@test "a form without the session's CSRF value, without a session, or from another origin is refused and writes nothing" {
+  logged_in_page github
   page_get
   csrf="$(csrf_of "$F/page.html")"
   form=(--data-urlencode 'url=https://github.com/octo/repo' --data-urlencode "token=$TOKEN")
   [ "$(page_post "${form[@]}")" = 403 ]
   [ "$(page_post --data-urlencode "csrf=x$csrf" "${form[@]}")" = 403 ]
-  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -H 'Host: runner.example.com' -H 'Origin: https://runner.example.com' \
-    --data-urlencode "csrf=$csrf" "${form[@]}" "$PAGE_URL/")" = 403 ]
-  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -b "rc_csrf=x$csrf" -H 'Host: runner.example.com' \
-    -H 'Origin: https://runner.example.com' --data-urlencode "csrf=$csrf" "${form[@]}" "$PAGE_URL/")" = 403 ]
+  # Without the session cookie, or with a made-up one, the form goes to the login.
+  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -H "Host: $PAGE_HOST" -H "Origin: https://$PAGE_HOST" \
+    --data-urlencode "csrf=$csrf" "${form[@]}" "$PAGE_URL/")" = 303 ]
+  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -b "__Host-vps_session=x$csrf" -H "Host: $PAGE_HOST" \
+    -H "Origin: https://$PAGE_HOST" --data-urlencode "csrf=$csrf" "${form[@]}" "$PAGE_URL/")" = 303 ]
   [ "$(ORIGIN=https://evil.example.com page_post --data-urlencode "csrf=$csrf" "${form[@]}")" = 403 ]
   [ "$(ORIGIN=null page_post --data-urlencode "csrf=$csrf" "${form[@]}")" = 403 ]
   # A second Origin or Sec-Fetch-Site header is refused, whatever the first says.
@@ -1256,14 +1385,14 @@ page_post() {
 }
 
 @test "a same-origin form POST with the headers a browser sends passes the check" {
-  start_page github
+  logged_in_page github
   page_get
   csrf="$(csrf_of "$F/page.html")"
   # What Chrome, Firefox and Safari send when the customer clicks Register on the page served with
   # Referrer-Policy: same-origin: the page's own Origin and Referer and the fetch metadata of a
   # same-origin navigation.
-  code="$(real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "$COOKIE" -H 'Host: runner.example.com' \
-    -H 'Origin: https://runner.example.com' -H 'Referer: https://runner.example.com/' \
+  code="$(real_curl -sS -o "$F/post.html" -w '%{http_code}' -b "$COOKIE" -H "Host: $PAGE_HOST" \
+    -H "Origin: https://$PAGE_HOST" -H "Referer: https://$PAGE_HOST/" \
     -H 'Sec-Fetch-Site: same-origin' -H 'Sec-Fetch-Mode: navigate' -H 'Sec-Fetch-Dest: document' \
     -H 'Sec-Fetch-User: ?1' -H 'Content-Type: application/x-www-form-urlencoded' \
     --data-urlencode "csrf=$csrf" --data-urlencode 'url=https://github.com/octo/repo' \
@@ -1273,7 +1402,7 @@ page_post() {
 }
 
 @test "an invalid address or token is refused with a message, the address kept, the token never echoed" {
-  start_page github
+  logged_in_page github
   page_get
   csrf="$(csrf_of "$F/page.html")"
   code="$(page_post --data-urlencode "csrf=$csrf" --data-urlencode 'url=https://gitlab.com/octo' --data-urlencode "token=$TOKEN")"
@@ -1296,7 +1425,7 @@ page_post() {
 }
 
 @test "a body that is too large, not a form, or of unknown length is refused before it is read" {
-  start_page github
+  logged_in_page github
   page_get
   csrf="$(csrf_of "$F/page.html")"
   big="$(head -c 5000 /dev/zero | tr '\0' a)"
@@ -1305,21 +1434,23 @@ page_post() {
   [ "$(page_post -H 'Transfer-Encoding: chunked' --data-urlencode "csrf=$csrf")" = 411 ]
   [ "$(page_post --data 'a=1&a')" = 400 ]
   # A length that is a Unicode digit (byte 0xB2, a superscript two in Latin-1) is no length.
+  session="${COOKIE##*__Host-vps_session=}"
   exec 9<>"/dev/tcp/127.0.0.1/${PAGE_URL##*:}"
-  printf 'POST / HTTP/1.1\r\nHost: runner.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: \xb2\r\n\r\n' >&9
+  printf 'POST / HTTP/1.1\r\nHost: %s\r\nCookie: __Host-vps_session=%s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: \xb2\r\n\r\n' \
+    "$PAGE_HOST" "$session" >&9
   line="$(timeout 5 head -n 1 <&9 || true)"
   exec 9>&-
   [[ "$line" == "HTTP/1.0 411 "* ]]
-  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -X POST --data x "$PAGE_URL/other")" = 404 ]
-  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -X POST --data x "$PAGE_URL/?x=1")" = 404 ]
-  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' "$PAGE_URL/anything")" = 404 ]
+  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" -X POST --data x "$PAGE_URL/other")" = 404 ]
+  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" -X POST --data x "$PAGE_URL/?x=1")" = 404 ]
+  [ "$(real_curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" "$PAGE_URL/anything")" = 404 ]
   [ -z "$(ls -A "$PAGE_INBOX")" ]
 }
 
 @test "the page shows each status the root unit writes, escaped, and tolerates a broken status file" {
   printf '{"state":"registered","message":"Registered with <b>x</b>.","url":"https://github.com/octo/repo","updated":"2026-11-28T01:00:00Z"}' \
     >"$BATS_TEST_TMPDIR/status.json"
-  start_page github
+  logged_in_page github
   page_get
   grep -qF 'Registered with &lt;b&gt;x&lt;/b&gt;.' "$F/page.html"
   grep -qF 'Registered with <code>https://github.com/octo/repo</code>.' "$F/page.html"
@@ -1339,14 +1470,20 @@ page_post() {
   grep -qF 'The status cannot be read right now.' "$F/page.html"
 }
 
-@test "the page logs method, path and status only: no query, header or body" {
+@test "the page and the password check log method, path, status, address and result: no query, header, body or password" {
   start_page github
+  page_login "$PAGE_URL" "" "Wrong-$TOKEN"
+  page_login "$PAGE_URL" ""
   page_get
   real_curl -sS -o /dev/null "$PAGE_URL/?token=$TOKEN" -H "X-Token: $TOKEN"
   page_post --data-urlencode "csrf=$(csrf_of "$F/page.html")" --data-urlencode 'url=https://github.com/octo' \
     --data-urlencode "token=$TOKEN" >/dev/null
-  refute_grep -qF "$TOKEN" "$PAGE_LOG"
+  refute_grep -qF "$TOKEN" "$PAGE_LOG" "$BATS_TEST_TMPDIR/auth.log"
+  refute_grep -qF "$PAGE_ROOT_PW" "$PAGE_LOG" "$BATS_TEST_TMPDIR/auth.log"
   grep -qxF 'GET / 200' "$PAGE_LOG"
+  grep -qxF 'POST /login 401' "$PAGE_LOG"
+  grep -qxF '127.0.0.1 ok' "$BATS_TEST_TMPDIR/auth.log"
+  grep -qxF '127.0.0.1 failed' "$BATS_TEST_TMPDIR/auth.log"
 }
 
 @test "the page refuses to start without a known kind" {

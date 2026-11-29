@@ -284,6 +284,42 @@ APP
   refute_grep -q 'imagetools' "$STUB_TMP/docker.log"
 }
 
+@test "rc update runs the app's app_update_host first, and a failure there stops it before anything changes" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_host() { echo host >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/host_fail" ]; }
+app_fill_env() { echo fill >>"$STUB_TMP/order.log"; }
+app_update_check() { echo check >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/host_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not bring the host side of n8n up to date, nothing changed"* ]]
+  [ "$(cat "$STUB_TMP/order.log")" = host ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q 'imagetools\| pull$\| up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/host_fail" "$STUB_TMP/order.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/order.log")" = "$(printf 'host\nfill\ncheck')" ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+@test "rc update runs app_update_check once the app and the proxy are up, and fails when it fails" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_check() { echo "check after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"n8n did not pass its check after the update and was left closed"* ]]
+  [[ "$output" != *updated ]]
+  grep -qE '^check after: compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/order.log"
+}
+
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
   real_n8n_app
   printf '%s\n' "N8N_IMAGE=docker.n8n.io/n8nio/n8n@$ZEROS" N8N_IMAGE_REF=docker.n8n.io/n8nio/n8n:latest \
@@ -379,7 +415,8 @@ APP
   run "$MOTD_SRC"
   [ "$status" -eq 0 ]
   refute_grep -qF 'S3cretMarker' <<<"$output"
-  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v 'password you set')
+  # The text may name the password you set and the server's root password, never read one.
+  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v "password you set\|server's root password")
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {
@@ -639,43 +676,44 @@ motd_for() {
   [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
 }
 
-@test "the motd names the Qdrant dashboard, and always points to the credentials file for the generated API key" {
-  local hint="  API key: generated on this server, in /root/vps-apps-credentials.txt"
+@test "the motd names the Qdrant server page and dashboard, and always points to the credentials file for the generated API key" {
+  local hint="  API key: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
+  [[ "$output" == *"  Server page: https://app.example.com/_server/, log in with the server's root password"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
   refute_grep -q 'Login:' <<<"$output"
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
   refute_grep -qF 'owner@example.org' <<<"$output"
   mkdir -p "$(p /root)"
   printf 'Dashboard: https://app.example.com/dashboard\nAPI key: %s\n' "$(printf 'd%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for qdrant
   [[ "$output" == *"$hint"* ]]
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
-  refute_grep -q 'password' <<<"$output"
+  refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
 }
 
-@test "the motd names the runner page login and where to register, for each runner app" {
+@test "the motd names the runner page login, the root password, and where to register, for each runner app" {
   motd_for ghrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner registration token from GitHub."* ]]
   refute_grep -qF 'owner@example.org' <<<"$output"
   motd_for glrunner
-  [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner authentication token (glrt-) from GitLab."* ]]
   refute_grep -q 'GitHub' <<<"$output"
 }
 
-@test "the motd keeps the runner's register line when the page login is a generated one" {
+@test "on a runner server the motd names the root password even when an earlier release left a generated login" {
   local app
   mkdir -p "$(p /root)"
   printf 'Username: admin\nPassword: %s\n' "$(printf 'c%.0s' $(seq 35))" >"$(p /root/vps-apps-credentials.txt)"
   for app in ghrunner glrunner; do
     motd_for "$app"
-    [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
+    [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
     [[ "$output" == *"  Register the runner: https://app.example.com/, with a"* ]]
-    refute_grep -q 'Login:' <<<"$output"
+    refute_grep -q 'does not meet' <<<"$output"
     refute_grep -qF "$(printf 'c%.0s' $(seq 35))" <<<"$output"
   done
 }
@@ -684,10 +722,364 @@ motd_for() {
   local app
   mkdir -p "$(p /root)"
   : >"$(p /root/vps-apps-credentials.txt)"
-  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui ghrunner glrunner; do
+  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui; do
     motd_for "$app"
     [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
     refute_grep -q 'Login:' <<<"$output"
     refute_grep -q 'n8n' <<<"$output"
   done
+}
+
+# docker_server: rc on a Docker server. A docker stand-in first on PATH logs every call like the
+# shared stub and answers "ps -a" from $STUB_TMP/ps (one line per container: name, image, state,
+# status and compose project, tab separated), "container inspect" for the names in it, and
+# "compose ... config --services" with the landing page's service.
+docker_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/docker)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/docker)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/docker/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=docker\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+case "$1 $2" in
+  "ps -a") cat "$STUB_TMP/ps" 2>/dev/null ;;
+  "container inspect") cut -f1 "$STUB_TMP/ps" 2>/dev/null | grep -qxF -- "${*: -1}" ;;
+  compose*) [[ " $* " != *" config --services"* ]] || echo landing ;;
+esac
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    vps-apps-docker-landing-1 caddy:2-alpine running 'Up 3 days' vps-apps-docker \
+    vps-apps-proxy-caddy-1 lucaslorentz/caddy-docker-proxy running 'Up 3 days' vps-apps-proxy \
+    myapp-app-1 nginx:1 running 'Up 2 hours' myapp \
+    worker example/worker:2 exited 'Exited (1) 3 minutes ago' '' >"$STUB_TMP/ps"
+}
+
+@test "rc status on a Docker server also lists the customer's containers and marks the stopped ones" {
+  docker_server
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qE "compose -f .*/docker/compose\.yml --env-file .*/opt/vps-apps-data/docker/\.env ps$" "$STUB_TMP/docker.log"
+  [[ "$output" == *"Your containers:"* ]]
+  grep -qE '^ *myapp-app-1 +nginx:1 +Up 2 hours *$' <<<"$output"
+  grep -qE '^ *worker +example/worker:2 +Exited \(1\) 3 minutes ago +stopped$' <<<"$output"
+  [[ "$output" == *"rc logs worker"* ]]
+  # The stacks the installer runs are not the customer's.
+  refute_grep -q 'vps-apps-proxy-caddy-1' <<<"$output"
+  refute_grep -q 'vps-apps-docker-landing-1' <<<"$output"
+}
+
+@test "rc status on a Docker server without containers of its own says where to start" {
+  docker_server
+  sed -i '/\tmyapp$/d; /\t$/d' "$STUB_TMP/ps"
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Your containers: none yet"* ]]
+}
+
+@test "rc status on any other app asks docker only about the app's own stack" {
+  : >"$DATA/.env"
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  refute_grep -q '^ps -a' "$STUB_TMP/docker.log"
+  [[ "$output" != *"Your containers"* ]]
+}
+
+@test "rc logs alone on a Docker server explains the choices and follows nothing" {
+  docker_server
+  run "$RC" logs
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc logs <container>"* ]]
+  [[ "$output" == *"myapp-app-1"* ]]
+  [[ "$output" == *"worker"* ]]
+  [[ "$output" == *"rc logs landing"* ]]
+  refute_grep -q 'logs --tail' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs <container> on a Docker server follows that container's logs" {
+  docker_server
+  run "$RC" logs myapp-app-1
+  [ "$status" -eq 0 ]
+  grep -qxF 'logs --tail 200 -f myapp-app-1' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs landing on a Docker server follows the landing page through compose" {
+  docker_server
+  run "$RC" logs landing
+  [ "$status" -eq 0 ]
+  grep -qE -- '--env-file .*/docker/\.env logs --tail 200 -f landing$' "$STUB_TMP/docker.log"
+  refute_grep -qx 'logs --tail 200 -f landing' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs container:<name> on a Docker server reaches the customer's container even when it is named landing" {
+  docker_server
+  printf '%s\t%s\t%s\t%s\t%s\n' landing nginx:1 running 'Up 1 hour' '' >>"$STUB_TMP/ps"
+  run "$RC" logs container:landing
+  [ "$status" -eq 0 ]
+  grep -qxF 'logs --tail 200 -f landing' "$STUB_TMP/docker.log"
+  refute_grep -q 'compose .* logs' "$STUB_TMP/docker.log"
+  run "$RC" logs container:nosuch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no container named nosuch"* ]]
+}
+
+@test "rc logs alone on a Docker server says that landing is the installer's page and how to reach a container of that name" {
+  docker_server
+  run "$RC" logs
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc logs landing"*"the installer's page"* ]]
+  [[ "$output" == *"rc logs container:<name>"* ]]
+}
+
+@test "rc logs refuses a container: form without a valid name, and on a server that is not a Docker server" {
+  docker_server
+  for bad in container: container:-x 'container:a;b'; do
+    run "$RC" logs "$bad"
+    [ "$status" -eq 2 ]
+  done
+  printf 'APP=n8n\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  : >"$DATA/.env"
+  run "$RC" logs container:x
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"only on a Docker server"* ]]
+  refute_grep -q 'logs' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs refuses extra arguments with the usage line" {
+  docker_server
+  run "$RC" logs myapp-app-1 worker
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"usage: rc"* ]]
+  [[ "$output" == *"rc logs [service]"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc logs on a Docker server says so when no container has that name" {
+  docker_server
+  run "$RC" logs nosuch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no container or service named nosuch"* ]]
+  refute_grep -q 'logs --tail' "$STUB_TMP/docker.log"
+}
+
+# ready_hook: the stub app gets a ready check that logs each call and passes unless
+# $STUB_TMP/not_ready exists.
+ready_hook() {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_ready_check() { echo "check $VA_HOST" >>"$STUB_TMP/ready.log"; [ ! -e "$STUB_TMP/not_ready" ]; }
+APP
+}
+
+@test "rc restart restarts the app's containers, then waits for the app's own ready check" {
+  ready_hook
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  # stop, then start: the app goes down before its database, and comes up after it.
+  grep -qE "^compose -f .*/n8n/compose\.yml -f .*/n8n/compose\.expose\.yml --env-file .*/opt/vps-apps-data/n8n/\.env stop$" "$STUB_TMP/docker.log"
+  [ "$(grep -nE ' stop$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -nE ' start$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" ]
+  [ "$(grep -cE ' restart$' "$STUB_TMP/docker.log" || true)" = 0 ]
+  grep -qxF 'check app.example.com' "$STUB_TMP/ready.log"
+  [ "${lines[-1]}" = ready ]
+  # The proxy and the images are left alone.
+  refute_grep -qE 'pull|up -d|proxy' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart exits 1 and says so when the app does not answer in time" {
+  ready_hook
+  : >"$STUB_TMP/not_ready"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
+  [[ "$output" == *"rc logs"* ]]
+  grep -q ' start$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart refuses while the install is still running, and touches nothing" {
+  ready_hook
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/site-mode"
+  run "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc restart refuses before the app serves on its domain" {
+  ready_hook
+  printf '%s' failed:app_expose >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed >"$STATE/site-mode"
+  run "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not serving yet"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc restart after a failed ready check of the install still restarts" {
+  ready_hook
+  printf '%s' failed:ready-check >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  grep -q ' start$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart takes no argument and RC_RESTART_WAIT must be a number" {
+  run "$RC" restart n8n
+  [ "$status" -eq 2 ]
+  run env RC_RESTART_WAIT=soon "$RC" restart
+  [ "$status" -eq 2 ]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc restart prefers the app's app_restart_check over its ready check" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() { echo restart-check >>"$STUB_TMP/ready.log"; }
+APP
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+}
+
+# runner_server <ghrunner|glrunner>: rc on a runner server whose ready check could never pass after
+# the install (it needs the install's password file), with a curl stand-in first on PATH that logs
+# its arguments and answers the HTTP code in $STUB_TMP/page_code (exit 0), or exits with the code in
+# $STUB_TMP/page_rc and prints 000, as curl does on a connection error.
+runner_server() {
+  local dir
+  dir="$(p "/opt/vps-apps/current/apps/$1")"
+  mkdir -p "$dir" "$(p "/opt/vps-apps-data/$1")" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p "/opt/vps-apps-data/$1/.env")"
+  cat >"$dir/app.sh" <<APP
+app_compose_files() { printf '%s\n' "$dir/compose.yml"; }
+app_domain_added() { :; }
+app_ready_check() { echo ready-check >>"\$STUB_TMP/ready.log"; return 1; }
+APP
+  printf 'APP=%s\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' "$1" >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
+if [ -f "$STUB_TMP/page_rc" ]; then printf 000; exit "$(cat "$STUB_TMP/page_rc")"; fi
+printf '%s' "$(cat "$STUB_TMP/page_code" 2>/dev/null || echo 200)"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc restart on a GitHub runner server waits for the page alone and names the runner's own unit" {
+  runner_server ghrunner
+  for code in 401 303 200; do
+    printf '%s' "$code" >"$STUB_TMP/page_code"
+    run env RC_RESTART_WAIT=2 RC_RESTART_INTERVAL=0 "$RC" restart
+    [ "$status" -eq 0 ]
+    [ "${lines[-1]}" = ready ]
+  done
+  [ ! -e "$STUB_TMP/ready.log" ]
+  grep -qE -- "--resolve app\.example\.com:443:127\.0\.0\.1 .*https://app\.example\.com/" "$STUB_TMP/curl.log"
+  [[ "$output" == *"the runner service itself was not restarted"* ]]
+  [[ "$output" == *"systemctl restart vps-apps-ghrunner.service"* ]]
+  grep -q ' start$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart on a GitLab runner server restarts the runner's container and needs no unit" {
+  runner_server glrunner
+  printf 303 >"$STUB_TMP/page_code"
+  run env RC_RESTART_WAIT=2 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 0 ]
+  [ "${lines[-1]}" = ready ]
+  [ ! -e "$STUB_TMP/ready.log" ]
+  [[ "$output" != *"systemctl"* ]]
+}
+
+@test "rc restart on a runner server fails while the page answers a 5xx or not at all" {
+  runner_server ghrunner
+  printf 502 >"$STUB_TMP/page_code"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
+  printf 7 >"$STUB_TMP/page_rc"
+  run env RC_RESTART_WAIT=1 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [ ! -e "$STUB_TMP/ready.log" ]
+}
+
+@test "the rc usage names rc restart" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc restart +restart' <<<"$output"
+}
+
+# nextcloud_server: rc on a Nextcloud server, with a docker stand-in first on PATH that writes each
+# argument of every call on a line of its own to $STUB_TMP/docker.args, so word boundaries show.
+nextcloud_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/nextcloud)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/nextcloud)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/nextcloud/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=nextcloud\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc occ runs occ in the Nextcloud container as www-data, with each argument as it was given" {
+  nextcloud_server
+  run "$RC" occ config:system:get 'a b;c' '$(id)' --output=json
+  [ "$status" -eq 0 ]
+  # Without a terminal, as here, no TTY is asked for.
+  diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
+exec
+-T
+-u
+www-data
+nextcloud
+php
+occ
+config:system:get
+a b;c
+$(id)
+--output=json
+---
+WANT
+  grep -qE '^compose -f .*/nextcloud/compose\.yml --env-file .*/opt/vps-apps-data/nextcloud/\.env exec ' "$STUB_TMP/docker.log"
+}
+
+@test "rc occ on any other app says it is Nextcloud's command and runs nothing" {
+  : >"$DATA/.env"
+  run "$RC" occ status
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Nextcloud"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc occ refuses while the install is still running" {
+  nextcloud_server
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" occ status
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "the rc usage names rc occ" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc occ <args\.\.\.> +Nextcloud' <<<"$output"
+}
+
+@test "rc occ ends with occ's own exit code" {
+  nextcloud_server
+  printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
+  run "$RC" occ status --exit-code
+  [ "$status" -eq 3 ]
 }

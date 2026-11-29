@@ -258,6 +258,181 @@ server_pw() {
   [ "$(stat -c %a "$DATA/.env")" = 600 ]
 }
 
+@test "the Git LFS secret is 32 random bytes in Forgejo's encoding, made once, and in the 0600 .env" {
+  app_prepare
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+  # base64 without padding, URL alphabet (generate.DecodeJwtSecret in Forgejo 15.0.12): 32 bytes.
+  s="$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")"
+  [ "$(printf '%s=' "$s" | tr -- '-_' '+/' | base64 -d | wc -c)" -eq 32 ]
+  [ "$s" != "$(sed -n 's/^FORGEJO_SECRET_KEY=//p' "$DATA/.env")" ]
+  rm -f "$DATA/.env"
+  app_prepare
+  [ "$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")" != "$s" ]
+}
+
+@test "Git LFS is on, signed with the secret from the .env, and stored in the data volume" {
+  unset FORGEJO_REQUIRE_SIGNIN_VIEW
+  app_prepare
+  s="$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")"
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_START_SERVER' <<<"$cfg")" = true ]
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_JWT_SECRET' <<<"$cfg")" = "$s" ]
+    # The rootless image's own default, set here so LFS objects stay in the volume.
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__lfs__PATH' <<<"$cfg")" = /var/lib/gitea/git/lfs ]
+  done
+  # An .env without the secret still starts: Forgejo then makes its own (loadLFSFrom).
+  sed -i '/^FORGEJO_LFS_JWT_SECRET=/d' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_JWT_SECRET' <<<"$cfg")" = "" ]
+}
+
+@test "rc update gives a server installed before an LFS secret, and keeps every other line" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  app_fill_env "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  diff "$BATS_TEST_TMPDIR/old" <(grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")
+  [ "$(grep -c '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")" -eq 1 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+  # A second rc update keeps it as it is.
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/filled"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/filled"
+}
+
+@test "rc update adds the LFS secret after a last line without a newline" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" | head -c -1 >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  app_fill_env "$DATA/.env"
+  grep -qxF 'FORGEJO_REQUIRE_SIGNIN_VIEW=true' "$DATA/.env"
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+}
+
+@test "rc update replaces an LFS secret Forgejo could not read, once" {
+  app_prepare
+  sed -i 's/^FORGEJO_LFS_JWT_SECRET=.*/FORGEJO_LFS_JWT_SECRET=/' "$DATA/.env"
+  app_fill_env "$DATA/.env"
+  [ "$(grep -c '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")" -eq 1 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+}
+
+@test "an LFS secret that cannot be made fails rc update's fill and leaves the .env as it was" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  openssl() { return 1; }
+  run app_fill_env "$DATA/.env"
+  [ "$status" -ne 0 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/old"
+}
+
+@test "FORGEJO__<section>__<KEY> lines in the .env reach Forgejo, but never the fixed settings" {
+  docker="$(real_docker)" || skip "no real docker on this machine"
+  unset FORGEJO_REQUIRE_SIGNIN_VIEW
+  app_prepare
+  printf '%s\n' 'FORGEJO__mailer__ENABLED=true' 'FORGEJO__mailer__SMTP_ADDR=smtp.example.com' \
+    'FORGEJO__service__DISABLE_REGISTRATION=false' 'FORGEJO__security__INSTALL_LOCK=false' >>"$DATA/.env"
+  grep -qxF '      - path: /opt/vps-apps-data/forgejo/.env' "$APP_DIR/compose.yml"
+  grep -qxF '        required: false' "$APP_DIR/compose.yml"
+  # The same compose.yml, with the .env path of this test's root.
+  c="$(cat "$APP_DIR/compose.yml")"
+  np="$(native_path "$DATA/.env")"
+  printf '%s\n' "${c//\/opt\/vps-apps-data\/forgejo\/.env/"$np"}" >"$BATS_TEST_TMPDIR/compose.yml"
+  grep -qF -- "- path: $np" "$BATS_TEST_TMPDIR/compose.yml"
+  cfg="$("$docker" compose -f "$(native_path "$BATS_TEST_TMPDIR/compose.yml")" -f "$(native_path "$APP_DIR/compose.expose.yml")" \
+    --env-file "$(native_path "$DATA/.env")" config --format json)"
+  cfg_env() { jq -r --arg k "$1" '.services.forgejo.environment[$k]' <<<"$cfg"; }
+  [ "$(cfg_env FORGEJO__mailer__ENABLED)" = true ]
+  [ "$(cfg_env FORGEJO__mailer__SMTP_ADDR)" = smtp.example.com ]
+  [ "$(cfg_env FORGEJO__service__DISABLE_REGISTRATION)" = true ]
+  [ "$(cfg_env FORGEJO__security__INSTALL_LOCK)" = true ]
+  [ "$(cfg_env FORGEJO__service__ENABLE_BASIC_AUTHENTICATION)" = false ]
+}
+
+# The spellings of a pinned setting that compose passes on as a variable of their own, each one
+# Forgejo's environment-to-ini reads into app.ini (modules/setting/config_env.go in 15.0: the
+# prefix FORGEJO__ or GITEA__, the section lowercased, a __FILE suffix, _0X.._ escapes).
+PINNED_SPELLINGS=(
+  'GITEA__service__DISABLE_REGISTRATION=false'
+  'FORGEJO__SERVICE__DISABLE_REGISTRATION=false'
+  'FORGEJO__Security__INSTALL_LOCK=false'
+  'FORGEJO__security__INSTALL_LOCK__FILE=/var/lib/gitea/lock'
+  'GITEA__SERVER__ROOT_URL=https://other.example/'
+  'GITEA__service__ENABLE_BASIC_AUTHENTICATION__FILE=/tmp/on'
+  'FORGEJO__SERVIC_0X45___DISABLE_REGISTRATION=false'
+  'FORGEJO__SECUR_0xC4B0_TY__INSTALL_LOCK=false'
+  'export GITEA__security__REVERSE_PROXY_TRUSTED_PROXIES=0.0.0.0/0'
+  'FORGEJO__service__disable_registration=false'
+)
+
+@test "the pinned settings are every FORGEJO__ entry of compose.yml and compose.expose.yml" {
+  run forgejo_pinned_settings
+  [ "$status" -eq 0 ]
+  for want in 'security INSTALL_LOCK' 'service DISABLE_REGISTRATION' 'service ENABLE_BASIC_AUTHENTICATION' \
+    'server ROOT_URL' 'server DOMAIN' 'server SSH_DOMAIN' 'server SSH_PORT' 'server START_SSH_SERVER' \
+    'security REVERSE_PROXY_TRUSTED_PROXIES' 'service ENABLE_CAPTCHA' 'service REQUIRE_CAPTCHA_FOR_LOGIN' \
+    'security SECRET_KEY' 'server LFS_JWT_SECRET'; do
+    grep -qxF "$want" <<<"$output"
+  done
+  [ "${#lines[@]}" -eq "$(grep -hcE '^ +FORGEJO__[A-Za-z0-9_]+:' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml" | awk '{ s += $1 } END { print s }')" ]
+}
+
+@test "rc update refuses a .env line that spells a pinned setting another way, naming the line, never the value" {
+  app_prepare
+  for spelling in "${PINNED_SPELLINGS[@]}"; do
+    cp "$DATA/.env" "$BATS_TEST_TMPDIR/clean"
+    printf '%s\n' 'FORGEJO__mailer__ENABLED=true' "$spelling" >>"$DATA/.env"
+    n="$(wc -l <"$DATA/.env")"
+    cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+    run app_fill_env "$DATA/.env"
+    echo "$spelling: $output"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"line $n of "* ]]
+    name="${spelling#export }"
+    name="${name%%=*}"
+    [[ "$output" == *"$name"* ]]
+    [[ "$output" != *"${spelling#*=}"* ]]
+    grep -qF "line $n of" "$(p /var/log/vps-apps-install.log)"
+    refute_grep -qF -- "${spelling#*=}" "$(p /var/log/vps-apps-install.log)"
+    cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+    cp "$BATS_TEST_TMPDIR/clean" "$DATA/.env"
+  done
+}
+
+@test "settings the installer does not pin, comments and the installer's own lines pass the check" {
+  app_prepare
+  printf '%s\n' 'FORGEJO__mailer__ENABLED=true' 'GITEA__mailer__SMTP_ADDR=smtp.example.com' \
+    '# GITEA__service__DISABLE_REGISTRATION=false' '' 'FORGEJO__repository__DEFAULT_PRIVATE=private' \
+    'FORGEJO__service__DEFAULT_KEEP_EMAIL_PRIVATE=true' >>"$DATA/.env"
+  forgejo_env_check "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "every start refuses such a line before compose runs: setup, expose and a domain added" {
+  app_prepare
+  printf '%s\n' 'GITEA__service__DISABLE_REGISTRATION=false' >>"$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'git.example.org\n' >"$(p /etc/vps-apps/domains)"
+  for hook in app_up_setup app_expose "app_domain_added git.example.org"; do
+    : >"$STUB_TMP/docker.log"
+    # shellcheck disable=SC2086 # a hook and its argument
+    run $hook
+    [ "$status" -ne 0 ]
+    [[ "$output" == *GITEA__service__DISABLE_REGISTRATION* ]]
+    refute_grep -q ' up ' "$STUB_TMP/docker.log"
+    cmp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  done
+  [ ! -e "$DATA/exposed" ]
+}
+
 @test "two installs get different secret keys" {
   app_prepare
   first="$(sed -n 's/^FORGEJO_SECRET_KEY=//p' "$DATA/.env")"
@@ -354,6 +529,37 @@ server_pw() {
     [ "$(jq -r '.services.forgejo.volumes[0] | "\(.source):\(.target)"' <<<"$cfg")" = forgejo_data:/var/lib/gitea ]
     [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = forgejo ]
   done
+}
+
+@test "the web sign-in asks for Forgejo's own image captcha, before and after exposure" {
+  app_prepare
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    cfg_env() { jq -r --arg k "$1" '.services.forgejo.environment[$k] // "unset"' <<<"$cfg"; }
+    [ "$(cfg_env FORGEJO__service__ENABLE_CAPTCHA)" = true ]
+    [ "$(cfg_env FORGEJO__service__REQUIRE_CAPTCHA_FOR_LOGIN)" = true ]
+    # The image captcha is made by Forgejo itself; no other type calls an outside service.
+    [ "$(cfg_env FORGEJO__service__CAPTCHA_TYPE)" = image ]
+  done
+  refute_grep -qiE 'RECAPTCHA|HCAPTCHA|MCAPTCHA|TURNSTILE' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+}
+
+@test "a password logs in over the API and git only before exposure; once exposed, those take tokens" {
+  app_prepare
+  # app_create_admin proves the password with a basic login on loopback and deletes its setup token
+  # with it, so the setup stack keeps Forgejo's default.
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__service__ENABLE_BASIC_AUTHENTICATION // "unset"' <<<"$cfg")" = unset ]
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__service__ENABLE_BASIC_AUTHENTICATION' <<<"$cfg")" = false ]
+  refute_grep -q 'ENABLE_BASIC_AUTHENTICATION' "$APP_DIR/compose.yml" "$APP_DIR/compose.setup.yml" "$APP_DIR/env.tmpl"
+  # Nothing after exposure logs in with the password: the only basic login is in the admin step.
+  calls='forgejo_login_ok|forgejo_basic_header'
+  in_admin="$(sed -n '/^forgejo_make_admin() {$/,/^}$/p' "$APP_DIR/app.sh" | grep -cE "$calls")"
+  [ "$in_admin" -eq 2 ]
+  # Everywhere else, only the two definitions (comments aside).
+  [ "$(grep -v '^[[:space:]]*#' "$APP_DIR/app.sh" | grep -cE "$calls")" -eq $((in_admin + 2)) ]
 }
 
 @test "a REQUIRE_SIGNIN_VIEW set to false in the .env is the one Forgejo gets" {
@@ -909,9 +1115,10 @@ urls_are() {
 @test "rc update re-resolves the 15-rootless tag, so Forgejo stays on its major, and keeps the secret key" {
   run declare -F app_update_env
   [ "$status" -ne 0 ]
-  run declare -F app_fill_env
-  [ "$status" -ne 0 ]
   app_prepare
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/prepared"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/prepared"
   sed -i "s#^FORGEJO_IMAGE=.*#FORGEJO_IMAGE=codeberg.org/forgejo/forgejo@sha256:$(printf '1%.0s' $(seq 64))#" "$DATA/.env"
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
   resolve_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out"

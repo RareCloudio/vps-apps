@@ -58,13 +58,18 @@ if [ "$app" = grafana ]; then
   if [ -n "$host" ]; then
     echo "  Send logs to Loki: https://$host/loki/api/v1/push, with the login in /root/vps-apps-credentials.txt"
   fi
-# Qdrant has no login, only its API key, which is always generated on the server and kept in the
-# credentials file. The key itself is never printed.
+# Qdrant has no login, only its API key, which is always generated on the server: the server page
+# shows it after a login with the root password, and the credentials file keeps it. The key itself is
+# never printed.
 elif [ "$app" = qdrant ]; then
-  echo "  API key: generated on this server, in /root/vps-apps-credentials.txt"
+  echo "  API key: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   if [ -n "$host" ]; then
+    echo "  Server page: https://$host/_server/, log in with the server's root password"
     echo "  Dashboard: https://$host/dashboard"
   fi
+# The runner apps' page takes the server's root password, whatever the credentials file holds.
+elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
+  echo "  Login: the server's root password, the one root uses over SSH."
 elif [ -f "$R/root/vps-apps-credentials.txt" ]; then
   echo "  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"
 elif [ -n "$email" ]; then
@@ -75,8 +80,6 @@ elif [ "$app" = wordpress ] && [ -n "$host" ]; then
   echo "  Login: https://$host/wp-admin/ as admin, with the password you set when you ordered this server."
 elif [ "$app" = forgejo ]; then
   echo "  Login: gitadmin, with the password you set when you ordered this server. Git over SSH: port 2222."
-elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
-  echo "  Login: admin, with the password you set when you ordered this server."
 else
   echo "  Login: use the password you set when you ordered this server. 'rc status' shows the details."
 fi

@@ -11,8 +11,8 @@ Needs `bash`, `curl`, `jq` and an OpenSSH client on the machine that runs it (on
 ```bash
 tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
   --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner> [--mode starter|pro] \
-  --version <40-char commit> --password-file <file> [--checks 1,2,3] [--expect-pw-auth yes|no|auto] \
-  [--probe-host <ipv4>]
+  --version <40-char commit> --password-file <file> [--root-password-file <file>] [--checks 1,2,3] \
+  [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
 ```
 
 - The VPS has only the test key (and the root password set at creation). The script logs in as root with
@@ -27,6 +27,11 @@ tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
   removed on exit, and the script refuses to run on a VPS where `/etc/vps-apps` already exists. The login
   checks send it in a curl config on stdin (`curl -K -`), have curl read it from a file in that temp dir,
   or send it over ssh stdin, so it is never on a command line.
+- `--root-password-file` holds the test server's root password, the one it was created with. The server
+  page of ghrunner, glrunner and qdrant takes it (checks 19, 20 and 22), and without the option those
+  checks fail and say so. It is read like `--password-file` (one trailing newline removed), copied into
+  the same private temp dir, read by curl from there and sent to the server only on ssh stdin. When the
+  provider set the root password to the order password, pass the same file twice.
 - When an app refused the password and generated one, its login check logs in with the generated password
   from `/root/vps-apps-credentials.txt` and the PASS line says so.
 - The host name is `<ip-with-dashes>.sslip.io`. sslip.io is not on the Public Suffix List, so every run
@@ -60,32 +65,46 @@ of seconds, not two minutes.
 |---|------|----------------|
 | 1 | install | the rendered recipe runs as root with the nasty password; the timer is armed; the password file is byte-exact |
 | 2 | status | `/.well-known/rarecloud-app-status` reads `installing`, then `ready` |
-| 3 | https | `https://<ip-dashed>.sslip.io/` answers with a valid certificate; for Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant the app's health page says it is up (below); for ghrunner and glrunner the page answers 401 with a Basic challenge, then its health page with the login |
-| 4 | n8n | n8n and its workers have `GENERIC_TIMEZONE=UTC` and `TZ=UTC`; in pro mode, Valkey answers `NOAUTH` without its password and `PONG` with it, and the password is on no command line in `ps`; login as `e2e-owner@<ip-dashed>.sslip.io` (the email the script puts in `{{username}}`), API key, webhook workflow runs, password change, reboot, `rc update`, login each time (n8n only) |
-| 5 | docker | whoami over HTTPS; postgres on 5432 closed, `rc port open`, restarts of docker and `vps-apps-nft`, `rc port close`, on IPv4 and IPv6 (docker only). Port 22 is probed first as a positive control |
+| 3 | https | `https://<ip-dashed>.sslip.io/` answers with a valid certificate; for Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant the app's health page says it is up (below); for ghrunner and glrunner the page sends a visitor without a session to its login form (303 to `/login`), and its health page answers |
+| 4 | n8n | n8n and its workers have `GENERIC_TIMEZONE=UTC` and `TZ=UTC`; in pro mode, Valkey answers `NOAUTH` without its password and `PONG` with it, the password is on no command line in `ps`, and both workers are healthy, each with an n8n folder of its own and none on n8n's volume; `/rest/settings` says `personalizationSurveyEnabled` false; login as `e2e-owner@<ip-dashed>.sslip.io` (the email the script puts in `{{username}}`), API key, webhook workflow runs, password change, reboot, `rc update`, login each time (n8n only) |
+| 5 | docker | whoami over HTTPS, and `rc status` lists it; the landing page's compose example has `restart: unless-stopped`; postgres on 5432 closed, `rc port open`, restarts of docker and `vps-apps-nft`, `rc port close`, on IPv4 and IPv6 (docker only). Port 22 is probed first as a positive control |
 | 6 | resume | install killed after `app_up_setup`, the timer resumes it, same `.env` checksum (fresh OS only) |
-| 7 | domain | `rc domain add app.<ip-dashed>.sslip.io` serves the app there; n8n URL variables move to the new name and the first name keeps serving. Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI, Qdrant, ghrunner and glrunner: the health page answers on the new name (the runner page behind the same login, which the new name asks for too), the `.env` and the container's caddy label list both names (Grafana's Loki container too), Forgejo's URL variables, Grafana's root URL and Nextcloud's `overwrite.cli.url` move to the new name, Nextcloud trusts both, Open WebUI's CORS origins list both, and the first name keeps serving. Docker and WordPress: the designed refusal, and the first name keeps serving |
+| 7 | domain | `rc domain add app.<ip-dashed>.sslip.io` serves the app there; n8n URL variables move to the new name and the first name keeps serving. Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI, Qdrant, ghrunner and glrunner: the health page answers on the new name (the runner page and Qdrant's server page send a visitor without a session to the login on the new name too), the `.env` and the container's caddy label list both names (Grafana's Loki container too), Forgejo's URL variables, Grafana's root URL and Nextcloud's `overwrite.cli.url` move to the new name, Nextcloud trusts both, Open WebUI's CORS origins list both, and the first name keeps serving. Docker and WordPress: the designed refusal, and the first name keeps serving |
 | 8 | hub-64 | records the VPS IPv6 /64; the image pull count and Docker Hub rate limit headers are taken the moment the install is ready (before any restart), or reported as unreliable when that moment was not seen in this run |
 | 9 | timer | three minutes after ready: still ready, timer inactive and disabled, password file gone |
 | 10 | docker-info | `docker info` works with the `daemon.json` (firewall-backend iptables) |
 | 11 | nft-reboot | `nft -c` passes; no "ordering cycle" in the journal after a reboot; firewall back after boot |
 | 12 | rc-port | `rc port open 5432`, `open 6000`, `close 5432`: DOCKER-USER has no 5432 rule and no duplicates |
 | 13 | ssh | checks the configuration only: sshd listens on 22, `PasswordAuthentication` and `PermitRootLogin` match the keys in `authorized_keys`, the test key is still there (it does not try a password login) |
-| 14 | nextcloud | a WebDAV `PROPFIND` on `/remote.php/dav/files/admin/` as `admin` answers 207, and 401 with a wrong password (nextcloud only) |
-| 15 | forgejo | `GET /api/v1/user` as `gitadmin` names the site admin `gitadmin`; `/user/sign_up` says "Registration is disabled"; `ssh-keyscan -p 2222` gets a host key (forgejo only) |
-| 16 | wordpress | a `wp-login.php` login as `admin` gives a 302 to `/wp-admin/` and a `wordpress_logged_in_` cookie; `/wp-admin/install.php` says "Already Installed"; `?action=register` redirects to `registration=disabled`; a POST to `/xmlrpc.php` and `/xmlrpc.php/x` answers 403 (wordpress only) |
+| 14 | nextcloud | a WebDAV `PROPFIND` on `/remote.php/dav/files/admin/` as `admin` answers 207, and 401 with a wrong password; through `rc occ`, Calendar and Contacts are enabled, the admin's email is the install email, and `occ setupchecks` has no missing index or mimetype migration (other warnings are noted) (nextcloud only) |
+| 15 | forgejo | `forgejo admin user list --admin` lists `gitadmin` as active; `GET /api/v1/user` with `gitadmin`'s password answers 401 and the container runs with `ENABLE_BASIC_AUTHENTICATION=false`; Forgejo's `app.ini` has `LFS_START_SERVER = true` and a 43-character `LFS_JWT_SECRET`; `/user/login` shows the image captcha, and a sign-in with the right password and no captcha answers "The CAPTCHA code is incorrect."; `/user/sign_up` says "Registration is disabled"; `ssh-keyscan -p 2222` gets a host key (forgejo only) |
+| 16 | wordpress | a `wp-login.php` login as `admin` gives a 302 to `/wp-admin/` and a `wordpress_logged_in_` cookie; `/wp-admin/install.php` says "Already Installed"; `?action=register` redirects to `registration=disabled`; `/sample-page/` is the sample page (its canonical link is itself) and `permalink_structure` is `/%postname%/`; no plugin or theme is inactive; `admin` cannot use the theme and plugin file editors but can install plugins; a POST to `/xmlrpc.php` and `/xmlrpc.php/x` answers 403; four wrong passwords from the PC answer WordPress's form (200), a subscriber made for the test then logs in from the PC (a 302 into `/wp-admin/`), the fifth wrong password still answers 200 and the sixth 429, so the subscriber's login did not reset the count; the subscriber and the right password answer 429 too, also with a forged `X-Forwarded-For` and `X-Real-IP`, while a wrong password from the VPS's own address still answers 200; then, whatever happened before, `wp transient delete --all` lifts the lock and `wp user delete` removes the subscriber, and the right password gives the 302 again (wordpress only) |
 | 17 | uptimekuma | `admin.js` run in the app container over `https://<ip-dashed>.sslip.io`: `need-setup` prints `false` and `login` as `admin` succeeds (uptimekuma only) |
-| 18 | grafana | `/login` is Grafana's page; `GET /api/user` as `admin` is the server admin; `POST /api/user/signup` answers 401 "User signup is disabled" and `/api/org/` 401 without a login; both data sources report `OK`; `up{job="node"}` is 1 and node-exporter counts the VPS's own default interface; a push to `/loki/api/v1/push` answers 401 without and with a wrong credential, 204 with the generated one from `/root/vps-apps-credentials.txt`, and the line comes back through Grafana; Loki's query paths answer no Loki data, with or without the push credential; 3000, 3100, 9090, 9091 and 9100 are closed from outside and listen on loopback only (grafana only) |
-| 19 | ghrunner | the registration page: 401 without the login and with a wrong password; with it, the GitHub Actions runner page with its status, a CSRF value and the `rc_csrf` cookie; a form without the CSRF value, or with another `Origin`, answers 403, and a personal access token 400 with the page's message, never echoed, none of them leaving a request in the inbox; on the server the register path unit is enabled and active, `/run` is a tmpfs with the inbox `vps-apps-page` 0700 and the work directory root 0700, the page container is read-only, runs as `vps-apps-page`, has no Docker socket and publishes no port; `ghrunner` is in the docker group, `Runner.Listener --version` is 2.x, and the runner's unit is enabled only once registered. With `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE`, it then registers from the page, the page shows the runner registered, and the token is in no line of the register unit's journal (ghrunner only) |
+| 18 | grafana | `/login` is Grafana's page; `GET /api/user` as `admin` is the server admin; `POST /api/user/signup` answers 401 "User signup is disabled" and `/api/org/` 401 without a login; both data sources report `OK`; `up{job="node"}` is 1 and node-exporter counts the VPS's own default interface; a push to `/loki/api/v1/push` answers 401 without and with a wrong credential, 204 with the generated one from `/root/vps-apps-credentials.txt`, and the line comes back through Grafana; the Loki container runs with `LOKI_INGESTION_RATE_MB=0.25` and `-config.expand-env=true`; Loki's query paths answer no Loki data, with or without the push credential; five wrong logins from the VPS (new usernames each, through the proxy) answer "Invalid username or password", the sixth "Login temporarily blocked", also with a forged `X-Real-IP` and `X-Forwarded-For`, and `admin` still logs in from the PC (a rerun within 5 minutes finds the VPS's address still locked, so the block can come sooner: it passes, and the PASS line says so); 3000, 3100, 9090, 9091 and 9100 are closed from outside and listen on loopback only (grafana only) |
+| 19 | ghrunner | the server page's login (below); then the GitHub Actions runner page with its status and the session's CSRF value; a form without the CSRF value, or with another `Origin`, answers 403, and a personal access token 400 with the page's message, never echoed, none of them leaving a request in the inbox; on the server the register path unit is enabled and active, `/run` is a tmpfs with the inbox `vps-apps-page` 0700 and the work directory root 0700, the page container is read-only, runs as `vps-apps-page`, has no Docker socket and publishes no port; `ghrunner` is in the docker group, `Runner.Listener --version` is 2.x, and the runner's unit is enabled only once registered. With `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE`, it then registers from the page, the page shows the runner registered, and the token is in no line of the register unit's journal (ghrunner only) |
 | 20 | glrunner | the same page checks for the GitLab Runner page (a `glpat-` token is the refused personal token), and the `gitlab-runner` container runs, publishes no port and answers `gitlab-runner --version`; the same optional registration (glrunner only) |
-| 21 | openwebui | `/api/config` offers no onboarding and says sign-up is off; `POST /api/v1/auths/signup` answers 403 (with an address that is not one, so it never makes an account); `POST /api/v1/auths/signin` as `e2e-owner@<ip-dashed>.sslip.io` gives an admin session, `GET /api/v1/auths/` with it names the admin, and a wrong password answers 400; a websocket handshake on `/ws/socket.io/` upgrades (101) with the server's own `Origin` and not with a foreign one; 8080 is closed from outside and listens on loopback only (openwebui only) |
-| 22 | qdrant | `GET /collections` answers 401 without a key, with a wrong one and with the install password; with the generated key from `/root/vps-apps-credentials.txt` it answers, and a test collection `vps-smoke` is made, read and dropped; `/dashboard/` loads without a key; 6333 and 6334 are closed from outside and nothing listens on them beyond loopback (qdrant only) |
+| 21 | openwebui | `/api/config` offers no onboarding and says sign-up is off; `POST /api/v1/auths/signup` answers 403 (with an address that is not one, so it never makes an account); `POST /api/v1/auths/signin` as `e2e-owner@<ip-dashed>.sslip.io` gives an admin session, `GET /api/v1/auths/` with it names the admin, `/ollama/config` and `/openai/config` say both connections are off, and a wrong password answers 400; a websocket handshake on `/ws/socket.io/` upgrades (101) with the server's own `Origin` and not with a foreign one; 8080 is closed from outside and listens on loopback only (openwebui only) |
+| 22 | qdrant | `GET /collections` answers 401 without a key, with a wrong one and with the install password; with the generated key from `/root/vps-apps-credentials.txt` it answers, and a test collection `vps-smoke` is made, read and dropped; `/dashboard/` loads without a key; `GET /` as a browser navigation (`Sec-Fetch-Mode: navigate`) is a 302 to `/_server/` with `Vary: Sec-Fetch-Mode`, and without it Qdrant's version, also with `Accept: application/json` and with Java's default `Accept` header, which names `text/html`; the server page's login (below); logged in, `/_server/` shows the key in force once, the REST address and examples that read `$QDRANT_API_KEY`; "Make a new API key" asks to confirm (a form from another `Origin` answers 403), then the page shows the new key in force, the old key answers 401 and the new one 200, and the credentials file holds the new one; 6333, 6334 and 8080 are closed from outside and nothing listens on 6333 or 6334 beyond loopback (qdrant only) |
+
+The server page's login, in checks 19, 20 and 22. It first restarts `vps-apps-auth`, so a run cut off while
+this address was locked does not fail the next one at its first login. Without a session the page (`/` on
+the runners, `/_server/` on Qdrant) answers a 303 to its login form; a wrong password, sent over IPv4,
+answers 401, and `journalctl -u vps-apps-auth` names this machine's public IPv4 address for it (the address
+the server sees the SSH connection come from), so the page counts the visitor's own address and not the
+proxy's; the root password from `--root-password-file` logs in with a session cookie; five more wrong passwords answer 429, and then
+the root password too, until `systemctl restart vps-apps-auth` over SSH lifts the lock and it logs in
+again. On the server: `vps-apps-auth.socket` is enabled and active, `/run/vps-apps-auth` is
+`root:vps-apps-page` 0750 and its socket `vps-apps-auth:vps-apps-page` 0660, the service runs as
+`vps-apps-auth` with no capabilities, no new privileges and no network device but `lo`, that user is not in
+the `shadow` group for good, the page user reads neither `/etc/shadow` nor the install password's hash,
+the page container mounts the socket directory read-only and publishes no port, the root password is in no
+line of the password check's journal or the page's log, and 8080 is closed from outside.
 
 The health page of check 3 and check 7: Nextcloud `/status.php` with `installed` true, Forgejo
 `/api/healthz` with `status` pass, WordPress `/?rest_route=/` with `home` `https://<ip-dashed>.sslip.io`,
 Uptime Kuma `/api/entry-page` with `type` entryPage (its `/` only redirects), Grafana `/api/health` with `database` ok,
 Open WebUI `/health` with `status` true, Qdrant `/healthz` answering "healthz check passed" (it needs no key),
-ghrunner and glrunner `/healthz` answering `ok` with the page login.
+ghrunner and glrunner `/healthz` answering `ok`, without a login.
 
 Default checks: docker `1 2 3 5 7 8 9 10 11 12 13`, n8n `1 2 3 4 7 8 9 10 11 12 13`, and for nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, ghrunner and glrunner `1 2 3`, the app's own check (14 to 22), then
@@ -127,9 +146,9 @@ tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app wordpress --version $V --pas
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app uptimekuma --version $V --password-file <pwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app grafana --version $V --password-file <pwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app openwebui --version $V --password-file <pwfile>
-tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app qdrant --version $V --password-file <pwfile>
-tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app ghrunner --version $V --password-file <pwfile>
-tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --password-file <pwfile>
+tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app qdrant --version $V --password-file <pwfile> --root-password-file <rootpwfile>
+tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app ghrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
+tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 ```
 
 To register the runner as well, set `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE` for those two runs.
@@ -152,3 +171,19 @@ the install finishes in normal time.
 | 2026-11-28 | 259e19f | docker, needrestart repro (checks 1, 2, 3) | a VPS in a second location, 1 vCPU / 1 GB | 3/3. A minute into the install, `apt-get install --reinstall libc6` from a separate unit ran needrestart: `vps-apps-install.service` was only under "Service restarts being deferred" (16 other services were restarted), the installer started once and finished once (attempts 1), and the install took 93 seconds |
 | 2026-11-28 | 4061f19 | openwebui | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11, then `rc update` ran clean (same release line, about 1.1 GB of memory in use) |
 | 2026-11-28 | 4061f19 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11, then `rc update` ran clean and read the running version (same release line, about 430 MB of memory in use) |
+| 2026-11-29 | 58f8d3e | wordpress | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11. Check 16: the sixth wrong password answered 429, a subscriber's login did not clear the count, a forged address header did not escape the lock |
+| 2026-11-29 | 58f8d3e | wordpress, moved from the previous release with `rc update` | a VPS, 1 vCPU / 1 GB / 25 GB | `rc update` ran clean, the plugin is a regular file in `mu-plugins`, five wrong passwords answered 200 and the sixth 429, the site stayed up |
+| 2026-11-29 | 58f8d3e | forgejo | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-29 | 58f8d3e | grafana | a VPS, 2 vCPU / 4 GB / 40 GB | 10/11: check 18 failed because the check itself sent six refused basic-auth requests from the tester's address, which Grafana rightly locked. With the check sending two, check 18 passed, and passed again on a rerun inside the 5 minute window |
+| 2026-11-29 | f50287f | n8n pro | a VPS, 4 vCPU / 4 GB / 40 GB | 11/11 |
+| 2026-11-29 | f50287f | n8n starter | a VPS, 2 vCPU / 2 GB / 25 GB | 11/11 |
+| 2026-11-29 | f50287f | docker | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-29 | f50287f | nextcloud | a VPS, 2 vCPU / 2 GB / 40 GB | 11/11 |
+| 2026-11-29 | 1bff629 | wordpress | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11 |
+| 2026-11-29 | 1bff629 | forgejo | a VPS, 1 vCPU / 1 GB / 25 GB | 11/11. By hand: a 3 MB Git LFS file pushed and cloned back over HTTPS with an access token, byte for byte |
+| 2026-11-29 | 1bff629 | grafana | a VPS, 2 vCPU / 4 GB / 40 GB | 11/11 |
+| 2026-11-29 | 1bff629 | openwebui | a VPS, 2 vCPU / 2 GB / 25 GB | 11/11 |
+| 2026-11-29 | 8ac6305 | ghrunner | a VPS, 1 vCPU / 1 GB / 25 GB, with `--root-password-file` | 11/11. The password check runs from `/usr/local/lib/vps-apps-auth`, restarts 0, and wrote its note in `/var/lib/vps-apps-auth` |
+| 2026-11-29 | 8ac6305 | glrunner | a VPS, 1 vCPU / 1 GB / 25 GB, with `--root-password-file` | 11/11 |
+| 2026-11-29 | 8ac6305 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB, with `--root-password-file` | 11/11. The page's responses carry the two cross-origin headers through the proxy |
+| 2026-11-29 | 6e4f216 | ghrunner, glrunner and qdrant, each installed from the previous release and moved with `rc update` | three VPS, 1 vCPU / 1 GB / 25 GB | checks 19, 20 and 22 passed after the move. On two of the three the first `rc update` stopped at a Docker Hub pull limit and changed nothing (the old login stayed in place); the second run moved them |

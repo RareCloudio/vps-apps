@@ -1,13 +1,14 @@
 # The GitHub Actions runner's registration page. The runner itself is not a container: it is the
 # official actions/runner installed on the host (app.sh). The page's image digest and user come from
 # the .env under /opt/vps-apps-data/ghrunner (compose reads it through --env-file); the image default
-# only keeps the file valid on its own. compose.expose.yml adds the proxy labels and the login.
+# only keeps the file valid on its own. compose.expose.yml adds the proxy labels.
 #
 # The page (apps/_runner-common/page.py) runs as the host's unprivileged user vps-apps-page, on a
 # read-only root filesystem, without capabilities and without the Docker socket. Its only writable
 # path is the inbox on the host's /run, where it leaves a registration request for the root unit; the
-# status it shows is mounted read-only. Missing host paths fail the start instead of being created
-# as root.
+# status it shows is mounted read-only, and so is the directory of the password check's socket, which
+# its login asks (apps/_page-common). Missing host paths fail the start instead of being created as
+# root.
 name: vps-apps-ghrunner
 
 services:
@@ -25,11 +26,17 @@ services:
     environment:
       RUNNER_KIND: github
     # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
-    command: ["python3", "-I", "/app/page.py"]
+    command: ["python3", "-I", "/app/_runner-common/page.py"]
     volumes:
       - type: bind
         source: ../_runner-common/page.py
-        target: /app/page.py
+        target: /app/_runner-common/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
         read_only: true
         bind:
           create_host_path: false
@@ -41,6 +48,14 @@ services:
       - type: bind
         source: /opt/vps-apps-data/ghrunner/status
         target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      # The password check's socket (apps/_page-common/page.sh): the page asks it whether a password is
+      # the server's root password. Connecting needs no write access to the mount.
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
         read_only: true
         bind:
           create_host_path: false

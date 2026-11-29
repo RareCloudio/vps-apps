@@ -18,5 +18,12 @@ rc_status() {
     echo
     rc_load_app
     rc_compose ps
+    # On a Docker server the customer's own containers are the point of the server.
+    if [ "$VA_APP" = docker ]; then
+      echo
+      # shellcheck source=bin/rc.d/_containers.sh
+      . "$RC_ROOT/bin/rc.d/_containers.sh"
+      rc_print_own_containers
+    fi
   fi
 }

@@ -39,9 +39,9 @@ Arguments:
 | `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `ghrunner` or `glrunner` |
 | `--host` | A domain name for this server. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, the user `gitadmin` in Forgejo, and the user `admin` of the runner apps' registration page. The Docker and Qdrant apps do not use it: Qdrant's API key is generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps and Qdrant have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key is always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
-| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
+| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 
@@ -81,14 +81,20 @@ labels:
   caddy.reverse_proxy: "{{upstreams 3000}}"
 ```
 
+The landing page walks through it step by step: a folder for the app, a `compose.yml` in it with `restart: unless-stopped` so the app starts again after a reboot, then `docker compose up -d`. `rc status` lists your containers next to the server's own and marks the ones that stopped, and `rc logs <container>` follows one container's logs.
+
 ### n8n
 
 n8n on Postgres, behind HTTPS on your domain. The owner account (your `--admin-email`, or `admin@<your host>`, with your password) is created before n8n is reachable from the internet, so nobody else can claim it. The login message over SSH shows the owner email. If your password does not meet n8n's rules (8 to 64 characters, one capital letter, one digit), a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 - `--mode starter`: n8n and Postgres.
-- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server.
+- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server. Community nodes you install in **Settings** > **Community nodes** work on the workers too: each worker keeps its own copy of the packages, and a worker that starts without one installs it again. The workers have a health check, so `rc status` shows when they are ready. Nodes you copy by hand into n8n's `custom` folder are not on the workers, so in pro mode install nodes from **Settings** > **Community nodes** instead. Each worker keeps its packages in a volume of its own, without a name; a worker removed with `docker compose down` leaves its volume behind, and `docker volume prune` removes those safely: it only removes volumes that have no name and that no container uses, never the named `vps-apps-n8n_n8n_data` or `vps-apps-n8n_postgres_data`.
 
-n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file.
+n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file. The same file keeps the settings n8n says will get a new default in a later version (unverified community nodes allowed, a 5 minute Code node timeout, the Compression node's limits) at the values they have today, so an n8n update does not change them for you. To allow only the community nodes n8n has verified, set `N8N_UNVERIFIED_PACKAGES_ENABLED=false` in that file and run `rc update`, which starts n8n again with it (`rc restart` keeps the containers as they are, so it does not read the file again).
+
+The first login goes straight to your workflows, without n8n's "Customize n8n to you" survey. The free registration n8n offers (some paid features for free) stays in **Settings** > **Usage and plan**.
+
+The Code node runs JavaScript. Python in the Code node needs n8n's separate task runner image, which is not installed, so n8n says at each start that it cannot start its Python task runner.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes n8n's main address, used in webhook URLs and editor links, and every earlier name keeps working.
 
@@ -102,7 +108,17 @@ Nextcloud on Postgres, with Valkey for caching and file locking. Nextcloud is in
 
 While Nextcloud installs, `occ maintenance:install` takes the database password only as a command-line argument, so the Postgres superuser password from `/opt/vps-apps-data/nextcloud/.env` is on php's command line in the Nextcloud container for as long as that one command runs, visible in the server's process list. It is used only for the install, since Nextcloud then makes its own database login with a password of its own, and it is not your admin password.
 
-Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps find CalDAV and CardDAV on their own, through the standard well-known addresses.
+Background jobs run every five minutes in their own container (cron mode). Calendar and contacts apps on phones and computers find CalDAV and CardDAV on their own, through the standard well-known addresses.
+
+Before Nextcloud is reachable from the internet, setup also:
+
+- installs the Calendar and Contacts apps from Nextcloud's app store, in the newest release that supports the Nextcloud version the server runs. When the app store cannot be reached, the install still finishes; add them later on the **Apps** page, or with `rc occ app:install calendar` and `rc occ app:install contacts`. Notes, Tasks, Deck and the other apps are one click away on the same page;
+- gives the admin account your `--admin-email` (or `admin@<your host>`), so calendar invitations and the password reset can reach you;
+- adds the database indices Nextcloud asks for and runs its repair steps, so the **Administration** > **Overview** page has no index or mimetype warning on the first day.
+
+The overview still shows that no default phone region is set: that is your choice (it decides how phone numbers without a country code are read), set with `rc occ config:system:set default_phone_region --value=<country code>`, for example `DE`.
+
+`rc occ <args>` runs Nextcloud's command line, occ, in the Nextcloud container as the right user, for example `rc occ user:list` or `rc occ app:list`.
 
 Add more domains with `rc domain add <domain>`. Nextcloud trusts and serves every name, and the newest one becomes the address in the links that background jobs write (`overwrite.cli.url`).
 
@@ -118,7 +134,36 @@ Git over SSH runs on port 2222, which the installer opens in the firewall:
 git clone ssh://git@<your host>:2222/<owner>/<repo>.git
 ```
 
+Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. The captcha slows guessing down but does not stop it, so turn on two-factor login for the admin account in **Settings** > **Security**: then a guessed password alone does not get in. For the same reason your password works only on that page: git over HTTPS, Git LFS, the API and the package registries (their login included) take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. On a server installed by an earlier release, this starts with the `rc update` that [moves it to newer code](#move-a-server-to-newer-code).
+
+Git LFS is on. Over HTTPS, `git lfs` logs in the way git does, with your user name and an access token that can write to repositories; over SSH, it gets its login from Forgejo through your key, on port 2222. LFS files are kept in the data volume. On a server installed by an earlier release, `rc update` turns Git LFS on.
+
 Every page needs a login. To show public repositories to visitors, set `FORGEJO_REQUIRE_SIGNIN_VIEW=false` in `/opt/vps-apps-data/forgejo/.env` and run `rc update`.
+
+Forgejo sends no email until you give it a mail server, so password resets and notifications do not go out. Add your mail service's settings to `/opt/vps-apps-data/forgejo/.env` and run `rc update`, for example:
+
+```bash
+FORGEJO__mailer__ENABLED=true
+FORGEJO__mailer__PROTOCOL=smtps
+FORGEJO__mailer__SMTP_ADDR=smtp.example.com
+FORGEJO__mailer__SMTP_PORT=465
+FORGEJO__mailer__FROM=git@example.com
+FORGEJO__mailer__USER=git@example.com
+FORGEJO__mailer__PASSWD='your-smtp-password'
+```
+
+Put a value that has `$`, `#` or a space in single quotes, and write a single quote inside it as `'` (`'it's'`). Any other `FORGEJO__<section>__<KEY>` line from Forgejo's [configuration cheat sheet](https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/) works the same way. Forgejo writes these values into its own `app.ini`, in the data volume, every time it starts, so removing a line later does not undo it: set the line to the old value (Forgejo's default is in the cheat sheet) and run `rc update`.
+
+A few settings are fixed by the installer and cannot be set this way. In `apps/forgejo/compose.yml`: the locked web installer, closed sign-up, the secret key, the SQLite database, the address and domain Forgejo uses in links and clone URLs, the web port, Forgejo's own SSH server and its port, the proxies it trusts (and proxy login, which stays off), the sign-in captcha, the login needed to see pages (set through `FORGEJO_REQUIRE_SIGNIN_VIEW` above), and Git LFS with its secret and path. In `apps/forgejo/compose.expose.yml`: password logins outside the sign-in page, which stay off once Forgejo is on the internet. A line that sets one of them, however it is spelled (`GITEA__` in place of `FORGEJO__`, the section in other letters, a `__FILE` suffix), stops the installer, `rc update` and `rc domain add` with the line's number, because Forgejo would read both values in no fixed order. Remove the line and run the command again.
+
+Without email, set a new password for the admin with Forgejo's CLI. It takes the password on the command line, so give a temporary one: Forgejo asks for a new one at the next sign-in.
+
+```bash
+cd /opt/vps-apps/current/apps/forgejo
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/forgejo/.env exec forgejo forgejo admin user change-password --username gitadmin --password 'temporary-password'
+```
+
+Forgejo Actions is on, but Forgejo does not run the jobs itself: a workflow waits ("Waiting for a runner with the following label") until a Forgejo Runner is registered with it. Run the runner on another server, so jobs that run your repositories' code stay off the server that holds them, as the [Forgejo Actions administrator guide](https://forgejo.org/docs/v15.0/admin/actions/) shows.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes Forgejo's main address, used in links and clone URLs, and every earlier name keeps working.
 
@@ -127,6 +172,17 @@ Forgejo runs from its `15-rootless` tag, the long-term support release (supporte
 ### wordpress
 
 WordPress on MariaDB. The site and its admin account (login `admin`, with your password) are set up before WordPress is reachable from the internet, so nobody else can run its installer. The admin email is your `--admin-email`, or `admin@<your host>`. Registration stays off. The proxy answers `/xmlrpc.php` with 403, because XML-RPC lets one request try hundreds of passwords; apps and plugins that use XML-RPC do not work. Log in at `https://<your host>/wp-admin/`. If your password is not 1 to 255 printable ASCII characters without a space at either end, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+
+WordPress itself does not limit wrong passwords, so the installer adds a small must-use plugin of its own: after 5 wrong passwords in 10 minutes from one address, logins from that address are refused (HTTP 429) for 10 minutes, and for 20, 40, then 60 minutes when it happens again within a day. Only an administrator's login clears the count; anyone else's login leaves it as it is. It covers `wp-login.php` and application passwords, has no settings, calls no outside service and cannot be turned off from the admin. Visitors who come over IPv6 all count as one address: see [IPv6 visitors share one address](#ipv6-visitors-share-one-address). If you lock yourself out, wait, or lift every lock with WP-CLI (below): `wp transient delete --all`, and then `wp cache flush` if you added an object cache plugin (Redis or Memcached, for example), which keeps the locks in its cache instead of the database. If WordPress refuses to start after you restore the data directory, run `rc update`: it writes the plugin file the container needs. WordPress has no two-factor login of its own; a plugin adds one.
+
+A new site has links like `https://<your host>/hello-world/` (**Settings** > **Permalinks**, **Post name**), and it comes without the Akismet and Hello Dolly plugins and the default themes it does not use, so Site Health has nothing to ask you to remove on the first day. The installer does this only on a site it installed itself, and it never deletes the active theme or its parent. The theme and plugin file editors in the admin are off, so a stolen admin login cannot write code into the site from the browser; installing and updating plugins, themes and WordPress works as usual. To turn the editors back on, set `WP_DISALLOW_FILE_EDIT=false` in `/opt/vps-apps-data/wordpress/.env` and run `rc update`. `rc update` changes none of this on a site that already runs: a site installed by an earlier release keeps its links, plugins, themes and editors.
+
+WordPress cannot send email from this server, because there is no mail server on it: "Lost your password?" answers "The email could not be sent", and new-user and comment emails do not go out either. Add an SMTP plugin and give it the details of a mail service you use. Until then, if you lose the admin password, set a new one with WP-CLI. It asks for the password and shows what you type:
+
+```bash
+cd /opt/vps-apps/current/apps/wordpress
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp user update admin --prompt=user_pass --skip-email
+```
 
 WordPress runs on PHP 8.4 (the `php8.4-apache` tag) and MariaDB 12.3, its long-term support series. The database passwords and WordPress's keys and salts are generated on the server, and uploads can be up to 64 MB.
 
@@ -137,7 +193,7 @@ cd /opt/vps-apps/current/apps/wordpress
 docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp <command>
 ```
 
-WordPress updates itself. `rc update` keeps PHP 8.4, MariaDB 12.3 and WP-CLI 2.x on their newest patch releases.
+WordPress updates itself. `rc update` keeps PHP 8.4, MariaDB 12.3 and WP-CLI 2.x on their newest patch releases, and on a server installed by an earlier release it puts the login limit plugin in place.
 
 WordPress has one address, your host. Moving a site to another domain changes the links stored in its database, so `rc domain add` refuses on a WordPress server. Back up the `vps-apps-wordpress_wordpress_data` and `vps-apps-wordpress_db_data` volumes.
 
@@ -147,19 +203,70 @@ Uptime Kuma 2 on SQLite. The admin account (login `admin`, with your password) i
 
 Uptime Kuma trusts the proxy's headers, so it sees each visitor's real address, and its Primary Base URL, used in notification links, is set to your domain.
 
+Uptime Kuma takes at most 20 logins a minute, counted for everyone together rather than per address: that slows a guessing attacker down but does not stop one, and while one is at it, the same limit keeps you out too. Turn on two-factor login in **Settings** > **Security** > **2FA Settings**, so a guessed password is not enough.
+
 Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a status page is shown on the names you map to it in that status page's own settings.
 
-`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Back up the `vps-apps-uptimekuma_uptime_kuma_data` volume.
+The first **Browser Engine** monitor starts a whole browser, Chromium, which takes about 300 MB of memory. Later ones share that browser: each check opens a page in it and closes it again.
+
+`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Uptime Kuma 2 has no backup or export page of its own, so back up the `vps-apps-uptimekuma_uptime_kuma_data` volume: it holds the monitors, the notifications and their history.
 
 ### grafana
 
 Grafana with Loki for logs and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
+After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name, and from the address they came from, for up to 5 minutes. So someone who keeps trying `admin` can keep you signed out for up to 5 minutes at a time, and visitors who come over IPv6 all count as one address (see [IPv6 visitors share one address](#ipv6-visitors-share-one-address)). Grafana has no two-factor login of its own, so that limit and your password are what protect the admin account: keep the password long and used nowhere else.
+
 Grafana comes with its Prometheus and Loki data sources and a dashboard for this server, which is also its home page.
 
-Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With Grafana Alloy:
+Loki starts empty: until you send it logs, **Explore** shows "No logs volume available". Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With [Grafana Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/), on each Debian or Ubuntu server you want logs from, as root:
+
+```bash
+apt-get install -y gpg
+mkdir -p /etc/apt/keyrings
+wget -O /etc/apt/keyrings/grafana.asc https://apt.grafana.com/gpg-full.key
+chmod 644 /etc/apt/keyrings/grafana.asc
+echo "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+apt-get update && apt-get install -y alloy
+```
+
+Replace `/etc/alloy/config.alloy` with this, with your Grafana server's name in the `url`. It sends the server's systemd journal and the logs of its Docker containers:
 
 ```alloy
+loki.relabel "journal" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+}
+
+loki.source.journal "system" {
+  forward_to    = [loki.write.rarecloud.receiver]
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {job = "journal", host = constants.hostname}
+}
+
+discovery.docker "local" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.local.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = {job = "docker", host = constants.hostname}
+  forward_to = [loki.write.rarecloud.receiver]
+}
+
 loki.write "rarecloud" {
   endpoint {
     url = "https://<your host>/loki/api/v1/push"
@@ -171,7 +278,15 @@ loki.write "rarecloud" {
 }
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days, so the disk it uses grows with how much you send; it accepts up to 4 MB of logs per second, and a client that sends faster is told to slow down. Prometheus keeps metrics for 15 days and at most 4 GB.
+Then give Alloy the password: open `/etc/default/alloy` as root in an editor (`nano /etc/default/alloy`) and add the line `LOKI_PUSH_PASSWORD=<the Loki push password>`, or change it if it is there. An editor keeps the password out of your shell history, and running the steps again does not add a second line. Then make the file readable by root only, give Alloy the right to read the journal and Docker's logs, and restart it. Members of the `docker` group control Docker, which on that server is as much as root; leave out the `docker` group and the `discovery.docker`, `discovery.relabel` and `loki.source.docker` blocks if you only want the journal.
+
+```bash
+chmod 600 /etc/default/alloy
+usermod -aG adm,systemd-journal,docker alloy
+systemctl enable alloy && systemctl restart alloy
+```
+
+That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
 Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
 
@@ -179,9 +294,24 @@ Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prome
 
 ### openwebui
 
-Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own, and both of its connections, to an OpenAI-compatible API and to Ollama, start off until you set one up (below). The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
-Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+Once Open WebUI has started, it keeps sign-up, the default role for new accounts, the connections and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+
+To chat with a model from a provider (OpenAI, or any service with an OpenAI-compatible API), go to **Admin Panel** > **Settings** > **Connections**, turn on **OpenAI API**, open the connection, set the provider's address if it is not OpenAI, paste your API key and save.
+
+To run models on this server instead, start Ollama next to Open WebUI, on its network, pull a model (see [the Ollama library](https://ollama.com/library)), then turn on **Ollama API** in the same page with the address `http://ollama:11434`:
+
+```bash
+docker run -d --name ollama --restart unless-stopped --network vps-apps-openwebui_default -v ollama:/root/.ollama ollama/ollama
+docker exec ollama ollama pull <model>
+```
+
+Local models need at least 4 GB of memory and a 40 GB disk: the Ollama image takes about 8.5 GB and Open WebUI's about 6.5 GB, so a 25 GB disk has about 3 GB left for models. With the model's default context length, a small model can give an empty answer when you ask it about a file you uploaded: raise **Context Length** in the model's advanced parameters.
+
+An account you add sees no models until you give it access: in **Admin Panel** > **Settings** > **Models**, open the model and change who can use it.
+
+Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. That slows guessing down, and it also means someone who knows your email address can keep you signed out for a few minutes at a time. We recommend two-factor login, which is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
 
 Add more domains with `rc domain add <domain>`. Open WebUI answers on every name, and the chat works on each. If you set up sign-in with another provider (OAuth), first set **WebUI URL** in **Admin Panel** > **Settings** > **General** to the address people use.
 
@@ -189,41 +319,57 @@ Open WebUI runs from the newest release line of Open WebUI 0 at install, for exa
 
 ### qdrant
 
-Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is always generated on the server, 64 random hex characters, and saved to `/root/vps-apps-credentials.txt`, which only root can read: read it once over SSH (`cat /root/vps-apps-credentials.txt`) and keep it in your password manager. The password you set when you ordered the server is not used by Qdrant: an API key ends up in client configs and signs access tokens, and the server's root password must not travel with it. Send the key in the `api-key` header, or paste it when the dashboard asks for it.
+Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is always generated on the server, 64 random hex characters. The password you set when you ordered the server is never the key: an API key ends up in client configs and signs access tokens, and the server's root password must not travel with it. Send the key in the `api-key` header, or paste it when the dashboard asks for it.
 
-Qdrant can only check the key against the key itself, not against a hash, so the key is also in Qdrant's settings file on the server, `/opt/vps-apps-data/qdrant/config/vps-apps.yaml`, which only root can read. It is in no other file, container setting or log.
+The key is on the [server page](#the-server-page) at `https://<your host>/_server/`, behind a login with the server's root password: it shows the REST address, the key with a copy button, short examples for curl, Python (`qdrant-client`) and JavaScript (`@qdrant/js-client-rest`) that read the key from the `QDRANT_API_KEY` environment variable, and a link to the dashboard. Opening `https://<your host>/` in a browser takes you there (a browser says it is opening a page; one too old to say so gets Qdrant's answer, and `/_server/` works all the same); an API client asking `/` for Qdrant's version gets Qdrant's answer as before, whatever its `Accept` header, and every other path is Qdrant's own. The key is also in `/root/vps-apps-credentials.txt`, which only root can read, for SSH (`cat /root/vps-apps-credentials.txt`).
+
+The server page and Qdrant's dashboard share one address, `https://<your host>`, so the browser treats them as one site. The page keeps other sites from opening it in a window they control or loading it, but a script running on that address could still open the login page or draw a fake one there, for example through a flaw in the dashboard, which shows data stored in Qdrant. So type the root password only on a page you opened yourself at `https://<your host>/_server/`, never on one a link or the dashboard opened for you. A separate address for the page is planned.
+
+**Make a new API key** on the page replaces the key: the server writes a new one into Qdrant's settings, the credentials file and the page, restarts Qdrant and proves that the new key opens it and the old one no longer does; if Qdrant does not take the new key, it keeps the old one and the page says so. Every app that uses the old key, and every access token made with it, stops working until you give it the new one.
+
+Qdrant can only check the key against the key itself, not against a hash, so the key is in Qdrant's settings file on the server, `/opt/vps-apps-data/qdrant/config/vps-apps.yaml`, which only root can read, and in the copy the page shows, `/opt/vps-apps-data/qdrant/page-key/api-key`, which only root and the page can read. It is in no other file, container setting or log.
 
 Access tokens (Qdrant's JWT RBAC) are on. Instead of giving your apps the key, give each one a token signed with the key that allows reading or writing only the collections it needs. The dashboard makes them on its **Access Tokens** page; see [Granular Access API Keys](https://qdrant.tech/documentation/security/#granular-access-api-keys). A new key makes every token invalid.
 
-Qdrant keeps the vectors in memory by default, so the memory it needs grows with your data: plan the server's memory for the size of your collections. Clients use the REST API on port 443. Give them the port with the address, since the clients default to 6333: in Python, `QdrantClient(url="https://<your host>:443", api_key=...)`. gRPC is not served, so leave `prefer_grpc` off. Qdrant sends no usage statistics.
+Qdrant keeps the vectors in memory by default, so the memory it needs grows with your data: plan the server's memory for the size of your collections. Clients use the REST API on port 443. Give them the port with the address, since the clients default to 6333: in Python, `QdrantClient(url="https://<your host>:443", api_key=...)`, and in JavaScript, `new QdrantClient({url: 'https://<your host>', port: 443, apiKey: ...})`. gRPC is not served, so leave `prefer_grpc` off. Qdrant sends no usage statistics.
 
-Add more domains with `rc domain add <domain>`: Qdrant answers on every name.
+Add more domains with `rc domain add <domain>`: Qdrant and the server page answer on every name.
 
-Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of its line, then the next line, and it says which. It moves to the next line only when Qdrant itself answers that it runs the current one and is ready; when Qdrant does not answer, or still runs an older line because an earlier update did not finish, it applies the current line again and says so. After each step, wait until Qdrant answers before running `rc update` again, until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
+Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of its line, then the next line, and it says which. It moves to the next line only when Qdrant itself answers that it runs the current one and is ready, and its container runs the image the `.env` names; when Qdrant does not answer, or still runs an older line or an older image because an earlier update did not finish, it applies the current line again and says so. When Qdrant runs a newer line than the `.env` names, or more than one line behind it, `rc update` changes nothing and fails. After each step, wait until Qdrant answers before running `rc update` again, until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
 
 ### ghrunner
 
 A GitHub Actions self-hosted runner. The runner is GitHub's own `actions/runner`, from its newest release, checked against the SHA-256 GitHub publishes for it, and runs on the server itself as the user `ghrunner`, which can use the server's Docker. Jobs that use `container:` and `services:` work as GitHub documents them.
 
-An order cannot carry a GitHub token, so the runner is installed unregistered, and you register it from the page at `https://<your host>/`. The page asks for a login (user `admin`, with your password) before it shows anything. If your password is not 1 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. On the page, paste your repository or organization address and the registration token from GitHub (your repository's **Settings** > **Actions** > **Runners** > **New self-hosted runner**, the value after `--token`; it is valid for one hour). The server registers the runner and starts it, and the page shows the outcome. In your workflows, use `runs-on: self-hosted`.
+An order cannot carry a GitHub token, so the runner is installed unregistered, and you register it from the page at `https://<your host>/`. It is a [server page](#the-server-page): it shows nothing before a login with the server's root password. On the page, paste your repository or organization address and the registration token from GitHub (your repository's **Settings** > **Actions** > **Runners** > **New self-hosted runner**, the value after `--token`; it is valid for one hour). The server registers the runner and starts it, and the page shows the outcome. In your workflows, use `runs-on: self-hosted`.
 
 The runner stays registered between jobs. Registering again from the page replaces it; when the new registration fails, the earlier one stays in place.
 
 Jobs run as `ghrunner` and can use Docker, which gives them full control of the server, and files one job leaves behind are there for the next. Register the runner only with repositories whose workflows you trust. GitHub advises against self-hosted runners on public repositories, where a pull request from a fork could run code on the server.
 
-The runner updates itself, as GitHub requires. `rc update` refreshes the page only. `rc logs` shows the page; the runner's own log is `journalctl -u vps-apps-ghrunner`, and each registration's is `journalctl -u vps-apps-ghrunner-register`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login.
+The runner updates itself, as GitHub requires. `rc update` refreshes the page only. `rc logs` shows the page; the runner's own log is `journalctl -u vps-apps-ghrunner`, and each registration's is `journalctl -u vps-apps-ghrunner-register`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login. A runner server installed when the page asked for the user `admin` moves to the root password with `rc update`.
 
 ### glrunner
 
 GitLab Runner with the Docker executor, from GitLab's official image. Every job runs in its own container (`ubuntu:24.04` when your `.gitlab-ci.yml` names no image), and jobs can use the server's Docker, so they can build and run images. Jobs run side by side: one for every 2 GB of memory, at most one per CPU.
 
-An order cannot carry a GitLab token, so the runner is installed unregistered, and you register it from the page at `https://<your host>/`. The page asks for a login (user `admin`, with your password) before it shows anything. If your password is not 1 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. In GitLab, create a runner (your project's **Settings** > **CI/CD** > **Runners** > **Create project runner**) and copy its runner authentication token, which starts with `glrt-`. On the page, paste your GitLab address (`https://gitlab.com` for GitLab.com, or your own GitLab) and the token. The server registers the runner, and the page shows the outcome. Registration tokens, which GitLab no longer uses by default, are not accepted.
+An order cannot carry a GitLab token, so the runner is installed unregistered, and you register it from the page at `https://<your host>/`. It is a [server page](#the-server-page): it shows nothing before a login with the server's root password. In GitLab, create a runner (your project's **Settings** > **CI/CD** > **Runners** > **Create project runner**) and copy its runner authentication token, which starts with `glrt-`. On the page, paste your GitLab address (`https://gitlab.com` for GitLab.com, or your own GitLab) and the token. The server registers the runner, and the page shows the outcome. Registration tokens, which GitLab no longer uses by default, are not accepted.
 
 Registering again from the page replaces this server's runner; when the new registration fails, the runner keeps the one it had.
 
 Jobs can use Docker, which gives them full control of the server. Register the runner only with projects whose pipelines you trust.
 
-GitLab Runner runs from the newest release at install, pinned to that version. `rc update` moves it to the newest release of the same major version, never to the next one, whose changed defaults need a look first. `rc logs gitlab-runner` shows the runner's log, and each registration's is `journalctl -u vps-apps-glrunner-register`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login. Back up the `vps-apps-glrunner_gitlab_runner_config` volume, which holds the runner's registration.
+GitLab Runner runs from the newest release at install, pinned to that version. `rc update` moves it to the newest release of the same major version, never to the next one, whose changed defaults need a look first. `rc logs gitlab-runner` shows the runner's log, and each registration's is `journalctl -u vps-apps-glrunner-register`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login. A runner server installed when the page asked for the user `admin` moves to the root password with `rc update`. Back up the `vps-apps-glrunner_gitlab_runner_config` volume, which holds the runner's registration.
+
+## The server page
+
+Qdrant and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
+
+- **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
+- **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
+- **IPv6 visitors.** The limit counts each visitor's own address, which the page gets from the proxy. The proxy's network carries IPv4 only for now, so a visitor who reaches the server over IPv6 arrives through Docker's relay with one address shared by every IPv6 visitor: they all count as one, and five wrong passwords over IPv6 lock out everyone who comes over IPv6 (IPv4 visitors are not affected). The fix, a proxy network with IPv6, so that an IPv6 visitor counts by its own /64, is the next change to the base layer.
+- **The session.** A login gives a session cookie (HttpOnly, Secure, SameSite=Strict). It ends after 30 minutes without a click, after 12 hours in all, at **Log out**, when the page restarts, and within 5 minutes once root's password changes or `vps-apps-auth` restarts. Every form carries a value that ties it to your session.
+- **What checks the password.** The page itself never sees a password hash and never has root rights: it runs as an unprivileged user in a container with a read-only file system and no capabilities, and asks `vps-apps-auth`, a small service on the server, whether the password is root's. That service reads root's hash from `/etc/shadow` for every check, runs as its own user with read access to `/etc/shadow` only, has no network at all, and answers on a socket only the page and root can reach. Its code is a root-owned copy in `/usr/local/lib/vps-apps-auth`, which the install and `rc update` refresh. It logs the time, the client address and the result, never a password.
 
 ## The `rc` command
 
@@ -231,21 +377,29 @@ GitLab Runner runs from the newest release at install, pinned to that version. `
 rc status                       install status and the app's containers
 rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
+rc restart                      restart the app's containers and wait until the app answers
+rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-On the Docker server, extra domains go on your own containers with the labels above. WordPress serves one address only, so `rc domain add` refuses there.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+
+On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there.
 
 ## How it works
 
 The installer runs a fixed list of steps: network (an IPv6 gateway outside the server's own prefix gets the on-link flag it needs, at install and at every boot, so IPv6 works), packages, swap, kernel settings, Docker, firewall, proxy, SSH, login message, then the app. Each finished step leaves a marker, so a second run picks up where the first one stopped.
 
-A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer that installs or upgrades a package, for example unattended-upgrades on a day it installs an update. Until then, a service that uses a library the install upgraded keeps the old copy.
+A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations, Qdrant's new API key and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer that installs or upgrades a package, for example unattended-upgrades on a day it installs an update. Until then, a service that uses a library the install upgraded keeps the old copy.
 
 Images are pinned by digest at install. `rc update` looks each image's tag up again and moves to the digest it points to now, so the proxy stays on its pinned release tag and Postgres on version 16, while n8n follows its `stable` tag within its major version. On n8n, the database password, the encryption key and the Valkey password are generated on the server, once, and stay there. On an n8n server installed by an earlier release, `rc update` also adds the settings that release did not have to the `.env`, and keeps every value already there. App data and the proxy's certificates live in Docker named volumes, so back those up.
+
+### IPv6 visitors share one address
+
+The proxy's Docker network is IPv4 only. Docker passes a connection that arrives over IPv6 on to the proxy from an address of its own (its userland proxy: see Docker's [port publishing](https://docs.docker.com/engine/network/port-publishing/)), so the apps see every visitor who comes over IPv6 as that one address. Visitors over IPv4 keep their own. The login limits that count per address, in WordPress and Grafana, therefore count all IPv6 visitors together: someone guessing passwords over IPv6 gets no extra tries from it, but can keep everyone who signs in over IPv6 refused for as long as the lock lasts. The way out is to give your domain an A record only, without an AAAA record, so every visitor connects over IPv4 and is counted by their own address.
 
 ## Move a server to newer code
 
@@ -261,6 +415,8 @@ rc update
 ```
 
 Run `rc update` in the same session, right after the link: it adds the settings the newer code needs to the app's `.env` (a pro n8n server needs them before `rc status` or `rc logs` work again), then updates the images. This moves `rc` and the app to the new code; the installer's base steps do not run again.
+
+On a Forgejo server installed by an earlier release, once `rc update` has run, your account password works only in the web sign-in. Git over HTTPS, Git LFS, the package registry login and API clients need an access token instead, made in **Settings** > **Applications**, or use git over SSH with your key.
 
 ## Made for RareCloud
 

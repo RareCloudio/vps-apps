@@ -5,15 +5,18 @@
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
 #     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner> [--mode starter|pro] \
-#     --version <sha40> --password-file <file> [--checks 1,2,3] [--expect-pw-auth yes|no|auto]
+#     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
+#     [--expect-pw-auth yes|no|auto]
+#   For ghrunner, glrunner and qdrant, --root-password-file is the test server's root password: their
+#   server page takes it (checks 19, 20 and 22 fail without it, and say so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
 #
 # One PASS or FAIL line per check, in the form `PASS <n> <name>` or `FAIL <n> <name>: <reason>`.
 # Exit 0 only when every selected check passed. Progress goes to stderr. The password is read from
 # the file and sent over ssh stdin, through jq stdin, in a curl config on stdin (curl -K -) or read
-# by curl from a file in the temp dir; it is never printed and never put on a command line. The
-# rendered recipe holds it, so it lives only in a 0700 temp dir that is removed when the script
+# by curl from a file in the temp dir; it is never printed and never put on a command line. The root
+# password is handled the same way. The rendered recipe holds the password, so it lives only in a 0700 temp dir that is removed when the script
 # ends.
 # shellcheck disable=SC2016 # remote commands are single-quoted on purpose: they expand on the VPS
 set -euo pipefail
@@ -27,8 +30,8 @@ usage() {
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
                     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner>
                     [--mode starter|pro]
-                    --version <sha40> --password-file <file> [--checks 1,2,3,...]
-                    [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
+                    --version <sha40> --password-file <file> [--root-password-file <file>]
+                    [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
 checks:
    1 install        render the recipe, substitute the Virtualizor tokens, run it as root
    2 status         /.well-known/rarecloud-app-status reads installing, then ready
@@ -44,31 +47,37 @@ checks:
   12 rc-port        rc port open/close leaves DOCKER-USER without a stale rule or a duplicate
   13 ssh            sshd on 22, password login and authorized_keys as the VPS shows them
   14 nextcloud      WebDAV as admin answers 207, a wrong password 401 (nextcloud only)
-  15 forgejo        API login as gitadmin, sign-up closed, git SSH on 2222 (forgejo only)
+  15 forgejo        gitadmin is an active admin, the password refused over the API, a captcha on sign-in,
+                   sign-up closed, git SSH on 2222 (forgejo only)
   16 wordpress      wp-login.php as admin, installer closed, registration off, xmlrpc.php 403 (wordpress only)
   17 uptimekuma     setup no longer offered, admin logs in through the proxy (uptimekuma only)
   18 grafana        admin login, signup off, data sources, node metrics, Loki push only with its credential
-  19 ghrunner       the registration page: login, CSRF, token checks, host side, the runner installed (ghrunner only)
-  20 glrunner       the registration page: login, CSRF, token checks, host side, GitLab Runner running (glrunner only)
+  19 ghrunner       the registration page: root password login and lockout, CSRF, token checks, host side,
+                   the runner installed (ghrunner only)
+  20 glrunner       the registration page: root password login and lockout, CSRF, token checks, host side,
+                   GitLab Runner running (glrunner only)
   21 openwebui      admin login through the proxy, sign-up closed, the websocket on its own origin only (openwebui only)
   22 qdrant         no key, a wrong key or the install password refused, the generated key works (a test
-                   collection made and dropped), 6333 and 6334 closed (qdrant only)
+                   collection made and dropped), / sends a browser to the server page and stays Qdrant's for
+                   API clients, the page's root password login and lockout, the key it shows works, a new key
+                   from it (the old one refused), 6333, 6334 and 8080 closed (qdrant only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, ghrunner and glrunner 1 2 3, their own
 check (14 to 22), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by itself, so it
 cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 7
 8 10 12 13 9 11.
-Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the repository,
-organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration token)
-are set.
+Checks 19, 20 and 22 log in to the server page with the server's root password, from
+--root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
+repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
+token) are set.
 USAGE
   exit 2
 }
 
-SSH_KEY="" IP="" APP="" MODE="" VERSION="" PWFILE="" CHECKS="" EXPECT_PW="auto" PROBE=""
+SSH_KEY="" IP="" APP="" MODE="" VERSION="" PWFILE="" CHECKS="" EXPECT_PW="auto" PROBE="" ROOTPWFILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --ssh-key | --ip | --app | --mode | --version | --password-file | --checks | --expect-pw-auth | --probe-host)
+    --ssh-key | --ip | --app | --mode | --version | --password-file | --root-password-file | --checks | --expect-pw-auth | --probe-host)
       [ $# -ge 2 ] || usage
       case "$1" in
         --ssh-key) SSH_KEY="$2" ;;
@@ -77,6 +86,7 @@ while [ $# -gt 0 ]; do
         --mode) MODE="$2" ;;
         --version) VERSION="$2" ;;
         --password-file) PWFILE="$2" ;;
+        --root-password-file) ROOTPWFILE="$2" ;;
         --checks) CHECKS="$2" ;;
         --expect-pw-auth) EXPECT_PW="$2" ;;
         --probe-host) PROBE="$2" ;;
@@ -105,6 +115,7 @@ esac
 [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || { echo "vps-smoke: --version must be 40 lowercase hex characters" >&2; usage; }
 [ -f "$SSH_KEY" ] || { echo "vps-smoke: --ssh-key file not found" >&2; usage; }
 [ -f "$PWFILE" ] || { echo "vps-smoke: --password-file not found" >&2; usage; }
+[ -z "$ROOTPWFILE" ] || [ -f "$ROOTPWFILE" ] || { echo "vps-smoke: --root-password-file not found" >&2; usage; }
 if [ -n "$PROBE" ]; then
   [[ "$PROBE" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --probe-host must be an IPv4 address" >&2; usage; }
   [ "$PROBE" != "$IP" ] || { echo "vps-smoke: --probe-host must be another server than --ip" >&2; usage; }
@@ -195,6 +206,19 @@ PW="${PW%x}"
 # One trailing newline, the one an editor adds, is not part of the password: the recipe removes the
 # one its own heredoc adds in the same way (truncate -s -1). Every other byte is kept.
 PW="${PW%$'\n'}"
+# The server's root password, for the server page's login: copied into the private temp dir without
+# its trailing newline, so curl url-encodes it from there. ROOT_PW_FILE is empty without the option.
+ROOT_PW_FILE=""
+if [ -n "$ROOTPWFILE" ]; then
+  ROOT_PW_FILE="$TMP/root.pw"
+  _rp="$(
+    cat "$ROOTPWFILE"
+    printf x
+  )"
+  _rp="${_rp%x}"
+  printf '%s' "${_rp%$'\n'}" >"$ROOT_PW_FILE"
+  _rp=""
+fi
 
 READY=unknown # unknown | yes | no
 REASON=""
@@ -301,7 +325,7 @@ curl_cred() {
 
 # app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant
 # answer once they are up (the one their ready check reads); nothing for docker and n8n. Uptime
-# Kuma's / only redirects. The runner apps' page answers it only behind its login (app_health_ok).
+# Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok).
 app_health_path() {
   case "$APP" in
     nextcloud) echo /status.php ;;
@@ -317,11 +341,11 @@ app_health_path() {
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
 # home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
-# runner app's page answers ok behind its login (runner_health_ok).
+# runner app's page answers ok (page_health_ok).
 app_health_ok() {
   local out
   if is_runner_app; then
-    runner_health_ok "$1"
+    page_health_ok "$1"
     return
   fi
   out="$(curl_t -fsS --max-time 15 "https://$1$(app_health_path)" 2>/dev/null)" || return 1
@@ -352,52 +376,183 @@ app_pw_file() {
   gen=""
 }
 
-# --- the runner apps' page (ghrunner, glrunner) --------------------------------------------------
+# --- the server page (ghrunner, glrunner, qdrant) -----------------------------------------------
 
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
+is_page_app() { is_runner_app || [ "$APP" = qdrant ]; }
 
-# The page login's password (app_pw_file), read once for the health checks; check 19 and 20 read it
-# again so NOTE says when it is a generated one. RUNNER_JAR keeps the page's CSRF cookie.
-RUNNER_PW="$TMP/runner.pw"
-RUNNER_JAR="$TMP/runner.jar"
+# The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest).
+PAGE_PREFIX=""
+[ "$APP" != qdrant ] || PAGE_PREFIX=/_server
+# PAGE_JAR keeps the page's cookies (the session and the login form's CSRF value): they are Secure,
+# so curl sends them back over HTTPS only, which is what these checks use.
+PAGE_JAR="$TMP/page.jar"
+PAGE_BAD_PW="$TMP/page-bad.pw"
 
-# runner_gate_closed <name>: https://<name>/ answers 401 with a Basic challenge over a valid
-# certificate: the page asks for its login before it shows anything.
-runner_gate_closed() {
+# page_gate_closed <name>: https://<name><prefix>/ answers 303 to <prefix>/login over a valid
+# certificate, so nothing of the page shows without a session, and the login form is there.
+page_gate_closed() {
   local head
-  head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$1/" 2>/dev/null)" || return 1
-  [[ "$head" =~ ^HTTP/[0-9.]+\ 401 ]] || return 1
-  grep -qi '^www-authenticate: *basic' <<<"$head"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$1$PAGE_PREFIX/" 2>/dev/null)" || return 1
+  [[ "$head" =~ ^HTTP/[0-9.]+\ 303 ]] || return 1
+  grep -qi "^location: $PAGE_PREFIX/login"$'\r'"\?$" <<<"$head" || return 1
+  https_has "https://$1$PAGE_PREFIX/login" 'name="password"'
 }
 
-# runner_health_ok <name>: https://<name>/healthz answers ok with the page login.
-runner_health_ok() {
-  local out
-  [ -s "$RUNNER_PW" ] || app_pw_file "$RUNNER_PW"
-  out="$(curl_cred admin "$RUNNER_PW" -fsS --max-time 15 "https://$1/healthz" 2>/dev/null)" || return 1
-  [ "$out" = ok ]
+# page_health_ok <name>: the page's /healthz answers ok, without a login.
+page_health_ok() {
+  [ "$(curl_t -fsS --max-time 15 "https://$1$PAGE_PREFIX/healthz" 2>/dev/null)" = ok ]
 }
 
-# runner_get: GET https://<host>/ as admin, the page in BODY and its cookie in RUNNER_JAR; prints the
-# HTTP status.
-runner_get() {
-  local code
+# page_login <password file>: a fresh login through the form, as a browser does it: GET the form
+# (its CSRF cookie into PAGE_JAR), POST it with the page's own Origin. The password is url-encoded by
+# curl from the file, never an argument. The answer is in BODY; prints the HTTP status (303 logged
+# in, 401 wrong, 429 locked or busy). PAGE_CURL_IP=-4 makes both requests over IPv4.
+page_login() {
+  local code csrf
+  local -a ip=()
+  [ -z "${PAGE_CURL_IP:-}" ] || ip=("$PAGE_CURL_IP")
+  rm -f "$PAGE_JAR"
   : >"$BODY"
-  code="$(curl_cred admin "$RUNNER_PW" -sS -o "$(winpath "$BODY")" -c "$(winpath "$RUNNER_JAR")" \
-    -w '%{http_code}' --max-time 30 "https://$HOST/" 2>/dev/null)" || code=000
+  curl_t -sS "${ip[@]}" -o "$(winpath "$BODY")" -c "$(winpath "$PAGE_JAR")" --max-time 30 "https://$HOST$PAGE_PREFIX/login" \
+    >/dev/null 2>&1 || true
+  csrf="$(sed -n 's/.*name="csrf" value="\([A-Za-z0-9_-]*\)".*/\1/p' "$BODY" | head -n 1)"
+  : >"$BODY"
+  code="$(curl_t -sS "${ip[@]}" -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -c "$(winpath "$PAGE_JAR")" \
+    -w '%{http_code}' --max-time 60 -H "Origin: https://$HOST" --data-urlencode "csrf=$csrf" \
+    --data-urlencode "password@$(winpath "$1")" "https://$HOST$PAGE_PREFIX/login" 2>/dev/null)" || code=000
   printf '%s' "${code:-000}"
 }
 
-# runner_post <csrf> <origin> <address> <token file>: the page's form, POSTed as admin with the
-# cookie from runner_get. The token is url-encoded by curl from <token file>, never an argument.
-# The answer is in BODY; prints the HTTP status.
+# page_logged_in: a login with the root password worked.
+page_logged_in() { [ "$(page_login "$ROOT_PW_FILE")" = 303 ]; }
+
+# page_auth_saw <ipv4> <epoch>: the password check's journal, since that time, has a wrong password
+# from that address.
+page_auth_saw() {
+  local n
+  n="$(vcmd "journalctl -u vps-apps-auth --since @$2 --no-pager -o cat | grep -cxF '$1 failed'" 2>/dev/null | tr -d '
+')"
+  [ "${n:-0}" -ge 1 ] 2>/dev/null
+}
+
+# page_get <path>: GET https://<host><path> with the session, the page in BODY; prints the status.
+page_get() {
+  local code
+  : >"$BODY"
+  code="$(curl_t -sS -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -w '%{http_code}' --max-time 30 \
+    "https://$HOST$1" 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+# page_post <path> <csrf> <origin> [curl args...]: a form POSTed with the session; the answer in
+# BODY; prints the status.
+page_post() {
+  local code path="$1" csrf="$2" origin="$3"
+  shift 3
+  : >"$BODY"
+  code="$(curl_t -sS -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -w '%{http_code}' --max-time 30 \
+    -H "Origin: $origin" --data-urlencode "csrf=$csrf" "$@" "https://$HOST$path" 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+# page_csrf: the session's CSRF value from the page in BODY.
+page_csrf() {
+  sed -n 's/.*name="csrf" value="\([A-Za-z0-9_-]*\)".*/\1/p' "$BODY" | head -n 1
+}
+
+# check_page_login: the part of checks 19, 20 and 22 that is the server page's login. Without a
+# session the page shows nothing but its login form; a wrong password is refused and the root
+# password logs in; five wrong passwords lock this address, so that even the root password is
+# refused, until the documented way out (systemctl restart vps-apps-auth over SSH) lifts the lock;
+# then on the server: the password check's socket, user, rights and hardening, the page's mount of
+# it read-only, no password in its journal or the page's log, and the page's port closed from
+# outside. The wrong password goes over IPv4, and the password check's journal must name this
+# machine's public IPv4 address for it (as the server sees the SSH connection): the page counts the
+# visitor's own address, never the proxy's. It starts with a restart of vps-apps-auth, so a run cut
+# off while this address was locked does not fail the next run at its first login; the lock it sets
+# on purpose is lifted the same way before it ends. Logged in at the end, so PAGE_JAR holds a session.
+check_page_login() {
+  local code r leak me since
+  if [ -z "$ROOT_PW_FILE" ]; then
+    fail "the page's login takes the server's root password: pass it with --root-password-file"
+    return 1
+  fi
+  vcmd 'systemctl restart vps-apps-auth.service' >/dev/null 2>&1 || { fail "systemctl restart vps-apps-auth failed"; return 1; }
+  say "$APP: the page shows nothing without a session, only its login form"
+  page_gate_closed "$HOST" || { fail "https://$HOST$PAGE_PREFIX/ does not send a visitor without a session to the login"; return 1; }
+  me="$(vcmd 'printf "%s" "${SSH_CLIENT%% *}"' 2>/dev/null | tr -d '\r\n')" || me=""
+  [[ "$me" =~ ^[0-9]+(\.[0-9]+){3}$ ]] ||
+    { fail "the server does not see this machine's SSH connection from an IPv4 address ('$me'), so the address check cannot run"; return 1; }
+  since="$(vcmd 'date +%s' 2>/dev/null | tr -d '\r\n')" || since=""
+  [[ "$since" =~ ^[0-9]+$ ]] || { fail "the server's clock could not be read over SSH"; return 1; }
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$PAGE_BAD_PW"
+  code="$(PAGE_CURL_IP=-4 page_login "$PAGE_BAD_PW")"
+  [ "$code" = 401 ] || { fail "a wrong password answered HTTP $code, expected 401"; return 1; }
+  say "$APP: the password check counts this machine's own address, $me"
+  retry 20 2 page_auth_saw "$me" "$since" ||
+    { fail "a wrong password from $me is not in journalctl -u vps-apps-auth as '$me failed': the password check does not see the visitor's real address ($(vcmd "journalctl -u vps-apps-auth --since @$since --no-pager -o cat | tail -n 1" 2>/dev/null | tr -d '\r'))"; return 1; }
+  say "$APP: the server's root password logs in"
+  code="$(page_login "$ROOT_PW_FILE")"
+  [ "$code" = 303 ] || { fail "the root password answered HTTP $code, expected 303: $(head -c 300 "$BODY")"; return 1; }
+  grep -q '__Host-vps_session' "$PAGE_JAR" || { fail "the login set no session cookie"; return 1; }
+  say "$APP: five wrong passwords lock this address, the right one included, until vps-apps-auth restarts"
+  for _ in 1 2 3 4 5; do
+    code="$(page_login "$PAGE_BAD_PW")"
+  done
+  [ "$code" = 429 ] || { fail "the fifth wrong password answered HTTP $code, expected 429"; return 1; }
+  code="$(page_login "$ROOT_PW_FILE")"
+  [ "$code" = 429 ] || { fail "the root password from a locked address answered HTTP $code, expected 429"; return 1; }
+  vcmd 'systemctl restart vps-apps-auth.service' >/dev/null 2>&1 || { fail "systemctl restart vps-apps-auth failed"; return 1; }
+  retry 30 2 page_logged_in || { fail "the root password does not log in again after systemctl restart vps-apps-auth"; return 1; }
+  say "$APP: the password check on the server: socket, user, rights, hardening"
+  r="$(vscript "$APP" <<'EOF'
+app="$1"
+systemctl is-enabled --quiet vps-apps-auth.socket || { echo "vps-apps-auth.socket is not enabled"; exit 1; }
+systemctl is-active --quiet vps-apps-auth.socket || { echo "vps-apps-auth.socket is not active"; exit 1; }
+[ "$(stat -c '%U:%G %a' /run/vps-apps-auth)" = "root:vps-apps-page 750" ] || { echo "socket directory owner or mode"; exit 1; }
+[ "$(stat -c '%U:%G %a %F' /run/vps-apps-auth/auth.sock)" = "vps-apps-auth:vps-apps-page 660 socket" ] || { echo "socket owner or mode"; exit 1; }
+pid="$(systemctl show -p MainPID --value vps-apps-auth.service)"
+[ "${pid:-0}" -gt 0 ] || { echo "vps-apps-auth.service is not running"; exit 1; }
+[ "$(stat -c %U "/proc/$pid")" = vps-apps-auth ] || { echo "the password check does not run as vps-apps-auth"; exit 1; }
+grep -qx 'CapEff:	0000000000000000' "/proc/$pid/status" || { echo "the password check has capabilities"; exit 1; }
+grep -qx 'NoNewPrivs:	1' "/proc/$pid/status" || { echo "the password check may gain privileges"; exit 1; }
+[ "$(nsenter -t "$pid" -n cat /proc/net/dev | grep -vc '^ *lo:\|Inter-\|face')" = 0 ] || { echo "the password check has a network device"; exit 1; }
+id -nG vps-apps-auth | tr ' ' '\n' | grep -qx shadow && { echo "vps-apps-auth is in the shadow group for good"; exit 1; }
+setpriv --reuid=vps-apps-page --regid=vps-apps-page --init-groups cat /etc/shadow >/dev/null 2>&1 && { echo "the page user reads /etc/shadow"; exit 1; }
+if [ -e /etc/vps-apps-auth/install.hash ]; then
+  setpriv --reuid=vps-apps-page --regid=vps-apps-page --init-groups cat /etc/vps-apps-auth/install.hash >/dev/null 2>&1 &&
+    { echo "the page user reads the install password's hash"; exit 1; }
+fi
+c="$(docker ps -q --filter "label=com.docker.compose.project=vps-apps-$app" --filter label=com.docker.compose.service=page | head -n 1)"
+[ -n "$c" ] || { echo "no page container"; exit 1; }
+[ "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/auth"}}{{.Source}} {{.RW}}{{end}}{{end}}' "$c")" = "/run/vps-apps-auth false" ] ||
+  { echo "the page does not mount the socket directory read-only"; exit 1; }
+[ -z "$(docker port "$c")" ] || { echo "the page publishes a port"; exit 1; }
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
+  # The root password goes to the server on ssh stdin, as grep's pattern file: on no command line.
+  leak="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" \
+    "exec 3<&0; c=\$(docker ps -q --filter label=com.docker.compose.project=vps-apps-$APP --filter label=com.docker.compose.service=page | head -n 1); { journalctl -u vps-apps-auth --no-pager; docker logs \"\$c\"; } 2>&1 | grep -qF -f /dev/fd/3 && echo leak || echo clean" \
+    <"$ROOT_PW_FILE" 2>/dev/null | tr -d '\r\n')" || leak=""
+  [ "$leak" = clean ] || { fail "the password check's journal or the page's log holds the root password (or could not be read: '$leak')"; return 1; }
+  if tcp_open "$IP" 8080; then
+    fail "the page's port 8080 answers from outside"
+    return 1
+  fi
+  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 8080 was not really tested"; return 1; }
+  page_logged_in || { fail "the root password does not log in"; return 1; }
+}
+
+# runner_get: GET https://<host>/ with the session, the page in BODY; prints the HTTP status.
+runner_get() { page_get /; }
+
+# runner_post <csrf> <origin> <address> <token file>: the registration form, POSTed with the session.
+# The token is url-encoded by curl from <token file>, never an argument. The answer is in BODY;
+# prints the HTTP status.
 runner_post() {
-  local code
-  : >"$BODY"
-  code="$(curl_cred admin "$RUNNER_PW" -sS -o "$(winpath "$BODY")" -b "$(winpath "$RUNNER_JAR")" \
-    -w '%{http_code}' --max-time 30 -H "Origin: $2" --data-urlencode "csrf=$1" --data-urlencode "url=$3" \
-    --data-urlencode "token@$(winpath "$4")" "https://$HOST/" 2>/dev/null)" || code=000
-  printf '%s' "${code:-000}"
+  page_post / "$1" "$2" --data-urlencode "url=$3" --data-urlencode "token@$(winpath "$4")"
 }
 
 # runner_state_settled: the page, as the customer sees it, shows the registration finished, either
@@ -576,9 +731,9 @@ check_3_https() {
   say "waiting for a valid certificate on https://$HOST/"
   ensure_ready || return 1
   if is_runner_app; then
-    # The page answers nothing without its login: the gate closed is the reply to wait for.
-    retry 300 5 runner_gate_closed "$HOST" ||
-      { fail "https://$HOST/ never asked for the page login over a valid certificate"; return 1; }
+    # The page answers nothing but its login without a session: the gate closed is the reply to wait for.
+    retry 300 5 page_gate_closed "$HOST" ||
+      { fail "https://$HOST/ never sent a visitor to the page login over a valid certificate"; return 1; }
   else
     retry 300 5 curl_t -fsS --max-time 15 -o "$body" "https://$HOST/" 2>/dev/null ||
       { fail "curl -fsS https://$HOST/ never passed (certificate or reply)"; return 1; }
@@ -701,7 +856,35 @@ echo "anon=$anon auth=$auth seen=$seen"
 EOF
     )" || { fail "cannot check Valkey"; return 1; }
     [ "$r" = "anon=NOAUTH auth=PONG seen=0" ] || { fail "Valkey: expected anon=NOAUTH auth=PONG seen=0, found: $r"; return 1; }
+
+    say "n8n: each worker is healthy and has an n8n folder of its own, not n8n's volume"
+    r="$(vscript_t 300 <<'EOF'
+ok=0
+for i in $(seq 40); do
+  ok=0
+  for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$c")" = healthy ] && ok=$((ok+1))
+  done
+  [ "$ok" -lt 2 ] || break
+  sleep 5
+done
+m="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/node"}}{{.Name}}{{println}}{{end}}{{end}}' "$c"
+done | sort -u | grep -c .)"
+shared="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{println .Name}}{{end}}' "$c"
+done | grep -cx 'vps-apps-n8n_n8n_data')"
+echo "healthy=$ok folders=$m shared=$shared"
+EOF
+    )" || { fail "cannot inspect the workers"; return 1; }
+    [ "$r" = "healthy=2 folders=2 shared=0" ] || { fail "workers: expected healthy=2 folders=2 shared=0, found: $r"; return 1; }
   fi
+
+  say "n8n: the first login shows no personalization survey"
+  n8n_req GET /rest/settings
+  [ "$CODE" = 200 ] || { fail "GET /rest/settings answered HTTP $CODE"; return 1; }
+  [ "$(jq -r '(.data // .) | .personalizationSurveyEnabled' "$BODY" 2>/dev/null)" = false ] ||
+    { fail "/rest/settings does not say personalizationSurveyEnabled false"; return 1; }
 
   say "n8n: n8n and its workers run on UTC"
   r="$(vscript <<'EOF'
@@ -916,6 +1099,12 @@ EOF
     { c5_cleanup; fail "https://whoami.$HOST/ does not answer with the whoami reply"; return 1; }
   rm -f "$body"
 
+  say "docker: the landing page's example restarts after a reboot, and rc status lists the container"
+  https_has "https://$HOST/" 'restart: unless-stopped' ||
+    { c5_cleanup; fail "the landing page's compose example has no restart: unless-stopped"; return 1; }
+  vcmd 'rc status' 2>/dev/null | grep -qE '^ +smoke-whoami +traefik/whoami +Up' ||
+    { c5_cleanup; fail "rc status does not list the smoke-whoami container as running"; return 1; }
+
   say "docker: postgres published on 5432"
   vscript_t 600 <<'EOF' >/dev/null 2>&1 || { fail "cannot start the postgres container"; return 1; }
 set -e
@@ -1015,7 +1204,8 @@ for c in $(docker ps -q); do
     n8n | n8n-worker)
       n=$((n+1))
       e="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")"
-      printf '%s\n' "$e" | grep -qxF "WEBHOOK_URL=https://$2/" || { echo "container $s WEBHOOK_URL"; exit 1; }
+      printf '%s\n' "$e" | grep -qxF "N8N_WEBHOOK_URL=https://$2/" || { echo "container $s N8N_WEBHOOK_URL"; exit 1; }
+      ! printf '%s\n' "$e" | grep -q '^WEBHOOK_URL=' || { echo "container $s still gets WEBHOOK_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_EDITOR_BASE_URL=https://$2" || { echo "container $s N8N_EDITOR_BASE_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_HOST=$2" || { echo "container $s N8N_HOST"; exit 1; }
       ;;
@@ -1041,8 +1231,8 @@ check_7_app_domain() {
   vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
   vcmd "grep -qxF $domain /etc/vps-apps/domains" >/dev/null 2>&1 || { fail "$domain is not in /etc/vps-apps/domains"; return 1; }
   retry 300 5 app_health_ok "$domain" || { fail "https://$domain$(app_health_path) does not answer as a running $APP"; return 1; }
-  if is_runner_app && ! runner_gate_closed "$domain"; then
-    fail "https://$domain/ answers without asking for the page login"
+  if is_page_app && ! page_gate_closed "$domain"; then
+    fail "https://$domain$PAGE_PREFIX/ does not send a visitor without a session to the page login"
     return 1
   fi
   r="$(vscript "$APP" "$HOST" "$domain" <<'EOF'
@@ -1280,21 +1470,70 @@ check_14_nextcloud() {
   code="$(nc_propfind "$bad")"
   rm -f "$bad"
   [ "$code" = 401 ] || { fail "PROPFIND with a wrong password answered HTTP $code, expected 401"; return 1; }
+
+  say "nextcloud: Calendar and Contacts on, the admin's email set, no index or mimetype item on the overview"
+  r="$(vscript_t 300 <<'EOF'
+o() { rc occ "$@" --output=json </dev/null 2>/dev/null | tail -n 1; }
+apps="$(o app:list | jq -r '.enabled | (has("calendar") and has("contacts"))' 2>/dev/null)"
+email="$(o user:info admin | jq -r '.email' 2>/dev/null)"
+checks="$(o setupchecks)"
+sev="$(jq -r '[.[] | to_entries[] | select(.key | endswith("\\DatabaseHasMissingIndices") or endswith("\\MimeTypeMigrationAvailable")) | .value.severity] | sort | join(",")' <<<"$checks" 2>/dev/null)"
+other="$(jq -r '[.[] | to_entries[] | select(.value.severity == "warning" or .value.severity == "error") | .key | split("\\") | last] | join(",")' <<<"$checks" 2>/dev/null)"
+echo "apps=$apps email=$email checks=$sev other=${other:-none}"
+EOF
+  )" || { fail "cannot run occ through rc occ"; return 1; }
+  case "$r" in
+    "apps=true email=$OWNER_EMAIL checks=success,success other="*) ;;
+    *) fail "expected apps=true email=$OWNER_EMAIL checks=success,success, found: $r"; return 1 ;;
+  esac
+  [ "${r##*other=}" = none ] || NOTE="other overview warnings: ${r##*other=}"
+  return 0
 }
 
+# fj_cmd <forgejo args>: the remote command that runs Forgejo's CLI in the exposed app container.
+fj_cmd() {
+  printf '%s' 'F=/opt/vps-apps/current/apps/forgejo; docker compose -f "$F/compose.yml" -f "$F/compose.expose.yml"'
+  printf ' %s' '--env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo forgejo' "$@"
+}
+
+# Once exposed, the account password logs in only through the web sign-in form, behind an image
+# captcha a script cannot read, so this check cannot log in with it from outside. The install's own
+# loopback login proved it (app_create_admin). What this check proves from outside: the admin
+# exists, a basic login with the right password is refused on the API, and the sign-in form refuses
+# the right password without the captcha.
 check_15_forgejo() {
   local pwf="$TMP/app.pw" code out
   [ "$APP" = forgejo ] || { fail "needs --app forgejo"; return 1; }
   ensure_ready || return 1
+  say "forgejo: gitadmin is an active site admin"
+  out="$(vcmd "$(fj_cmd admin user list --admin)" 2>/dev/null | tr -d '\r')" || out=""
+  awk 'NR > 1 && $2 == "gitadmin" && $4 == "true" { found = 1 } END { exit !found }' <<<"$out" ||
+    { fail "forgejo admin user list --admin does not list gitadmin as active: $(head -c 200 <<<"$out")"; return 1; }
   app_pw_file "$pwf"
-  say "forgejo: API login as gitadmin"
-  : >"$BODY"
-  code="$(curl_cred gitadmin "$pwf" -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 \
+  say "forgejo: the password does not log in over the API"
+  code="$(curl_cred gitadmin "$pwf" -sS -o /dev/null -w '%{http_code}' --max-time 30 \
     "https://$HOST/api/v1/user" 2>/dev/null)" || code=000
+  [ "$code" = 401 ] || { rm -f "$pwf"; fail "GET /api/v1/user with gitadmin's password answered HTTP $code, expected 401"; return 1; }
+  vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-forgejo --filter label=com.docker.compose.service=forgejo | head -n 1) | grep -qxF FORGEJO__service__ENABLE_BASIC_AUTHENTICATION=false" >/dev/null 2>&1 ||
+    { rm -f "$pwf"; fail "the Forgejo container does not run with ENABLE_BASIC_AUTHENTICATION=false"; return 1; }
+  # Git LFS: Forgejo's own app.ini, as environment-to-ini wrote it at start, has the server on and a
+  # 43-character token secret. A real LFS push needs git-lfs and an access token on this PC, so it is
+  # a manual check (the pull request lists it).
+  say "forgejo: Git LFS is on, with its own token secret"
+  out="$(vcmd "F=/opt/vps-apps/current/apps/forgejo; docker compose -f \"\$F/compose.yml\" -f \"\$F/compose.expose.yml\" --env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo sh -c 'grep -E \"^(LFS_START_SERVER|LFS_JWT_SECRET) *=\" /var/lib/gitea/custom/conf/app.ini'" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qE '^LFS_START_SERVER *= *true$' <<<"$out" && grep -qE '^LFS_JWT_SECRET *= *[A-Za-z0-9_-]{43}$' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "Forgejo's app.ini does not turn LFS on with a 43-character secret"; return 1; }
+  say "forgejo: the sign-in form asks for the captcha and refuses the right password without it"
+  out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/login" 2>/dev/null)" || out=""
+  { grep -qF 'name="img-captcha-response"' <<<"$out" && grep -qF '/captcha/' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "/user/login shows no image captcha"; return 1; }
+  : >"$BODY"
+  code="$(curl_t -sS --max-time 30 -o "$(winpath "$BODY")" -w '%{http_code}' -H 'Accept-Language: en-US' \
+    --data-urlencode 'user_name=gitadmin' --data-urlencode "password@$(winpath "$pwf")" \
+    "https://$HOST/user/login" 2>/dev/null)" || code=000
   rm -f "$pwf"
-  [ "$code" = 200 ] || { fail "GET /api/v1/user as gitadmin answered HTTP $code"; return 1; }
-  jq -e '.login == "gitadmin" and .is_admin == true' "$BODY" >/dev/null 2>&1 ||
-    { fail "GET /api/v1/user is not the site admin gitadmin: $(head -c 200 "$BODY")"; return 1; }
+  { [ "$code" = 200 ] && grep -qF 'The CAPTCHA code is incorrect.' "$BODY"; } ||
+    { fail "POST /user/login with the right password and no captcha answered HTTP $code, expected 200 with the captcha error"; return 1; }
   say "forgejo: sign-up is closed"
   out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/sign_up" 2>/dev/null)" || out=""
   grep -q 'Registration is disabled' <<<"$out" || { fail "/user/sign_up does not say Registration is disabled"; return 1; }
@@ -1304,8 +1543,25 @@ check_15_forgejo() {
     { fail "ssh-keyscan -p 2222 $HOST returned no host key"; return 1; }
 }
 
+# wp_login_out <password file> [curl args...]: a wp-login.php login as admin from this PC; prints the
+# HTTP status and the redirect address. WP_LOGIN_USER logs in as another user.
+wp_login_out() {
+  local pwf="$1"
+  shift
+  curl_t -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$@" \
+    -b 'wordpress_test_cookie=WP%20Cookie%20check' --data-urlencode "log=${WP_LOGIN_USER:-admin}" \
+    --data-urlencode "pwd@$(winpath "$pwf")" --data-urlencode 'testcookie=1' \
+    "https://$HOST/wp-login.php" 2>/dev/null || true
+}
+
+# wp_cli_cmd <wp args>: the remote command that runs WP-CLI on the exposed site, as the README shows.
+wp_cli_cmd() {
+  printf '%s' 'cd /opt/vps-apps/current/apps/wordpress && docker compose -f compose.yml -f compose.expose.yml'
+  printf ' %s' '--env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp' "$@"
+}
+
 check_16_wordpress() {
-  local pwf="$TMP/app.pw" hdrs="$TMP/wp.headers" out path
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" hdrs="$TMP/wp.headers" out path rc
   [ "$APP" = wordpress ] || { fail "needs --app wordpress"; return 1; }
   ensure_ready || return 1
   app_pw_file "$pwf"
@@ -1328,6 +1584,23 @@ check_16_wordpress() {
     "https://$HOST/wp-login.php?action=register" 2>/dev/null)" || out=""
   [[ "$out" == 30[0-9]" "*"registration=disabled"* ]] ||
     { fail "/wp-login.php?action=register answered '$out', expected a redirect to registration=disabled"; return 1; }
+  # With plain links, /sample-page/ answers 200 with the home page; with /%postname%/ it is the
+  # page itself, whose head names its own address as canonical (rel_canonical, singular pages only).
+  say "wordpress: a pretty link opens its own page, not the home page"
+  out="$(curl_t -fsS --max-time 30 "https://$HOST/sample-page/" 2>/dev/null)" || out=""
+  grep -qF "rel=\"canonical\" href=\"https://$HOST/sample-page/\"" <<<"$out" ||
+    { fail "https://$HOST/sample-page/ is not the sample page (no canonical link to itself): the permalinks are plain"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd option get permalink_structure)" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = '/%postname%/' ] || { fail "permalink_structure is '$out', expected /%postname%/"; return 1; }
+  say "wordpress: no inactive plugin or theme is left for Site Health to flag"
+  out="$(vcmd_t 300 "$(wp_cli_cmd plugin list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive plugins left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd theme list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive themes left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  # DISALLOW_FILE_EDIT takes away the file editors only: the admin can still install plugins.
+  say "wordpress: the file editors are off, and the admin can still install plugins"
+  out="$(vcmd_t 300 "$(wp_cli_cmd --user=admin eval "'echo (current_user_can(\"edit_plugins\") ? 1 : 0) . (current_user_can(\"edit_themes\") ? 1 : 0) . (current_user_can(\"install_plugins\") ? 1 : 0);'")" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 001 ] || { fail "edit_plugins, edit_themes, install_plugins for admin are '$out', expected 001"; return 1; }
   # WordPress itself would answer an XML-RPC call with 200; the proxy refuses the path and below it.
   say "wordpress: xmlrpc.php is refused with 403"
   for path in /xmlrpc.php /xmlrpc.php/x; do
@@ -1336,6 +1609,74 @@ check_16_wordpress() {
       "https://$HOST$path" 2>/dev/null)" || out=""
     [ "$out" = 403 ] || { fail "POST $path answered HTTP '$out', expected 403"; return 1; }
   done
+  # The login limit plugin. Everything that can leave a lock or the test subscriber behind runs in
+  # wp_lock_steps; the cleanup after it runs whatever happened there, so a failed run leaves this
+  # PC's address unlocked. The README's way out, WP-CLI's "wp transient delete --all", is that
+  # cleanup, and the right password then logs in again.
+  say "wordpress: five wrong passwords lock this PC's address with 429, a subscriber's login does not reset the count, WP-CLI clears it"
+  WP_READER="vps-smoke-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+  WP_READER_MADE=no
+  rc=0
+  wp_lock_steps "$bad" "$pwf" || rc=1
+  if ! vcmd_t 300 "$(wp_cli_cmd transient delete --all)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp transient delete --all failed"; else REASON="$REASON; and wp transient delete --all failed"; fi
+    REASON="$REASON: this PC's address may stay locked for up to an hour"
+    rc=1
+  fi
+  if [ "$WP_READER_MADE" = yes ] && ! vcmd_t 300 "$(wp_cli_cmd user delete "$WP_READER" --yes)" >/dev/null 2>&1; then
+    if [ "$rc" -eq 0 ]; then REASON="wp user delete $WP_READER failed"; else REASON="$REASON; and wp user delete $WP_READER failed"; fi
+    REASON="$REASON: the test subscriber is still on the site"
+    rc=1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$bad" "$pwf" "$TMP/reader.pw"
+    return 1
+  fi
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  rm -f "$bad" "$pwf" "$TMP/reader.pw"
+  [ "$out" = "302 https://$HOST/wp-admin/" ] ||
+    { fail "after wp transient delete --all the right password answered '$out', expected a 302 to https://$HOST/wp-admin/"; return 1; }
+}
+
+# wp_lock_steps <wrong password file> <password file>: check 16's lock checks. Four wrong passwords
+# from this PC answer WordPress's form again (200). A subscriber made for the test ($WP_READER) then
+# logs in from the same address, which must leave the count as it is, so the fifth wrong password
+# locks the address: the plugin refuses with 429 before WordPress checks anything, the right
+# password and a forged client address included. The VPS's own address is not locked. Sets
+# WP_READER_MADE=yes once the subscriber exists; the caller removes it and every lock.
+wp_lock_steps() {
+  local bad="$1" pwf="$2" rpw="$TMP/reader.pw" out n
+  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  for n in 1 2 3 4; do
+    out="$(wp_login_out "$bad")"
+    [ "${out%% *}" = 200 ] || { fail "wrong password $n answered '$out', expected WordPress's form again (200)"; return 1; }
+  done
+  # A throwaway subscriber on a test server, with a throwaway hex password: on the command line is
+  # fine for it, unlike the install password.
+  printf 'Reader-%s' "$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" >"$rpw"
+  # Set before the create: a create that times out may still have made the user, and the cleanup
+  # must then remove it (deleting a user that does not exist only fails that one command).
+  WP_READER_MADE=yes
+  vcmd_t 300 "$(wp_cli_cmd user create "$WP_READER" "$WP_READER@example.invalid" --role=subscriber \
+    "--user_pass=$(cat "$rpw")" --porcelain)" >/dev/null 2>&1 || { fail "wp user create $WP_READER failed"; return 1; }
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [[ "$out" == "302 https://$HOST/wp-admin/"* ]] ||
+    { fail "the subscriber's login from this PC answered '$out', expected a 302 into /wp-admin/"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 200 ] || { fail "wrong password 5, after the subscriber's login, answered '$out', expected 200"; return 1; }
+  out="$(wp_login_out "$bad")"
+  [ "${out%% *}" = 429 ] ||
+    { fail "a sixth wrong password answered '$out', expected 429: the subscriber's login reset the count, or nothing counts"; return 1; }
+  out="$(WP_LOGIN_USER="$WP_READER" wp_login_out "$rpw")"
+  [ "${out%% *}" = 429 ] || { fail "the subscriber's login from the locked address answered '$out', expected 429"; return 1; }
+  app_pw_file "$pwf"
+  out="$(wp_login_out "$pwf")"
+  [ "${out%% *}" = 429 ] || { fail "the right password from the locked address answered '$out', expected 429"; return 1; }
+  out="$(wp_login_out "$pwf" -H 'X-Forwarded-For: 203.0.113.9' -H 'X-Real-IP: 203.0.113.9')"
+  [ "${out%% *}" = 429 ] || { fail "the right password with a forged address answered '$out', expected 429"; return 1; }
+  out="$(vcmd "curl -sS -o /dev/null -w '%{http_code}' --max-time 30 --resolve $HOST:443:127.0.0.1 --data 'log=admin&pwd=vps-smoke-wrong&testcookie=1' -b 'wordpress_test_cookie=WP%20Cookie%20check' https://$HOST/wp-login.php" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 200 ] || { fail "a wrong password from the VPS's own address answered '$out', expected 200: the lock is not per address"; return 1; }
 }
 
 # uk_cmd <mode>: the remote command that runs apps/uptimekuma/admin.js <mode> https://<host> with the
@@ -1401,7 +1742,7 @@ gf_push() {
 }
 
 check_18_grafana() {
-  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a
+  local lk="$TMP/loki.pw" bad="$TMP/bad.pw" code out uid path iface p a n=0
   GF_PW="$TMP/app.pw"
   [ "$APP" = grafana ] || { fail "needs --app grafana"; return 1; }
   ensure_ready || return 1
@@ -1446,10 +1787,23 @@ check_18_grafana() {
   code="$(gf_push "$lk")"
   [ "$code" = 204 ] || { fail "a push with the generated credential answered HTTP $code, expected 204"; return 1; }
   retry 60 5 gf_line_back || { fail "the pushed line does not come back through Grafana's Loki data source"; return 1; }
+  # A new install takes 0.25 MB of logs a second: Loki runs with -config.expand-env and gets the
+  # rate from the .env (loki.yaml). The pushed line above proves the expanded config starts.
+  say "grafana: Loki takes 0.25 MB of logs a second on a new install"
+  out="$(vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-grafana --filter label=com.docker.compose.service=loki | head -n 1)" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qxF 'LOKI_INGESTION_RATE_MB=0.25' <<<"$out" && grep -qxF -- '-config.expand-env=true' <<<"$out"; } ||
+    { fail "the Loki container does not run with LOKI_INGESTION_RATE_MB=0.25 and -config.expand-env=true"; return 1; }
   say "grafana: Loki's query API is not public, not even with the push credential"
   for path in /loki/api/v1/labels '/loki/api/v1/query_range?query=%7Bjob%3D%22vps-smoke%22%7D' \
     /loki/api/v1/push/../labels /loki/api/v1/tail /ready /metrics; do
+    # Every path is tried without a credential; only the first two also with the push credential.
+    # Grafana counts a refused basic-auth request as a failed login from this PC's address, and
+    # five of those in 5 minutes lock the address (the per-address protection this app turns on),
+    # which would refuse the admin's own login at the end of this check. Two per run leaves room
+    # for one rerun inside the window; a third run inside it locks this PC, and the last step says so.
+    n=$((n + 1))
     for p in - "$lk"; do
+      [ "$p" = - ] || [ "$n" -le 2 ] || continue
       if [ "$p" = - ]; then
         : >"$BODY"
         code="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 30 "https://$HOST$path" 2>/dev/null)" || code=000
@@ -1462,6 +1816,60 @@ check_18_grafana() {
       fi
     done
   done
+  # The VPS's own requests reach Grafana through the proxy from another address than this PC's, so
+  # five wrong logins from the VPS lock only the VPS's address. The usernames are new each time, so
+  # the per-username lock is never what refuses: the sixth login is refused by the address check,
+  # which Grafana makes before it reads any password (pkg/services/authn/clients/password.go), so
+  # the right password would be refused there too. A forged X-Real-IP or X-Forwarded-For does not
+  # escape it, since the proxy sets the address. The admin then logs in from this PC. The VPS's
+  # address stays locked for Grafana's 5-minute window; no later check logs in from there.
+  # What it proves: once 5 wrong logins from one address are in the window, that address is refused,
+  # whatever the username. Grafana counts the failures of the last 5 minutes, and a refused login
+  # adds none. On a fresh server the lock comes after exactly 5 checked logins. A rerun inside the
+  # window still finds the earlier run's failures, so the lock can come sooner (even at the first
+  # login): that is accepted, and the PASS line says how many logins were checked. More than 5
+  # checked logins without a lock fails.
+  say "grafana: wrong logins lock the address they come from, a forged address does not escape, another address logs in"
+  out="$(vscript "$HOST" <<'EOF' 2>/dev/null
+h="$1"
+tag="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+# login <n> [curl args...]: a wrong login for the new user vps-smoke-<tag>-<n>, from this server
+# through the proxy; prints the body, a space and the HTTP status.
+login() {
+  local n="$1"
+  shift
+  curl -sS --max-time 30 --resolve "$h:443:127.0.0.1" -H 'Content-Type: application/json' "$@" \
+    --data "{\"user\":\"vps-smoke-$tag-$n\",\"password\":\"wrong-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')\"}" \
+    -w ' %{http_code}' "https://$h/login"
+}
+checked=0 n=0
+while :; do
+  n=$((n + 1))
+  r="$(login "$n")"
+  case "$r" in
+    *'Invalid username or password'*' 401')
+      checked=$((checked + 1))
+      [ "$checked" -le 5 ] || { echo "a sixth wrong login from the same address was checked, not refused"; exit 1; }
+      ;;
+    *'Login temporarily blocked'*' 401') break ;;
+    *) echo "wrong login $n answered: ${r:0:200}"; exit 1 ;;
+  esac
+done
+r="$(login "$((n + 1))" -H 'X-Real-IP: 203.0.113.7' -H 'X-Forwarded-For: 203.0.113.7')"
+case "$r" in *'Login temporarily blocked'*' 401') ;; *) echo "a login with a forged address was not refused as locked: ${r:0:200}"; exit 1 ;; esac
+echo "ok $checked"
+EOF
+  )" || true
+  out="$(tr -d '\r' <<<"$out" | tail -n 1)"
+  [[ "$out" =~ ^ok\ [0-5]$ ]] || { fail "the per-address login lock: $out"; return 1; }
+  [ "$out" = "ok 5" ] ||
+    NOTE="${NOTE:+$NOTE; }the VPS's address was still locked from an earlier run: refused after ${out#ok } checked wrong logins, not 5"
+  code="$(gf_get admin "$GF_PW" /api/user)"
+  if [ "$code" != 200 ] && grep -q 'login-attempt.blocked' "$BODY"; then
+    fail "this PC's address is locked in Grafana by earlier runs of this check (their Loki probes count as wrong logins): wait 5 minutes and run it again"
+    return 1
+  fi
+  [ "$code" = 200 ] || { fail "the admin from this PC was refused (HTTP $code) while only the VPS's address is locked: $(head -c 200 "$BODY")"; return 1; }
   rm -f "$lk" "$bad" "$GF_PW"
   say "grafana: Grafana, Loki and Prometheus are not reachable from outside, and listen on loopback only"
   for p in 3000 3100 9090 9091 9100; do
@@ -1528,9 +1936,17 @@ check_21_openwebui() {
     { fail "POST /api/v1/auths/signin as $OWNER_EMAIL answered HTTP $code"; return 1; }
   printf 'Authorization: Bearer %s\n' "$(jq -r .token "$BODY")" >"$tok"
   code="$(owui_req GET /api/v1/auths/ "" "$tok")"
-  rm -f "$tok"
   { [ "$code" = 200 ] && jq -e --arg e "$OWNER_EMAIL" '.role == "admin" and .email == $e' "$BODY" >/dev/null 2>&1; } ||
-    { fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+    { rm -f "$tok"; fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+  # Neither the dead Ollama default nor a keyless OpenAI connection is on at install (admin only).
+  say "openwebui: the Ollama and OpenAI connections start off"
+  code="$(owui_req GET /ollama/config "" "$tok")"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OLLAMA_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { rm -f "$tok"; fail "GET /ollama/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  code="$(owui_req GET /openai/config "" "$tok")"
+  rm -f "$tok"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OPENAI_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /openai/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   say "openwebui: a wrong password is refused"
   printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
   jq -cn --arg e "$OWNER_EMAIL" --rawfile p "$(winpath "$bad")" '{email: $e, password: $p}' >"$req"
@@ -1571,8 +1987,14 @@ qd_req() {
   printf '%s' "${code:-000}"
 }
 
+# qdrant_page_settled: the server page, logged in, shows the new key's outcome, done or failed (the
+# page is then in BODY).
+qdrant_page_settled() {
+  [ "$(page_get /_server/)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
 check_22_qdrant() {
-  local keyhdr="$TMP/qd.hdr" bad="$TMP/qd-bad.hdr" pwhdr="$TMP/qd-pw.hdr" key code out p a
+  local keyhdr="$TMP/qd.hdr" bad="$TMP/qd-bad.hdr" pwhdr="$TMP/qd-pw.hdr" keyfile="$TMP/qd.key" key new code out p a csrf head
   [ "$APP" = qdrant ] || { fail "needs --app qdrant"; return 1; }
   ensure_ready || return 1
   # The key is always the generated one from /root/vps-apps-credentials.txt (64 hex characters): the
@@ -1581,6 +2003,7 @@ check_22_qdrant() {
   [[ "$key" =~ ^[0-9a-f]{64}$ ]] || { fail "no generated API key (64 hex characters) in /root/vps-apps-credentials.txt"; return 1; }
   [ "$key" != "$PW" ] || { fail "the API key is the install password"; return 1; }
   printf 'api-key: %s\n' "$key" >"$keyhdr"
+  printf '%s' "$key" >"$keyfile"
   key=""
   printf 'api-key: wrong-%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
   printf 'api-key: %s\n' "$PW" >"$pwhdr"
@@ -1603,20 +2026,64 @@ check_22_qdrant() {
   code="$(qd_req GET /collections/vps-smoke "$keyhdr")"
   [ "$code" = 200 ] || { fail "GET /collections/vps-smoke answered HTTP $code"; return 1; }
   code="$(qd_req DELETE /collections/vps-smoke "$keyhdr")"
-  rm -f "$keyhdr"
   { [ "$code" = 200 ] && jq -e '.result == true' "$BODY" >/dev/null 2>&1; } ||
     { fail "DELETE /collections/vps-smoke answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   say "qdrant: the dashboard page loads"
   out="$(curl_t -fsSL --max-time 30 "https://$HOST/dashboard/" 2>/dev/null)" || out=""
   grep -qi '<html' <<<"$out" || { fail "https://$HOST/dashboard/ is not a page"; return 1; }
-  say "qdrant: REST and gRPC are not reachable from outside, and nothing listens beyond loopback"
+  say "qdrant: / sends a browser that opens it to the server page, and an API client still gets Qdrant's version"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 -H 'Sec-Fetch-Mode: navigate' -H 'Accept: text/html,application/xhtml+xml' "https://$HOST/" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /_server/'$'\r''\?$' <<<"$head"; } ||
+    { fail "GET / as a browser navigation (Sec-Fetch-Mode: navigate) is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+  grep -qi '^vary:.*sec-fetch-mode' <<<"$head" || { fail "the redirect at / does not carry Vary: Sec-Fetch-Mode"; return 1; }
+  out="$(curl_t -fsS --max-time 15 "https://$HOST/" 2>/dev/null)" || out=""
+  jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / without text/html is not Qdrant's version: $(head -c 200 <<<"$out")"; return 1; }
+  # Java's default Accept header names text/html: an API client that sends it still gets Qdrant.
+  out="$(curl_t -fsS --max-time 15 -H 'Accept: text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2' "https://$HOST/" 2>/dev/null)" || out=""
+  jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / with Java's default Accept header is not Qdrant's version"; return 1; }
+  out="$(curl_t -fsS --max-time 15 -H 'Accept: application/json' "https://$HOST/" 2>/dev/null)" || out=""
+  jq -e '.version | strings | length > 0' <<<"$out" >/dev/null 2>&1 || { fail "GET / with Accept: application/json is not Qdrant's version"; return 1; }
+  check_page_login || return 1
+  say "qdrant: the server page shows the API key that works, the address and the examples"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  grep -qF -f "$keyfile" "$BODY" || { fail "the server page does not show the API key in force"; return 1; }
+  grep -qF "<code>https://$HOST:443</code>" "$BODY" || { fail "the server page does not show the REST address"; return 1; }
+  [ "$(grep -oF -f "$keyfile" "$BODY" | wc -l)" -eq 1 ] || { fail "the server page shows the key more than once (in an example?)"; return 1; }
+  grep -qF '$QDRANT_API_KEY' "$BODY" || { fail "the server page's examples do not read QDRANT_API_KEY"; return 1; }
+  say "qdrant: Make a new API key: the new key opens, the old one is refused"
+  csrf="$(page_csrf)"
+  code="$(page_post /_server/new-key "$csrf" "https://$HOST")"
+  { [ "$code" = 200 ] && grep -qF 'action="/_server/new-key/confirm"' "$BODY"; } ||
+    { fail "Make a new API key answered HTTP $code without the confirmation"; return 1; }
+  code="$(page_post /_server/new-key "$csrf" "https://evil.example.com")"
+  [ "$code" = 403 ] || { fail "a new-key form from another origin answered HTTP $code, expected 403"; return 1; }
+  code="$(page_post /_server/new-key/confirm "$csrf" "https://$HOST")"
+  [ "$code" = 303 ] || { fail "the confirmation answered HTTP $code, expected 303"; return 1; }
+  if ! retry 420 10 qdrant_page_settled || ! grep -qF 'class="state-done"' "$BODY"; then
+    fail "the server page does not show the new key in force: $(sed -n 's/.*class="state-[a-z]*"><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  new="$(sed -n 's/.*<code id="api-key">\([0-9a-f]\{64\}\)<\/code>.*/\1/p' "$BODY" | head -n 1)"
+  [[ "$new" =~ ^[0-9a-f]{64}$ ]] || { fail "the server page shows no key after the new one"; return 1; }
+  grep -qxF "$new" "$keyfile" && { fail "the key did not change"; return 1; }
+  code="$(qd_req GET /collections "$keyhdr")"
+  [ "$code" = 401 ] || { fail "the old key answered HTTP $code after the new one, expected 401"; return 1; }
+  printf 'api-key: %s\n' "$new" >"$keyhdr"
+  code="$(qd_req GET /collections "$keyhdr")"
+  [ "$code" = 200 ] || { fail "the new key answered HTTP $code, expected 200"; return 1; }
+  out="$(vcmd 'sed -n "s/^API key: //p" /root/vps-apps-credentials.txt | head -n 1' 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = "$new" ] || { fail "the credentials file does not hold the new key"; return 1; }
+  new="" out=""
+  rm -f "$keyhdr" "$keyfile"
+  say "qdrant: REST, gRPC and the page are not reachable from outside, and nothing listens beyond loopback"
   for p in 6333 6334; do
     if tcp_open "$IP" "$p"; then
       fail "port $p answers from outside"
       return 1
     fi
   done
-  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 6333 and 6334 were not really tested"; return 1; }
+  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 6333, 6334 and 8080 were not really tested"; return 1; }
   out="$(vcmd "ss -ltnH '( sport = :6333 or sport = :6334 )' | awk '{print \$4}'" 2>/dev/null | tr -d '\r')"
   for a in $out; do
     case "$a" in 127.0.0.1:*) ;; *) fail "$a listens beyond loopback"; return 1 ;; esac
@@ -1625,8 +2092,9 @@ check_22_qdrant() {
 
 # --- ghrunner and glrunner -----------------------------------------------------------------------
 
-# check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page asks for its login and refuses a
-# wrong password; the login opens it, with the status and one form carrying a CSRF value. A form
+# check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page's login (check_page_login: the
+# root password, the lockout, the password check on the server); the login opens the page, with the
+# status and one form carrying the session's CSRF value. A form
 # without that value, or from another origin, is refused, and so is a personal access token, and
 # none of them queues a request. On the server: the register path unit watching the inbox, the
 # inbox the page user's and the work directory root's on a tmpfs, the page container read-only, as
@@ -1636,27 +2104,20 @@ check_22_qdrant() {
 # then registers from the page and waits for the page to show the runner registered, with the
 # token in no line of the register unit's journal.
 check_runner() {
-  local app="$1" title addr bad="$TMP/runner-bad.pw" tok="$TMP/runner.token" code csrf r leak
+  local app="$1" title addr tok="$TMP/runner.token" code csrf r leak
   [ "$APP" = "$app" ] || { fail "needs --app $app"; return 1; }
   ensure_ready || return 1
   case "$app" in
     ghrunner) title="GitHub Actions runner" addr=https://github.com/octocat/hello-world ;;
     glrunner) title="GitLab Runner" addr=https://gitlab.com ;;
   esac
-  say "$app: the page asks for its login, and a wrong password does not open it"
-  runner_gate_closed "$HOST" || { fail "https://$HOST/ answers without asking for the page login"; return 1; }
-  printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
-  code="$(curl_cred admin "$bad" -sS -o /dev/null -w '%{http_code}' --max-time 30 "https://$HOST/" 2>/dev/null)" || code=000
-  [ "$code" = 401 ] || { fail "a wrong password answered HTTP $code, expected 401"; return 1; }
+  check_page_login || return 1
   say "$app: the login opens the page, with the status and the form"
-  app_pw_file "$RUNNER_PW"
-  rm -f "$RUNNER_JAR"
   code="$(runner_get)"
   { [ "$code" = 200 ] && grep -qF "<h1>$title</h1>" "$BODY" && grep -qF '<h2>Status</h2>' "$BODY"; } ||
-    { fail "GET / as admin answered HTTP $code without the $title page: $(head -c 200 "$BODY")"; return 1; }
-  csrf="$(sed -n 's/.*name="csrf" value="\([A-Za-z0-9_-]*\)".*/\1/p' "$BODY" | head -n 1)"
+    { fail "GET / logged in answered HTTP $code without the $title page: $(head -c 200 "$BODY")"; return 1; }
+  csrf="$(page_csrf)"
   [ -n "$csrf" ] || { fail "the page has no CSRF value in its form"; return 1; }
-  grep -q 'rc_csrf' "$RUNNER_JAR" || { fail "the page set no CSRF cookie"; return 1; }
   say "$app: forms without the CSRF value, from another origin or with a personal token queue nothing"
   printf 'not-a-token' >"$tok"
   code="$(runner_post "" "https://$HOST" "$addr" "$tok")"
@@ -1674,7 +2135,7 @@ check_runner() {
     fail "the page echoed the token it refused"
     return 1
   fi
-  rm -f "$tok" "$bad"
+  rm -f "$tok"
   vcmd "test ! -e /run/vps-apps-$app/inbox/request" >/dev/null 2>&1 || { fail "a refused form left a request in the inbox"; return 1; }
   say "$app: the register unit, the inbox and the page container on the server"
   r="$(vscript "$app" <<'EOF'

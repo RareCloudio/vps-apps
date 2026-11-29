@@ -40,6 +40,13 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_USERS_ALLOW_ORG_CREATE: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
+      # Wrong passwords: Grafana refuses a login after 5 failures in 5 minutes for the username (on
+      # by default) and, with this, for the client address too (off by default). Both count the same
+      # failures, so one address cannot try the admin login and then other usernames
+      # (pkg/services/loginattempt/loginattemptimpl/login_attempt.go and conf/defaults.ini in 13.3.2;
+      # https://grafana.com/docs/grafana/v13.3/setup-grafana/configure-grafana/#disable_ip_address_login_protection).
+      # Grafana takes the address from X-Real-IP, which the proxy sets (compose.expose.yml).
+      GF_SECURITY_DISABLE_IP_ADDRESS_LOGIN_PROTECTION: "false"
       # Grafana's own /metrics needs no login by default and nothing here scrapes it.
       GF_METRICS_ENABLED: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/vps-apps-dashboards/server.json
@@ -56,9 +63,13 @@ services:
   loki:
     image: ${LOKI_IMAGE:-grafana/loki:3}
     restart: unless-stopped
-    command: ["-config.file=/etc/loki/vps-apps/loki.yaml"]
+    # -config.expand-env fills ${...} in loki.yaml from this environment
+    # (https://grafana.com/docs/loki/v3.7.x/configure/#use-environment-variables-in-the-configuration).
+    command: ["-config.file=/etc/loki/vps-apps/loki.yaml", "-config.expand-env=true"]
     environment:
       GOMEMLIMIT: 400MiB
+      # Logs a second, in MB (loki.yaml). A new .env has 0.25; one without the line keeps 4.
+      LOKI_INGESTION_RATE_MB: ${LOKI_INGESTION_RATE_MB:-4}
     mem_limit: 512m
     volumes:
       # The image's data path, owned by its loki user (https://grafana.com/docs/loki/v3.7.x/setup/install/docker/).

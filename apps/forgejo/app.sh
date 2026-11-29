@@ -16,6 +16,10 @@
 # password file and curl sends on stdin. The token and the login check's credential travel in 0600
 # header files (curl -H @file), never as an argument, and the token is deleted once the password
 # logs in. The password is in no compose file, env file or container environment.
+#
+# Once exposed, Forgejo takes the password only in its web sign-in form, behind a captcha: the API
+# and git over HTTPS take tokens (compose.expose.yml). So every check that logs in with the password
+# runs before exposure, on loopback.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # 15 is Forgejo's current LTS major, supported until 15 July 2027 (the newest stable, 17, until
@@ -66,11 +70,143 @@ app_site_addrs() {
   printf '%s' "$addrs"
 }
 
+# forgejo_lfs_secret: a new secret for the Git LFS tokens, in the form Forgejo reads for
+# LFS_JWT_SECRET: 32 random bytes in base64 with the URL alphabet and no padding, 43 characters
+# (generate.NewJwtSecret and generate.DecodeJwtSecret in modules/generate/generate.go, 15.0.12).
+# Without one, Forgejo would make its own and write it into app.ini; here it lives in the .env with
+# the other secrets.
+forgejo_lfs_secret() {
+  local s
+  s="$(openssl rand 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')" || return 1
+  [[ "$s" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+  printf '%s' "$s"
+}
+
+# forgejo_env_setting <variable-name>: the setting Forgejo reads from a variable of that name, as
+# "<section> <KEY>", or a failure for a name it does not read. The image's entrypoint runs
+# environment-to-ini at every start, which takes every variable whose name starts with FORGEJO__ or
+# GITEA__, drops a __FILE suffix (the value is then a file to read), splits section and key at the
+# first "__", decodes each _0X<hex>_ escape into its bytes and lowercases the section
+# (modules/setting/config_env.go in 15.0). The key is printed in capitals: Forgejo matches it
+# exactly, so this check is wider than Forgejo on purpose. A section with a byte above ASCII prints
+# as "*", since Unicode lowercasing can turn such a name into an ASCII one; a key or section with a
+# control byte cannot name a pinned setting and fails.
+forgejo_env_setting() {
+  local LC_ALL=C rest section="" key="" in_key=0 pre m hex part v i oct
+  local re='_0[xX](([0-9a-fA-F][0-9a-fA-F])+)_' wide=0
+  rest="${1%__FILE}"
+  case "$rest" in
+    FORGEJO__*) rest="${rest#FORGEJO__}" ;;
+    GITEA__*) rest="${rest#GITEA__}" ;;
+    *) return 1 ;;
+  esac
+  while :; do
+    m=""
+    if [[ "$rest" =~ $re ]]; then
+      m="${BASH_REMATCH[0]}"
+      hex="${BASH_REMATCH[1]}"
+      pre="${rest%%"$m"*}"
+    else
+      pre="$rest"
+    fi
+    if [ "$in_key" = 0 ] && [[ "$pre" == *__* ]]; then
+      section+="${pre%%__*}"
+      key+="${pre#*__}"
+      in_key=1
+    elif [ "$in_key" = 0 ]; then
+      section+="$pre"
+    else
+      key+="$pre"
+    fi
+    [ -n "$m" ] || break
+    part=""
+    for ((i = 0; i < ${#hex}; i += 2)); do
+      v=$((16#${hex:i:2}))
+      if [ "$v" -lt 32 ] || [ "$v" -eq 127 ]; then
+        return 1
+      elif [ "$v" -ge 128 ]; then
+        [ "$in_key" = 1 ] && return 1
+        wide=1
+        part+="?"
+      else
+        printf -v oct '%03o' "$v"
+        part+="$(printf '%b' "\0$oct")"
+      fi
+    done
+    if [ "$in_key" = 1 ]; then key+="$part"; else section+="$part"; fi
+    rest="${rest#*"$m"}"
+  done
+  [ -n "$key" ] || return 1
+  [[ "$key" != *[[:space:]]* ]] || return 1
+  section="${section,,}"
+  [ "$wide" = 0 ] || section='*'
+  printf '%s %s\n' "${section:-*}" "${key^^}"
+}
+
+# forgejo_pinned_settings: every setting compose.yml and compose.expose.yml fix under "environment"
+# (the FORGEJO__<section>__<KEY> entries), one "<section> <KEY>" line each.
+forgejo_pinned_settings() {
+  local name
+  sed -nE 's/^ +(FORGEJO__[A-Za-z0-9_]+):.*/\1/p' "$VA_APP_DIR/compose.yml" "$VA_APP_DIR/compose.expose.yml" |
+    while IFS= read -r name; do
+      forgejo_env_setting "$name" || return 1
+    done | sort -u
+}
+
+# forgejo_env_check <env-file>: refuse a .env that would change a setting the compose files fix.
+# The .env reaches the container whole (env_file in compose.yml). For a variable of the very same
+# name, compose's "environment" wins; but a line spelled another way, with the GITEA__ prefix, a
+# section in other letters, an escape or a __FILE suffix, is a variable of its own, and Forgejo
+# then reads both into the same setting, in an order nobody chose. The installer writes no such
+# line itself. Every line that names a fixed setting is reported with its number and variable name,
+# never its value, and the check fails. Called before every start this file makes (app_up_setup,
+# app_expose, app_domain_added) and by app_fill_env, so rc update stops before it recreates Forgejo.
+forgejo_env_check() {
+  local env="$1" pinned line n=0 name setting sec key bad=0 msg
+  if ! pinned="$(forgejo_pinned_settings)" || [ -z "$pinned" ]; then
+    log "forgejo: cannot list the settings compose.yml fixes"
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z0-9_.-]+)[[:space:]]*[=:] ]] || continue
+    name="${BASH_REMATCH[2]}"
+    setting="$(forgejo_env_setting "$name")" || continue
+    sec="${setting%% *}"
+    key="${setting#* }"
+    awk -v s="$sec" -v k="$key" '$2 == k && (s == "*" || $1 == s) { f = 1 } END { exit !f }' <<<"$pinned" || continue
+    [ "$sec" != '*' ] || sec="a section"
+    msg="forgejo: line $n of $env sets $name, which Forgejo reads as $key in [$sec], a setting the installer fixes in compose.yml or compose.expose.yml (README, Forgejo); remove the line, then run the command again"
+    echo "$msg" >&2
+    log "$msg"
+    bad=1
+  done <"$env"
+  [ "$bad" = 0 ]
+}
+
+# app_fill_env <env-file>: rc update's first hook (bin/rc.d/update.sh), before any image is
+# resolved. It first refuses a .env that would change a fixed setting (forgejo_env_check). A server installed before Git LFS was turned on has no FORGEJO_LFS_JWT_SECRET for
+# compose.yml to pass on: one is made and added, and every other line is kept byte for byte. A value
+# Forgejo could not read (not 43 characters of its alphabet) is replaced the same way; a good one is
+# left alone, so the file is not written at all. Git LFS was off on such a server, so no LFS token
+# was ever signed with another secret. The file keeps its mode (0600) and is replaced atomically.
+app_fill_env() {
+  local env="$1" secret line out=""
+  forgejo_env_check "$env" || return 1
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$env" && return 0
+  secret="$(forgejo_lfs_secret)" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" == FORGEJO_LFS_JWT_SECRET=* ]] || out+="$line"$'\n'
+  done <"$env"
+  out+="FORGEJO_LFS_JWT_SECRET=$secret"$'\n'
+  printf '%s' "$out" | write_atomic "$env" "$(stat -c %a "$env")"
+}
+
 # app_prepare: the .env, created once. An existing .env is kept as it is, so the secret key stays
 # byte-identical on a re-run (Forgejo encrypts stored secrets with it). The image is resolved before
 # anything is written.
 app_prepare() {
-  local data image secret line out="" site_addrs key
+  local data image secret lfs_secret line out="" site_addrs key
   data="$(app_data_dir)"
   mkdir -p "$data"
   [ ! -f "$data/.env" ] || return 0
@@ -78,11 +214,13 @@ app_prepare() {
   image="$(resolve_image_digest "$VA_FORGEJO_IMAGE_REF")" || return 1
   secret="$(openssl rand -hex 32)" || return 1
   [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || return 1
+  lfs_secret="$(forgejo_lfs_secret)" || return 1
   site_addrs="$(app_site_addrs)"
 
   local -A vars=(
     [FORGEJO_IMAGE]="$image" [FORGEJO_IMAGE_REF]="$VA_FORGEJO_IMAGE_REF"
     [FORGEJO_SECRET_KEY]="$secret"
+    [FORGEJO_LFS_JWT_SECRET]="$lfs_secret"
     [VA_SITE_ADDRS]="$site_addrs"
     [FORGEJO_DOMAIN]="$VA_HOST"
     [FORGEJO_ROOT_URL]="https://$VA_HOST/"
@@ -97,6 +235,7 @@ app_prepare() {
 }
 
 app_up_setup() {
+  forgejo_env_check "$(app_data_dir)/.env" || return 1
   app_compose up -d
 }
 
@@ -359,6 +498,7 @@ forgejo_open_ssh_port() {
 # the firewall and starts the exposed stack.
 app_expose() {
   local rc=0
+  forgejo_env_check "$(app_data_dir)/.env" || return 1
   rm -f "$(app_data_dir)/exposed"
   if ! app_compose up -d; then
     log "forgejo: cannot bring the setup stack up before exposing"
@@ -408,6 +548,7 @@ app_ready_check() {
 app_domain_added() {
   local env_file line key out="" site_addrs url_host="$VA_HOST"
   env_file="$(app_data_dir)/.env"
+  forgejo_env_check "$env_file" || return 1
   site_addrs="$(app_site_addrs)"
   if valid_hostname "${1:-}"; then
     url_host="$1"
