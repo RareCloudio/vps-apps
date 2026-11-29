@@ -98,7 +98,30 @@ git clone ssh://git@<your host>:2222/<owner>/<repo>.git
 
 Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. The captcha slows guessing down but does not stop it, so turn on two-factor login for the admin account in **Settings** > **Security**: then a guessed password alone does not get in. For the same reason your password works only on that page: git over HTTPS, Git LFS, the API and the package registries (their login included) take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. On a server installed by an earlier release, this starts with the `rc update` that [moves it to newer code](#move-a-server-to-newer-code).
 
+Git LFS is on. Over HTTPS, `git lfs` logs in the way git does, with your user name and an access token that can write to repositories; over SSH, it gets its login from Forgejo through your key, on port 2222. LFS files are kept in the data volume. On a server installed by an earlier release, `rc update` turns Git LFS on.
+
 Every page needs a login. To show public repositories to visitors, set `FORGEJO_REQUIRE_SIGNIN_VIEW=false` in `/opt/vps-apps-data/forgejo/.env` and run `rc update`.
+
+Forgejo sends no email until you give it a mail server, so password resets and notifications do not go out. Add your mail service's settings to `/opt/vps-apps-data/forgejo/.env` and run `rc update`, for example:
+
+```bash
+FORGEJO__mailer__ENABLED=true
+FORGEJO__mailer__PROTOCOL=smtps
+FORGEJO__mailer__SMTP_ADDR=smtp.example.com
+FORGEJO__mailer__SMTP_PORT=465
+FORGEJO__mailer__FROM=git@example.com
+FORGEJO__mailer__USER=git@example.com
+FORGEJO__mailer__PASSWD='your-smtp-password'
+```
+
+Put a value that has `$`, `#` or a space in single quotes. Any other `FORGEJO__<section>__<KEY>` line from Forgejo's [configuration cheat sheet](https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/) works the same way, except the settings the installer fixes (the locked web installer, closed sign-up, the captcha and the rest in `apps/forgejo/compose.yml`), which keep their values. Without email, set a new password for the admin with Forgejo's CLI. It takes the password on the command line, so give a temporary one: Forgejo asks for a new one at the next sign-in.
+
+```bash
+cd /opt/vps-apps/current/apps/forgejo
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/forgejo/.env exec forgejo forgejo admin user change-password --username gitadmin --password 'temporary-password'
+```
+
+Forgejo Actions is on, but Forgejo does not run the jobs itself: a workflow waits ("Waiting for a runner with the following label") until a Forgejo Runner is registered with it. Run the runner on another server, so jobs that run your repositories' code stay off the server that holds them, as the [Forgejo Actions administrator guide](https://forgejo.org/docs/v15.0/admin/actions/) shows.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes Forgejo's main address, used in links and clone URLs, and every earlier name keeps working.
 

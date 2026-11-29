@@ -258,6 +258,102 @@ server_pw() {
   [ "$(stat -c %a "$DATA/.env")" = 600 ]
 }
 
+@test "the Git LFS secret is 32 random bytes in Forgejo's encoding, made once, and in the 0600 .env" {
+  app_prepare
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+  # base64 without padding, URL alphabet (generate.DecodeJwtSecret in Forgejo 15.0.12): 32 bytes.
+  s="$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")"
+  [ "$(printf '%s=' "$s" | tr -- '-_' '+/' | base64 -d | wc -c)" -eq 32 ]
+  [ "$s" != "$(sed -n 's/^FORGEJO_SECRET_KEY=//p' "$DATA/.env")" ]
+  rm -f "$DATA/.env"
+  app_prepare
+  [ "$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")" != "$s" ]
+}
+
+@test "Git LFS is on, signed with the secret from the .env, and stored in the data volume" {
+  unset FORGEJO_REQUIRE_SIGNIN_VIEW
+  app_prepare
+  s="$(sed -n 's/^FORGEJO_LFS_JWT_SECRET=//p' "$DATA/.env")"
+  for files in "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # two file names
+    cfg="$(merged_config $files)"
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_START_SERVER' <<<"$cfg")" = true ]
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_JWT_SECRET' <<<"$cfg")" = "$s" ]
+    # The rootless image's own default, set here so LFS objects stay in the volume.
+    [ "$(jq -r '.services.forgejo.environment.FORGEJO__lfs__PATH' <<<"$cfg")" = /var/lib/gitea/git/lfs ]
+  done
+  # An .env without the secret still starts: Forgejo then makes its own (loadLFSFrom).
+  sed -i '/^FORGEJO_LFS_JWT_SECRET=/d' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.forgejo.environment.FORGEJO__server__LFS_JWT_SECRET' <<<"$cfg")" = "" ]
+}
+
+@test "rc update gives a server installed before an LFS secret, and keeps every other line" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  app_fill_env "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  diff "$BATS_TEST_TMPDIR/old" <(grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")
+  [ "$(grep -c '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")" -eq 1 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+  # A second rc update keeps it as it is.
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/filled"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/filled"
+}
+
+@test "rc update adds the LFS secret after a last line without a newline" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" | head -c -1 >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  app_fill_env "$DATA/.env"
+  grep -qxF 'FORGEJO_REQUIRE_SIGNIN_VIEW=true' "$DATA/.env"
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+}
+
+@test "rc update replaces an LFS secret Forgejo could not read, once" {
+  app_prepare
+  sed -i 's/^FORGEJO_LFS_JWT_SECRET=.*/FORGEJO_LFS_JWT_SECRET=/' "$DATA/.env"
+  app_fill_env "$DATA/.env"
+  [ "$(grep -c '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env")" -eq 1 ]
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$DATA/.env"
+}
+
+@test "an LFS secret that cannot be made fails rc update's fill and leaves the .env as it was" {
+  app_prepare
+  grep -v '^FORGEJO_LFS_JWT_SECRET=' "$DATA/.env" >"$BATS_TEST_TMPDIR/old"
+  cat "$BATS_TEST_TMPDIR/old" >"$DATA/.env"
+  openssl() { return 1; }
+  run app_fill_env "$DATA/.env"
+  [ "$status" -ne 0 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/old"
+}
+
+@test "FORGEJO__<section>__<KEY> lines in the .env reach Forgejo, but never the fixed settings" {
+  docker="$(real_docker)" || skip "no real docker on this machine"
+  unset FORGEJO_REQUIRE_SIGNIN_VIEW
+  app_prepare
+  printf '%s\n' 'FORGEJO__mailer__ENABLED=true' 'FORGEJO__mailer__SMTP_ADDR=smtp.example.com' \
+    'FORGEJO__service__DISABLE_REGISTRATION=false' 'FORGEJO__security__INSTALL_LOCK=false' >>"$DATA/.env"
+  grep -qxF '      - path: /opt/vps-apps-data/forgejo/.env' "$APP_DIR/compose.yml"
+  grep -qxF '        required: false' "$APP_DIR/compose.yml"
+  # The same compose.yml, with the .env path of this test's root.
+  c="$(cat "$APP_DIR/compose.yml")"
+  np="$(native_path "$DATA/.env")"
+  printf '%s\n' "${c//\/opt\/vps-apps-data\/forgejo\/.env/"$np"}" >"$BATS_TEST_TMPDIR/compose.yml"
+  grep -qF -- "- path: $np" "$BATS_TEST_TMPDIR/compose.yml"
+  cfg="$("$docker" compose -f "$(native_path "$BATS_TEST_TMPDIR/compose.yml")" -f "$(native_path "$APP_DIR/compose.expose.yml")" \
+    --env-file "$(native_path "$DATA/.env")" config --format json)"
+  cfg_env() { jq -r --arg k "$1" '.services.forgejo.environment[$k]' <<<"$cfg"; }
+  [ "$(cfg_env FORGEJO__mailer__ENABLED)" = true ]
+  [ "$(cfg_env FORGEJO__mailer__SMTP_ADDR)" = smtp.example.com ]
+  [ "$(cfg_env FORGEJO__service__DISABLE_REGISTRATION)" = true ]
+  [ "$(cfg_env FORGEJO__security__INSTALL_LOCK)" = true ]
+  [ "$(cfg_env FORGEJO__service__ENABLE_BASIC_AUTHENTICATION)" = false ]
+}
+
 @test "two installs get different secret keys" {
   app_prepare
   first="$(sed -n 's/^FORGEJO_SECRET_KEY=//p' "$DATA/.env")"
@@ -940,9 +1036,10 @@ urls_are() {
 @test "rc update re-resolves the 15-rootless tag, so Forgejo stays on its major, and keeps the secret key" {
   run declare -F app_update_env
   [ "$status" -ne 0 ]
-  run declare -F app_fill_env
-  [ "$status" -ne 0 ]
   app_prepare
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/prepared"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/prepared"
   sed -i "s#^FORGEJO_IMAGE=.*#FORGEJO_IMAGE=codeberg.org/forgejo/forgejo@sha256:$(printf '1%.0s' $(seq 64))#" "$DATA/.env"
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
   resolve_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out"

@@ -1309,6 +1309,13 @@ check_15_forgejo() {
   [ "$code" = 401 ] || { rm -f "$pwf"; fail "GET /api/v1/user with gitadmin's password answered HTTP $code, expected 401"; return 1; }
   vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-forgejo --filter label=com.docker.compose.service=forgejo | head -n 1) | grep -qxF FORGEJO__service__ENABLE_BASIC_AUTHENTICATION=false" >/dev/null 2>&1 ||
     { rm -f "$pwf"; fail "the Forgejo container does not run with ENABLE_BASIC_AUTHENTICATION=false"; return 1; }
+  # Git LFS: Forgejo's own app.ini, as environment-to-ini wrote it at start, has the server on and a
+  # 43-character token secret. A real LFS push needs git-lfs and an access token on this PC, so it is
+  # a manual check (the pull request lists it).
+  say "forgejo: Git LFS is on, with its own token secret"
+  out="$(vcmd "F=/opt/vps-apps/current/apps/forgejo; docker compose -f \"\$F/compose.yml\" -f \"\$F/compose.expose.yml\" --env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo sh -c 'grep -E \"^(LFS_START_SERVER|LFS_JWT_SECRET) *=\" /var/lib/gitea/custom/conf/app.ini'" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qE '^LFS_START_SERVER *= *true$' <<<"$out" && grep -qE '^LFS_JWT_SECRET *= *[A-Za-z0-9_-]{43}$' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "Forgejo's app.ini does not turn LFS on with a 43-character secret"; return 1; }
   say "forgejo: the sign-in form asks for the captcha and refuses the right password without it"
   out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/login" 2>/dev/null)" || out=""
   { grep -qF 'name="img-captcha-response"' <<<"$out" && grep -qF '/captcha/' <<<"$out"; } ||

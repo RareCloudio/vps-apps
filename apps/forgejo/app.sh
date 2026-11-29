@@ -70,11 +70,40 @@ app_site_addrs() {
   printf '%s' "$addrs"
 }
 
+# forgejo_lfs_secret: a new secret for the Git LFS tokens, in the form Forgejo reads for
+# LFS_JWT_SECRET: 32 random bytes in base64 with the URL alphabet and no padding, 43 characters
+# (generate.NewJwtSecret and generate.DecodeJwtSecret in modules/generate/generate.go, 15.0.12).
+# Without one, Forgejo would make its own and write it into app.ini; here it lives in the .env with
+# the other secrets.
+forgejo_lfs_secret() {
+  local s
+  s="$(openssl rand 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')" || return 1
+  [[ "$s" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+  printf '%s' "$s"
+}
+
+# app_fill_env <env-file>: rc update's first hook (bin/rc.d/update.sh), before any image is
+# resolved. A server installed before Git LFS was turned on has no FORGEJO_LFS_JWT_SECRET, which
+# compose.yml needs: one is made and added, and every other line is kept byte for byte. A value
+# Forgejo could not read (not 43 characters of its alphabet) is replaced the same way; a good one is
+# left alone, so the file is not written at all. Git LFS was off on such a server, so no LFS token
+# was ever signed with another secret. The file keeps its mode (0600) and is replaced atomically.
+app_fill_env() {
+  local env="$1" secret line out=""
+  grep -Eq '^FORGEJO_LFS_JWT_SECRET=[A-Za-z0-9_-]{43}$' "$env" && return 0
+  secret="$(forgejo_lfs_secret)" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" == FORGEJO_LFS_JWT_SECRET=* ]] || out+="$line"$'\n'
+  done <"$env"
+  out+="FORGEJO_LFS_JWT_SECRET=$secret"$'\n'
+  printf '%s' "$out" | write_atomic "$env" "$(stat -c %a "$env")"
+}
+
 # app_prepare: the .env, created once. An existing .env is kept as it is, so the secret key stays
 # byte-identical on a re-run (Forgejo encrypts stored secrets with it). The image is resolved before
 # anything is written.
 app_prepare() {
-  local data image secret line out="" site_addrs key
+  local data image secret lfs_secret line out="" site_addrs key
   data="$(app_data_dir)"
   mkdir -p "$data"
   [ ! -f "$data/.env" ] || return 0
@@ -82,11 +111,13 @@ app_prepare() {
   image="$(resolve_image_digest "$VA_FORGEJO_IMAGE_REF")" || return 1
   secret="$(openssl rand -hex 32)" || return 1
   [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || return 1
+  lfs_secret="$(forgejo_lfs_secret)" || return 1
   site_addrs="$(app_site_addrs)"
 
   local -A vars=(
     [FORGEJO_IMAGE]="$image" [FORGEJO_IMAGE_REF]="$VA_FORGEJO_IMAGE_REF"
     [FORGEJO_SECRET_KEY]="$secret"
+    [FORGEJO_LFS_JWT_SECRET]="$lfs_secret"
     [VA_SITE_ADDRS]="$site_addrs"
     [FORGEJO_DOMAIN]="$VA_HOST"
     [FORGEJO_ROOT_URL]="https://$VA_HOST/"
