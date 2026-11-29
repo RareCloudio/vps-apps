@@ -165,7 +165,9 @@ Uptime Kuma takes at most 20 logins a minute, counted for everyone together rath
 
 Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a status page is shown on the names you map to it in that status page's own settings.
 
-`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Back up the `vps-apps-uptimekuma_uptime_kuma_data` volume.
+A **Browser Engine** monitor runs a whole browser and takes about 300 MB of memory for each one, so a small server fits one or two of them.
+
+`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Uptime Kuma 2 has no backup or export page of its own, so back up the `vps-apps-uptimekuma_uptime_kuma_data` volume: it holds the monitors, the notifications and their history.
 
 ### grafana
 
