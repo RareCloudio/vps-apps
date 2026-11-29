@@ -35,12 +35,36 @@ services:
       valkey:
         condition: service_healthy
 
+  # The workers. Each one gets the same settings, encryption key and database as n8n from its
+  # environment, but an n8n folder of its own: every n8n process npm-installs a community package
+  # into its own ~/.n8n/nodes when the main process tells it to (handleInstallEvent in
+  # https://github.com/n8n-io/n8n/blob/n8n%402.49.8/packages/cli/src/modules/community-packages/community-packages.service.ts),
+  # so a folder shared with n8n is written by three installs at once and ends up broken. The
+  # anonymous volume is one per worker container and compose keeps it when it recreates the
+  # container; a worker that starts without the package installs it again
+  # (N8N_REINSTALL_MISSING_PACKAGES). In queue mode binary data lives in the database, not in this
+  # folder.
   n8n-worker:
     extends:
       file: compose.yml
       service: n8n
     command: ["worker"]
-    environment: *queue-env
+    environment:
+      <<: *queue-env
+      # The worker's health server, on its own loopback only, for the health check below:
+      # https://docs.n8n.io/deploy/host-n8n/configure-n8n/scaling/enable-queue-mode
+      QUEUE_HEALTH_CHECK_ACTIVE: "true"
+      N8N_WORKER_SERVER_ADDRESS: 127.0.0.1
+    volumes:
+      - /home/node/.n8n
+    # Ready once the worker is connected to the database and Valkey. A worker that installs its
+    # community packages first starts its health server after that, hence the long start period.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
     depends_on:
       valkey:
         condition: service_healthy

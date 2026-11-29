@@ -64,9 +64,13 @@ labels:
 n8n on Postgres, behind HTTPS on your domain. The owner account (your `--admin-email`, or `admin@<your host>`, with your password) is created before n8n is reachable from the internet, so nobody else can claim it. The login message over SSH shows the owner email. If your password does not meet n8n's rules (8 to 64 characters, one capital letter, one digit), a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 - `--mode starter`: n8n and Postgres.
-- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server.
+- `--mode pro`: queue mode with Valkey and two workers, for heavier workflows. Valkey requires a password, generated on the server. Community nodes you install in **Settings** > **Community nodes** work on the workers too: each worker keeps its own copy of the packages, and a worker that starts without one installs it again. The workers have a health check, so `rc status` shows when they are ready.
 
-n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file.
+n8n is installed from its `stable` tag and runs on UTC (`GENERIC_TIMEZONE` and `TZ` in `/opt/vps-apps-data/n8n/.env`), with n8n's security settings for nodes, the Git node, its settings file and OAuth callbacks set explicitly in the same file. The same file keeps the settings n8n says will get a new default in a later version (unverified community nodes allowed, a 5 minute Code node timeout, the Compression node's limits) at the values they have today, so an n8n update does not change them for you.
+
+The first login goes straight to your workflows, without n8n's "Customize n8n to you" survey. The free registration n8n offers (some paid features for free) stays in **Settings** > **Usage and plan**.
+
+The Code node runs JavaScript. Python in the Code node needs n8n's separate task runner image, which is not installed, so n8n says at each start that it cannot start its Python task runner.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes n8n's main address, used in webhook URLs and editor links, and every earlier name keeps working.
 

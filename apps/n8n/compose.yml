@@ -37,7 +37,11 @@ services:
       N8N_PROTOCOL: https
       N8N_PORT: "5678"
       N8N_PROXY_HOPS: "1"
-      WEBHOOK_URL: ${WEBHOOK_URL:?WEBHOOK_URL is not set}
+      # The webhook base URL. n8n 2.x reads N8N_WEBHOOK_URL first and warns at every start when it
+      # gets the deprecated WEBHOOK_URL, so the container gets only the new name. The .env keeps
+      # its WEBHOOK_URL key, which rc domain add and the servers installed earlier use:
+      # https://github.com/n8n-io/n8n/blob/n8n%402.49.8/packages/%40n8n/backend-services/src/services/url.service.ts
+      N8N_WEBHOOK_URL: ${WEBHOOK_URL:?WEBHOOK_URL is not set}
       N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL:?N8N_EDITOR_BASE_URL is not set}
       # Schedules and dates run on this zone (n8n's own default is America/New_York). The defaults
       # cover an .env written before these keys existed.
@@ -50,6 +54,21 @@ services:
       N8N_GIT_NODE_DISABLE_BARE_REPOS: ${N8N_GIT_NODE_DISABLE_BARE_REPOS:-true}
       N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: ${N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS:-true}
       N8N_SKIP_AUTH_ON_OAUTH_CALLBACK: ${N8N_SKIP_AUTH_ON_OAUTH_CALLBACK:-false}
+      # Settings n8n 2.x warns will get a new default in a later version, kept at the value they
+      # have today so a new default never changes a running server. Each is in the deprecation list
+      # of the n8n version this runs: https://github.com/n8n-io/n8n/blob/n8n%402.49.8/packages/cli/src/deprecation/deprecation.service.ts
+      N8N_UNVERIFIED_PACKAGES_ENABLED: ${N8N_UNVERIFIED_PACKAGES_ENABLED:-true}
+      N8N_RUNNERS_TASK_TIMEOUT: ${N8N_RUNNERS_TASK_TIMEOUT:-300}
+      N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES: ${N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES:-2147483648}
+      N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES: ${N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES:-5000}
+      # No "Customize n8n to you" survey on the first login. The free registration stays on
+      # Settings > Usage and plan (it opens on its own only when the survey closes):
+      # https://docs.n8n.io/deploy/host-n8n/configure-n8n/basic-configuration/use-environment-variables/deployment
+      N8N_PERSONALIZATION_ENABLED: ${N8N_PERSONALIZATION_ENABLED:-false}
+      # A community package whose files are missing at start (a new worker, a damaged folder) is
+      # installed again from the list in the database:
+      # https://docs.n8n.io/integrations/community-nodes/troubleshooting
+      N8N_REINSTALL_MISSING_PACKAGES: ${N8N_REINSTALL_MISSING_PACKAGES:-true}
     volumes:
       - n8n_data:/home/node/.n8n
 

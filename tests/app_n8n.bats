@@ -1122,3 +1122,99 @@ n8n_image_in() {
   [[ "$output" == *"n8n moves to 3.0.2, the newest 3.x release"* ]]
   [ "$(n8n_image_in "$OUT")" = "$N8N_REPO@sha256:$(hex_of "$N8N_REPO:3.0.2")" ]
 }
+
+# The settings n8n 2.x says will get a new default in a later version, pinned to the value they have
+# today so a new default never changes a running server (packages/cli/src/deprecation/deprecation.service.ts).
+N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT=300
+  N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES=2147483648 N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES=5000)
+
+@test "n8n and its workers get the webhook URL as N8N_WEBHOOK_URL, never the deprecated WEBHOOK_URL" {
+  VA_MODE=pro app_prepare
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  for s in n8n n8n-worker; do
+    [ "$(jq -r --arg s "$s" '.services[$s].environment.N8N_WEBHOOK_URL' <<<"$cfg")" = https://n.example.com/ ]
+    [ "$(jq -r --arg s "$s" '.services[$s].environment | has("WEBHOOK_URL")' <<<"$cfg")" = false ]
+  done
+  # The .env keeps its key, so rc domain add and an .env from an earlier release work as before.
+  grep -qxF 'WEBHOOK_URL=https://n.example.com/' "$DATA/.env"
+  refute_grep -q '^N8N_WEBHOOK_URL=' "$DATA/.env"
+  app_domain_added www.example.org
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  [ "$(jq -r '.services.n8n.environment.N8N_WEBHOOK_URL' <<<"$cfg")" = https://www.example.org/ ]
+}
+
+@test "the settings whose default n8n will change keep today's value, from the .env" {
+  VA_MODE=pro app_prepare
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  for kv in "${N8N_DEFAULTS_KEPT[@]}"; do
+    grep -qxF "$kv" "$DATA/.env"
+    for s in n8n n8n-worker; do
+      [ "$(jq -r --arg s "$s" --arg k "${kv%%=*}" '.services[$s].environment[$k]' <<<"$cfg")" = "${kv#*=}" ]
+    done
+  done
+  # The same values when the .env predates these keys.
+  for kv in "${N8N_DEFAULTS_KEPT[@]}"; do sed -i "/^${kv%%=*}=/d" "$DATA/.env"; done
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  for kv in "${N8N_DEFAULTS_KEPT[@]}"; do
+    [ "$(jq -r --arg k "${kv%%=*}" '.services.n8n.environment[$k]' <<<"$cfg")" = "${kv#*=}" ]
+  done
+}
+
+@test "the first login shows no personalization survey; telemetry, version notices, templates and the usage page stay n8n's own" {
+  app_prepare
+  grep -qxF N8N_PERSONALIZATION_ENABLED=false "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.n8n.environment.N8N_PERSONALIZATION_ENABLED' <<<"$cfg")" = false ]
+  sed -i '/^N8N_PERSONALIZATION_ENABLED=/d' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.n8n.environment.N8N_PERSONALIZATION_ENABLED' <<<"$cfg")" = false ]
+  refute_grep -qE 'N8N_(DIAGNOSTICS_ENABLED|VERSION_NOTIFICATIONS_ENABLED|TEMPLATES_ENABLED|HIDE_USAGE_PAGE|PYTHON_ENABLED)' \
+    "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+}
+
+@test "n8n and its workers reinstall a community package that is missing from their folder at start" {
+  VA_MODE=pro app_prepare
+  grep -qxF N8N_REINSTALL_MISSING_PACKAGES=true "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  for s in n8n n8n-worker; do
+    [ "$(jq -r --arg s "$s" '.services[$s].environment.N8N_REINSTALL_MISSING_PACKAGES' <<<"$cfg")" = true ]
+  done
+  sed -i '/^N8N_REINSTALL_MISSING_PACKAGES=/d' "$DATA/.env"
+  cfg="$(merged_config compose.yml compose.setup.yml)"
+  [ "$(jq -r '.services.n8n.environment.N8N_REINSTALL_MISSING_PACKAGES' <<<"$cfg")" = true ]
+}
+
+@test "pro mode: only n8n uses the n8n_data volume, and each worker has an n8n folder of its own" {
+  VA_MODE=pro app_prepare
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  [ "$(jq -c '[.services.n8n.volumes[] | {type, source, target}]' <<<"$cfg")" = \
+    '[{"type":"volume","source":"n8n_data","target":"/home/node/.n8n"}]' ]
+  # One anonymous volume at the n8n folder: one per worker container, kept when compose recreates it.
+  [ "$(jq -c '[.services["n8n-worker"].volumes[] | {type, source, target}]' <<<"$cfg")" = \
+    '[{"type":"volume","source":null,"target":"/home/node/.n8n"}]' ]
+  [ "$(jq -r '[.services[] | (.volumes // [])[] | select(.source == "n8n_data")] | length' <<<"$cfg")" = 1 ]
+}
+
+@test "pro mode: the workers answer a health check on their own loopback, n8n has none of it" {
+  VA_MODE=pro app_prepare
+  cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
+  w='.services["n8n-worker"]'
+  [ "$(jq -r "$w.environment.QUEUE_HEALTH_CHECK_ACTIVE" <<<"$cfg")" = true ]
+  [ "$(jq -r "$w.environment.N8N_WORKER_SERVER_ADDRESS" <<<"$cfg")" = 127.0.0.1 ]
+  [ "$(jq -r "$w.healthcheck.test | join(\" \")" <<<"$cfg")" = \
+    "CMD node -e fetch('http://127.0.0.1:5678/healthz/readiness').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))" ]
+  [ "$(jq -r '.services.n8n.environment | has("QUEUE_HEALTH_CHECK_ACTIVE")' <<<"$cfg")" = false ]
+  [ "$(jq -r '.services.n8n.healthcheck // "none"' <<<"$cfg")" = none ]
+  [ "$(jq -r "$w.ports // [] | length" <<<"$cfg")" = 0 ]
+}
+
+@test "rc update adds the new settings to an .env from the previous release and keeps every value" {
+  VA_MODE=pro app_prepare
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/full"
+  sed -i -E '/^(N8N_PERSONALIZATION_ENABLED|N8N_REINSTALL_MISSING_PACKAGES|N8N_UNVERIFIED_PACKAGES_ENABLED|N8N_RUNNERS_TASK_TIMEOUT|N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES|N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES)=/d' "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_fill_env "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  diff <(head -n "$(wc -l <"$BATS_TEST_TMPDIR/before")" "$DATA/.env") "$BATS_TEST_TMPDIR/before"
+  diff <(sort "$DATA/.env") <(sort "$BATS_TEST_TMPDIR/full")
+}

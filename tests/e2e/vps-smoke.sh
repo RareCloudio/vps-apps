@@ -701,7 +701,35 @@ echo "anon=$anon auth=$auth seen=$seen"
 EOF
     )" || { fail "cannot check Valkey"; return 1; }
     [ "$r" = "anon=NOAUTH auth=PONG seen=0" ] || { fail "Valkey: expected anon=NOAUTH auth=PONG seen=0, found: $r"; return 1; }
+
+    say "n8n: each worker is healthy and has an n8n folder of its own, not n8n's volume"
+    r="$(vscript_t 300 <<'EOF'
+ok=0
+for i in $(seq 40); do
+  ok=0
+  for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+    [ "$(docker inspect -f '{{.State.Health.Status}}' "$c")" = healthy ] && ok=$((ok+1))
+  done
+  [ "$ok" -lt 2 ] || break
+  sleep 5
+done
+m="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Name}}{{println}}{{end}}{{end}}' "$c"
+done | sort -u | grep -c .)"
+shared="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
+  docker inspect -f '{{range .Mounts}}{{println .Name}}{{end}}' "$c"
+done | grep -cx 'vps-apps-n8n_n8n_data')"
+echo "healthy=$ok folders=$m shared=$shared"
+EOF
+    )" || { fail "cannot inspect the workers"; return 1; }
+    [ "$r" = "healthy=2 folders=2 shared=0" ] || { fail "workers: expected healthy=2 folders=2 shared=0, found: $r"; return 1; }
   fi
+
+  say "n8n: the first login shows no personalization survey"
+  n8n_req GET /rest/settings
+  [ "$CODE" = 200 ] || { fail "GET /rest/settings answered HTTP $CODE"; return 1; }
+  [ "$(jq -r '(.data // .) | .personalizationSurveyEnabled' "$BODY" 2>/dev/null)" = false ] ||
+    { fail "/rest/settings does not say personalizationSurveyEnabled false"; return 1; }
 
   say "n8n: n8n and its workers run on UTC"
   r="$(vscript <<'EOF'
@@ -1015,7 +1043,8 @@ for c in $(docker ps -q); do
     n8n | n8n-worker)
       n=$((n+1))
       e="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c")"
-      printf '%s\n' "$e" | grep -qxF "WEBHOOK_URL=https://$2/" || { echo "container $s WEBHOOK_URL"; exit 1; }
+      printf '%s\n' "$e" | grep -qxF "N8N_WEBHOOK_URL=https://$2/" || { echo "container $s N8N_WEBHOOK_URL"; exit 1; }
+      ! printf '%s\n' "$e" | grep -q '^WEBHOOK_URL=' || { echo "container $s still gets WEBHOOK_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_EDITOR_BASE_URL=https://$2" || { echo "container $s N8N_EDITOR_BASE_URL"; exit 1; }
       printf '%s\n' "$e" | grep -qxF "N8N_HOST=$2" || { echo "container $s N8N_HOST"; exit 1; }
       ;;
