@@ -175,9 +175,54 @@ After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name,
 
 Grafana comes with its Prometheus and Loki data sources and a dashboard for this server, which is also its home page.
 
-Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With Grafana Alloy:
+Loki starts empty: until you send it logs, **Explore** shows "No logs volume available". Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With [Grafana Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/), on each Debian or Ubuntu server you want logs from, as root:
+
+```bash
+apt-get install -y gpg
+mkdir -p /etc/apt/keyrings
+wget -O /etc/apt/keyrings/grafana.asc https://apt.grafana.com/gpg-full.key
+chmod 644 /etc/apt/keyrings/grafana.asc
+echo "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+apt-get update && apt-get install -y alloy
+```
+
+Replace `/etc/alloy/config.alloy` with this, with your Grafana server's name in the `url`. It sends the server's systemd journal and the logs of its Docker containers:
 
 ```alloy
+loki.relabel "journal" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+}
+
+loki.source.journal "system" {
+  forward_to    = [loki.write.rarecloud.receiver]
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {job = "journal", host = constants.hostname}
+}
+
+discovery.docker "local" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.local.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = {job = "docker", host = constants.hostname}
+  forward_to = [loki.write.rarecloud.receiver]
+}
+
 loki.write "rarecloud" {
   endpoint {
     url = "https://<your host>/loki/api/v1/push"
@@ -189,7 +234,16 @@ loki.write "rarecloud" {
 }
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days, so the disk it uses grows with how much you send; it accepts up to 4 MB of logs per second, and a client that sends faster is told to slow down. Prometheus keeps metrics for 15 days and at most 4 GB.
+Then give Alloy the password and the right to read the journal and Docker's logs, and restart it. Members of the `docker` group control Docker, which on that server is as much as root; leave out the `docker` group and the `discovery.docker`, `discovery.relabel` and `loki.source.docker` blocks if you only want the journal.
+
+```bash
+echo 'LOKI_PUSH_PASSWORD=<the Loki push password>' >> /etc/default/alloy
+chmod 600 /etc/default/alloy
+usermod -aG adm,systemd-journal,docker alloy
+systemctl enable alloy && systemctl restart alloy
+```
+
+That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is told to slow down and tries again. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
 Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
 

@@ -63,9 +63,13 @@ services:
   loki:
     image: ${LOKI_IMAGE:-grafana/loki:3}
     restart: unless-stopped
-    command: ["-config.file=/etc/loki/vps-apps/loki.yaml"]
+    # -config.expand-env fills ${...} in loki.yaml from this environment
+    # (https://grafana.com/docs/loki/v3.7.x/configure/#use-environment-variables-in-the-configuration).
+    command: ["-config.file=/etc/loki/vps-apps/loki.yaml", "-config.expand-env=true"]
     environment:
       GOMEMLIMIT: 400MiB
+      # Logs a second, in MB (loki.yaml). A new .env has 0.25; one without the line keeps 4.
+      LOKI_INGESTION_RATE_MB: ${LOKI_INGESTION_RATE_MB:-4}
     mem_limit: 512m
     volumes:
       # The image's data path, owned by its loki user (https://grafana.com/docs/loki/v3.7.x/setup/install/docker/).

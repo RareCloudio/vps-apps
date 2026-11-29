@@ -1580,6 +1580,12 @@ check_18_grafana() {
   code="$(gf_push "$lk")"
   [ "$code" = 204 ] || { fail "a push with the generated credential answered HTTP $code, expected 204"; return 1; }
   retry 60 5 gf_line_back || { fail "the pushed line does not come back through Grafana's Loki data source"; return 1; }
+  # A new install takes 0.25 MB of logs a second: Loki runs with -config.expand-env and gets the
+  # rate from the .env (loki.yaml). The pushed line above proves the expanded config starts.
+  say "grafana: Loki takes 0.25 MB of logs a second on a new install"
+  out="$(vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-grafana --filter label=com.docker.compose.service=loki | head -n 1)" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qxF 'LOKI_INGESTION_RATE_MB=0.25' <<<"$out" && grep -qxF -- '-config.expand-env=true' <<<"$out"; } ||
+    { fail "the Loki container does not run with LOKI_INGESTION_RATE_MB=0.25 and -config.expand-env=true"; return 1; }
   say "grafana: Loki's query API is not public, not even with the push credential"
   for path in /loki/api/v1/labels '/loki/api/v1/query_range?query=%7Bjob%3D%22vps-smoke%22%7D' \
     /loki/api/v1/push/../labels /loki/api/v1/tail /ready /metrics; do
