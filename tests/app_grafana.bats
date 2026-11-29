@@ -321,10 +321,24 @@ env_get() {
   [ "$VA_GRAFANA_NODE_EXPORTER_IMAGE_REF" = prom/node-exporter:v1 ]
   [ "$VA_GRAFANA_TEMPO_IMAGE_REF" = "$TEMPO_REPO:3.1.1" ]
   grep -qxF "buildx imagetools inspect $GRAFANA_REPO:13.3 --format {{json .Manifest}}" "$STUB_TMP/docker.log"
-  grep -qF 'image: ${GRAFANA_IMAGE:-grafana/grafana:13.3}' "$APP_DIR/compose.yml"
-  grep -qF 'image: ${LOKI_IMAGE:-grafana/loki:3}' "$APP_DIR/compose.yml"
-  grep -qF 'image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3}' "$APP_DIR/compose.yml"
-  grep -qF 'image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1}' "$APP_DIR/compose.yml"
+  # Each compose default is a release on its tag's line, pinned to a digest, with the release in a
+  # comment: image: ${<NAME>_IMAGE:-repo:release@sha256:<64 hex>} # release
+  local -A refs=([GRAFANA]="$VA_GRAFANA_IMAGE_REF" [LOKI]="$VA_GRAFANA_LOKI_IMAGE_REF"
+    [TEMPO]="$VA_GRAFANA_TEMPO_IMAGE_REF" [PROMETHEUS]="$VA_GRAFANA_PROMETHEUS_IMAGE_REF"
+    [NODE_EXPORTER]="$VA_GRAFANA_NODE_EXPORTER_IMAGE_REF")
+  n=0
+  while IFS= read -r line; do
+    [[ "$line" =~ ^\ +image:\ \$\{([A-Z_]+)_IMAGE:-([^:@]+):([^@]+)@sha256:[0-9a-f]{64}\}\ \#\ (.+)$ ]]
+    name="${BASH_REMATCH[1]}" repo="${BASH_REMATCH[2]}" tag="${BASH_REMATCH[3]}" comment="${BASH_REMATCH[4]}"
+    [ "$comment" = "$tag" ]
+    ref="${refs[$name]}"
+    [ "$repo" = "${ref%:*}" ]
+    [[ "$tag" == "${ref##*:}" || "$tag" == "${ref##*:}".* ]] || [ "$name" = TEMPO ]
+    [[ "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    n=$((n + 1))
+  done < <(grep -E '^\s+image:' "$APP_DIR/compose.yml")
+  # Six services; the agent runs from the Prometheus image.
+  [ "$n" -eq 6 ]
   refute_grep -qE ':(latest|main|nightly|next)|-rc\.|grafana-enterprise' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" "$APP_DIR/app.sh"
 }
 
