@@ -4,8 +4,10 @@
 # compose.expose.yml after.
 #
 # Forgejo reads FORGEJO__<section>__<KEY> variables into its app.ini at every start
-# (https://forgejo.org/docs/v15.0/admin/installation/docker/). Two settings are fixed here and never
-# taken from the .env: the web installer stays locked and nobody can sign up.
+# (https://forgejo.org/docs/v15.0/admin/installation/docker/). Every FORGEJO__ entry under
+# "environment" here and in compose.expose.yml is fixed and never taken from the .env, the locked web
+# installer and the closed sign-up first: app.sh (forgejo_env_check) refuses to start Forgejo while
+# the .env sets one of them under another spelling.
 name: vps-apps-forgejo
 
 services:
@@ -14,6 +16,16 @@ services:
     restart: unless-stopped
     # The rootless image runs as git (1000:1000) and keeps its data and app.ini under /var/lib/gitea.
     user: "1000:1000"
+    # Any FORGEJO__<section>__<KEY> line the admin adds to the .env reaches Forgejo too, for the
+    # settings this file does not name (the mailer, for example: README). Values under
+    # "environment" below win over a line of the very same name in this file. A line spelled
+    # another way (GITEA__, the section in other letters, a __FILE suffix) is a variable of its own
+    # that Forgejo would also read, so app.sh refuses it before any start (forgejo_env_check).
+    # Optional, so the file is read only where it exists (/opt/vps-apps-data is absolute, as for
+    # the other apps' bind mounts).
+    env_file:
+      - path: /opt/vps-apps-data/forgejo/.env
+        required: false
     environment:
       FORGEJO__security__INSTALL_LOCK: "true"
       FORGEJO__service__DISABLE_REGISTRATION: "true"
@@ -47,6 +59,18 @@ services:
       FORGEJO__service__ENABLE_CAPTCHA: "true"
       FORGEJO__service__REQUIRE_CAPTCHA_FOR_LOGIN: "true"
       FORGEJO__service__CAPTCHA_TYPE: image
+      # Git LFS. Without it a push of an LFS file fails with "batch response: Repository or object
+      # not found". The tokens Forgejo gives git-lfs over SSH (git-lfs-authenticate) are signed with
+      # LFS_JWT_SECRET, made on this server (modules/setting/lfs.go, cmd/serv.go and
+      # services/lfs/server.go in 15.0.12). Over HTTPS git-lfs logs in like git, with an access token
+      # once exposed. The objects go to the image's own LFS path, in the data volume. Every .env has
+      # the secret (app_prepare, and app_fill_env on rc update, which also replaces an empty or
+      # unreadable one). The fallback is only there so a start never fails: with an empty value,
+      # environment-to-ini writes the empty key into app.ini at every start and Forgejo makes a new
+      # secret each time, so every LFS token git-lfs got over SSH stops working at the next start.
+      FORGEJO__server__LFS_START_SERVER: "true"
+      FORGEJO__server__LFS_JWT_SECRET: ${FORGEJO_LFS_JWT_SECRET:-}
+      FORGEJO__lfs__PATH: /var/lib/gitea/git/lfs
     volumes:
       - forgejo_data:/var/lib/gitea
 

@@ -1516,6 +1516,13 @@ check_15_forgejo() {
   [ "$code" = 401 ] || { rm -f "$pwf"; fail "GET /api/v1/user with gitadmin's password answered HTTP $code, expected 401"; return 1; }
   vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-forgejo --filter label=com.docker.compose.service=forgejo | head -n 1) | grep -qxF FORGEJO__service__ENABLE_BASIC_AUTHENTICATION=false" >/dev/null 2>&1 ||
     { rm -f "$pwf"; fail "the Forgejo container does not run with ENABLE_BASIC_AUTHENTICATION=false"; return 1; }
+  # Git LFS: Forgejo's own app.ini, as environment-to-ini wrote it at start, has the server on and a
+  # 43-character token secret. A real LFS push needs git-lfs and an access token on this PC, so it is
+  # a manual check (the pull request lists it).
+  say "forgejo: Git LFS is on, with its own token secret"
+  out="$(vcmd "F=/opt/vps-apps/current/apps/forgejo; docker compose -f \"\$F/compose.yml\" -f \"\$F/compose.expose.yml\" --env-file /opt/vps-apps-data/forgejo/.env exec -T forgejo sh -c 'grep -E \"^(LFS_START_SERVER|LFS_JWT_SECRET) *=\" /var/lib/gitea/custom/conf/app.ini'" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qE '^LFS_START_SERVER *= *true$' <<<"$out" && grep -qE '^LFS_JWT_SECRET *= *[A-Za-z0-9_-]{43}$' <<<"$out"; } ||
+    { rm -f "$pwf"; fail "Forgejo's app.ini does not turn LFS on with a 43-character secret"; return 1; }
   say "forgejo: the sign-in form asks for the captcha and refuses the right password without it"
   out="$(curl_t -fsS --max-time 30 -H 'Accept-Language: en-US' "https://$HOST/user/login" 2>/dev/null)" || out=""
   { grep -qF 'name="img-captcha-response"' <<<"$out" && grep -qF '/captcha/' <<<"$out"; } ||
@@ -1577,6 +1584,23 @@ check_16_wordpress() {
     "https://$HOST/wp-login.php?action=register" 2>/dev/null)" || out=""
   [[ "$out" == 30[0-9]" "*"registration=disabled"* ]] ||
     { fail "/wp-login.php?action=register answered '$out', expected a redirect to registration=disabled"; return 1; }
+  # With plain links, /sample-page/ answers 200 with the home page; with /%postname%/ it is the
+  # page itself, whose head names its own address as canonical (rel_canonical, singular pages only).
+  say "wordpress: a pretty link opens its own page, not the home page"
+  out="$(curl_t -fsS --max-time 30 "https://$HOST/sample-page/" 2>/dev/null)" || out=""
+  grep -qF "rel=\"canonical\" href=\"https://$HOST/sample-page/\"" <<<"$out" ||
+    { fail "https://$HOST/sample-page/ is not the sample page (no canonical link to itself): the permalinks are plain"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd option get permalink_structure)" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = '/%postname%/' ] || { fail "permalink_structure is '$out', expected /%postname%/"; return 1; }
+  say "wordpress: no inactive plugin or theme is left for Site Health to flag"
+  out="$(vcmd_t 300 "$(wp_cli_cmd plugin list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive plugins left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  out="$(vcmd_t 300 "$(wp_cli_cmd theme list --status=inactive --field=name)" 2>/dev/null | tr -d '\r')" || out="error"
+  [ -z "$out" ] || { fail "inactive themes left: $(tr '\n' ' ' <<<"$out")"; return 1; }
+  # DISALLOW_FILE_EDIT takes away the file editors only: the admin can still install plugins.
+  say "wordpress: the file editors are off, and the admin can still install plugins"
+  out="$(vcmd_t 300 "$(wp_cli_cmd --user=admin eval "'echo (current_user_can(\"edit_plugins\") ? 1 : 0) . (current_user_can(\"edit_themes\") ? 1 : 0) . (current_user_can(\"install_plugins\") ? 1 : 0);'")" 2>/dev/null | tr -d '\r\n')" || out=""
+  [ "$out" = 001 ] || { fail "edit_plugins, edit_themes, install_plugins for admin are '$out', expected 001"; return 1; }
   # WordPress itself would answer an XML-RPC call with 200; the proxy refuses the path and below it.
   say "wordpress: xmlrpc.php is refused with 403"
   for path in /xmlrpc.php /xmlrpc.php/x; do
@@ -1763,6 +1787,12 @@ check_18_grafana() {
   code="$(gf_push "$lk")"
   [ "$code" = 204 ] || { fail "a push with the generated credential answered HTTP $code, expected 204"; return 1; }
   retry 60 5 gf_line_back || { fail "the pushed line does not come back through Grafana's Loki data source"; return 1; }
+  # A new install takes 0.25 MB of logs a second: Loki runs with -config.expand-env and gets the
+  # rate from the .env (loki.yaml). The pushed line above proves the expanded config starts.
+  say "grafana: Loki takes 0.25 MB of logs a second on a new install"
+  out="$(vcmd "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' \$(docker ps -q --filter label=com.docker.compose.project=vps-apps-grafana --filter label=com.docker.compose.service=loki | head -n 1)" 2>/dev/null | tr -d '\r')" || out=""
+  { grep -qxF 'LOKI_INGESTION_RATE_MB=0.25' <<<"$out" && grep -qxF -- '-config.expand-env=true' <<<"$out"; } ||
+    { fail "the Loki container does not run with LOKI_INGESTION_RATE_MB=0.25 and -config.expand-env=true"; return 1; }
   say "grafana: Loki's query API is not public, not even with the push credential"
   for path in /loki/api/v1/labels '/loki/api/v1/query_range?query=%7Bjob%3D%22vps-smoke%22%7D' \
     /loki/api/v1/push/../labels /loki/api/v1/tail /ready /metrics; do
@@ -1906,9 +1936,17 @@ check_21_openwebui() {
     { fail "POST /api/v1/auths/signin as $OWNER_EMAIL answered HTTP $code"; return 1; }
   printf 'Authorization: Bearer %s\n' "$(jq -r .token "$BODY")" >"$tok"
   code="$(owui_req GET /api/v1/auths/ "" "$tok")"
-  rm -f "$tok"
   { [ "$code" = 200 ] && jq -e --arg e "$OWNER_EMAIL" '.role == "admin" and .email == $e' "$BODY" >/dev/null 2>&1; } ||
-    { fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+    { rm -f "$tok"; fail "GET /api/v1/auths/ with the session answered HTTP $code"; return 1; }
+  # Neither the dead Ollama default nor a keyless OpenAI connection is on at install (admin only).
+  say "openwebui: the Ollama and OpenAI connections start off"
+  code="$(owui_req GET /ollama/config "" "$tok")"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OLLAMA_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { rm -f "$tok"; fail "GET /ollama/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  code="$(owui_req GET /openai/config "" "$tok")"
+  rm -f "$tok"
+  { [ "$code" = 200 ] && jq -e '.ENABLE_OPENAI_API == false' "$BODY" >/dev/null 2>&1; } ||
+    { fail "GET /openai/config answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   say "openwebui: a wrong password is refused"
   printf 'wrong-%s' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
   jq -cn --arg e "$OWNER_EMAIL" --rawfile p "$(winpath "$bad")" '{email: $e, password: $p}' >"$req"

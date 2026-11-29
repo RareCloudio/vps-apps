@@ -114,7 +114,34 @@ git clone ssh://git@<your host>:2222/<owner>/<repo>.git
 
 Forgejo does not limit wrong passwords, so its sign-in page asks for a captcha, an image Forgejo draws itself. The captcha slows guessing down but does not stop it, so turn on two-factor login for the admin account in **Settings** > **Security**: then a guessed password alone does not get in. For the same reason your password works only on that page: git over HTTPS, Git LFS, the API and the package registries (their login included) take an access token in its place (make one in **Settings** > **Applications**), and git over SSH takes your key. On a server installed by an earlier release, this starts with the `rc update` that [moves it to newer code](#move-a-server-to-newer-code).
 
+Git LFS is on. Over HTTPS, `git lfs` logs in the way git does, with your user name and an access token that can write to repositories; over SSH, it gets its login from Forgejo through your key, on port 2222. LFS files are kept in the data volume. On a server installed by an earlier release, `rc update` turns Git LFS on.
+
 Every page needs a login. To show public repositories to visitors, set `FORGEJO_REQUIRE_SIGNIN_VIEW=false` in `/opt/vps-apps-data/forgejo/.env` and run `rc update`.
+
+Forgejo sends no email until you give it a mail server, so password resets and notifications do not go out. Add your mail service's settings to `/opt/vps-apps-data/forgejo/.env` and run `rc update`, for example:
+
+```bash
+FORGEJO__mailer__ENABLED=true
+FORGEJO__mailer__PROTOCOL=smtps
+FORGEJO__mailer__SMTP_ADDR=smtp.example.com
+FORGEJO__mailer__SMTP_PORT=465
+FORGEJO__mailer__FROM=git@example.com
+FORGEJO__mailer__USER=git@example.com
+FORGEJO__mailer__PASSWD='your-smtp-password'
+```
+
+Put a value that has `$`, `#` or a space in single quotes, and write a single quote inside it as `'` (`'it's'`). Any other `FORGEJO__<section>__<KEY>` line from Forgejo's [configuration cheat sheet](https://forgejo.org/docs/v15.0/admin/config-cheat-sheet/) works the same way. Forgejo writes these values into its own `app.ini`, in the data volume, every time it starts, so removing a line later does not undo it: set the line to the old value (Forgejo's default is in the cheat sheet) and run `rc update`.
+
+A few settings are fixed by the installer and cannot be set this way. In `apps/forgejo/compose.yml`: the locked web installer, closed sign-up, the secret key, the SQLite database, the address and domain Forgejo uses in links and clone URLs, the web port, Forgejo's own SSH server and its port, the proxies it trusts (and proxy login, which stays off), the sign-in captcha, the login needed to see pages (set through `FORGEJO_REQUIRE_SIGNIN_VIEW` above), and Git LFS with its secret and path. In `apps/forgejo/compose.expose.yml`: password logins outside the sign-in page, which stay off once Forgejo is on the internet. A line that sets one of them, however it is spelled (`GITEA__` in place of `FORGEJO__`, the section in other letters, a `__FILE` suffix), stops the installer, `rc update` and `rc domain add` with the line's number, because Forgejo would read both values in no fixed order. Remove the line and run the command again.
+
+Without email, set a new password for the admin with Forgejo's CLI. It takes the password on the command line, so give a temporary one: Forgejo asks for a new one at the next sign-in.
+
+```bash
+cd /opt/vps-apps/current/apps/forgejo
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/forgejo/.env exec forgejo forgejo admin user change-password --username gitadmin --password 'temporary-password'
+```
+
+Forgejo Actions is on, but Forgejo does not run the jobs itself: a workflow waits ("Waiting for a runner with the following label") until a Forgejo Runner is registered with it. Run the runner on another server, so jobs that run your repositories' code stay off the server that holds them, as the [Forgejo Actions administrator guide](https://forgejo.org/docs/v15.0/admin/actions/) shows.
 
 Add more domains with `rc domain add <domain>`. The newest one becomes Forgejo's main address, used in links and clone URLs, and every earlier name keeps working.
 
@@ -125,6 +152,15 @@ Forgejo runs from its `15-rootless` tag, the long-term support release (supporte
 WordPress on MariaDB. The site and its admin account (login `admin`, with your password) are set up before WordPress is reachable from the internet, so nobody else can run its installer. The admin email is your `--admin-email`, or `admin@<your host>`. Registration stays off. The proxy answers `/xmlrpc.php` with 403, because XML-RPC lets one request try hundreds of passwords; apps and plugins that use XML-RPC do not work. Log in at `https://<your host>/wp-admin/`. If your password is not 1 to 255 printable ASCII characters without a space at either end, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 WordPress itself does not limit wrong passwords, so the installer adds a small must-use plugin of its own: after 5 wrong passwords in 10 minutes from one address, logins from that address are refused (HTTP 429) for 10 minutes, and for 20, 40, then 60 minutes when it happens again within a day. Only an administrator's login clears the count; anyone else's login leaves it as it is. It covers `wp-login.php` and application passwords, has no settings, calls no outside service and cannot be turned off from the admin. Visitors who come over IPv6 all count as one address: see [IPv6 visitors share one address](#ipv6-visitors-share-one-address). If you lock yourself out, wait, or lift every lock with WP-CLI (below): `wp transient delete --all`, and then `wp cache flush` if you added an object cache plugin (Redis or Memcached, for example), which keeps the locks in its cache instead of the database. If WordPress refuses to start after you restore the data directory, run `rc update`: it writes the plugin file the container needs. WordPress has no two-factor login of its own; a plugin adds one.
+
+A new site has links like `https://<your host>/hello-world/` (**Settings** > **Permalinks**, **Post name**), and it comes without the Akismet and Hello Dolly plugins and the default themes it does not use, so Site Health has nothing to ask you to remove on the first day. The installer does this only on a site it installed itself, and it never deletes the active theme or its parent. The theme and plugin file editors in the admin are off, so a stolen admin login cannot write code into the site from the browser; installing and updating plugins, themes and WordPress works as usual. To turn the editors back on, set `WP_DISALLOW_FILE_EDIT=false` in `/opt/vps-apps-data/wordpress/.env` and run `rc update`. `rc update` changes none of this on a site that already runs: a site installed by an earlier release keeps its links, plugins, themes and editors.
+
+WordPress cannot send email from this server, because there is no mail server on it: "Lost your password?" answers "The email could not be sent", and new-user and comment emails do not go out either. Add an SMTP plugin and give it the details of a mail service you use. Until then, if you lose the admin password, set a new one with WP-CLI. It asks for the password and shows what you type:
+
+```bash
+cd /opt/vps-apps/current/apps/wordpress
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/wordpress/.env run --rm cli wp user update admin --prompt=user_pass --skip-email
+```
 
 WordPress runs on PHP 8.4 (the `php8.4-apache` tag) and MariaDB 12.3, its long-term support series. The database passwords and WordPress's keys and salts are generated on the server, and uploads can be up to 64 MB.
 
@@ -149,7 +185,9 @@ Uptime Kuma takes at most 20 logins a minute, counted for everyone together rath
 
 Add more domains with `rc domain add <domain>`. Every name serves Uptime Kuma; a status page is shown on the names you map to it in that status page's own settings.
 
-`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Back up the `vps-apps-uptimekuma_uptime_kuma_data` volume.
+The first **Browser Engine** monitor starts a whole browser, Chromium, which takes about 300 MB of memory. Later ones share that browser: each check opens a page in it and closes it again.
+
+`rc update` keeps Uptime Kuma on version 2. Moving to version 3 needs a manual migration. Uptime Kuma 2 has no backup or export page of its own, so back up the `vps-apps-uptimekuma_uptime_kuma_data` volume: it holds the monitors, the notifications and their history.
 
 ### grafana
 
@@ -159,9 +197,54 @@ After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name,
 
 Grafana comes with its Prometheus and Loki data sources and a dashboard for this server, which is also its home page.
 
-Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With Grafana Alloy:
+Loki starts empty: until you send it logs, **Explore** shows "No logs volume available". Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With [Grafana Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/), on each Debian or Ubuntu server you want logs from, as root:
+
+```bash
+apt-get install -y gpg
+mkdir -p /etc/apt/keyrings
+wget -O /etc/apt/keyrings/grafana.asc https://apt.grafana.com/gpg-full.key
+chmod 644 /etc/apt/keyrings/grafana.asc
+echo "deb [signed-by=/etc/apt/keyrings/grafana.asc] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+apt-get update && apt-get install -y alloy
+```
+
+Replace `/etc/alloy/config.alloy` with this, with your Grafana server's name in the `url`. It sends the server's systemd journal and the logs of its Docker containers:
 
 ```alloy
+loki.relabel "journal" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+}
+
+loki.source.journal "system" {
+  forward_to    = [loki.write.rarecloud.receiver]
+  relabel_rules = loki.relabel.journal.rules
+  labels        = {job = "journal", host = constants.hostname}
+}
+
+discovery.docker "local" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.local.targets
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = {job = "docker", host = constants.hostname}
+  forward_to = [loki.write.rarecloud.receiver]
+}
+
 loki.write "rarecloud" {
   endpoint {
     url = "https://<your host>/loki/api/v1/push"
@@ -173,7 +256,15 @@ loki.write "rarecloud" {
 }
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days, so the disk it uses grows with how much you send; it accepts up to 4 MB of logs per second, and a client that sends faster is told to slow down. Prometheus keeps metrics for 15 days and at most 4 GB.
+Then give Alloy the password: open `/etc/default/alloy` as root in an editor (`nano /etc/default/alloy`) and add the line `LOKI_PUSH_PASSWORD=<the Loki push password>`, or change it if it is there. An editor keeps the password out of your shell history, and running the steps again does not add a second line. Then make the file readable by root only, give Alloy the right to read the journal and Docker's logs, and restart it. Members of the `docker` group control Docker, which on that server is as much as root; leave out the `docker` group and the `discovery.docker`, `discovery.relabel` and `loki.source.docker` blocks if you only want the journal.
+
+```bash
+chmod 600 /etc/default/alloy
+usermod -aG adm,systemd-journal,docker alloy
+systemctl enable alloy && systemctl restart alloy
+```
+
+That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
 Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
 
@@ -181,9 +272,22 @@ Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prome
 
 ### openwebui
 
-Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own: connect an OpenAI-compatible API with your key, or your own Ollama server, in **Admin Panel** > **Settings** > **Connections**. The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Open WebUI, a chat interface for AI models, on its built-in SQLite database. It needs about 2 GB of memory: once it has started, it uses about 1.1 GB on its own. It comes without a model of its own, and both of its connections, to an OpenAI-compatible API and to Ollama, start off until you set one up (below). The admin account (login: your `--admin-email`, or `admin@<your host>` without one, with your password) is the first account, made before Open WebUI is reachable from the internet, so nobody else can claim it. Sign-up is off, and an account you add or let sign up later waits as pending until you activate it. If your password is not 8 to 72 printable ASCII characters, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
-Once Open WebUI has started, it keeps sign-up, the default role for new accounts and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+Once Open WebUI has started, it keeps sign-up, the default role for new accounts, the connections and its other settings in its own database, so you change them in the admin settings, not on the server. It sends no usage statistics.
+
+To chat with a model from a provider (OpenAI, or any service with an OpenAI-compatible API), go to **Admin Panel** > **Settings** > **Connections**, turn on **OpenAI API**, open the connection, set the provider's address if it is not OpenAI, paste your API key and save.
+
+To run models on this server instead, start Ollama next to Open WebUI, on its network, pull a model (see [the Ollama library](https://ollama.com/library)), then turn on **Ollama API** in the same page with the address `http://ollama:11434`:
+
+```bash
+docker run -d --name ollama --restart unless-stopped --network vps-apps-openwebui_default -v ollama:/root/.ollama ollama/ollama
+docker exec ollama ollama pull <model>
+```
+
+Local models need at least 4 GB of memory and a 40 GB disk: the Ollama image takes about 8.5 GB and Open WebUI's about 6.5 GB, so a 25 GB disk has about 3 GB left for models. With the model's default context length, a small model can give an empty answer when you ask it about a file you uploaded: raise **Context Length** in the model's advanced parameters.
+
+An account you add sees no models until you give it access: in **Admin Panel** > **Settings** > **Models**, open the model and change who can use it.
 
 Open WebUI refuses sign-ins for an email address after 15 tries in 3 minutes. That slows guessing down, and it also means someone who knows your email address can keep you signed out for a few minutes at a time. We recommend two-factor login, which is there for every account at once: turn on **Require an authenticator for all users** in the **Authentication** page of the admin settings, and each account, yours included, sets up an authenticator app at its next sign-in (every device is signed out when you change it). The installer leaves it off, since it would ask for that setup before your first sign-in.
 

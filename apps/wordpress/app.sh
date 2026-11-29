@@ -27,6 +27,9 @@ VA_WPCLI_IMAGE_REF="wordpress:cli-2-php8.4"
 VA_MARIADB_IMAGE_REF="mariadb:12.3"
 VA_WP_ADMIN_USER="admin"
 VA_WP_TITLE="My WordPress Site"
+# The link structure a new site gets: /hello-world/ rather than /?p=1 (Settings > Permalinks,
+# "Post name").
+VA_WP_PERMALINKS="/%postname%/"
 # The login check, as wp-login.php makes it: the password slashed (wp-login.php takes it from the
 # slashed $_POST, and wp core install stores the hash of the slashed value too), for the admin
 # login, which must exist and be an administrator. The password is read raw from stdin, so a
@@ -231,6 +234,67 @@ wp_admin_login_ok() {
   wp_cli eval "$WP_ADMIN_CHECK_PHP" <"$1" >/dev/null 2>"$2"
 }
 
+# wp_inactive <plugin|theme> <stderr-file>: the names of the inactive plugins or themes, one per
+# line, each checked to be a plain slug. Fails when WP-CLI cannot list them.
+wp_inactive() {
+  local out name
+  out="$(wp_cli "$1" list --status=inactive --field=name </dev/null 2>"$2")" || return 1
+  while IFS= read -r name; do
+    name="${name%$'\r'}"
+    [ -n "$name" ] || continue
+    [[ "$name" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || return 1
+    printf '%s\n' "$name"
+  done <<<"$out"
+}
+
+# wp_option <name> <stderr-file>: one option's value, checked to be a plain slug. Fails when WP-CLI
+# cannot read it.
+wp_option() {
+  local v
+  v="$(wp_cli option get "$1" </dev/null 2>"$2")" || return 1
+  v="${v%$'\r'}"
+  [[ "$v" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || return 1
+  printf '%s' "$v"
+}
+
+# wp_tidy_new_site <stderr-file>: on the new site, delete what Site Health asks to remove on its
+# first day ("You should remove inactive plugins" and "... inactive themes"): the two plugins
+# WordPress comes with, Akismet and Hello Dolly (slug hello), and the inactive default themes it
+# ships (twenty*). Site Health counts one theme as needed, the active one, plus its parent and a
+# default theme when the active theme is not one (get_test_theme_version in
+# wp-admin/includes/class-wp-site-health.php, WordPress 7.1.5). The active theme (the stylesheet
+# option) and its parent (the template option) are never deleted, even when WP-CLI lists them as
+# inactive; when either cannot be read, no theme is. Another inactive plugin or theme is left
+# alone. Nothing here is needed for the site to work, so a failure is logged and the install goes
+# on; a retry finds what is left and deletes only that.
+wp_tidy_new_site() {
+  local kind names n active parent
+  local -a del
+  for kind in plugin theme; do
+    if [ "$kind" = theme ] && ! { active="$(wp_option stylesheet "$1")" && parent="$(wp_option template "$1")"; }; then
+      wp_log_error "could not read the active theme, leaving the themes as they are" "$1"
+      continue
+    fi
+    if ! names="$(wp_inactive "$kind" "$1")"; then
+      wp_log_error "could not list the inactive ${kind}s, leaving them as they are" "$1"
+      continue
+    fi
+    del=()
+    while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      if [ "$kind" = theme ]; then
+        [[ "$n" == twenty* ]] && [ "$n" != "$active" ] && [ "$n" != "$parent" ] && del+=("$n")
+      elif [ "$n" = akismet ] || [ "$n" = hello ]; then
+        del+=("$n")
+      fi
+    done <<<"$names"
+    [ "${#del[@]}" -gt 0 ] || continue
+    if ! wp_cli "$kind" delete "${del[@]}" </dev/null >/dev/null 2>"$1"; then
+      wp_log_error "could not delete the inactive ${kind}s ${del[*]}" "$1"
+    fi
+  done
+}
+
 # wp_install_admin <password-file>: install WordPress with WP-CLI on the loopback stack, which
 # creates the admin, then keep registration closed and check that the admin logs in with the
 # password. wp core install leaves a site that is installed already as it is ("WordPress is already
@@ -247,9 +311,26 @@ wp_admin_login_ok() {
 #     email.
 #   - users_can_register is WordPress's "Anyone can register" setting, 0 on a new site; it is set to
 #     0 explicitly so no open signup ever depends on a default.
+#   - The links: a new site has plain links (/?p=8), and a pretty one such as /sample-page/ shows
+#     the home page until someone saves Settings > Permalinks. wp rewrite structure sets the
+#     structure and then runs wp rewrite flush, the soft flush that saves the rewrite rules
+#     (https://developer.wordpress.org/cli/commands/rewrite/structure/). The image already ships
+#     the .htaccess rules Apache needs, so no hard flush. A failure fails the step, which can run
+#     again.
+#   - Then wp_tidy_new_site.
+# The links and the cleanup are only for a site this step installed itself: before wp core install,
+# a site that WordPress does not call installed gets the marker .new-site in the data directory,
+# and only with the marker there do they run. The marker goes once they are done, so a retry after
+# a cut in between still finishes them, and a rerun on a site that was installed already changes
+# nothing in it. All of this runs only here, in the install's admin step, before the site is
+# reachable: rc update never calls it.
 wp_install_admin() {
-  local pwfile="$1" err pw
+  local pwfile="$1" err pw marker
   wp_wait_for_web || return 1
+  marker="$(app_data_dir)/.new-site"
+  if [ ! -e "$marker" ] && ! wp_is_installed; then
+    : >"$marker" || return 1
+  fi
   err="$(mktemp)"
   pw="$(cat "$pwfile")"
   if ! wp_cli core install --url="https://$VA_HOST" --title="$VA_WP_TITLE" --admin_user="$VA_WP_ADMIN_USER" \
@@ -262,6 +343,15 @@ wp_install_admin() {
     wp_log_error "cannot keep registration closed" "$err"
     rm -f "$err"
     return 1
+  fi
+  if [ -e "$marker" ]; then
+    if ! wp_cli rewrite structure "$VA_WP_PERMALINKS" </dev/null >/dev/null 2>"$err"; then
+      wp_log_error "cannot set the permalink structure" "$err"
+      rm -f "$err"
+      return 1
+    fi
+    wp_tidy_new_site "$err"
+    rm -f "$marker"
   fi
   if ! wp_admin_login_ok "$pwfile" "$err"; then
     wp_log_error "the login check failed, setting the admin password again from the password file" "$err" "$pwfile"
