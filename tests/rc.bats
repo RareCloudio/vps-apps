@@ -691,3 +691,96 @@ motd_for() {
     refute_grep -q 'n8n' <<<"$output"
   done
 }
+
+# docker_server: rc on a Docker server. A docker stand-in first on PATH logs every call like the
+# shared stub and answers "ps -a" from $STUB_TMP/ps (one line per container: name, image, state,
+# status and compose project, tab separated), "container inspect" for the names in it, and
+# "compose ... config --services" with the landing page's service.
+docker_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/docker)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/docker)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/docker/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=docker\nMODE=\nVA_HOST=app.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+case "$1 $2" in
+  "ps -a") cat "$STUB_TMP/ps" 2>/dev/null ;;
+  "container inspect") cut -f1 "$STUB_TMP/ps" 2>/dev/null | grep -qxF -- "${*: -1}" ;;
+  compose*) [[ " $* " != *" config --services"* ]] || echo landing ;;
+esac
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    vps-apps-docker-landing-1 caddy:2-alpine running 'Up 3 days' vps-apps-docker \
+    vps-apps-proxy-caddy-1 lucaslorentz/caddy-docker-proxy running 'Up 3 days' vps-apps-proxy \
+    myapp-app-1 nginx:1 running 'Up 2 hours' myapp \
+    worker example/worker:2 exited 'Exited (1) 3 minutes ago' '' >"$STUB_TMP/ps"
+}
+
+@test "rc status on a Docker server also lists the customer's containers and marks the stopped ones" {
+  docker_server
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qE "compose -f .*/docker/compose\.yml --env-file .*/opt/vps-apps-data/docker/\.env ps$" "$STUB_TMP/docker.log"
+  [[ "$output" == *"Your containers:"* ]]
+  grep -qE '^ *myapp-app-1 +nginx:1 +Up 2 hours *$' <<<"$output"
+  grep -qE '^ *worker +example/worker:2 +Exited \(1\) 3 minutes ago +stopped$' <<<"$output"
+  [[ "$output" == *"rc logs worker"* ]]
+  # The stacks the installer runs are not the customer's.
+  refute_grep -q 'vps-apps-proxy-caddy-1' <<<"$output"
+  refute_grep -q 'vps-apps-docker-landing-1' <<<"$output"
+}
+
+@test "rc status on a Docker server without containers of its own says where to start" {
+  docker_server
+  sed -i '/\tmyapp$/d; /\t$/d' "$STUB_TMP/ps"
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Your containers: none yet"* ]]
+}
+
+@test "rc status on any other app asks docker only about the app's own stack" {
+  : >"$DATA/.env"
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  refute_grep -q '^ps -a' "$STUB_TMP/docker.log"
+  [[ "$output" != *"Your containers"* ]]
+}
+
+@test "rc logs alone on a Docker server explains the choices and follows nothing" {
+  docker_server
+  run "$RC" logs
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc logs <container>"* ]]
+  [[ "$output" == *"myapp-app-1"* ]]
+  [[ "$output" == *"worker"* ]]
+  [[ "$output" == *"rc logs landing"* ]]
+  refute_grep -q 'logs --tail' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs <container> on a Docker server follows that container's logs" {
+  docker_server
+  run "$RC" logs myapp-app-1
+  [ "$status" -eq 0 ]
+  grep -qxF 'logs --tail 200 -f myapp-app-1' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs landing on a Docker server follows the landing page through compose" {
+  docker_server
+  run "$RC" logs landing
+  [ "$status" -eq 0 ]
+  grep -qE -- '--env-file .*/docker/\.env logs --tail 200 -f landing$' "$STUB_TMP/docker.log"
+  refute_grep -qx 'logs --tail 200 -f landing' "$STUB_TMP/docker.log"
+}
+
+@test "rc logs on a Docker server says so when no container has that name" {
+  docker_server
+  run "$RC" logs nosuch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no container or service named nosuch"* ]]
+  refute_grep -q 'logs --tail' "$STUB_TMP/docker.log"
+}

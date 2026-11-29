@@ -9,5 +9,33 @@ rc_logs() {
     exit 2
   fi
   rc_load_app
+  if [ "$VA_APP" = docker ]; then
+    rc_logs_docker "$@"
+    return
+  fi
   rc_compose logs --tail 200 -f "$@"
+}
+
+# rc_logs_docker [name]: on a Docker server the logs people want are their own containers'. With a
+# name: the landing page's service through compose, else the container of that name. Without one:
+# what there is to follow.
+rc_logs_docker() {
+  local names
+  # shellcheck source=bin/rc.d/_containers.sh
+  . "$RC_ROOT/bin/rc.d/_containers.sh"
+  if [ "$#" -eq 0 ]; then
+    names="$(rc_own_containers | cut -f1 | paste -sd ' ' -)"
+    echo "rc logs <container> follows one container's logs, the last 200 lines first."
+    echo "Your containers: ${names:-none yet}"
+    echo "The landing page: rc logs landing"
+    return 0
+  fi
+  if rc_compose config --services | grep -qxF -- "$1"; then
+    rc_compose logs --tail 200 -f "$1"
+  elif docker container inspect "$1" >/dev/null 2>&1; then
+    docker logs --tail 200 -f "$1"
+  else
+    echo "rc logs: no container or service named $1 (rc status lists them)" >&2
+    exit 1
+  fi
 }

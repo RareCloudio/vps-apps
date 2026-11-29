@@ -59,6 +59,8 @@ labels:
   caddy.reverse_proxy: "{{upstreams 3000}}"
 ```
 
+The landing page walks through it step by step: a folder for the app, a `compose.yml` in it with `restart: unless-stopped` so the app starts again after a reboot, then `docker compose up -d`. `rc status` lists your containers next to the server's own and marks the ones that stopped, and `rc logs <container>` follows one container's logs.
+
 ### n8n
 
 n8n on Postgres, behind HTTPS on your domain. The owner account (your `--admin-email`, or `admin@<your host>`, with your password) is created before n8n is reachable from the internet, so nobody else can claim it. The login message over SSH shows the owner email. If your password does not meet n8n's rules (8 to 64 characters, one capital letter, one digit), a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
