@@ -10,6 +10,7 @@ load page_helper
 GLRT=glrt- GLPAT=glpat- GRRT=GR1348941
 
 setup() {
+  root_shadow '!'
   ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   APP_DIR="$ROOT_DIR/apps/glrunner"
   COMMON_DIR="$ROOT_DIR/apps/_runner-common"

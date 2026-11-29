@@ -4,6 +4,7 @@ load test_helper
 load page_helper
 
 setup() {
+  root_shadow '!'
   ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   APP_DIR="$ROOT_DIR/apps/qdrant"
   # shellcheck source=../lib/common.sh

@@ -263,9 +263,11 @@ app_ready_check() {
 
 # app_update_host: rc update's first hook. A server installed when the page sat behind Caddy's basic
 # auth gets the shared login: the password check's user, units and socket (runner_prepare_page,
-# which rewrites everything else the host keeps for the page too), and, when there is no install
-# password's hash yet, the old login's bcrypt hash as that hash, so the page still opens with the
-# old password where root has no password. The old key then leaves the .env.
+# which rewrites everything else the host keeps for the page too, and removes an install
+# password's hash that root's own password makes useless), and, when there is no install
+# password's hash yet and root has no password hash at all, the old login's bcrypt hash as that
+# hash, so the page still opens with the old password there. Where root has a password, the old
+# hash is not kept: the page takes root's password. The old key then leaves the .env.
 app_update_host() {
   local env_file h
   env_file="$(app_data_dir)/.env"
@@ -273,9 +275,9 @@ app_update_host() {
   h="$(runner_env_get "$env_file" RUNNER_PAGE_AUTH_HASH)"
   h="${h#\'}"
   h="${h%\'}"
-  if [ ! -f "$(page_auth_dir)/install.hash" ] && [[ "$h" =~ $VA_RUNNER_HASH_RE ]]; then
+  if [ ! -f "$(page_auth_dir)/install.hash" ] && [[ "$h" =~ $VA_RUNNER_HASH_RE ]] && page_fallback_wanted; then
     page_write_install_hash "$h" || return 1
-    log "$VA_RUNNER_APP: the page login's old password hash is kept for a server whose root has no password"
+    log "$VA_RUNNER_APP: the page login's old password hash is kept, since root has no password hash"
   fi
   if grep -q '^RUNNER_PAGE_AUTH_HASH=' "$env_file"; then
     grep -v '^RUNNER_PAGE_AUTH_HASH=' "$env_file" | write_atomic "$env_file" 0600 || return 1

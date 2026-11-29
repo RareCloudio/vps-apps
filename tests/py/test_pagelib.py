@@ -79,8 +79,7 @@ class PageTest(unittest.TestCase):
         self.auth_listener.bind(self.sock)
         self.auth_listener.listen(16)
         svc = auth.Service(auth.Checker(CRYPT, self.shadow, os.path.join(d, "none")),
-                           auth.Limiter(self.auth_clock), self.auth_clock, lambda s: None,
-                           lambda a, r: lines.append(f"{a} {r}"))
+                           auth.Limiter(self.auth_clock), self.auth_clock, lambda a, r: lines.append(f"{a} {r}"))
         threading.Thread(target=auth.serve, args=(self.auth_listener, svc), daemon=True).start()
 
         self.clock = Clock()

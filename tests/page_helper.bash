@@ -81,3 +81,11 @@ page_login() {
 
 # The apps call page_auth_ready first in app_expose; the tests that want it to fail need no wait.
 export VA_PAGE_AUTH_WAIT=0
+
+# The test root's /etc/shadow, as page.sh reads it to decide whether the install password's hash is
+# kept (page_fallback_wanted): by default root has no password hash, as on a server ordered without
+# a root password: each test file's setup calls root_shadow '!'.
+root_shadow() {
+  mkdir -p "$VPS_APPS_ROOT/etc"
+  printf 'daemon:*:19000:0:99999:7:::\nroot:%s:19000:0:99999:7:::\n' "$1" >"$VPS_APPS_ROOT/etc/shadow"
+}

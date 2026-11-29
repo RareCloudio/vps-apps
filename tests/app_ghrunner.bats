@@ -10,6 +10,7 @@ load page_helper
 GLRT=glrt- GLPAT=glpat- GRRT=GR1348941
 
 setup() {
+  root_shadow '!'
   ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
   APP_DIR="$ROOT_DIR/apps/ghrunner"
   COMMON_DIR="$ROOT_DIR/apps/_runner-common"
@@ -438,7 +439,7 @@ with_login() {
   run python3 -I -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import auth
 print(json.dumps(auth.ask(sys.argv[2], {"op": "check", "address": "203.0.113.1", "password": sys.argv[3]})))' \
     "$ROOT_DIR/apps/_page-common" "$BATS_TEST_TMPDIR/a.sock" 'P@ss"w\0rd $x`y;1A'
-  [ "$output" = '{"result": "ok"}' ]
+  [ "$(jq -r .result <<<"$output")" = ok ]
   refute_grep -rqF 'P@ss"w' "$DATA" "$(p /etc)" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log" "$(p /var/log)" \
     "$BATS_TEST_TMPDIR/auth.log"
   [ ! -e "$(p /root/vps-apps-credentials.txt)" ]

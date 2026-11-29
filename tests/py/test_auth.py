@@ -74,13 +74,18 @@ def service(files, clock=None, log=None):
     clock = clock or Clock()
     checker = auth.Checker(CRYPT, files.shadow, files.install)
     lines = log if log is not None else []
-    svc = auth.Service(checker, auth.Limiter(clock), clock, clock.sleep, lambda a, r: lines.append(f"{a} {r}"))
+    svc = auth.Service(checker, auth.Limiter(clock), clock, lambda a, r: lines.append(f"{a} {r}"))
     return svc, clock, lines
 
 
 def check(svc, password, address="203.0.113.7"):
+    """The answer to one check. The fingerprint of an "ok" is checked for its shape and left out, so
+    a test compares the rest; the tests of the fingerprint itself call svc.answer."""
     raw = json.dumps({"op": "check", "address": address, "password": password}).encode()
-    return svc.answer(raw)
+    answer = svc.answer(raw)
+    if answer.get("result") == "ok":
+        assert auth.FINGERPRINT.fullmatch(answer.pop("fingerprint"))
+    return answer
 
 
 class TheCheck(unittest.TestCase):
@@ -105,14 +110,78 @@ class TheCheck(unittest.TestCase):
         self.assertEqual(check(svc, "Old-pass-1")["result"], "failed")
         self.assertEqual(check(svc, "New-pass-2")["result"], "ok")
 
-    def test_a_locked_or_empty_root_hash_never_matches_and_the_install_password_is_used(self):
-        locked = yescrypt("Root-pass-1")
-        for root in ("!", "*", "", "!" + locked, "!!", "*" + locked, "!*"):
+    def test_a_root_with_no_hash_at_all_falls_back_to_the_install_password(self):
+        for root in ("!", "*", "", "!!", "!*", "*!"):
             files = Files(root_hash=root, install_hash=yescrypt("Install-pass-1"))
             svc, _, _ = service(files)
             self.assertEqual(check(svc, "Root-pass-1")["result"], "failed", root)
             self.assertEqual(check(svc, "")["result"], "failed", root)
             self.assertEqual(check(svc, "Install-pass-1"), {"result": "ok"}, root)
+
+    def test_a_locked_root_password_opens_nothing_and_never_brings_back_the_install_password(self):
+        # passwd -l and usermod -L put "!" in front of the hash; "*" in front is locked too.
+        hashed = yescrypt("Root-pass-1")
+        for root in ("!" + hashed, "*" + hashed, "!!" + hashed, "!" + CRYPT.hash(b"Root-pass-1", prefix=b"$6$"),
+                     "*LK*", "!abJnggxhB/yWI"):
+            files = Files(root_hash=root, install_hash=yescrypt("Install-pass-1"))
+            svc, _, _ = service(files)
+            for password in ("Install-pass-1", "Root-pass-1", "wrong"):
+                self.assertEqual(check(svc, password), {"result": "unavailable"}, (root, password))
+            self.assertEqual(svc.limiter.entries, {}, root)
+
+    def test_a_root_hash_of_a_method_this_libcrypt_does_not_know_is_unavailable_and_counts_nothing(self):
+        for root in ("$unknown$salt$hash", "$9$abc", "garbage", "$y$"):
+            files = Files(root_hash=root, install_hash=yescrypt("Install-pass-1"))
+            svc, _, _ = service(files)
+            for _ in range(auth.MAX_FAILURES + 1):
+                self.assertEqual(check(svc, "anything"), {"result": "unavailable"}, root)
+            self.assertEqual(check(svc, "Install-pass-1"), {"result": "unavailable"}, root)
+            self.assertEqual(svc.limiter.entries, {}, root)
+            self.assertEqual(len(svc.limiter.recent), 0, root)
+
+    def test_an_expired_account_or_password_opens_nothing_and_counts_nothing(self):
+        hashed = yescrypt("Root-pass-1")
+        today = 20000
+        # name:hash:last change:min:max:warn:inactive:expire (days since 1970, shadow(5))
+        cases = {
+            "the account expired today": f"root:{hashed}:19000:0:99999:7::20000:",
+            "the account expired long ago": f"root:{hashed}:19000:0:99999:7::1:",
+            "the password must be changed (last change 0)": f"root:{hashed}:0:0:99999:7:::",
+            "the password is older than its maximum age": f"root:{hashed}:19000:0:90:7:::",
+            "the password is past its inactive days": f"root:{hashed}:19000:0:90:7:30::",
+        }
+        for name, line in cases.items():
+            files = Files(root_hash=None, install_hash=yescrypt("Install-pass-1"), other_lines=[line])
+            svc, _, _ = service(files)
+            svc.checker.today = lambda: today
+            for password in ("Root-pass-1", "Install-pass-1", "wrong"):
+                self.assertEqual(check(svc, password), {"result": "expired"}, (name, password))
+            self.assertEqual(svc.limiter.entries, {}, name)
+        not_expired = {
+            "no dates at all": f"root:{hashed}::::::::",
+            "the account expires tomorrow": f"root:{hashed}:19000:0:99999:7::20001:",
+            "a maximum age not reached": f"root:{hashed}:19950:0:90:7:::",
+            "Ubuntu's defaults": f"root:{hashed}:19000:0:99999:7:::",
+        }
+        for name, line in not_expired.items():
+            files = Files(root_hash=None, other_lines=[line])
+            svc, _, _ = service(files)
+            svc.checker.today = lambda: today
+            self.assertEqual(check(svc, "Root-pass-1"), {"result": "ok"}, name)
+
+    def test_dates_that_are_not_day_counts_are_unavailable(self):
+        files = Files(root_hash=None, other_lines=[f"root:{yescrypt('Root-pass-1')}:x:0:99999:7:::"])
+        svc, _, _ = service(files)
+        self.assertEqual(check(svc, "Root-pass-1"), {"result": "unavailable"})
+
+    def test_root_state_names_each_case(self):
+        hashed = yescrypt("Root-pass-1")
+        for line, want in ((f"root:{hashed}:19000:0:99999:7:::", "usable"), ("root:!:19000::::::", "none"),
+                           ("root::19000::::::", "none"), ("daemon:*:1::::::", "none"),
+                           (f"root:!{hashed}:19000::::::", "locked"), (f"root:{hashed}:0::::::", "expired")):
+            files = Files(root_hash=None, other_lines=[line])
+            checker = auth.Checker(CRYPT, files.shadow, files.install, today=lambda: 20000)
+            self.assertEqual(checker.root_state()[0], want, line)
 
     def test_no_root_line_uses_the_install_password(self):
         files = Files(root_hash=None, install_hash=yescrypt("Install-pass-1"))
@@ -253,50 +322,113 @@ class TheLockout(unittest.TestCase):
 
 
 class TheGlobalBrake(unittest.TestCase):
+    """The brake's tiers and its gate, on the fake clock. The password check is faked here (the right
+    password is Root-pass-1), so a day of guesses runs in a moment; TheCheck covers the real crypt."""
+
     def setUp(self):
         self.files = Files(root_hash=yescrypt("Root-pass-1"))
         self.svc, self.clock, self.log = service(self.files)
+        self.crypts = []
+        self.svc.checker.matches = lambda password, stored: self.crypts.append(password) or password == b"Root-pass-1"
+        self.n = 0
+
+    def address(self):
+        """A new address each time, as an attacker with many of them sends."""
+        self.n += 1
+        return f"10.{self.n // 65536}.{self.n // 256 % 256}.{self.n % 256}"
 
     def fail_from_many(self, n):
-        for i in range(n):
-            check(self.svc, "wrong", f"198.51.100.{i + 1}")
+        for _ in range(n):
+            self.assertEqual(check(self.svc, "wrong", self.address())["result"], "failed")
 
-    def test_no_brake_up_to_the_limit(self):
-        self.fail_from_many(auth.GLOBAL_LIMIT)
-        self.assertEqual(self.clock.slept, [])
-        check(self.svc, "Root-pass-1", "192.0.2.1")
-        self.assertEqual(self.clock.slept, [])
+    def test_the_tiers_are_one_block_of_constants_strongest_first(self):
+        self.assertEqual(auth.BRAKE, ((500, 86400, 30), (100, 3600, 10), (20, 600, 3)))
 
-    def test_more_failures_than_the_limit_make_every_check_take_the_brake_time(self):
-        self.fail_from_many(auth.GLOBAL_LIMIT + 1)
-        self.clock.slept.clear()
+    def test_no_brake_up_to_twenty_failures_in_ten_minutes(self):
+        self.fail_from_many(20)
         self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.1"), {"result": "ok"})
-        self.assertEqual(len(self.clock.slept), 1)
-        self.assertAlmostEqual(self.clock.slept[0], auth.BRAKE_SECONDS)
-        check(self.svc, "wrong", "192.0.2.2")
-        self.assertEqual(len(self.clock.slept), 2)
+        self.assertEqual(check(self.svc, "wrong", self.address())["result"], "failed")
+
+    def test_past_twenty_failures_one_password_is_checked_every_three_seconds(self):
+        self.fail_from_many(21)
+        before = len(self.crypts)
+        # Asked before it is due: answered at once, without crypt and without counting.
+        for _ in range(5):
+            self.assertEqual(check(self.svc, "wrong", self.address()), {"result": "busy", "retry_after": 3})
+        self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.1"), {"result": "busy", "retry_after": 3})
+        self.assertEqual(len(self.crypts), before)
+        self.assertEqual(len(self.svc.limiter.recent), 21)
+        self.clock.now += 2
+        self.assertEqual(check(self.svc, "wrong", self.address()), {"result": "busy", "retry_after": 1})
+        self.clock.now += 1
+        self.assertEqual(check(self.svc, "wrong", self.address())["result"], "failed")
+        self.assertEqual(check(self.svc, "wrong", self.address()), {"result": "busy", "retry_after": 3})
+        self.assertIn("10.0.0.22 busy", self.log)
+        self.assertIn("10.0.0.28 failed", self.log)
+        self.assertEqual(self.log[-1], "10.0.0.29 busy")
+
+    def test_the_right_password_is_checked_when_due_and_does_not_hold_back_the_next(self):
+        self.fail_from_many(21)
+        self.clock.now += 3
+        self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.1"), {"result": "ok"})
+        # A success is no guess for an attacker to repeat: the next check is due at once.
+        self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.2"), {"result": "ok"})
+
+    def attack(self, seconds):
+        """An attacker who sends a wrong password from a new address whenever one is due, for this
+        many seconds of the fake clock. Returns the number of passwords checked."""
+        end = self.clock.now + seconds
+        checked = 0
+        while self.clock.now < end:
+            answer = check(self.svc, "wrong", self.address())
+            if answer["result"] == "busy":
+                self.clock.now += answer["retry_after"]
+            else:
+                self.assertEqual(answer["result"], "failed")
+                checked += 1
+        return checked
+
+    def test_the_brake_climbs_to_ten_then_thirty_seconds_under_a_sustained_attack(self):
+        self.fail_from_many(21)
+        spacing = []
+        for _ in range(600):
+            start = self.clock.now
+            while check(self.svc, "wrong", self.address())["result"] == "busy":
+                self.clock.now += 1
+            spacing.append(self.clock.now - start)
+        # 3 seconds until more than 100 failures in the hour, 10 until more than 500 in the day, then 30.
+        self.assertEqual(set(spacing[:80]), {3})
+        self.assertEqual(set(spacing[80:480]), {10})
+        self.assertEqual(set(spacing[480:]), {30})
+
+    def test_the_worst_case_is_about_3250_guesses_the_first_day_and_2880_a_day_after(self):
+        first = self.attack(24 * 3600)
+        second = self.attack(24 * 3600)
+        self.assertLessEqual(first, 3250)
+        self.assertGreater(first, 3200)
+        self.assertLessEqual(second, 2881)
+        self.assertGreater(second, 2870)
 
     def test_a_locked_address_is_answered_at_once_even_with_the_brake_on(self):
         for _ in range(auth.MAX_FAILURES):
             check(self.svc, "wrong", "192.0.2.9")
-        self.fail_from_many(auth.GLOBAL_LIMIT + 1)
-        self.clock.slept.clear()
-        self.assertEqual(check(self.svc, "wrong", "192.0.2.9")["result"], "locked")
-        self.assertEqual(self.clock.slept, [])
+        self.fail_from_many(16)
+        before = len(self.crypts)
+        self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.9")["result"], "locked")
+        self.assertEqual(len(self.crypts), before)
 
     def test_the_brake_ends_when_the_failures_leave_the_window(self):
-        self.fail_from_many(auth.GLOBAL_LIMIT + 1)
-        self.clock.now += auth.GLOBAL_WINDOW + 1
-        self.clock.slept.clear()
-        check(self.svc, "Root-pass-1", "192.0.2.1")
-        self.assertEqual(self.clock.slept, [])
+        self.fail_from_many(21)
+        self.clock.now += 600
+        self.assertEqual(check(self.svc, "wrong", self.address())["result"], "failed")
+        self.assertEqual(check(self.svc, "wrong", self.address())["result"], "failed")
 
     def test_one_address_alone_cannot_turn_the_brake_on(self):
         for _ in range(200):
             check(self.svc, "wrong", "192.0.2.66")
-        self.clock.slept.clear()
+        self.assertEqual(len(self.svc.limiter.recent), auth.MAX_FAILURES)
         self.assertEqual(check(self.svc, "Root-pass-1", "192.0.2.1"), {"result": "ok"})
-        self.assertEqual(self.clock.slept, [])
+        self.assertEqual(self.svc.limiter.brake(self.clock.now), 0)
 
 
 class TheProtocol(unittest.TestCase):
@@ -329,6 +461,74 @@ class TheProtocol(unittest.TestCase):
             self.assertNotIn("pass", line)
 
 
+class TheFingerprint(unittest.TestCase):
+    """A login's fingerprint, and the session op a page asks with it."""
+
+    def setUp(self):
+        self.files = Files(root_hash=yescrypt("Root-pass-1"), install_hash=yescrypt("Install-pass-1"))
+        self.svc, self.clock, self.log = service(self.files)
+
+    def login(self, password="Root-pass-1"):
+        raw = json.dumps({"op": "check", "address": "203.0.113.7", "password": password}).encode()
+        answer = self.svc.answer(raw)
+        self.assertEqual(answer["result"], "ok")
+        return answer["fingerprint"]
+
+    def session(self, fingerprint):
+        return self.svc.answer(json.dumps({"op": "session", "fingerprint": fingerprint}).encode())
+
+    def test_the_fingerprint_is_no_hash_and_stays_the_same_while_root_hash_does(self):
+        fp = self.login()
+        self.assertRegex(fp, r"^[0-9a-f]{64}$")
+        with open(self.files.shadow, encoding="ascii") as f:
+            self.assertNotIn(fp, f.read())
+        self.assertEqual(self.login(), fp)
+        self.assertEqual(self.session(fp), {"result": "valid"})
+
+    def test_a_changed_root_password_ends_the_session_even_back_to_the_same_password(self):
+        fp = self.login()
+        self.files.set_root(yescrypt("Root-pass-1"))
+        self.assertEqual(self.session(fp), {"result": "ended"})
+        self.assertNotEqual(self.login(), fp)
+
+    def test_a_locked_or_removed_root_password_ends_the_session(self):
+        fp = self.login()
+        with open(self.files.shadow, encoding="ascii") as f:
+            line = [x for x in f.read().splitlines() if x.startswith("root:")][0]
+        self.files.set_root("!" + line.split(":")[1])
+        self.assertEqual(self.session(fp), {"result": "ended"})
+        # Removed: the install password takes over, with its own fingerprint.
+        self.files.set_root("")
+        self.assertEqual(self.session(fp), {"result": "ended"})
+        fp2 = self.login("Install-pass-1")
+        self.assertNotEqual(fp2, fp)
+        self.files.set_root(yescrypt("Root-pass-2"))
+        self.assertEqual(self.session(fp2), {"result": "ended"})
+
+    def test_another_service_process_has_another_key_so_its_fingerprints_do_not_match(self):
+        fp = self.login()
+        other, _, _ = service(self.files)
+        self.assertEqual(other.answer(json.dumps({"op": "session", "fingerprint": fp}).encode()), {"result": "ended"})
+
+    def test_an_unreadable_shadow_ends_the_session(self):
+        fp = self.login()
+        os.unlink(self.files.shadow)
+        self.assertEqual(self.session(fp), {"result": "ended"})
+
+    def test_the_session_op_checks_no_password_counts_nothing_and_takes_only_a_fingerprint(self):
+        for raw in (b'{"op": "session"}', b'{"op": "session", "fingerprint": 1}',
+                    b'{"op": "session", "fingerprint": "abc"}', b'{"op": "session", "fingerprint": "' + b"A" * 64 + b'"}',
+                    b'{"op": "session", "fingerprint": "' + b"a" * 64 + b'", "password": "x"}'):
+            self.assertEqual(self.svc.answer(raw), {"result": "error"}, raw)
+        calls = []
+        self.svc.checker.matches = lambda *a: calls.append(a)
+        for _ in range(50):
+            self.assertEqual(self.session("a" * 64), {"result": "ended"})
+        self.assertEqual(calls, [])
+        self.assertEqual(self.svc.limiter.entries, {})
+        self.assertEqual(self.log, [])
+
+
 class TheSocket(unittest.TestCase):
     """The real accept loop on a unix socket in a temp dir."""
 
@@ -356,7 +556,7 @@ class TheSocket(unittest.TestCase):
 
     def test_a_check_and_a_ping_over_the_socket(self):
         req = json.dumps({"op": "check", "address": "203.0.113.7", "password": "Root-pass-1"}).encode() + b"\n"
-        self.assertEqual(json.loads(self.raw(req)), {"result": "ok"})
+        self.assertEqual(json.loads(self.raw(req))["result"], "ok")
         self.assertEqual(json.loads(self.raw(b'{"op":"ping"}\n')), {"result": "pong"})
         self.assertEqual(auth.ask(self.path, {"op": "ping"}), {"result": "pong"})
 
@@ -382,6 +582,32 @@ class TheSocket(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.path)
         self.assertEqual(auth.ask(self.path, {"op": "ping"}), {"result": "pong"})
+
+    def test_a_check_whose_client_hung_up_before_its_turn_is_dropped_unchecked(self):
+        calls = []
+        real = self.svc.checker.matches
+        self.svc.checker.matches = lambda *a: calls.append(a) or real(*a)
+        old = auth.READ_TIMEOUT
+        auth.READ_TIMEOUT = 1
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stall:
+                # The service is busy with a client that stalls...
+                stall.connect(self.path)
+                stall.sendall(b'{"op":')
+                time.sleep(0.2)
+                # ...while one sends a check and gives up waiting.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gone:
+                    gone.connect(self.path)
+                    gone.sendall(json.dumps({"op": "check", "address": "203.0.113.8", "password": "wrong"}).encode() + b"\n")
+                # A client that only shut down its writing side still gets its answer.
+                req = json.dumps({"op": "check", "address": "203.0.113.9", "password": "wrong"}).encode() + b"\n"
+                self.assertEqual(json.loads(self.raw(req))["result"], "failed")
+        finally:
+            auth.READ_TIMEOUT = old
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("203.0.113.8", self.svc.limiter.entries)
+        self.assertNotIn("203.0.113.8 failed", self.log)
+        self.assertIn("203.0.113.9 failed", self.log)
 
 
 class TheCommandLine(unittest.TestCase):
@@ -415,8 +641,8 @@ class TheCommandLine(unittest.TestCase):
                 time.sleep(0.05)
             out = self.run_auth("ping", "--socket", path)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(auth.ask(path, {"op": "check", "address": "203.0.113.7", "password": "Root-pass-1"}),
-                             {"result": "ok"})
+            self.assertEqual(auth.ask(path, {"op": "check", "address": "203.0.113.7", "password": "Root-pass-1"})["result"],
+                             "ok")
         finally:
             proc.terminate()
             _, err = proc.communicate(timeout=10)
@@ -426,6 +652,15 @@ class TheCommandLine(unittest.TestCase):
     def test_ping_fails_without_a_service(self):
         out = self.run_auth("ping", "--socket", os.path.join(tempfile.mkdtemp(), "none.sock"))
         self.assertNotEqual(out.returncode, 0)
+
+    def test_root_state_prints_what_the_install_decides_the_fallback_on(self):
+        hashed = yescrypt("Root-pass-1")
+        for root, want in ((hashed, "usable"), ("!", "none"), ("", "none"), ("*", "none"), ("!" + hashed, "locked")):
+            files = Files(root_hash=root)
+            out = self.run_auth("root-state", "--shadow", files.shadow)
+            self.assertEqual((out.returncode, out.stdout.decode().strip()), (0, want), root)
+        out = self.run_auth("root-state", "--shadow", os.path.join(tempfile.mkdtemp(), "none"))
+        self.assertEqual(out.stdout.decode().strip(), "unreadable")
 
 
 if __name__ == "__main__":

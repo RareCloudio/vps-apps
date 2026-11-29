@@ -88,7 +88,8 @@ page_install_file() {
 }
 
 # page_auth_socket_unit: the socket unit, on stdout. systemd.socket(5): SocketUser= and SocketGroup=
-# own the socket file, SocketMode= sets its mode
+# own the socket file, SocketMode= sets its mode, Backlog= is the most connections that wait for the
+# service, which answers one after another (the page itself takes at most 16 requests at once)
 # (https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html).
 page_auth_socket_unit() {
   cat <<UNIT
@@ -100,6 +101,7 @@ ListenStream=/run/vps-apps-auth/auth.sock
 SocketUser=$VA_AUTH_USER
 SocketGroup=$VA_PAGE_USER
 SocketMode=0660
+Backlog=16
 RemoveOnStop=yes
 
 [Install]
@@ -112,8 +114,15 @@ UNIT
 # leaves the process no network device; a unix socket in the file system still works, and this one
 # comes from systemd anyway. ProtectSystem=strict makes the whole file system read-only for it (it
 # writes nothing), and the system call filter is systemd's own set for services, without the
-# privileged and resource ones. The code runs from its own copy (page_auth_code), never from
-# /opt/vps-apps, which the service's user cannot read.
+# privileged and resource ones. -S keeps Python from loading site packages or sitecustomize; auth.py
+# needs the standard library alone. /etc is not narrowed to the files it reads
+# (TemporaryFileSystem=/etc with BindReadOnlyPaths=/etc/shadow): passwd, chpasswd and usermod replace
+# /etc/shadow by a rename, and a file bound in keeps the old one, so a changed or locked root password
+# would not apply until a restart. What the group shadow can read besides /etc/shadow is /etc/gshadow
+# (group passwords, which Ubuntu leaves unset) and the backup /etc/shadow-. The code runs
+# from its own copy (page_auth_code), never from /opt/vps-apps, which the service's user cannot
+# read. MemoryMax leaves room for a root hash with a high yescrypt cost, whose check takes far more
+# memory than the default's.
 #
 # Restarts: a crash restarts it after 2 seconds, so a passing failure heals by itself. A failure that
 # comes back on every start (code it cannot read, a broken library) stops after 5 starts within 60
@@ -131,7 +140,7 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 
 [Service]
-ExecStart=/usr/bin/python3 -I -B $VA_AUTH_CODE_DIR/auth.py serve
+ExecStart=/usr/bin/python3 -I -S -B $VA_AUTH_CODE_DIR/auth.py serve
 User=$VA_AUTH_USER
 Group=$VA_AUTH_USER
 SupplementaryGroups=shadow
@@ -166,7 +175,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
-MemoryMax=64M
+MemoryMax=256M
 TasksMax=4
 LimitNOFILE=64
 UNIT
@@ -206,6 +215,7 @@ d /run/vps-apps-auth 0750 root $VA_PAGE_USER -
 CONF
   page_install_file "$unit_dir/$VA_AUTH_UNIT.socket" 0644 root:root < <(page_auth_socket_unit) || return 1
   page_install_file "$unit_dir/$VA_AUTH_UNIT.service" 0644 root:root < <(page_auth_service_unit) || return 1
+  page_prune_install_hash || return 1
   systemctl daemon-reload || return 1
   systemctl reset-failed "$VA_AUTH_UNIT.socket" "$VA_AUTH_UNIT.service" >/dev/null 2>&1 || true
   systemctl enable --now "$VA_AUTH_UNIT.socket" || return 1
@@ -231,11 +241,45 @@ page_write_install_hash() {
   printf '%s\n' "$1" | page_install_file "$(page_auth_dir)/install.hash" 0640 "root:$VA_AUTH_USER"
 }
 
+# page_root_state: root's password as the password check sees it (auth.py root-state): usable,
+# none (no hash at all), locked, expired or unreadable.
+page_root_state() {
+  python3 -I -B "$VA_PAGE_COMMON/auth.py" root-state --shadow "$(p /etc/shadow)" 2>/dev/null || echo unreadable
+}
+
+# page_fallback_wanted: the install password's hash is kept only while root has no password hash
+# at all, the one case where the password check uses it. When root has one (or it cannot be told),
+# no fallback is written, and one an earlier run left is removed (page_prune_install_hash), so a
+# root password removed later never brings an old install password back.
+page_fallback_wanted() {
+  [ "$(page_root_state)" = none ]
+}
+
+# page_prune_install_hash: the install password's hash removed when it is not wanted
+# (page_fallback_wanted); kept, with its owner and mode repaired, when it is.
+page_prune_install_hash() {
+  local f
+  f="$(page_auth_dir)/install.hash"
+  [ -e "$f" ] || return 0
+  if ! page_fallback_wanted; then
+    rm -f "$f" || return 1
+    log "page: root has a password hash, so the install password's hash for the page was removed"
+    return 0
+  fi
+  chown "root:$VA_AUTH_USER" "$f" && chmod 0640 "$f"
+}
+
 # page_set_install_password <password-file>: the install password's hash, made by auth.py hash
-# (yescrypt, the password on its stdin) and written for the password check. A password the hash
-# cannot take is logged and leaves no hash: the page then takes the root password only.
+# (yescrypt, the password on its stdin) and written for the password check, only on a server whose
+# root has no password hash at all (page_fallback_wanted). A password the hash cannot take is
+# logged and leaves no hash: the page then takes the root password only.
 page_set_install_password() {
   local hash
+  if ! page_fallback_wanted; then
+    log "page: root has a password hash, so the page takes the server's root password and no install password is kept"
+    rm -f "$(page_auth_dir)/install.hash"
+    return 0
+  fi
   if ! page_password_ok "$1"; then
     log "page: the install password cannot be used for the page login; the page takes the server's root password only"
     rm -f "$(page_auth_dir)/install.hash"

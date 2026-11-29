@@ -101,6 +101,7 @@ with_page_sh() {
   grep -qxF 'SocketUser=vps-apps-auth' "$sock"
   grep -qxF 'SocketGroup=vps-apps-page' "$sock"
   grep -qxF 'SocketMode=0660' "$sock"
+  grep -qxF 'Backlog=16' "$sock"
   grep -qxF 'WantedBy=sockets.target' "$sock"
   [ "$(stat -c %a "$(p /run/vps-apps-auth)")" = 750 ]
   grep -qxF "chown root:vps-apps-page $(p /run/vps-apps-auth)" "$STUB_TMP/calls.log"
@@ -121,16 +122,19 @@ with_page_sh() {
   with_page_sh
   page_auth_prepare
   svc="$(p /etc/systemd/system/vps-apps-auth.service)"
-  grep -qxF 'ExecStart=/usr/bin/python3 -I -B /usr/local/lib/vps-apps-auth/auth.py serve' "$svc"
+  grep -qxF 'ExecStart=/usr/bin/python3 -I -S -B /usr/local/lib/vps-apps-auth/auth.py serve' "$svc"
   for line in User=vps-apps-auth Group=vps-apps-auth SupplementaryGroups=shadow Requires=vps-apps-auth.socket \
     NoNewPrivileges=yes CapabilityBoundingSet= AmbientCapabilities= PrivateNetwork=yes RestrictAddressFamilies=AF_UNIX \
     ProtectSystem=strict ProtectHome=yes PrivateTmp=yes PrivateDevices=yes ProtectKernelTunables=yes \
     ProtectKernelModules=yes ProtectControlGroups=yes RestrictNamespaces=yes RestrictSUIDSGID=yes \
     LockPersonality=yes MemoryDenyWriteExecute=yes SystemCallFilter=@system-service \
-    'SystemCallFilter=~@privileged @resources' MemoryMax=64M TasksMax=4 Restart=always RestartSec=2 \
+    'SystemCallFilter=~@privileged @resources' MemoryMax=256M TasksMax=4 Restart=always RestartSec=2 \
     StartLimitIntervalSec=60 StartLimitBurst=5; do
     grep -qxF "$line" "$svc" || { echo "missing: $line"; return 1; }
   done
+  # /etc/shadow is never bound in by itself: passwd replaces it by a rename, and a bound file would
+  # keep the old password in force.
+  refute_grep -qE '^(BindReadOnlyPaths|BindPaths|TemporaryFileSystem)=.*(/etc|shadow)' "$svc"
   # Nothing that would give it more: no root, no writable path, no network.
   refute_grep -qE '^(User=root|ReadWritePaths|StateDirectory|PrivateNetwork=no|IPAddressAllow)' "$svc"
   # The password reaches it through the socket only: nothing on its command line or in its environment.
@@ -238,6 +242,7 @@ with_page_sh() {
 @test "page.sh: the install password's hash is yescrypt, root:vps-apps-auth 0640, and made from stdin only" {
   command -v python3 >/dev/null || skip "no python3 on this machine"
   with_page_sh
+  shadow_root '!'
   page_auth_prepare
   printf '%s' 'Install-pass-1' >"$BATS_TEST_TMPDIR/pw"
   # Every argv python3 gets is logged: the password is on none.
@@ -252,6 +257,60 @@ with_page_sh() {
   grep -qE "^chown root:vps-apps-auth $(dirname "$f")/.new.[A-Za-z0-9]+$" "$STUB_TMP/calls.log"
   refute_grep -qF 'Install-pass-1' "$STUB_TMP/python-argv.log" "$f" "$STUB_TMP/calls.log" "$STUB_TMP/systemctl.log"
   [ ! -e "$(p /var/log/vps-apps-install.log)" ] || refute_grep -qF 'Install-pass-1' "$(p /var/log/vps-apps-install.log)"
+}
+
+# shadow_root <field>: the test root's /etc/shadow with root's password field.
+shadow_root() {
+  mkdir -p "$(p /etc)"
+  printf 'root:%s:19000:0:99999:7:::\n' "$1" >"$(p /etc/shadow)"
+}
+
+@test "page.sh: the install password's hash is written only while root has no password hash at all" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  page_auth_prepare
+  printf '%s' 'Install-pass-1' >"$BATS_TEST_TMPDIR/pw"
+  f="$(p /etc/vps-apps-auth/install.hash)"
+  h="$(printf 'x' | python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" hash)"
+  for field in '!' '*' '' '!!'; do
+    shadow_root "$field"
+    rm -f "$f"
+    page_set_install_password "$BATS_TEST_TMPDIR/pw"
+    [ -s "$f" ] || { echo "no hash for root field '$field'"; return 1; }
+  done
+  # A usable, a locked or an expired root password, or a shadow file that cannot be read: no
+  # fallback, and an old one is removed.
+  for field in "$h" "!$h" "*$h"; do
+    shadow_root "$field"
+    printf 'old\n' >"$f"
+    page_set_install_password "$BATS_TEST_TMPDIR/pw"
+    [ ! -e "$f" ] || { echo "a hash for root field '$field'"; return 1; }
+  done
+  printf 'root:%s:0:0:99999:7:::\n' "$h" >"$(p /etc/shadow)"
+  page_set_install_password "$BATS_TEST_TMPDIR/pw"
+  [ ! -e "$f" ]
+  rm -f "$(p /etc/shadow)"
+  page_set_install_password "$BATS_TEST_TMPDIR/pw"
+  [ ! -e "$f" ]
+  grep -qF 'page: root has a password hash, so the page takes the server'"'"'s root password' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "page.sh: rc update removes an install password's hash once root has a password, and repairs one it keeps" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  with_page_sh
+  shadow_root '!'
+  page_auth_prepare
+  f="$(p /etc/vps-apps-auth/install.hash)"
+  printf '%s\n' '$y$j9T$abc$def' >"$f"
+  chmod 0600 "$f"
+  : >"$STUB_TMP/calls.log"
+  page_auth_prepare
+  [ "$(stat -c %a "$f")" = 640 ]
+  grep -qxF "chown root:vps-apps-auth $f" "$STUB_TMP/calls.log"
+  shadow_root "$(printf 'x' | python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" hash)"
+  page_auth_prepare
+  [ ! -e "$f" ]
+  grep -qF 'page: root has a password hash, so the install password'"'"'s hash for the page was removed' "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "page.sh: page_password_ok takes 1 to 1024 bytes without NUL, CR or LF" {
