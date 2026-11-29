@@ -21,6 +21,33 @@
 # alone, not Qdrant's default network.
 services:
   qdrant:
+    # Qdrant never starts on the internet without its API key: before the image's own command
+    # (./entrypoint.sh with the arguments of compose.yml, run as the image's root user), this checks
+    # that the settings file named after --config-path has a non-empty api_key under service, the line
+    # app.sh writes (qdrant_config_body), and exits 78 with a message otherwise. The image has no
+    # ENTRYPOINT of its own, so the arguments arrive here unchanged and exec hands them over. /bin/sh
+    # is the image's dash; $$ is a literal $ for compose.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        f="" prev=""
+        for a in "$$@"; do
+          [ "$$prev" != --config-path ] || f="$$a"
+          prev="$$a"
+        done
+        ok=no
+        if [ -n "$$f" ] && [ -r "$$f" ]; then
+          while IFS= read -r line || [ -n "$$line" ]; do
+            case "$$line" in "  api_key: '"?*"'") ok=yes ;; esac
+          done <"$$f"
+        fi
+        if [ "$$ok" != yes ]; then
+          echo "vps-apps: Qdrant is not started on the internet without its API key: $${f:-the settings file} has no api_key" >&2
+          exit 78
+        fi
+        exec "$$@"
+      - vps-apps-key-check
     networks:
       - default
       - web

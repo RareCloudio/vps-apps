@@ -569,54 +569,89 @@ qdrant_env_set() {
   printf '%s' "$out" >"$1"
 }
 
-# qdrant_running_version: the version the running Qdrant reports, from GET / (it needs no key),
-# over HTTPS on the server's own name as app_ready_check asks, and only when /readyz answers too.
-# Fails when Qdrant does not answer, is not ready or reports no version.
-qdrant_running_version() {
+# qdrant_reported_version: the version Qdrant reports at GET / (it needs no key), over HTTPS on the
+# server's own name as app_ready_check asks, whether or not it is ready yet. Fails when Qdrant does
+# not answer or reports no version. The version is printed with letters, digits and . + - only, at
+# most 64 characters, so it is safe to show.
+qdrant_reported_version() {
   local body version
-  curl -fsS --max-time 10 -o /dev/null --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/readyz" \
-    2>/dev/null || return 1
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/" 2>/dev/null)" || return 1
-  version="$(jq -r '.version // empty' <<<"$body" 2>/dev/null)" || return 1
-  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
-  printf '%s' "$version"
+  version="$(jq -r '.version | strings' <<<"$body" 2>/dev/null)" || return 1
+  [ -n "$version" ] || return 1
+  version="${version//[^0-9A-Za-z.+-]/}"
+  printf '%s' "${version:0:64}"
+}
+
+# qdrant_ready_https: Qdrant's /readyz answers over HTTPS on the server's own name.
+qdrant_ready_https() {
+  curl -fsS --max-time 10 -o /dev/null --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/readyz" 2>/dev/null
+}
+
+# qdrant_running_image: the image the running Qdrant container was created from, as compose gave it:
+# the QDRANT_IMAGE of the .env it was started with, repo@sha256:<digest>, byte for byte. Fails when
+# no Qdrant container runs.
+qdrant_running_image() {
+  local id
+  id="$(app_compose ps -q qdrant 2>/dev/null | head -n 1)"
+  [ -n "$id" ] || return 1
+  docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null
 }
 
 # app_update_env <env-file> <out-file>: rc update's hook. Writes to <out-file> what the app .env
 # becomes, one step at a time, as Qdrant upgrades must go. The tag of the line the .env names is
 # re-resolved first (lib/images.sh), so a newer patch of that line is always taken. Whether to move
 # on to the next line, vX.(Y+1), is decided from what runs, never from the .env alone: rc update
-# writes the .env before it pulls, so after a failed pull the .env names a line Qdrant does not run.
-#   - Qdrant does not answer as ready (or reports no version): no step; the .env line stays.
-#   - Qdrant runs an older line than the .env names (an earlier update did not finish): no step; the
-#     .env line is applied again.
-#   - Qdrant runs a newer line or another major: fails, so nothing is pulled or restarted and Qdrant
-#     is never moved back.
-#   - Qdrant runs the .env line, and the .env already has its newest patch: the next line, when the
-#     registry has one, and never further or to another major. A newer patch comes first.
+# writes the .env before it pulls, so after a failed pull the .env names an image Qdrant does not
+# run. In this order:
+#   - Qdrant answers with a version that is not X.Y.Z, runs a newer line or another major, or runs
+#     more than one line behind the .env: fails, so nothing is pulled or restarted, Qdrant is never
+#     moved back and never made to skip a line. This is asked before readiness, so a Qdrant that is
+#     still loading is judged too.
+#   - Qdrant does not answer, or is not ready: no step; the .env line stays (its newest patch).
+#   - Qdrant runs the line before the .env's (an earlier update did not finish): no step; the .env
+#     line is applied again.
+#   - The running container was not made from the QDRANT_IMAGE of <env-file> (a pull or restart
+#     failed after an update that moved the patch): no step; the .env line is applied again, so the
+#     newest patch of the line runs before the next line is taken.
+#   - The .env has an older patch of the line than the registry: that patch first.
+#   - Otherwise the next line, when the registry has one, and never further or to another major.
 # Says what it did on stdout. A tag that is not a release line (set by hand) stays as it resolved.
 # <env-file> itself is not written. Fails when the image cannot be resolved; a failed lookup of the
 # next line keeps the line.
 app_update_env() {
-  local ref cur new repo major minor next found running
+  local ref cur new repo major minor next found version="" vminor running
   resolve_env_images "$1" "$2" || return 1
   ref="$(qdrant_env_get "$2" QDRANT_IMAGE_REF)"
   [[ "$ref" =~ ^(.+):v([0-9]+)\.([0-9]+)$ ]] || return 0
   repo="${BASH_REMATCH[1]}" major="${BASH_REMATCH[2]}" minor="${BASH_REMATCH[3]}"
-  if ! running="$(qdrant_running_version)"; then
+  if version="$(qdrant_reported_version)"; then
+    if ! [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+ ]]; then
+      echo "rc update: Qdrant reports a version that is not of the form X.Y.Z, so rc update cannot tell which release line it runs; nothing changed" >&2
+      return 1
+    fi
+    vminor="${BASH_REMATCH[2]}"
+    if [ "${BASH_REMATCH[1]}" -ne "$major" ] || [ "$vminor" -gt "$minor" ]; then
+      echo "rc update: Qdrant runs $version, newer than the v$major.$minor release line its .env names; nothing changed, so Qdrant is never moved back" >&2
+      return 1
+    fi
+    if [ "$vminor" -lt $((minor - 1)) ]; then
+      echo "rc update: Qdrant runs $version, more than one release line behind the v$major.$minor its .env names, and Qdrant must not skip a line; nothing changed. Set QDRANT_IMAGE_REF in $1 to $repo:v$major.$((vminor + 1)) and run rc update again" >&2
+      return 1
+    fi
+  fi
+  if [ -z "$version" ] || ! qdrant_ready_https; then
     echo "rc update: Qdrant does not answer as ready on https://$VA_HOST, so it stays on the v$major.$minor release line (its newest patch); wait until Qdrant answers before running rc update again for a newer release line"
     return 0
   fi
-  [[ "$running" =~ ^([0-9]+)\.([0-9]+)\. ]] || return 1
-  if [ "${BASH_REMATCH[1]}" -ne "$major" ] || [ "${BASH_REMATCH[2]}" -gt "$minor" ]; then
-    echo "rc update: Qdrant runs $running, newer than the v$major.$minor release line its .env names; nothing changed, so Qdrant is never moved back" >&2
-    return 1
-  fi
-  if [ "${BASH_REMATCH[2]}" -lt "$minor" ]; then
-    echo "rc update: Qdrant runs $running, not yet the v$major.$minor release line its .env names (an earlier update did not finish), so rc update applies the v$major.$minor release line again and moves no further; wait until Qdrant answers on it before running rc update again"
+  if [ "$vminor" -lt "$minor" ]; then
+    echo "rc update: Qdrant runs $version, not yet the v$major.$minor release line its .env names (an earlier update did not finish), so rc update applies the v$major.$minor release line again and moves no further; wait until Qdrant answers on it before running rc update again"
     return 0
   fi
   cur="$(qdrant_env_get "$1" QDRANT_IMAGE)"
+  if ! running="$(qdrant_running_image)" || [ "$running" != "$cur" ]; then
+    echo "rc update: Qdrant does not run the QDRANT_IMAGE in $1 (an earlier rc update did not finish), so rc update applies the v$major.$minor release line again, its newest patch, and moves no further; wait until Qdrant answers on it before running rc update again"
+    return 0
+  fi
   new="$(qdrant_env_get "$2" QDRANT_IMAGE)"
   if [ "$new" != "$cur" ]; then
     echo "rc update: Qdrant moves to the newest v$major.$minor release first; wait until Qdrant answers, then run rc update again for a newer release line"

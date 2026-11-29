@@ -132,6 +132,18 @@ fake_qdrant() {
     if [ "${1:-}" = compose ] && [[ " $* " == *" up "* ]] && [ ! -e "$Q/ignore_reload" ]; then
       yaml_key "$CONF" >"$Q/loaded_key"
     fi
+    # "compose ... ps -q qdrant" prints the container's id (nothing with Q/no_container), and
+    # "inspect --format {{.Config.Image}} <id>" the image it was made from: Q/running_image, or by
+    # default the QDRANT_IMAGE of the .env.
+    if [ "${1:-}" = compose ] && [[ " $* " == *" ps -q qdrant "* || "$*" == *" ps -q qdrant" ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      [ -e "$Q/no_container" ] || echo 0123456789ab
+      return 0
+    fi
+    if [ "$*" = 'inspect --format {{.Config.Image}} 0123456789ab' ]; then
+      if [ -e "$Q/running_image" ]; then cat "$Q/running_image"; else sed -n 's/^QDRANT_IMAGE=//p' "$DATA/.env" | tail -n 1; fi
+      return 0
+    fi
     command docker "$@"
   }
   curl() {
@@ -349,8 +361,11 @@ merged_config() {
 }
 
 @test "no compose or env file carries the API key, and nothing turns the key off" {
-  # Comments aside: they name the password check the server page asks.
-  refute_grep -qiE 'API_KEY|api-key|jwt|password' <(cat "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" | grep -v '^\s*#')
+  # Comments aside: they name the password check the server page asks. The key check of the exposed
+  # file names the setting it looks for, in its pattern and its message, and holds no key.
+  refute_grep -qiE 'API_KEY|api-key|jwt|password' <(cat "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" | grep -v '^\s*#' |
+    grep -vF -e 'case "$$line" in "  api_key: '"'"'"?*"'"'"'") ok=yes ;; esac' -e 'without its API key: $${f:-the settings file} has no api_key')
+  [ "$(grep -ciE 'api_key' "$APP_DIR/compose.expose.yml" | head -n 1)" -le 3 ]
   app_prepare
   refute_grep -qi 'key' "$DATA/.env"
 }
@@ -409,6 +424,42 @@ merged_config() {
   [ "$(jq -r '.services.qdrant.labels | keys | map(select(test("request_buffers"))) | length' <<<"$cfg")" = 0 ]
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
+}
+
+@test "exposed, Qdrant refuses to start unless its settings file has an api_key, then runs the image's command" {
+  app_prepare
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.qdrant.entrypoint[0:2] | join(" ")' <<<"$cfg")" = "/bin/sh -c" ]
+  [ "$(jq -r '.services.qdrant.entrypoint[3]' <<<"$cfg")" = vps-apps-key-check ]
+  [ "$(jq -r '.services.qdrant.command | join(" ")' <<<"$cfg")" = "./entrypoint.sh --config-path /qdrant/config/vps-apps/vps-apps.yaml" ]
+  script="$(jq -r '.services.qdrant.entrypoint[2] | gsub("\\$\\$"; "$")' <<<"$cfg")"
+  # Before exposure nothing checks: the setup state runs the image's command as it is.
+  [ "$(merged_config compose.yml compose.setup.yml | jq -r '.services.qdrant.entrypoint // [] | length')" = 0 ]
+  # Run by the shell the image has (dash on Debian, as /bin/sh is on Ubuntu), with the command's own
+  # arguments: echo stands in for ./entrypoint.sh.
+  f="$BATS_TEST_TMPDIR/vps-apps.yaml"
+  key_check() { sh -c "$script" vps-apps-key-check echo started --config-path "$f"; }
+  run key_check
+  [ "$status" -eq 78 ]
+  [[ "$output" == *"Qdrant is not started on the internet without its API key: $f has no api_key"* ]]
+  qdrant_config_body >"$f"
+  run key_check
+  [ "$status" -eq 78 ]
+  printf "log_level: INFO\nservice:\n  api_key: ''\n" >"$f"
+  run key_check
+  [ "$status" -eq 78 ]
+  printf "log_level: INFO\n# api_key: 'x'\n api_key: 'x'\n" >"$f"
+  run key_check
+  [ "$status" -eq 78 ]
+  printf '%s' "$KEY32" >"$BATS_TEST_TMPDIR/key"
+  qdrant_config_body "$BATS_TEST_TMPDIR/key" >"$f"
+  run key_check
+  [ "$status" -eq 0 ]
+  [ "$output" = "started --config-path $f" ]
+  [[ "$output" != *"$KEY32"* ]]
+  # Without --config-path there is no file to check.
+  run sh -c "$script" vps-apps-key-check echo started
+  [ "$status" -eq 78 ]
 }
 
 @test "the server page runs unprivileged, with the key's copy, the status and the auth socket read-only, and the inbox" {
@@ -869,6 +920,63 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
     run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
     [ "$status" -ne 0 ]
     [[ "$output" == *"Qdrant runs $v, newer than the v1.20 release line"*"never moved back"* ]]
+  done
+}
+
+@test "rc update does not take the next line after a failed pull of a patch: Qdrant must run the .env's image first" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  # An earlier rc update moved QDRANT_IMAGE to the newest v1.20 patch, then its pull failed: the
+  # container still runs the older patch, which reports the same line.
+  printf '%s' "$QDRANT_REPO@sha256:$(digest_of older-patch)" >"$Q/running_image"
+  printf '%s' 1.20.1 >"$Q/version"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.20" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.20")" "$BATS_TEST_TMPDIR/out"
+  [[ "$output" == *"Qdrant does not run the QDRANT_IMAGE in $DATA/.env"*"applies the v1.20 release line again"* ]]
+  # Once the container runs it, the next line comes.
+  rm "$Q/running_image"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.21" "$BATS_TEST_TMPDIR/out"
+  # No Qdrant container at all: no step either.
+  : >"$Q/no_container"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "QDRANT_IMAGE_REF=$QDRANT_REPO:v1.20" "$BATS_TEST_TMPDIR/out"
+}
+
+@test "rc update fails on a newer line before it asks whether Qdrant is ready" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  : >"$Q/not_readyz"
+  printf '%s' 1.21.0 >"$Q/version"
+  : >"$Q/events"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Qdrant runs 1.21.0, newer than the v1.20 release line"* ]]
+  refute_grep -qF 'GET https://q.example.com/readyz' "$Q/events"
+}
+
+@test "rc update fails when Qdrant runs more than one line behind the .env, so no line is skipped" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  sed -i -e "s#^QDRANT_IMAGE_REF=.*#QDRANT_IMAGE_REF=$QDRANT_REPO:v1.22#" \
+    -e "s#^QDRANT_IMAGE=.*#QDRANT_IMAGE=$QDRANT_REPO@sha256:$(digest_of "$QDRANT_REPO:v1.22")#" "$DATA/.env"
+  printf '%s' 1.20.2 >"$Q/version"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Qdrant runs 1.20.2, more than one release line behind the v1.22"*"QDRANT_IMAGE_REF in $DATA/.env to $QDRANT_REPO:v1.21"* ]]
+}
+
+@test "rc update fails when Qdrant reports a version it cannot read" {
+  app_prepare
+  printf '%s' 'nothing-matches-this' >"$STUB_TMP/inspect_fail_match"
+  for v in dev 1.20 'v1.20.2' '1.x.2'; do
+    printf '%s' "$v" >"$Q/version"
+    run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+    [ "$status" -ne 0 ] || { echo "taken: $v"; return 1; }
+    [[ "$output" == *"Qdrant reports a version that is not of the form X.Y.Z"* ]]
   done
 }
 
