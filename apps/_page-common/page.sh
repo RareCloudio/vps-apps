@@ -13,7 +13,9 @@
 #   - vps-apps-auth.service: auth.py as the system user vps-apps-auth, with the group shadow added
 #     for that process only (SupplementaryGroups=), so it can read /etc/shadow (root:shadow 0640),
 #     and nothing more: no network at all, no capabilities, a read-only file system, a narrow set of
-#     system calls (page_auth_service_unit). It takes the socket from systemd on fd 3.
+#     system calls (page_auth_service_unit). It takes the socket from systemd on fd 3. The one host
+#     path it may write is its own state directory, /var/lib/vps-apps-auth (0700), for one note:
+#     that root has had a password hash, after which it never takes the install password again.
 #   - The service's own code is a copy of auth.py in /usr/local/lib/vps-apps-auth (root:root, the
 #     directory 0755, the file 0644), never the checkout: /opt/vps-apps and every
 #     /opt/vps-apps/<commit> are root's alone (0700, made by the recipe's bootstrap under umask 077),
@@ -41,8 +43,9 @@ VA_AUTH_CODE_DIR="/usr/local/lib/vps-apps-auth"
 # releases and stays on 3.14 (https://devguide.python.org/versions/).
 # shellcheck disable=SC2034 # read by the apps that source this file
 VA_PAGE_IMAGE_REF="python:3.14-alpine"
-# The longest install password the hash takes, in bytes (auth.py, MAX_PASSWORD).
-VA_PAGE_MAX_PASSWORD=1024
+# The longest install password the hash takes, in bytes (auth.py, MAX_PASSWORD): libxcrypt refuses
+# 512 bytes or more.
+VA_PAGE_MAX_PASSWORD=511
 
 # page_ensure_user <name> [useradd args...]: a system user and its own group, made once. Nobody logs
 # in as it.
@@ -112,8 +115,10 @@ UNIT
 # page_auth_service_unit: the service unit, on stdout. Each line of hardening is in systemd.exec(5)
 # (https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html). PrivateNetwork=yes
 # leaves the process no network device; a unix socket in the file system still works, and this one
-# comes from systemd anyway. ProtectSystem=strict makes the whole file system read-only for it (it
-# writes nothing), and the system call filter is systemd's own set for services, without the
+# comes from systemd anyway. ProtectSystem=strict makes the host's file system read-only for it but
+# its state directory, /var/lib/vps-apps-auth (StateDirectory=, which systemd makes and gives to the
+# service's user, 0700), where it notes once that root has had a password hash (auth.py, SEEN). The
+# system call filter is systemd's own set for services, without the
 # privileged and resource ones. -S keeps Python from loading site packages or sitecustomize; auth.py
 # needs the standard library alone. /etc is not narrowed to the files it reads
 # (TemporaryFileSystem=/etc with BindReadOnlyPaths=/etc/shadow): passwd, chpasswd and usermod replace
@@ -153,6 +158,8 @@ AmbientCapabilities=
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
 ProtectSystem=strict
+StateDirectory=vps-apps-auth
+StateDirectoryMode=0700
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -225,8 +232,8 @@ CONF
   fi
 }
 
-# page_password_ok <file>: the install password can be hashed for the page: 1 to 1024 bytes, none
-# of them NUL, CR or LF. Every order-form password passes.
+# page_password_ok <file>: the install password can be hashed for the page: 1 to 511 bytes
+# (VA_PAGE_MAX_PASSWORD), none of them NUL, CR or LF. Every order-form password passes.
 page_password_ok() {
   local size
   size="$(wc -c <"$1")" || return 1
@@ -249,8 +256,9 @@ page_root_state() {
 
 # page_fallback_wanted: the install password's hash is kept only while root has no password hash
 # at all, the one case where the password check uses it. When root has one (or it cannot be told),
-# no fallback is written, and one an earlier run left is removed (page_prune_install_hash), so a
-# root password removed later never brings an old install password back.
+# no fallback is written, and one an earlier run left is removed (page_prune_install_hash). A root
+# password removed before that run does not bring the old install password back either: once the
+# password check has seen a root hash, it takes the install password no more (auth.py, SEEN).
 page_fallback_wanted() {
   [ "$(page_root_state)" = none ]
 }

@@ -138,7 +138,7 @@ with_page_sh() {
   grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
 }
 
-@test "page.sh: the service runs auth.py as vps-apps-auth with the shadow group, no network, no capabilities, nothing writable" {
+@test "page.sh: the service runs auth.py as vps-apps-auth with the shadow group, no network, no capabilities, its state directory alone writable" {
   with_page_sh
   page_auth_prepare
   svc="$(p /etc/systemd/system/vps-apps-auth.service)"
@@ -155,8 +155,12 @@ with_page_sh() {
   # /etc/shadow is never bound in by itself: passwd replaces it by a rename, and a bound file would
   # keep the old password in force.
   refute_grep -qE '^(BindReadOnlyPaths|BindPaths|TemporaryFileSystem)=.*(/etc|shadow)' "$svc"
-  # Nothing that would give it more: no root, no writable path, no network.
-  refute_grep -qE '^(User=root|ReadWritePaths|StateDirectory|PrivateNetwork=no|IPAddressAllow)' "$svc"
+  # Nothing that would give it more: no root, no writable host path but its own state directory
+  # (where it notes that root has had a password, auth.py SEEN), no network.
+  grep -qxF 'StateDirectory=vps-apps-auth' "$svc"
+  grep -qxF 'StateDirectoryMode=0700' "$svc"
+  [ "$(grep -c '^StateDirectory=' "$svc")" -eq 1 ]
+  refute_grep -qE '^(User=root|ReadWritePaths|PrivateNetwork=no|IPAddressAllow)' "$svc"
   # The password reaches it through the socket only: nothing on its command line or in its environment.
   refute_grep -qE '^Environment' "$svc"
 }
@@ -333,21 +337,23 @@ shadow_root() {
   grep -qF 'page: root has a password hash, so the install password'"'"'s hash for the page was removed' "$(p /var/log/vps-apps-install.log)"
 }
 
-@test "page.sh: page_password_ok takes 1 to 1024 bytes without NUL, CR or LF" {
+@test "page.sh: page_password_ok takes 1 to 511 bytes without NUL, CR or LF" {
   with_page_sh
   f="$BATS_TEST_TMPDIR/pw"
   for pw in a 'Abcdefg1' 'Zz9!@#$%^&*()_+-=[]{};:,.<>/?~ ' 'Pässwörd'; do
     printf '%s' "$pw" >"$f"
     page_password_ok "$f" || { echo "refused: $pw"; return 1; }
   done
-  head -c 1024 /dev/zero | tr '\0' a >"$f"
+  [ "$VA_PAGE_MAX_PASSWORD" -eq 511 ]
+  head -c 511 /dev/zero | tr '\0' a >"$f"
   page_password_ok "$f"
   for fmt in '' 'a\nb' 'a\rb' 'a\000b' 'ab\n'; do
     # shellcheck disable=SC2059 # the format is the fixture
     printf "$fmt" >"$f"
     if page_password_ok "$f"; then echo "taken: $fmt"; return 1; fi
   done
-  head -c 1025 /dev/zero | tr '\0' a >"$f"
+  # libxcrypt refuses 512 bytes or more (auth.py MAX_PASSWORD).
+  head -c 512 /dev/zero | tr '\0' a >"$f"
   run page_password_ok "$f"
   [ "$status" -ne 0 ]
 }

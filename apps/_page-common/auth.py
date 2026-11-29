@@ -15,12 +15,18 @@ Which password opens the page (Checker):
   - only when root has no password hash at all (the field is empty, or only "!" and "*": "!", "*",
     "!!", "!*"), the install password, whose hash the install wrote to
     /etc/vps-apps-auth/install.hash (root:vps-apps-auth 0640). While root has a password, the
-    install password is refused.
+    install password is refused. Once this service has seen any root hash (usable, locked or
+    expired), it notes so in SEEN, in its own state directory (StateDirectory=, 0700, the one host
+    path it may write), and never takes the install password again, even after root's password is removed
+    (passwd -d) and before rc update deletes the old install hash. A note it cannot write is kept
+    in memory until a restart; one it cannot read counts as there.
+  - Nothing when the shadow file has no root line: that is a broken file, not a root without a
+    password, so it is "unavailable", never the install password.
   - Nothing at all when root's password is locked ("!" or "*" in front of a hash, as passwd -l and
     usermod -L leave it): locking root's password must never bring the install password back. Nor
     when root's account or password has expired by the dates in /etc/shadow (shadow(5), as
     pam_unix reads them): an expired account, a password past its inactive days, or a password
-    that must be changed first (last change 0, or older than its maximum age). Over SSH such a
+    that must be changed first (last change 0, or as old as its maximum age). Over SSH such a
     password asks for a new one; the page cannot, so it says so and checks nothing.
 Both are checked with libxcrypt's crypt(3) through ctypes, which takes every hash Ubuntu writes
 (yescrypt "$y$", Ubuntu 24.04's default, SHA-512 "$6$") and bcrypt "$2a$" (the hash older runner
@@ -32,16 +38,27 @@ The limit on wrong passwords lives here, the one place every check goes through 
 numbers are below, in one place. The state is in memory: a restart of this service (systemctl
 restart vps-apps-auth, which is also how the owner lifts a lock early) forgets every lock and count.
 
-How the brake keeps one guess per brake period without starving the owner: nothing here ever
-sleeps. The service answers one connection after another; while the brake is on, it checks at most
-one password per brake period for the whole server, and a check that comes before the next one is
-due is answered at once with "busy" and the seconds to wait, without crypt and without counting.
-A locked address, and a client that hung up before its turn, are answered or dropped at once as
-well. So every answer comes within one crypt call, nobody's check waits behind a sleeping one, and
-the page's connection slots are never held by the brake. What no design can give is a guaranteed
-turn to the owner during an attack that takes every slot: until a password is checked, the owner
-and an attacker look the same. The owner then waits for a free slot, or restarts the service over
-SSH, which ends the brake.
+How the brake keeps one guess per brake period: nothing here ever sleeps. The service answers one
+connection after another; while the brake is on, it checks at most one password per brake period
+for the whole server, and a check that comes before the next one is due is answered at once with
+"busy" and the seconds to wait, without crypt and without counting. A locked address, and a client
+that hung up before its turn, are answered or dropped at once as well. So every answer comes within
+one crypt call, nobody's check waits behind a sleeping one, and the page's connection slots are
+never held by the brake.
+
+The turn goes to whoever asks first once it is due, and a "busy" costs an attacker nothing, so an
+attacker who asks from many addresses several times a second takes nearly every turn. Two things
+follow:
+  - An address that logged in within TRUST_FOR (an IPv4 address or an IPv6 /64, the limiter's key)
+    skips the brake: its check runs at once and neither takes nor moves the brake's turn. It keeps
+    its own limit (MAX_FAILURES, then the doubling locks), and one wrong password from it ends its
+    trust until its next right one. Nobody gets in this set without the password; someone who
+    shares the owner's address (the same NAT) gets one check past the brake after each of the
+    owner's logins, and never more than the address's own limit. The set is in memory, at most
+    MAX_TRUSTED addresses, the oldest out first, so a restart of this service forgets it.
+  - Anyone else under such an attack (a first-time visitor, the owner from a new address, or after
+    a restart of this service) is told to wait and may not get a turn. Over SSH,
+    systemctl restart vps-apps-auth ends the brake; SSH is the other way in.
 
 The protocol: one JSON object on one line, at most MAX_REQUEST bytes, answered by one JSON line.
   {"op": "check", "address": "<client IP>", "password": "<password>"}
@@ -58,7 +75,7 @@ The log (stderr, so the journal, which stamps the time) gets the client address 
 nothing else. The password is never logged, written or put in argv or the environment.
 
 Command line (as root on the host, or by the service unit):
-  auth.py serve [--listen PATH] [--shadow PATH] [--install-hash PATH]
+  auth.py serve [--listen PATH] [--shadow PATH] [--install-hash PATH] [--seen PATH]
   auth.py hash          the password on stdin, a new yescrypt hash on stdout
   auth.py root-state [--shadow PATH]   prints usable, none, locked, expired or unreadable
   auth.py ping [--socket PATH] [--timeout SECONDS]
@@ -109,13 +126,22 @@ BRAKE = (
 # The most addresses kept in memory. Past it, a new address is not tracked on its own (the brake
 # still counts its failures).
 MAX_TRACKED = 10000
-# The largest request, the longest password, and how long a client may take to send its request.
+# An address that logged in skips the brake for this long after its last right password, and the
+# most such addresses kept, the oldest out first (see above).
+TRUST_FOR = 30 * 24 * 3600
+MAX_TRUSTED = 1000
+# The largest request, and how long a client may take to send its request.
 MAX_REQUEST = 4096
-MAX_PASSWORD = 1024
 READ_TIMEOUT = 5
+# The longest password, in bytes: libxcrypt refuses a passphrase of CRYPT_MAX_PASSPHRASE_SIZE (512)
+# bytes or more (crypt.h), so no hash can hold a longer one. page.sh (VA_PAGE_MAX_PASSWORD) and the
+# login form (pagelib.MAX_PASSWORD) take the same.
+MAX_PASSWORD = 511
 
 SHADOW = "/etc/shadow"
 INSTALL_HASH = "/etc/vps-apps-auth/install.hash"
+# The note that root has had a password hash, in the service's StateDirectory=.
+SEEN = "/var/lib/vps-apps-auth/root-had-password"
 SOCKET = "/run/vps-apps-auth/auth.sock"
 MAX_FILE = 1 << 20
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
@@ -194,17 +220,19 @@ def shadow_days(value):
 
 def expired(fields, today):
     """Whether pam_unix would refuse this shadow entry by its dates, or ask for a new password
-    before anything else (passverify.c, check_shadow_expiry): the account expired, or the password
-    must be changed (last change 0, or older than its maximum age; a password past its inactive
-    days is older than that too). Fields that are missing or empty set no limit; every one is
-    checked to be a day count."""
+    before anything else (modules/pam_unix/passverify.c, check_shadow_expiry, in linux-pam 1.6.0
+    and later: "if (passed >= spent->sp_max)" with passed = curdays - sp_lstchg): the account
+    expired, or the password must be changed (last change 0, or as old as its maximum age; a
+    password past its inactive days is older than that too). linux-pam 1.5.3, Ubuntu 24.04's,
+    compares with ">", a day later; this takes the stricter one. Fields that are missing or empty
+    set no limit; every one is checked to be a day count."""
     fields = list(fields) + [""] * 9
     last, _, max_age, _, _, expire = (shadow_days(f) for f in fields[2:8])
     if expire is not None and today >= expire:
         return True
     if last == 0:
         return True
-    return last is not None and max_age is not None and today - last > max_age
+    return last is not None and max_age is not None and today - last >= max_age
 
 
 def read_small(path):
@@ -218,29 +246,29 @@ def read_small(path):
 class Checker:
     """Which password opens the page, and whether this one is it."""
 
-    def __init__(self, crypt, shadow=SHADOW, install_hash=INSTALL_HASH, today=None):
+    def __init__(self, crypt, shadow=SHADOW, install_hash=INSTALL_HASH, today=None, seen=SEEN):
         self.crypt = crypt
         self.shadow = shadow
         self.install_hash = install_hash
         self.today = today or (lambda: int(time.time() // 86400))
+        self.seen = seen
+        self.seen_here = False
 
     def root_fields(self):
-        """root's fields in the shadow file, None without a root line. Fails (OSError, ValueError)
-        when the file cannot be read: the caller then answers unavailable, and never falls back to
-        the install password."""
+        """root's fields in the shadow file. Fails (OSError, ValueError) when the file cannot be
+        read or has no root line: the caller then answers unavailable, and never falls back to the
+        install password."""
         for line in read_small(self.shadow).splitlines():
             fields = line.split(":")
             if fields[0] == "root":
                 return fields
-        return None
+        raise ValueError("no root line")
 
     def root_state(self):
-        """(state, hash): "usable" with root's hash; "none" when root has no hash at all (or no
-        line); "locked" for a hash behind "!" or "*"; "expired" by the dates (expired()). Fails as
-        root_fields does, and with ValueError for dates that are not day counts."""
+        """(state, hash): "usable" with root's hash; "none" when root has no hash at all; "locked"
+        for a hash behind "!" or "*"; "expired" by the dates (expired()). Fails as root_fields
+        does, and with ValueError for dates that are not day counts."""
         fields = self.root_fields()
-        if fields is None:
-            return "none", None
         field = fields[1] if len(fields) > 1 else ""
         if no_hash(field):
             return "none", None
@@ -256,13 +284,39 @@ class Checker:
         why there is none: "none" (nothing to check), "locked" or "expired"."""
         state, root = self.root_state()
         if state != "none":
+            self.note_root_hash()
             return state, root
+        if self.root_had_hash():
+            return "none", None
         try:
             lines = read_small(self.install_hash).splitlines()
         except FileNotFoundError:
             return "none", None
         install = lines[0].strip() if lines else ""
         return ("usable", install) if usable(install) else ("none", None)
+
+    def note_root_hash(self):
+        """Notes, once, that root has had a password hash (SEEN, 0600 by the unit's UMask)."""
+        if self.seen_here:
+            return
+        self.seen_here = True
+        try:
+            os.close(os.open(self.seen, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        except OSError:
+            pass
+
+    def root_had_hash(self):
+        """Whether root has had a password hash: noted here, or in SEEN by this or an earlier run.
+        A note that cannot be read counts as there."""
+        if self.seen_here:
+            return True
+        try:
+            os.lstat(self.seen)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
     def matches(self, password, stored):
         return self.crypt.matches(password, stored)
@@ -279,6 +333,8 @@ class Limiter:
         self.recent = collections.deque(maxlen=max(n for n, _, _ in BRAKE) + 1)
         # While the brake is on, no password is checked before this time.
         self.next_check = 0.0
+        # key -> time of its last right password, the oldest first: these skip the brake.
+        self.trusted = collections.OrderedDict()
 
     @staticmethod
     def key(address):
@@ -325,12 +381,22 @@ class Limiter:
             return 0
         return math.ceil(self.next_check - now)
 
-    def failed(self, key, now):
+    def is_trusted(self, key, now):
+        """Whether the address logged in within TRUST_FOR, so its check skips the brake."""
+        last = self.trusted.get(key)
+        if last is not None and now - last > TRUST_FOR:
+            del self.trusted[key]
+            return False
+        return last is not None
+
+    def failed(self, key, now, trusted=False):
         """Records a wrong password; returns the seconds of the lock it starts, 0 when none. While
-        the brake is on (this failure included), the next check is due one brake period later."""
+        the brake is on (this failure included), the next check is due one brake period later,
+        unless this check skipped the brake (trusted). Either way the address is trusted no more."""
+        self.trusted.pop(key, None)
         self.recent.append(now)
         brake = self.brake(now)
-        if brake:
+        if brake and not trusted:
             self.next_check = now + brake
         e = self.entries.get(key)
         if e is None:
@@ -347,8 +413,13 @@ class Limiter:
         e[2] = now + lock
         return lock
 
-    def succeeded(self, key):
+    def succeeded(self, key, now):
+        """A right password: the address starts over, and skips the brake for TRUST_FOR."""
         self.entries.pop(key, None)
+        self.trusted.pop(key, None)
+        self.trusted[key] = now
+        while len(self.trusted) > MAX_TRUSTED:
+            self.trusted.popitem(last=False)
 
 
 class Service:
@@ -392,7 +463,8 @@ class Service:
         if left:
             self.log(shown, "locked")
             return {"result": "locked", "retry_after": left}
-        wait = self.limiter.wait(now)
+        trusted = self.limiter.is_trusted(key, now)
+        wait = 0 if trusted else self.limiter.wait(now)
         if wait:
             self.log(shown, "busy")
             return {"result": "busy", "retry_after": wait}
@@ -416,10 +488,10 @@ class Service:
             self.log(shown, "unavailable")
             return {"result": "unavailable"}
         if ok:
-            self.limiter.succeeded(key)
+            self.limiter.succeeded(key, self.clock())
             self.log(shown, "ok")
             return {"result": "ok", "fingerprint": self.fingerprint(stored)}
-        lock = self.limiter.failed(key, self.clock())
+        lock = self.limiter.failed(key, self.clock(), trusted)
         self.log(shown, "failed")
         return {"result": "failed", "retry_after": lock} if lock else {"result": "failed"}
 
@@ -530,6 +602,7 @@ def main(argv):
     s.add_argument("--listen", help="bind this socket path (tests); the unit gets its socket from systemd")
     s.add_argument("--shadow", default=SHADOW)
     s.add_argument("--install-hash", default=INSTALL_HASH)
+    s.add_argument("--seen", default=SEEN)
     sub.add_parser("hash")
     r = sub.add_parser("root-state")
     r.add_argument("--shadow", default=SHADOW)
@@ -566,7 +639,7 @@ def main(argv):
         listener.bind(args.listen)
         listener.listen(16)
     clock = time.monotonic
-    service = Service(Checker(Crypt(), args.shadow, args.install_hash), Limiter(clock), clock)
+    service = Service(Checker(Crypt(), args.shadow, args.install_hash, seen=args.seen), Limiter(clock), clock)
     print("vps-apps-auth: ready", file=sys.stderr, flush=True)
     serve(listener, service)
     return 0

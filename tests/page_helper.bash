@@ -22,7 +22,8 @@ start_auth() {
   mkdir -p "$(dirname "$1")"
   rm -f "$1"
   python3 -I -B "$ROOT_DIR/apps/_page-common/auth.py" serve --listen "$1" --shadow "$BATS_TEST_TMPDIR/shadow" \
-    --install-hash "$(p /etc/vps-apps-auth/install.hash)" 2>"$BATS_TEST_TMPDIR/auth.log" 3>&- &
+    --install-hash "$(p /etc/vps-apps-auth/install.hash)" --seen "$BATS_TEST_TMPDIR/root-had-password" \
+    2>"$BATS_TEST_TMPDIR/auth.log" 3>&- &
   AUTH_PID=$!
   for _ in $(seq 100); do
     [ -S "$1" ] && return 0

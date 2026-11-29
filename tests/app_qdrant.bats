@@ -364,7 +364,8 @@ merged_config() {
   # Comments aside: they name the password check the server page asks. The key check of the exposed
   # file names the setting it looks for, in its pattern and its message, and holds no key.
   refute_grep -qiE 'API_KEY|api-key|jwt|password' <(cat "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" | grep -v '^\s*#' |
-    grep -vF -e 'case "$$line" in "  api_key: '"'"'"?*"'"'"'") ok=yes ;; esac' -e 'without its API key: $${f:-the settings file} has no api_key')
+    grep -vF -e 'case "$$line" in "  api_key: '"'"'"$$h"'"'"'") ok=yes ;; esac' \
+      -e 'without its API key: $${f:-the settings file} has no api_key of 64 hex characters, the form the install writes')
   [ "$(grep -ciE 'api_key' "$APP_DIR/compose.expose.yml" | head -n 1)" -le 3 ]
   app_prepare
   refute_grep -qi 'key' "$DATA/.env"
@@ -426,7 +427,7 @@ merged_config() {
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
 }
 
-@test "exposed, Qdrant refuses to start unless its settings file has an api_key, then runs the image's command" {
+@test "exposed, Qdrant refuses to start unless its settings file has an api_key of 64 hex characters, then runs the image's command" {
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.qdrant.entrypoint[0:2] | join(" ")' <<<"$cfg")" = "/bin/sh -c" ]
@@ -441,7 +442,7 @@ merged_config() {
   key_check() { sh -c "$script" vps-apps-key-check echo started --config-path "$f"; }
   run key_check
   [ "$status" -eq 78 ]
-  [[ "$output" == *"Qdrant is not started on the internet without its API key: $f has no api_key"* ]]
+  [[ "$output" == *"Qdrant is not started on the internet without its API key: $f has no api_key of 64 hex characters, the form the install writes"* ]]
   qdrant_config_body >"$f"
   run key_check
   [ "$status" -eq 78 ]
@@ -451,12 +452,19 @@ merged_config() {
   printf "log_level: INFO\n# api_key: 'x'\n api_key: 'x'\n" >"$f"
   run key_check
   [ "$status" -eq 78 ]
-  printf '%s' "$KEY32" >"$BATS_TEST_TMPDIR/key"
+  # Only the form the install writes (32 random bytes in hex) starts Qdrant: not any other value.
+  hex="$(printf '0123456789abcdef%.0s' 1 2 3 4)"
+  for bad in x "$KEY32" "${hex%?}" "${hex}0" "${hex%?}A" "${hex%?} " "${hex%?}'"; do
+    printf "service:\n  api_key: '%s'\n" "$bad" >"$f"
+    run key_check
+    [ "$status" -eq 78 ] || { echo "started with: $bad"; return 1; }
+  done
+  printf '%s' "$hex" >"$BATS_TEST_TMPDIR/key"
   qdrant_config_body "$BATS_TEST_TMPDIR/key" >"$f"
   run key_check
   [ "$status" -eq 0 ]
   [ "$output" = "started --config-path $f" ]
-  [[ "$output" != *"$KEY32"* ]]
+  [[ "$output" != *"$hex"* ]]
   # Without --config-path there is no file to check.
   run sh -c "$script" vps-apps-key-check echo started
   [ "$status" -eq 78 ]
@@ -1059,10 +1067,11 @@ py_class() {
   # The install password does not open the page while root has a password.
   page_login "$PAGE_URL" /_server "$KEY32"
   [ "$LOGIN_CODE" = 401 ]
-  # It does where root has none.
+  # Nor once root's password is removed: root has had one, so the page takes no install password.
   fake_shadow '!'
   page_login "$PAGE_URL" /_server "$KEY32"
-  [ "$LOGIN_CODE" = 303 ]
+  [ "$LOGIN_CODE" = 503 ]
+  [ -e "$BATS_TEST_TMPDIR/root-had-password" ]
   refute_grep -qF "$key" "$PAGE_LOG" "$BATS_TEST_TMPDIR/auth.log"
 }
 
