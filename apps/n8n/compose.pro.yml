@@ -40,10 +40,14 @@ services:
   # into its own ~/.n8n/nodes when the main process tells it to (handleInstallEvent in
   # https://github.com/n8n-io/n8n/blob/n8n%402.49.8/packages/cli/src/modules/community-packages/community-packages.service.ts),
   # so a folder shared with n8n is written by three installs at once and ends up broken. The
-  # anonymous volume is one per worker container and compose keeps it when it recreates the
-  # container; a worker that starts without the package installs it again
-  # (N8N_REINSTALL_MISSING_PACKAGES). In queue mode binary data lives in the database, not in this
-  # folder.
+  # workers' volumes replace n8n's (!override) with one anonymous volume at /home/node, the folder
+  # that holds ~/.n8n: one per worker container, filled from the image with its owner, and kept by
+  # compose when it recreates the container. It is not at /home/node/.n8n itself, because compose
+  # gives an anonymous volume the old container's mount at the same path when it recreates it
+  # (buildContainerMountOptions in https://github.com/docker/compose/blob/v5.8.1/pkg/compose/create.go),
+  # and on a server installed earlier that mount is n8n's shared volume. A worker that starts
+  # without a package installs it again (N8N_REINSTALL_MISSING_PACKAGES). In queue mode binary
+  # data lives in the database, not in this folder.
   n8n-worker:
     extends:
       file: compose.yml
@@ -55,8 +59,8 @@ services:
       # https://docs.n8n.io/deploy/host-n8n/configure-n8n/scaling/enable-queue-mode
       QUEUE_HEALTH_CHECK_ACTIVE: "true"
       N8N_WORKER_SERVER_ADDRESS: 127.0.0.1
-    volumes:
-      - /home/node/.n8n
+    volumes: !override
+      - /home/node
     # Ready once the worker is connected to the database and Valkey. A worker that installs its
     # community packages first starts its health server after that, hence the long start period.
     healthcheck:

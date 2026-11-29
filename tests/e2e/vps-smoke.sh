@@ -714,7 +714,7 @@ for i in $(seq 40); do
   sleep 5
 done
 m="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
-  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Name}}{{println}}{{end}}{{end}}' "$c"
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/home/node"}}{{.Name}}{{println}}{{end}}{{end}}' "$c"
 done | sort -u | grep -c .)"
 shared="$(for c in $(docker ps -q --filter label=com.docker.compose.service=n8n-worker); do
   docker inspect -f '{{range .Mounts}}{{println .Name}}{{end}}' "$c"

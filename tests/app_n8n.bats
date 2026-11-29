@@ -1189,9 +1189,12 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   [ "$(jq -c '[.services.n8n.volumes[] | {type, source, target}]' <<<"$cfg")" = \
     '[{"type":"volume","source":"n8n_data","target":"/home/node/.n8n"}]' ]
-  # One anonymous volume at the n8n folder: one per worker container, kept when compose recreates it.
+  # One anonymous volume, one per worker container and kept when compose recreates it, at the folder
+  # that holds ~/.n8n. Not at ~/.n8n itself: on recreate compose hands an anonymous volume the old
+  # container's mount at the same path, which on a server installed earlier is n8n_data.
   [ "$(jq -c '[.services["n8n-worker"].volumes[] | {type, source, target}]' <<<"$cfg")" = \
-    '[{"type":"volume","source":null,"target":"/home/node/.n8n"}]' ]
+    '[{"type":"volume","source":null,"target":"/home/node"}]' ]
+  grep -qF 'volumes: !override' "$APP_DIR/compose.pro.yml"
   [ "$(jq -r '[.services[] | (.volumes // [])[] | select(.source == "n8n_data")] | length' <<<"$cfg")" = 1 ]
 }
 
