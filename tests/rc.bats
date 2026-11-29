@@ -841,7 +841,11 @@ APP
   : >"$DATA/.env"
   run "$RC" restart
   [ "$status" -eq 0 ]
-  grep -qE "^compose -f .*/n8n/compose\.yml -f .*/n8n/compose\.expose\.yml --env-file .*/opt/vps-apps-data/n8n/\.env restart$" "$STUB_TMP/docker.log"
+  # stop, then start: the app goes down before its database, and comes up after it.
+  grep -qE "^compose -f .*/n8n/compose\.yml -f .*/n8n/compose\.expose\.yml --env-file .*/opt/vps-apps-data/n8n/\.env stop$" "$STUB_TMP/docker.log"
+  [ "$(grep -nE ' stop$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" -lt "$(grep -nE ' start$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)" ]
+  run grep -cE ' restart$' "$STUB_TMP/docker.log"
+  [ "$output" = 0 ]
   grep -qxF 'check app.example.com' "$STUB_TMP/ready.log"
   [ "${lines[-1]}" = ready ]
   # The proxy and the images are left alone.
@@ -855,7 +859,7 @@ APP
   [ "$status" -eq 1 ]
   [[ "$output" == *"does not answer on https://app.example.com"* ]]
   [[ "$output" == *"rc logs"* ]]
-  grep -q restart "$STUB_TMP/docker.log"
+  grep -q ' start$' "$STUB_TMP/docker.log"
 }
 
 @test "rc restart refuses while the install is still running, and touches nothing" {
@@ -883,7 +887,7 @@ APP
   printf '%s' failed:ready-check >"$STATE/public/.well-known/rarecloud-app-status"
   run "$RC" restart
   [ "$status" -eq 0 ]
-  grep -q ' restart$' "$STUB_TMP/docker.log"
+  grep -q ' start$' "$STUB_TMP/docker.log"
 }
 
 @test "rc restart takes no argument and RC_RESTART_WAIT must be a number" {
@@ -942,7 +946,7 @@ STUB
   grep -qE -- "--resolve app\.example\.com:443:127\.0\.0\.1 .*https://app\.example\.com/" "$STUB_TMP/curl.log"
   [[ "$output" == *"the runner service itself was not restarted"* ]]
   [[ "$output" == *"systemctl restart vps-apps-ghrunner.service"* ]]
-  grep -q ' restart$' "$STUB_TMP/docker.log"
+  grep -q ' start$' "$STUB_TMP/docker.log"
 }
 
 @test "rc restart on a GitLab runner server restarts the runner's container and needs no unit" {

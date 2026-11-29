@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # rc restart. Sourced by bin/rc.
 
-# rc_restart: restart the app's containers (docker compose restart: the same containers with the
-# same settings, so nothing is pulled or recreated) and wait, bounded, until rc_restart_check
-# passes. Refused while the install still runs, and before the app serves on its domain.
+# rc_restart: restart the app's containers (docker compose stop, then start: the same containers
+# with the same settings, so nothing is pulled or recreated) and wait, bounded, until
+# rc_restart_check passes. Stop and start, not restart: stop takes the services down in dependency
+# order, the app before its database, so a running execution is not cut off by its database going
+# away first; restart stops them all at once. Refused while the install still runs, and before the app serves on its domain.
 # RC_RESTART_WAIT is the wait in seconds (default 300, digits only).
 rc_restart() {
   local file status="" wait="${RC_RESTART_WAIT:-300}" deadline
@@ -20,8 +22,13 @@ rc_restart() {
     exit 1
   fi
   rc_require_serving
-  rc_compose restart
+  rc_compose stop
+  rc_compose start
   echo "restarted, waiting until the app answers on https://$VA_HOST"
+  if [ "$VA_APP" = docker ]; then
+    # On a Docker server the stack is only the installer's page.
+    echo "your own containers were not restarted: docker restart <name> restarts one (rc status lists them)"
+  fi
   if [ "$VA_APP" = ghrunner ]; then
     # The GitHub runner runs from its own systemd unit, outside the compose stack.
     echo "the runner service itself was not restarted: systemctl restart ${VA_GH_RUNNER_UNIT:-vps-apps-ghrunner.service} restarts it"
