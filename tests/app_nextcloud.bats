@@ -273,16 +273,6 @@ occ_calls() {
   grep -F ' exec ' "$DLOG" | grep -cF -- "$1" || true
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -291,7 +281,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -372,6 +362,7 @@ merged_config() {
 # --- the compose files ------------------------------------------------------------------------------
 
 @test "before exposure only Nextcloud is published, on the loopback port 8080, with no caddy label" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = "cron,nextcloud,postgres,valkey" ]
@@ -387,6 +378,7 @@ merged_config() {
 }
 
 @test "after exposure nothing is published; Nextcloud joins web with the caddy labels, the rest stays internal" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   for s in nextcloud postgres valkey cron; do
@@ -410,6 +402,7 @@ merged_config() {
 }
 
 @test "Nextcloud and cron run the same image on the same volume and share the Valkey settings" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   vpw="$(sed -n 's/^VALKEY_PASSWORD=//p' "$DATA/.env")"
@@ -427,6 +420,7 @@ merged_config() {
 }
 
 @test "the Nextcloud containers get no install or database variable: no auto-install, no prefilled installer" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services.nextcloud.environment | keys | join(",")' <<<"$cfg")" = "APACHE_DISABLE_REWRITE_IP,REDIS_HOST,REDIS_HOST_PASSWORD" ]
@@ -444,6 +438,7 @@ merged_config() {
 }
 
 @test "without VALKEY_PASSWORD or POSTGRES_PASSWORD in the .env, compose refuses the stack" {
+  need_real_docker
   app_prepare
   for key in VALKEY_PASSWORD POSTGRES_PASSWORD; do
     cp "$DATA/.env" "$BATS_TEST_TMPDIR/env.keep"
@@ -462,6 +457,7 @@ valkey_cmd() {
 }
 
 @test "Valkey gets requirepass on stdin through its own entrypoint, never as an argument" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services.valkey.command[0:2] | join(" ")' <<<"$cfg")" = "sh -c" ]

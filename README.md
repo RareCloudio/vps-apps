@@ -468,6 +468,7 @@ The website link is optional; leave out `, [Your Company](https://example.com)` 
 <!-- Contributors: one line each, in the form above, newest at the end. -->
 
 - George ([@SysNestor](https://github.com/SysNestor)), [NetworkWhois](https://networkwhois.com): installation troubleshooting documentation.
+- Catalin D. ([@catalingmn](https://github.com/catalingmn)), [KubeSage](https://kubesage.com): a local test runner that passes, and tests that skip without Docker.
 
 ## License
 

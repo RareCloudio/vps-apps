@@ -66,16 +66,6 @@ OWNER_OK='{"data":{"email":"admin@n.example.com","firstName":"Admin"}}'
 SETTINGS_NO_SETUP='{"data":{"userManagement":{"showSetupOnFirstLoad":false}}}'
 SETTINGS_SETUP='{"data":{"userManagement":{"showSetupOnFirstLoad":true}}}'
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -84,7 +74,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -165,6 +155,7 @@ merged_config() {
 }
 
 @test "pro mode config has n8n, two workers, postgres and valkey in queue mode" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.setup.yml)"
   [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = "n8n,n8n-worker,postgres,valkey" ]
@@ -178,6 +169,7 @@ merged_config() {
 }
 
 @test "n8n and its workers run on UTC, from GENERIC_TIMEZONE and TZ in the .env" {
+  need_real_docker
   # The shell's own values would win over the .env in compose; keep the test about the .env.
   unset TZ GENERIC_TIMEZONE
   VA_MODE=pro app_prepare
@@ -203,6 +195,7 @@ N8N_SECURITY_SETTINGS=(N8N_BLOCK_ENV_ACCESS_IN_NODE=true N8N_GIT_NODE_DISABLE_BA
   N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true N8N_SKIP_AUTH_ON_OAUTH_CALLBACK=false)
 
 @test "n8n and its workers get the 2.x security settings explicitly, from the .env" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   for kv in "${N8N_SECURITY_SETTINGS[@]}"; do
@@ -222,6 +215,7 @@ N8N_SECURITY_SETTINGS=(N8N_BLOCK_ENV_ACCESS_IN_NODE=true N8N_GIT_NODE_DISABLE_BA
 }
 
 @test "starter mode config has neither valkey nor EXECUTIONS_MODE" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = "n8n,postgres" ]
@@ -230,6 +224,7 @@ N8N_SECURITY_SETTINGS=(N8N_BLOCK_ENV_ACCESS_IN_NODE=true N8N_GIT_NODE_DISABLE_BA
 }
 
 @test "the setup override publishes loopback 5678 and has no caddy labels" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.setup.yml)"
   [ "$(jq -r '.services.n8n.ports[0] | "\(.host_ip):\(.published):\(.target)"' <<<"$cfg")" = "127.0.0.1:5678:5678" ]
@@ -239,6 +234,7 @@ N8N_SECURITY_SETTINGS=(N8N_BLOCK_ENV_ACCESS_IN_NODE=true N8N_GIT_NODE_DISABLE_BA
 }
 
 @test "the expose override keeps the default network, joins web, labels the host and publishes no port" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.n8n.networks | keys | join(",")' <<<"$cfg")" = "default,web" ]
@@ -267,6 +263,7 @@ N8N_SECURITY_SETTINGS=(N8N_BLOCK_ENV_ACCESS_IN_NODE=true N8N_GIT_NODE_DISABLE_BA
 }
 
 @test "pro mode: Valkey requires the generated password, and n8n and the workers send it" {
+  need_real_docker
   VA_MODE=pro app_prepare
   pw="$(sed -n 's/^VALKEY_PASSWORD=//p' "$DATA/.env")"
   [[ "$pw" =~ ^[0-9a-f]{64}$ ]]
@@ -292,6 +289,7 @@ valkey_cmd() {
 }
 
 @test "Valkey gets requirepass on stdin through its own entrypoint, never as an argument" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.setup.yml)"
   [ "$(jq -r '.services.valkey.command | length' <<<"$cfg")" = 3 ]
@@ -313,6 +311,7 @@ valkey_cmd() {
 }
 
 @test "the Valkey healthcheck authenticates through REDISCLI_AUTH and needs PONG" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.setup.yml)"
   [ "$(jq -r '.services.valkey.healthcheck.test[0]' <<<"$cfg")" = CMD-SHELL ]
@@ -1129,6 +1128,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
   N8N_COMPRESSION_NODE_MAX_DECOMPRESSED_SIZE_BYTES=2147483648 N8N_COMPRESSION_NODE_MAX_ZIP_ENTRIES=5000)
 
 @test "n8n and its workers get the webhook URL as N8N_WEBHOOK_URL, never the deprecated WEBHOOK_URL" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   for s in n8n n8n-worker; do
@@ -1144,6 +1144,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
 }
 
 @test "the settings whose default n8n will change keep today's value, from the .env" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   for kv in "${N8N_DEFAULTS_KEPT[@]}"; do
@@ -1161,6 +1162,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
 }
 
 @test "the first login shows no personalization survey; telemetry, version notices, templates and the usage page stay n8n's own" {
+  need_real_docker
   app_prepare
   grep -qxF N8N_PERSONALIZATION_ENABLED=false "$DATA/.env"
   cfg="$(merged_config compose.yml compose.setup.yml)"
@@ -1173,6 +1175,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
 }
 
 @test "n8n and its workers reinstall a community package that is missing from their folder at start" {
+  need_real_docker
   VA_MODE=pro app_prepare
   grep -qxF N8N_REINSTALL_MISSING_PACKAGES=true "$DATA/.env"
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
@@ -1185,6 +1188,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
 }
 
 @test "pro mode: only n8n uses the n8n_data volume, and each worker has an n8n folder of its own" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   [ "$(jq -c '[.services.n8n.volumes[] | {type, source, target}]' <<<"$cfg")" = \
@@ -1199,6 +1203,7 @@ N8N_DEFAULTS_KEPT=(N8N_UNVERIFIED_PACKAGES_ENABLED=true N8N_RUNNERS_TASK_TIMEOUT
 }
 
 @test "pro mode: the workers answer a health check on their own loopback, n8n has none of it" {
+  need_real_docker
   VA_MODE=pro app_prepare
   cfg="$(merged_config compose.yml compose.pro.yml compose.expose.yml)"
   w='.services["n8n-worker"]'

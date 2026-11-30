@@ -181,16 +181,6 @@ stub_curl() {
   }
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -199,7 +189,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -357,6 +347,7 @@ with_login() {
 }
 
 @test "before exposure the page publishes nothing, has no label and is not on the proxy network" {
+  need_real_docker
   prepared
   refute_grep -qi 'caddy' "$APP_DIR/compose.yml"
   refute_grep -qE '^\s+ports:|external: true|^\s+- web$' "$APP_DIR/compose.yml"
@@ -368,6 +359,7 @@ with_login() {
 }
 
 @test "the page runs unprivileged: the page user, read-only root, no capabilities, no new privileges, small limits" {
+  need_real_docker
   prepared
   cfg="$(merged_config compose.yml)"
   [ "$(jq -r .services.page.user <<<"$cfg")" = "$ME_UID:$ME_GID" ]
@@ -382,6 +374,7 @@ with_login() {
 }
 
 @test "the page has no Docker socket: its only mounts are its code, the status and the auth socket read-only, and the inbox" {
+  need_real_docker
   prepared
   refute_grep -q 'docker.sock' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
   cfg="$(merged_config compose.yml)"
@@ -408,6 +401,7 @@ with_login() {
 }
 
 @test "after exposure the page is on the proxy network only, with two caddy labels and no basic auth, and publishes no port" {
+  need_real_docker
   mkdir -p "$(p /etc/vps-apps)"
   printf 'ci.example.org\n' >"$(p /etc/vps-apps/domains)"
   with_login
@@ -1096,9 +1090,10 @@ no_token_anywhere() {
     sleep 0.05
   done
   [ -e "$F/hung" ]
-  # systemd sends SIGTERM to every process of the unit.
-  kill -TERM "$pid"
-  pkill -TERM -P "$pid" || true
+  # systemd sends SIGTERM to every process of the unit at once: the ones there at that moment, not
+  # the jq the EXIT trap starts after it. A pkill after the kill could stop that jq too.
+  # shellcheck disable=SC2046 # one pid per word
+  kill -TERM "$pid" $(pgrep -P "$pid")
   wait "$pid" || true
   [ "$(jq -r .state "$DATA/status/status.json")" = failed ]
   [ "$(jq -r .message "$DATA/status/status.json")" = "The registration was interrupted. Send the form again." ]

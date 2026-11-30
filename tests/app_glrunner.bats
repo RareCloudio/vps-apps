@@ -146,16 +146,6 @@ stub_docker() {
   }
 }
 
-# The real docker, when the machine has one (the stub is first on PATH): merged config checks.
-real_docker() {
-  local d
-  while IFS= read -r d; do
-    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
-    [ -x "$d/docker" ] && { echo "$d/docker"; return 0; }
-  done < <(tr ':' '\n' <<<"$PATH")
-  return 1
-}
-
 # Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
 native_path() {
   if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
@@ -164,7 +154,7 @@ native_path() {
 merged_config() {
   local docker f
   local -a args=()
-  docker="$(real_docker)" || skip "no real docker on this machine"
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
   for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
   "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
 }
@@ -246,6 +236,7 @@ digest_of() {
 }
 
 @test "the runner container has the Docker socket and its config volume, and publishes nothing" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml)"
   [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = gitlab-runner,page ]
@@ -259,6 +250,7 @@ digest_of() {
 }
 
 @test "the page has no Docker socket and runs unprivileged, as for ghrunner, with the GitLab kind" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml)"
   [ "$(jq -r '[.services.page.volumes[].source | select(test("docker"))] | length' <<<"$cfg")" = 0 ]
@@ -277,6 +269,7 @@ digest_of() {
 }
 
 @test "after exposure the page alone joins the proxy network, with its own login; the runner stays off it" {
+  need_real_docker
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
