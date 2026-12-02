@@ -95,6 +95,7 @@ The contract is described at the top of `apps/docker/app.sh` and in `rc_load_app
 | `app_update_env <env> <out>` | `rc update`, optional | Writes what the `.env` becomes, for an app whose tag alone cannot keep it on one major version (`n8n`, `grafana`, `glrunner`). Without it, `rc update` re-resolves every image from its tag |
 | `app_update_host` | `rc update`, optional, first | Brings what the app keeps on the host (users, systemd units) up to what this code needs, on a server installed by an earlier release (the server page's apps). A failure stops `rc update` before anything else changes |
 | `app_update_check` | `rc update`, optional, last | Proves, once everything is up, that the app is still safe to face the internet (the server page's login). On a failure it leaves the app closed (the page stopped), and `rc update` fails |
+| `app_status` | `rc status`, optional, last | Prints the app's own lines after its containers, for what the customer must see on the server (`postgresql`: when its TLS certificate expires, with a warning under 14 days). Its failure does not fail `rc status` |
 
 Use the shared helpers instead of your own: `p <path>` around every path (the tests run in a temp
 root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`),

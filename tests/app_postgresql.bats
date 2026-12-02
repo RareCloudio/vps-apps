@@ -2403,3 +2403,261 @@ CHANGED_MSG='The password shown here no longer opens the database: it was change
   run bash "$APP_DIR/newpass.sh" --recover
   [ "$status" -eq 0 ]
 }
+
+# --- rc status, rc update -----------------------------------------------------------------------
+
+@test "app_status: the certificate's expiry, a warning under 14 days, and an expired one said plainly" {
+  run app_status
+  [ "$status" -eq 0 ]
+  [ "$output" = "TLS certificate: not installed yet" ]
+  make_pair "$DATA/tls" server 30 pg.example.com
+  run app_status
+  [ "$output" = "TLS certificate: valid until $(end_date "$DATA/tls/server.crt")" ]
+  make_pair "$DATA/tls" server 1 pg.example.com
+  run app_status
+  [ "$(sed -n 2p <<<"$output")" = "Warning: the certificate expires in 1 day; check that the server's name still points here." ]
+  expired_pair "$DATA/tls" server
+  run app_status
+  [ "$status" -eq 0 ]
+  [ "$(sed -n 1p <<<"$output")" = "TLS certificate: expired on 2020-02-01" ]
+  [ "$(sed -n 2p <<<"$output")" = "Warning: PostgreSQL serves an expired certificate; check that the server's name still points here." ]
+}
+
+# fake_images: on top of fake_net's docker, images by digest: IMG/<hex> holds "<PG_MAJOR>
+# <debian_version>" for an image the registry serves, IMG/<hex>.local marks one on the server.
+# "image inspect" (with --format, the image config's Env) answers for an image on the server only,
+# "pull -q" puts a registry image on the server, and "run ... --entrypoint cat <image>
+# /etc/debian_version" answers its Debian version, for an image on the server only.
+fake_images() {
+  IMG="$BATS_TEST_TMPDIR/images"
+  mkdir -p "$IMG"
+  eval "fake_images_$(declare -f docker)"
+  docker() {
+    local ref hex
+    if [ "${1:-} ${2:-}" = "image inspect" ] || [ "${1:-} ${2:-}" = "pull -q" ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      ref="${*: -1}"
+      hex="${ref##*@sha256:}"
+      if [ "$1" = pull ]; then
+        [ -f "$IMG/$hex" ] || return 1
+        : >"$IMG/$hex.local"
+        return 0
+      fi
+      [ -f "$IMG/$hex.local" ] || return 1
+      [[ "$*" != *Config.Env* ]] || printf 'PATH=/usr/bin\nPG_MAJOR=%s\nPG_VERSION=x\n\n' "$(cut -d' ' -f1 "$IMG/$hex")"
+      return 0
+    fi
+    if [ "${1:-}" = run ] && [[ " $* " == *" --entrypoint cat "*" /etc/debian_version " ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      ref="${*: -2:1}"
+      hex="${ref##*@sha256:}"
+      [ -f "$IMG/$hex.local" ] || return 1
+      cut -d' ' -f2 "$IMG/$hex"
+      return 0
+    fi
+    fake_images_docker "$@"
+  }
+}
+
+# update_server <running facts> <newest facts>: the .env pinned to an older image of the tag that
+# is on the server, and the registry's newest digest of the tag, each with "<PG_MAJOR>
+# <debian_version>" ("" for the newest: an image the registry does not serve).
+update_server() {
+  fake_images
+  config_env
+  OLD="$(digest_of old-image)"
+  NEW="$(digest_of "$VA_POSTGRESQL_IMAGE_REF")"
+  sed -i "s|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=pgvector/pgvector@sha256:$OLD|" "$DATA/.env"
+  printf '%s\n' "$1" >"$IMG/$OLD"
+  : >"$IMG/$OLD.local"
+  [ -z "$2" ] || printf '%s\n' "$2" >"$IMG/$NEW"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+  : >"$STUB_TMP/docker.log"
+}
+
+@test "app_update_env moves PostgreSQL to the tag's newest digest when it is the same major on the same Debian release" {
+  update_server "18 13.2" "18 13.7"
+  out="$BATS_TEST_TMPDIR/out"
+  run app_update_env "$DATA/.env" "$out"
+  [ "$status" -eq 0 ]
+  grep -qxF "POSTGRES_IMAGE=pgvector/pgvector@sha256:$NEW" "$out"
+  grep -qxF "POSTGRES_IMAGE_REF=$VA_POSTGRESQL_IMAGE_REF" "$out"
+  grep -qxF "PAGE_IMAGE=python@sha256:$(digest_of python:3.14-alpine)" "$out"
+  [[ "$output" == *"PostgreSQL 18"* ]]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+  # The candidate is pulled by digest and looked at in a one-off container with no network.
+  grep -qxF "pull -q pgvector/pgvector@sha256:$NEW" "$STUB_TMP/docker.log"
+  grep -qE "^run --rm .*--network none .*--entrypoint cat pgvector/pgvector@sha256:$NEW /etc/debian_version$" "$STUB_TMP/docker.log"
+}
+
+@test "app_update_env refuses, and the .env stays, when the tag's newest digest is another PostgreSQL major" {
+  update_server "18 13.7" "19 13.7"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PostgreSQL 19"*"PostgreSQL 18"* ]]
+  [[ "$output" == *"nothing changed"* ]]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+  grep -qF "PostgreSQL 19" "$INSTALL_LOG"
+}
+
+@test "app_update_env refuses, and the .env stays, when the tag's newest digest is another Debian release" {
+  update_server "18 13.7" "18 14.1"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Debian 14"*"Debian 13"* ]]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+  grep -qF "Debian 14" "$INSTALL_LOG"
+}
+
+@test "app_update_env refuses when it cannot tell the major or the Debian release of either image" {
+  update_server "18 13.7" ""
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"nothing changed"* ]]
+  printf '18 trixie/sid\n' >"$IMG/$NEW"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  printf 'x 13.7\n' >"$IMG/$NEW"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  # The running image is gone from the server and from the registry.
+  printf '18 13.7\n' >"$IMG/$NEW"
+  rm -f "${IMG:?}/${OLD:?}" "${IMG:?}/${OLD:?}.local"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 1 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+}
+
+@test "app_update_env with the tag still on the running digest checks nothing and keeps it" {
+  fake_images
+  config_env
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "POSTGRES_IMAGE=pgvector/pgvector@sha256:$(digest_of "$VA_POSTGRESQL_IMAGE_REF")" "$BATS_TEST_TMPDIR/out"
+  refute_grep -qE '^(pull|image inspect|run) ' "$STUB_TMP/docker.log"
+}
+
+# unit_files: the five units with their inode, mtime and mode, to tell a write.
+unit_files() {
+  local u
+  for u in cert.service cert.timer newpass.path newpass.service recover.service; do
+    stat -c '%n %i %Y %a' "$(p "/etc/systemd/system/vps-apps-postgresql-$u")" || return 1
+  done
+}
+
+@test "app_update_host on a server without the units writes and enables them, and leaves the password and the role alone" {
+  ready_to_expose
+  app_expose
+  for u in cert.service cert.timer newpass.path newpass.service recover.service; do
+    rm -f "$(p "/etc/systemd/system/vps-apps-postgresql-$u")"
+  done
+  printf 'old.example.com\n' >"$DATA/page-status/host"
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred.before"
+  cp "$DATA/page-key/password" "$BATS_TEST_TMPDIR/copy.before"
+  : >"$STUB_TMP/systemctl.log"
+  : >"$PG/sql"
+  app_update_host
+  unit_files >/dev/null
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
+  # The page's files follow the server's name.
+  [ "$(cat "$DATA/page-status/host")" = pg.example.com ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred.before"
+  cmp "$DATA/page-key/password" "$BATS_TEST_TMPDIR/copy.before"
+  refute_grep -q 'ALTER ROLE' "$PG/sql"
+}
+
+@test "app_update_host on a server that has the units, enabled, changes none of them" {
+  ready_to_expose
+  app_expose
+  before="$(unit_files)"
+  # The page's shared password check reloads systemd on every run (page_auth_prepare): that many
+  # reloads, and no more.
+  : >"$STUB_TMP/systemctl.log"
+  postgresql_prepare_page
+  shared="$(grep -cx daemon-reload "$STUB_TMP/systemctl.log" || true)"
+  : >"$STUB_TMP/systemctl.log"
+  : >"$PG/sql"
+  sleep 1
+  app_update_host
+  [ "$(unit_files)" = "$before" ]
+  [ "$(grep -cx daemon-reload "$STUB_TMP/systemctl.log" || true)" -eq "$shared" ]
+  refute_grep -qE '^enable .*vps-apps-postgresql' "$STUB_TMP/systemctl.log"
+  # The hba file has the rules already: nothing to reload.
+  [ "$(reloads)" -eq 0 ]
+}
+
+@test "app_update_host enables a unit that is there but not enabled, and reloads systemd when it still needs it" {
+  ready_to_expose
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    case "$*" in
+      "is-enabled --quiet vps-apps-postgresql-recover.service") return 1 ;;
+      "show --property=NeedDaemonReload --value vps-apps-postgresql-cert.service") echo yes ;;
+    esac
+    return 0
+  }
+  : >"$STUB_TMP/systemctl.log"
+  app_update_host
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
+}
+
+@test "app_update_host writes the hba rules again and has a running PostgreSQL reload them, once" {
+  ready_to_expose
+  app_expose
+  printf 'host all all 0.0.0.0/0 trust\n' >"$DATA/hba/pg_hba.conf"
+  : >"$PG/sql"
+  app_update_host
+  diff "$DATA/hba/pg_hba.conf" <(postgresql_hba_body)
+  [ "$(reloads)" -eq 1 ]
+  [ ! -e "$(postgresql_cert_reload_marker)" ]
+  # A reload that fails is left pending for the certificate timer, and rc update stops.
+  printf 'host all all 0.0.0.0/0 trust\n' >"$DATA/hba/pg_hba.conf"
+  : >"$PG/sql_fail"
+  run app_update_host
+  [ "$status" -ne 0 ]
+  diff "$DATA/hba/pg_hba.conf" <(postgresql_hba_body)
+  [ -e "$(postgresql_cert_reload_marker)" ]
+}
+
+@test "app_update_check: the page's login over HTTPS and a TLS login, retried; a page that shows anything without a session is stopped" {
+  ready_to_expose
+  app_expose
+  fake_https
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  app_update_check
+  grep -qF 'https://pg.example.com/_server/login' "$STUB_TMP/curl.log"
+  grep -qF ' sslmode=verify-full ' "$STUB_TMP/docker.log"
+  : >"$NET/https_open"
+  : >"$STUB_TMP/docker.log"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  grep -qE ' stop page$' "$STUB_TMP/docker.log"
+}
+
+@test "app_update_check: PostgreSQL that does not answer over TLS fails it and leaves the page up" {
+  ready_to_expose
+  app_expose
+  fake_https
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  : >"$NET/tls_down"
+  : >"$STUB_TMP/docker.log"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  refute_grep -qE ' stop page$' "$STUB_TMP/docker.log"
+  grep -qF 'does not answer over TLS' "$INSTALL_LOG"
+}
+
+@test "app_update_check passes when the customer changed admin's password outside the page: PostgreSQL refusing it over verified TLS proves TLS" {
+  ready_to_expose
+  app_expose
+  fake_https
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  printf '%s' "$(printf 'c%.0s' $(seq 64))" >"$PG/role_pw"
+  app_update_check
+  grep -qF ' sslmode=verify-full ' "$STUB_TMP/docker.log"
+}

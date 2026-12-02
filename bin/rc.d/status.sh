@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # rc status. Sourced by bin/rc.
 
-# rc_status: the install status always; the app's containers only once there is something to ask
-# docker about. During the install the app's .env or docker itself may not exist yet, and rc
-# status must still answer and exit 0.
+# rc_status: the install status always; the app's containers, and the app's own lines (app_status),
+# only once there is something to ask docker about. During the install the app's .env or docker
+# itself may not exist yet, and rc status must still answer and exit 0.
 rc_status() {
   local file status=""
   [ "$#" -eq 0 ] || rc_usage
@@ -18,6 +18,12 @@ rc_status() {
     echo
     rc_load_app
     rc_compose ps
+    # What the app itself has to say (app_status, optional): PostgreSQL's certificate. Its failure
+    # does not fail rc status.
+    if declare -F app_status >/dev/null; then
+      echo
+      app_status || true
+    fi
     # On a Docker server the customer's own containers are the point of the server.
     if [ "$VA_APP" = docker ]; then
       echo

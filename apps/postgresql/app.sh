@@ -500,16 +500,50 @@ postgresql_cert_expiry_file() {
   printf '%s/page-status/cert-expiry' "$(app_data_dir)"
 }
 
+# postgresql_put_unit <path>: stdin as the unit file, mode 0644, replaced atomically, unless the
+# file already holds exactly that with that mode: then it is left alone. Sets
+# VA_POSTGRESQL_UNITS_WRITTEN=yes when it wrote.
+postgresql_put_unit() {
+  local tmp
+  tmp="$(mktemp "$(dirname "$1")/.unit.XXXXXX")" || return 1
+  if ! cat >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [ -f "$1" ] && cmp -s "$tmp" "$1" && [ "$(stat -c %a "$1")" = 644 ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if ! { chmod 0644 "$tmp" && mv -f "$tmp" "$1"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  VA_POSTGRESQL_UNITS_WRITTEN=yes
+}
+
+# postgresql_units_settled <unit...>: no unit file was written by this run (postgresql_put_unit) and
+# systemd has every one of these units as it is on disk (no daemon-reload pending for it).
+postgresql_units_settled() {
+  local u
+  [ -z "${VA_POSTGRESQL_UNITS_WRITTEN:-}" ] || return 1
+  for u in "$@"; do
+    [ "$(systemctl show --property=NeedDaemonReload --value "$u" 2>/dev/null)" != yes ] || return 1
+  done
+}
+
 # postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its timer, enabled.
 # The service runs as root (no User=): it reads the proxy's volume and gives the files to
 # PostgreSQL's uid. Twice a day is enough for certificates of 90 days and shorter, which Caddy
 # renews at a third of their life left; the random delay spreads the servers' runs, and Persistent
-# runs a missed one at the next boot. Rewritten whole on every run.
+# runs a missed one at the next boot. Each file is written only when it differs, and systemd is
+# reloaded and the timer enabled only when a file was written, systemd still has an older copy, or
+# the timer is not enabled, so on a server that has them (rc update) nothing changes.
 postgresql_install_cert_units() {
   local unit_dir
   unit_dir="$(p /etc/systemd/system)"
   mkdir -p "$unit_dir" || return 1
-  write_atomic "$unit_dir/vps-apps-postgresql-cert.service" 0644 <<'UNIT' || return 1
+  VA_POSTGRESQL_UNITS_WRITTEN=""
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-cert.service" <<'UNIT' || return 1
 [Unit]
 Description=vps-apps: give PostgreSQL the proxy's certificate for the server's name
 After=docker.service
@@ -520,7 +554,7 @@ ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh
 UMask=0077
 TimeoutStartSec=10min
 UNIT
-  write_atomic "$unit_dir/vps-apps-postgresql-cert.timer" 0644 <<'UNIT' || return 1
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-cert.timer" <<'UNIT' || return 1
 [Unit]
 Description=vps-apps: check the proxy's certificate for PostgreSQL twice a day
 
@@ -533,6 +567,10 @@ Unit=vps-apps-postgresql-cert.service
 [Install]
 WantedBy=timers.target
 UNIT
+  if postgresql_units_settled vps-apps-postgresql-cert.service vps-apps-postgresql-cert.timer &&
+    systemctl is-enabled --quiet vps-apps-postgresql-cert.timer 2>/dev/null; then
+    return 0
+  fi
   systemctl daemon-reload || return 1
   systemctl enable --now vps-apps-postgresql-cert.timer
 }
@@ -666,9 +704,9 @@ postgresql_cert_issuer() {
   printf '%s' "${i//[^A-Za-z0-9._-]/?}"
 }
 
-# postgresql_cert_reload_marker: the file that says tls/ holds a pair PostgreSQL may not have
-# reloaded yet. In the data directory, root's: tls/ is mounted into the container and holds only
-# the pair.
+# postgresql_cert_reload_marker: the file that says tls/ holds a pair (or, after rc update, the hba
+# file holds rules: postgresql_update_hba) PostgreSQL may not have reloaded yet. In the data
+# directory, root's: tls/ is mounted into the container and holds only the pair.
 postgresql_cert_reload_marker() {
   printf '%s/cert-reload-pending' "$(app_data_dir)"
 }
@@ -1109,13 +1147,15 @@ postgresql_pending_file() {
 # PostgreSQL's container and write root's credentials file. The check at boot is ordered after
 # Docker; the stack has no unit of its own, so newpass.sh --recover waits, bounded, for PostgreSQL
 # on its socket and gives up without touching anything when it does not come (a failed oneshot does
-# not fail the boot). TMPDIR keeps anything bash or a tool writes on the tmpfs. Rewritten whole on
-# every run.
+# not fail the boot). TMPDIR keeps anything bash or a tool writes on the tmpfs. As for the
+# certificate's units, a file is written only when it differs, and systemd reloaded and the units
+# enabled only when a file was written, systemd still has an older copy, or one is not enabled.
 postgresql_install_newpass_units() {
   local unit_dir
   unit_dir="$(p /etc/systemd/system)"
   mkdir -p "$unit_dir" || return 1
-  write_atomic "$unit_dir/vps-apps-postgresql-newpass.path" 0644 <<'UNIT' || return 1
+  VA_POSTGRESQL_UNITS_WRITTEN=""
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-newpass.path" <<'UNIT' || return 1
 [Unit]
 Description=vps-apps: a new PostgreSQL password asked for from the server page
 
@@ -1126,7 +1166,7 @@ Unit=vps-apps-postgresql-newpass.service
 [Install]
 WantedBy=multi-user.target
 UNIT
-  write_atomic "$unit_dir/vps-apps-postgresql-newpass.service" 0644 <<'UNIT' || return 1
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-newpass.service" <<'UNIT' || return 1
 [Unit]
 Description=vps-apps: give the PostgreSQL account admin a new password and prove it
 After=docker.service
@@ -1138,7 +1178,7 @@ Environment=TMPDIR=/run/vps-apps-postgresql/work
 UMask=0077
 TimeoutStartSec=10min
 UNIT
-  write_atomic "$unit_dir/vps-apps-postgresql-recover.service" 0644 <<'UNIT' || return 1
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-recover.service" <<'UNIT' || return 1
 [Unit]
 Description=vps-apps: make the PostgreSQL password files agree with the password in force
 After=docker.service
@@ -1153,6 +1193,12 @@ TimeoutStartSec=10min
 [Install]
 WantedBy=multi-user.target
 UNIT
+  if postgresql_units_settled vps-apps-postgresql-newpass.path vps-apps-postgresql-newpass.service \
+    vps-apps-postgresql-recover.service &&
+    systemctl is-enabled --quiet vps-apps-postgresql-recover.service 2>/dev/null &&
+    systemctl is-enabled --quiet vps-apps-postgresql-newpass.path 2>/dev/null; then
+    return 0
+  fi
   systemctl daemon-reload || return 1
   systemctl enable vps-apps-postgresql-recover.service || return 1
   systemctl enable --now vps-apps-postgresql-newpass.path
@@ -1529,4 +1575,175 @@ postgresql_newpass_interrupted() {
   if [ "$state" = working ]; then
     postgresql_write_status failed "Setting the new password was interrupted. Make a new password again."
   fi
+}
+
+# --- rc status and rc update ----------------------------------------------------------------------
+
+# app_status: rc status's last lines: when the certificate PostgreSQL serves expires, and a warning
+# when that is under 14 days away or past. Caddy renews at a third of a certificate's life left, so
+# a certificate this close to its end means the renewal does not happen: most often the server's
+# name no longer points here. The days are counted between UTC dates.
+app_status() {
+  local crt day left when
+  crt="$(postgresql_tls_dir)/server.crt"
+  if [ ! -f "$crt" ]; then
+    echo "TLS certificate: not installed yet"
+    return 0
+  fi
+  if ! day="$(postgresql_cert_expiry)"; then
+    echo "TLS certificate: $crt cannot be read"
+    return 0
+  fi
+  if ! openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "TLS certificate: expired on $day"
+    echo "Warning: PostgreSQL serves an expired certificate; check that the server's name still points here."
+    return 0
+  fi
+  echo "TLS certificate: valid until $day"
+  left=$((($(date -u -d "$day" +%s) - $(date -u -d "$(date -u +%F)" +%s)) / 86400))
+  [ "$left" -lt 14 ] || return 0
+  case "$left" in
+    0) when="today" ;;
+    1) when="in 1 day" ;;
+    *) when="in $left days" ;;
+  esac
+  echo "Warning: the certificate expires $when; check that the server's name still points here."
+}
+
+# postgresql_image_facts <image>: "<PostgreSQL major> <Debian major>" of an image pinned by digest:
+# PG_MAJOR from the image's config (the official image sets it), and the number before the first
+# dot of its /etc/debian_version, read in a one-off container of the image with no network, no
+# capabilities and a read-only root. The image is pulled first when it is not on the server. Fails,
+# printing nothing, when either cannot be read as a number.
+postgresql_image_facts() {
+  local img="$1" major deb
+  [[ "$img" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]] || return 1
+  if ! docker image inspect "$img" >/dev/null 2>&1 && ! docker pull -q "$img" >/dev/null 2>&1; then
+    return 1
+  fi
+  major="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$img" 2>/dev/null |
+    sed -n 's/^PG_MAJOR=//p' | head -n 1)"
+  [[ "$major" =~ ^[0-9]+$ ]] || return 1
+  deb="$(docker run --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint cat "$img" /etc/debian_version 2>/dev/null)" || return 1
+  deb="${deb%%.*}"
+  [[ "$deb" =~ ^[0-9]+$ ]] || return 1
+  printf '%s %s\n' "$major" "$deb"
+}
+
+# postgresql_update_refused <why>: rc update's refusal, to the install log and to stderr.
+postgresql_update_refused() {
+  log "postgresql: rc update: $*"
+  echo "rc update: $*" >&2
+}
+
+# app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
+# (lib/images.sh); the tag itself never changes. PostgreSQL's tag pins a major and a Debian
+# release, but a tag can be moved: so when its newest digest differs from the image the server runs
+# (POSTGRES_IMAGE in <env-file>, what compose runs: this hook only ever lets it move within one
+# major and one Debian release), both images' PostgreSQL major and Debian release are read
+# (postgresql_image_facts), and rc update is refused unless both are the same. A new major cannot
+# read the cluster on disk without pg_upgrade or a dump and restore; a new Debian release can change
+# how glibc sorts text under existing indexes. Refused, or when either image cannot be read: fails,
+# so rc update changes nothing, pulls nothing and restarts nothing. <env-file> itself is not
+# written. Says what it did on stdout.
+app_update_env() {
+  local ref cur new have want
+  resolve_env_images "$1" "$2" || return 1
+  ref="$(sed -n 's/^POSTGRES_IMAGE_REF=//p' "$2" | tail -n 1)"
+  cur="$(sed -n 's/^POSTGRES_IMAGE=//p' "$1" | tail -n 1)"
+  new="$(sed -n 's/^POSTGRES_IMAGE=//p' "$2" | tail -n 1)"
+  [ "$new" != "$cur" ] || return 0
+  if ! have="$(postgresql_image_facts "$cur")"; then
+    postgresql_update_refused "cannot tell the PostgreSQL major and the Debian release of the image this server runs (${cur:-none}): nothing changed, PostgreSQL keeps the image it runs"
+    return 1
+  fi
+  if ! want="$(postgresql_image_facts "$new")"; then
+    postgresql_update_refused "cannot tell the PostgreSQL major and the Debian release of the newest $ref ($new): nothing changed, PostgreSQL keeps the image it runs"
+    return 1
+  fi
+  if [ "$have" != "$want" ]; then
+    postgresql_update_refused "the newest $ref is PostgreSQL ${want% *} on Debian ${want#* }, and this server runs PostgreSQL ${have% *} on Debian ${have#* }: nothing changed, PostgreSQL keeps the image it runs. rc update stays on one PostgreSQL major and one Debian release: a new major needs a dump and restore (or pg_upgrade), and a new Debian release can change how text sorts under existing indexes"
+    return 1
+  fi
+  echo "rc update: PostgreSQL moves to the newest $ref image, still PostgreSQL ${have% *} on Debian ${have#* }"
+}
+
+# postgresql_update_hba: the hba rules written again (postgresql_write_hba: the file is the app's),
+# and a running PostgreSQL asked to reload them when they changed, since rc update recreates
+# PostgreSQL only when its image or settings change. Under the certificate sync's lock and with its
+# pending-reload marker, set before the rules change and cleared once the reload is done, so a
+# reload this run misses is made by the certificate timer's next run.
+postgresql_update_hba() {
+  local lock rc=0
+  lock="$(app_data_dir)/.certsync.lock"
+  if ! { : >>"$lock"; } 2>/dev/null; then
+    log "postgresql: cannot open the certificate sync's lock to write the hba rules"
+    return 1
+  fi
+  (
+    if ! flock -w 300 9; then
+      log "postgresql: a certificate sync still runs, the hba rules are left as they are"
+      exit 1
+    fi
+    postgresql_update_hba_locked
+  ) 9>>"$lock" || rc=$?
+  return "$rc"
+}
+
+postgresql_update_hba_locked() {
+  local f marker
+  f="$(app_data_dir)/hba/pg_hba.conf"
+  marker="$(postgresql_cert_reload_marker)"
+  if ! { [ -f "$f" ] && cmp -s "$f" <(postgresql_hba_body); }; then
+    : >"$marker" || return 1
+  fi
+  postgresql_write_hba || return 1
+  [ -e "$marker" ] || return 0
+  postgresql_cert_reload || return 1
+}
+
+# app_update_host: rc update's first hook. What the host keeps for this code: the page's files
+# (postgresql_prepare_page: the password check, the page's directories and the server's name it
+# shows, which follows a renamed server), the hba rules, and the certificate's and the new
+# password's units, written and enabled only where they are missing or differ. The credentials, the
+# page's copy of the password and the role admin are never touched.
+app_update_host() {
+  postgresql_prepare_page || return 1
+  postgresql_update_hba || return 1
+  postgresql_install_cert_units || return 1
+  postgresql_install_newpass_units
+}
+
+# postgresql_tls_answers <password>: PostgreSQL answers admin over TLS on the server's address with
+# the certificate verified for VA_HOST: it lets the password in, or refuses that password itself
+# (postgresql_tls_refused), which it can only do once the certificate was verified.
+postgresql_tls_answers() {
+  postgresql_tls_login "$1" 2>/dev/null || postgresql_tls_refused "$1" 2>/dev/null
+}
+
+# app_update_check: rc update's last hook: what app_ready_check proves, each part retried while the
+# proxy reads the new labels and PostgreSQL starts again (page_retry).
+#   1. The server page's login over HTTPS (page_login_enforced_https). When it cannot be proven, the
+#      page is stopped, so it stays closed, and rc update fails.
+#   2. PostgreSQL over TLS on the server's address with the recorded password
+#      (postgresql_tls_answers). A customer may have changed admin's password outside the page (the
+#      page says so, and the password is theirs to keep), so PostgreSQL refusing the recorded one
+#      over verified TLS passes too. Otherwise rc update fails; PostgreSQL is left running, since
+#      with ssl on it serves nothing without TLS.
+app_update_check() {
+  local pw err
+  if ! page_retry page_login_enforced_https "$VA_POSTGRESQL_PAGE_PREFIX"; then
+    log "postgresql: the server page's login cannot be proven after rc update, the page is stopped"
+    app_compose stop page || true
+    return 1
+  fi
+  if ! pw="$(postgresql_password)"; then
+    log "postgresql: no generated admin password in the credentials file to check PostgreSQL with after rc update"
+    return 1
+  fi
+  page_retry postgresql_tls_answers "$pw" && return 0
+  err="$(postgresql_tls_login "$pw" 2>&1 >/dev/null)"
+  log "postgresql: PostgreSQL does not answer over TLS on $VA_HOST:$VA_POSTGRESQL_PORT after rc update${err:+ ($err)}"
+  return 1
 }

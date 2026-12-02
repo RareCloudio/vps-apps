@@ -1106,3 +1106,121 @@ WANT
   run "$RC" occ status --exit-code
   [ "$status" -eq 3 ]
 }
+
+# postgresql_server: rc on a PostgreSQL server, with nextcloud_server's docker stand-in (each
+# argument of every call on a line of its own in $STUB_TMP/docker.args).
+postgresql_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/postgresql)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/postgresql)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/postgresql/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=postgresql\nMODE=\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc psql runs psql in the PostgreSQL container as the superuser, with each argument as it was given" {
+  postgresql_server
+  run "$RC" psql -d mydb -c 'CREATE EXTENSION vector' '$(id)'
+  [ "$status" -eq 0 ]
+  # Without a terminal, as here, no TTY is asked for.
+  diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
+exec
+-T
+-u
+postgres
+postgres
+psql
+-d
+mydb
+-c
+CREATE EXTENSION vector
+$(id)
+---
+WANT
+  grep -qE '^compose -f .*/postgresql/compose\.yml --env-file .*/opt/vps-apps-data/postgresql/\.env exec ' "$STUB_TMP/docker.log"
+}
+
+@test "rc psql on any other app says it is PostgreSQL's command and runs nothing" {
+  : >"$DATA/.env"
+  run "$RC" psql -c 'SELECT 1'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"PostgreSQL"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc psql refuses while the install is still running" {
+  postgresql_server
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" psql
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc psql ends with psql's own exit code" {
+  postgresql_server
+  printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
+  run "$RC" psql -c 'SELECT broken'
+  [ "$status" -eq 3 ]
+}
+
+@test "the rc usage names rc psql" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc psql \[args\.\.\.\] +PostgreSQL only' <<<"$output"
+}
+
+# postgresql_status_server <days>: a PostgreSQL server with the real app code installed and, for a
+# number of days, a certificate in tls/ that expires that many days from now (none for "none").
+postgresql_status_server() {
+  local apps data
+  apps="$(p /opt/vps-apps/current/apps)"
+  data="$(p /opt/vps-apps-data/postgresql)"
+  mkdir -p "$apps" "$data/tls"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/postgresql" "$apps/postgresql"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/_page-common" "$apps/_page-common"
+  : >"$data/.env"
+  printf 'APP=postgresql\nMODE=\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  if [ "$1" != none ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$data/tls/server.key" \
+      -out "$data/tls/server.crt" -subj /CN=db.example.com -days "$1" 2>/dev/null
+  fi
+}
+
+@test "rc status on a PostgreSQL server prints when the certificate expires, and warns under 14 days" {
+  postgresql_status_server 60
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF "TLS certificate: valid until $(date -u -d '+60 days' +%F)" <<<"$output"
+  refute_grep -q '^Warning' <<<"$output"
+  postgresql_status_server 13
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF "TLS certificate: valid until $(date -u -d '+13 days' +%F)" <<<"$output"
+  grep -qxF "Warning: the certificate expires in 13 days; check that the server's name still points here." <<<"$output"
+  # After the app's containers.
+  grep -qE " ps$" "$STUB_TMP/docker.log"
+}
+
+@test "rc status on a PostgreSQL server without a certificate yet says so in one line" {
+  postgresql_status_server none
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF 'TLS certificate: not installed yet' <<<"$output"
+  refute_grep -q '^Warning' <<<"$output"
+}
+
+@test "rc status on an app without app_status prints nothing about a certificate" {
+  : >"$DATA/.env"
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  refute_grep -q 'TLS certificate' <<<"$output"
+  refute_grep -q '^Warning' <<<"$output"
+}
