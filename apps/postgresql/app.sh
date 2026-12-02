@@ -310,18 +310,29 @@ postgresql_prepare_tls() {
   fi
 }
 
+# postgresql_prepare_credentials: the credentials file and the page's copy with the recorded
+# password, or a new generated one when none is recorded. app_prepare runs it under the
+# new-password lock (postgresql_with_lock), so it never writes between a password change and that
+# change's own write of the files.
+postgresql_prepare_credentials() {
+  local pw
+  pw="$(postgresql_password)" || pw="$(postgresql_new_secret)" || return 1
+  postgresql_write_credentials "$pw"
+}
+
 # app_prepare: the hba rules (every run), the superuser's password and the admin password (made
 # once, kept on a re-run), the page's paths, the .env (made once, so the pinned digests, PG_UID and
 # the memory settings stay on a re-run), the TLS directory, the certificate's timer and the
 # new-password units. No container is started and no port published.
 app_prepare() {
-  local pw
   mkdir -p "$(app_data_dir)" || return 1
   postgresql_write_hba || return 1
   postgresql_write_superuser_password || return 1
   postgresql_prepare_page || return 1
-  pw="$(postgresql_password)" || pw="$(postgresql_new_secret)" || return 1
-  postgresql_write_credentials "$pw" || return 1
+  if ! postgresql_with_lock postgresql_prepare_credentials; then
+    log "postgresql: cannot write the credentials file and the page's copy"
+    return 1
+  fi
   if [ ! -f "$(app_data_dir)/.env" ]; then
     postgresql_write_env || return 1
   fi
@@ -1259,7 +1270,7 @@ postgresql_tls_refused() {
 }
 
 # postgresql_with_lock <command...>: the command under the new-password lock (flock on fd 8, open
-# only for the call), waiting at most VA_POSTGRESQL_NEWPASS_LOCK_WAIT seconds (900) for a run that
+# only for the call), waiting at most VA_POSTGRESQL_NEWPASS_LOCK_WAIT seconds (300) for a run that
 # holds it. 1 when the lock cannot be had.
 postgresql_with_lock() {
   local lock rc=0
@@ -1269,7 +1280,7 @@ postgresql_with_lock() {
     return 1
   fi
   (
-    if ! flock -w "${VA_POSTGRESQL_NEWPASS_LOCK_WAIT:-900}" 8; then
+    if ! flock -w "${VA_POSTGRESQL_NEWPASS_LOCK_WAIT:-300}" 8; then
       postgresql_say "another run still changes or checks the password: this request waits for it"
       exit 1
     fi
@@ -1278,19 +1289,38 @@ postgresql_with_lock() {
   return "$rc"
 }
 
-# postgresql_recover_locked: the files made to agree with the password that opens app.
+# The status the page shows when admin's password was changed outside the page (\password in psql,
+# ALTER ROLE from an app): the boot check leaves such a password alone.
+VA_POSTGRESQL_CHANGED_OUTSIDE="The password shown here no longer opens the database: it was changed outside this page. Make a new password to get one that works again."
+
+# postgresql_container_state: the PostgreSQL container's state as compose reports it (running,
+# restarting, created, exited, ...), nothing when there is no container. Fails when compose does
+# not answer.
+postgresql_container_state() {
+  local out
+  out="$(app_compose ps --all --format '{{.State}}' postgres 2>/dev/null)" || return 1
+  printf '%s\n' "${out%%$'\n'*}"
+}
+
+# postgresql_recover_locked [--boot]: the files made to agree with the password that opens app.
 #   1. A pending file that holds no generated password is dropped. Without a pending file and
 #      before exposure there is nothing to check: app_create_admin owns the password then.
-#   2. PostgreSQL must answer on its socket (postgresql_wait_ready, bounded); else nothing changes.
-#   3. Each password is proved over the socket: the pending one first, then the recorded one. The
+#   2. At boot (--boot), a stack with no PostgreSQL container, or one stopped on purpose (any
+#      state but running, restarting or created: Docker has started every container it restarts
+#      by the time docker.service is up), is left alone, and nothing is waited for.
+#   3. PostgreSQL must answer on its socket (postgresql_wait_ready, bounded); else nothing changes.
+#   4. Each password is proved over the socket: the pending one first, then the recorded one. The
 #      first that opens app is in force. A check that cannot tell (anything but PostgreSQL's own
 #      refusal of the password) stops here and changes nothing.
-#   4. When neither opens app (a credentials line app_prepare had to make again, say), admin is
-#      given the recorded password over the socket as the superuser, and it is proved.
-#   5. The credentials file and the page's copy are written with the password in force when either
+#   5. Neither opens app:
+#      - with a pending file, one of our changes was cut while in flight: admin is given the
+#        recorded password over the socket as the superuser, and it is proved;
+#      - without one, the customer changed admin's password outside the page. It is theirs to
+#        keep: the role and the files are left alone, and the page says so.
+#   6. The credentials file and the page's copy are written with the password in force when either
 #      differs; then the pending file goes, and the status says how a cut change ended.
 postgresql_recover_locked() {
-  local pending="" rec="" target="" rc=0 how
+  local pending="" rec="" target="" rc=0 how state
   postgresql_read_pending >/dev/null || rc=$?
   if [ "$rc" -eq 2 ]; then
     postgresql_say "dropped a pending password file that holds no generated password"
@@ -1300,6 +1330,23 @@ postgresql_recover_locked() {
   fi
   if [ -z "$pending" ] && [ ! -f "$(app_data_dir)/exposed" ]; then
     return 0
+  fi
+  if [ "${1:-}" = --boot ]; then
+    if ! state="$(postgresql_container_state)"; then
+      postgresql_say "cannot read the PostgreSQL container's state: the password files are left as they are"
+      return 1
+    fi
+    case "$state" in
+      running | restarting | created) ;;
+      "")
+        postgresql_say "there is no PostgreSQL container: nothing to check"
+        return 0
+        ;;
+      *)
+        postgresql_say "PostgreSQL is stopped (${state//[^a-z]/}): nothing to check until it runs"
+        return 0
+        ;;
+    esac
   fi
   if ! postgresql_wait_ready; then
     postgresql_say "PostgreSQL is not ready on its socket: the password files are left as they are"
@@ -1330,12 +1377,17 @@ postgresql_recover_locked() {
         ;;
     esac
   fi
-  if [ -z "$target" ]; then
-    target="${rec:-$pending}"
-    if [ -z "$target" ]; then
+  if [ -z "$target" ] && [ -z "$pending" ]; then
+    if [ -z "$rec" ]; then
       postgresql_say "no password is recorded or pending: nothing to check"
       return 1
     fi
+    postgresql_say "the recorded password does not open app: admin's password was changed outside the page, and is left as it is"
+    postgresql_write_status failed "$VA_POSTGRESQL_CHANGED_OUTSIDE"
+    return 0
+  fi
+  if [ -z "$target" ]; then
+    target="${rec:-$pending}"
     postgresql_say "neither the pending nor the recorded password opens app: admin gets the recorded one again"
     if ! postgresql_set_admin_password "$target" >/dev/null || ! postgresql_socket_check "$target"; then
       postgresql_say "admin's password could not be set and proved: the password files are left as they are"
@@ -1359,6 +1411,9 @@ postgresql_recover_locked() {
       postgresql_say "an interrupted change was dropped: the pending password does not open app"
       postgresql_write_status failed "$VA_POSTGRESQL_NEWPASS_FAILED"
     fi
+  elif [ "$(jq -r '.message // ""' "$(postgresql_status_file)" 2>/dev/null)" = "$VA_POSTGRESQL_CHANGED_OUTSIDE" ]; then
+    # The recorded password opens app again: the page's warning no longer holds.
+    postgresql_write_status none ""
   fi
 }
 
@@ -1433,6 +1488,9 @@ postgresql_newpass_locked() {
     postgresql_write_status failed "The password was not changed: the current one could not be checked. Try again in a minute. $VA_POSTGRESQL_NEWPASS_DETAILS"
     return 1
   fi
+  # Settling an earlier cut change writes its own outcome: the page shows this change in progress
+  # again, so nobody asks for another one from a "done" page meanwhile.
+  postgresql_write_status working "The new password is being set and checked."
   postgresql_say "making a new password"
   POSTGRESQL_RESULT=""
   rc=0
@@ -1458,7 +1516,7 @@ postgresql_newpass_recover() {
 }
 
 postgresql_recover_boot() {
-  postgresql_recover_locked || return 1
+  postgresql_recover_locked --boot || return 1
   postgresql_newpass_interrupted
 }
 

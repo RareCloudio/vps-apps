@@ -8,8 +8,8 @@ server's root password. The page has the server's names to itself (compose.expos
 
 After the login the page shows the host, the port, the database and the user, the password behind
 a show control (a closed <details>, so it is on screen only once asked for), the connection string,
-the certificate's expiry, and three examples that read the password from the environment, each with
-a copy button. The host is always the server's own name, read from /status/host: PostgreSQL serves
+the certificate's expiry, three examples that read the password from PGPASSWORD, and a pgvector
+example, each with a copy button. The host is always the server's own name, read from /status/host: PostgreSQL serves
 the certificate for that name only, so a client given an extra domain the page is also served on
 would fail to verify it. No example offers a TLS mode that skips the certificate check.
 
@@ -123,7 +123,7 @@ def read_status():
         started = parse_time(status["updated"])
         if started is None or now() - started > STALE_WORKING:
             status["state"] = "failed"
-            status["message"] = "Setting the new password was cut off before it finished. Make a new password again."
+            status["message"] = "Setting the new password was interrupted. Make a new password again."
     return status
 
 
@@ -157,19 +157,33 @@ def connection_url(host, password):
             "?sslmode=verify-full&sslrootcert=system")
 
 
-# The examples: each reads the password from the environment, never from the page.
+# The examples, as (name, a line that says how to get the client, as HTML, the code). Each reads
+# the password from PGPASSWORD, never from the page: libpq (psql, psycopg) reads it by itself, and
+# the pg example passes it on.
 EXAMPLES = (
-    ("psql", 'psql "postgresql://admin@{host}:5432/app?sslmode=verify-full&sslrootcert=system"'),
-    ("Python, with psycopg", "import os\nimport psycopg\n\n"
-     'with psycopg.connect(os.environ["DATABASE_URL"]) as conn:\n'
+    ("psql", "On Debian and Ubuntu: <code>sudo apt install postgresql-client</code>",
+     'psql "postgresql://admin@{host}:5432/app?sslmode=verify-full&sslrootcert=system"'),
+    ("Python, with psycopg", 'Install: <code>pip install "psycopg[binary]"</code>',
+     "import psycopg\n\n"
+     'URL = "postgresql://admin@{host}:5432/app?sslmode=verify-full&sslrootcert=system"\n'
+     "with psycopg.connect(URL) as conn:\n"
      '    print(conn.execute("SELECT version()").fetchone()[0])'),
-    ("Node.js, with pg", "import pg from 'pg';\n\n"
+    ("Node.js, with pg", "Install: <code>npm install pg</code>. It is an ES module: save it as a "
+     '<code>.mjs</code> file, or set <code>"type": "module"</code> in package.json.',
+     "import pg from 'pg';\n\n"
      "const client = new pg.Client({{\n"
      "  host: '{host}',\n  port: 5432,\n  database: 'app',\n  user: 'admin',\n"
      "  password: process.env.PGPASSWORD,\n  ssl: {{ rejectUnauthorized: true }},\n}});\n"
      "await client.connect();\n"
      "console.log((await client.query('SELECT version()')).rows[0].version);\n"
      "await client.end();"),
+)
+
+# pgvector, already enabled in app: a table with a vector column, two rows, the nearest first.
+PGVECTOR = (
+    "CREATE TABLE items (id bigserial PRIMARY KEY, embedding vector(3));\n"
+    "INSERT INTO items (embedding) VALUES ('[1,2,3]'), ('[4,5,6]');\n"
+    "SELECT id FROM items ORDER BY embedding <-> '[1,2,3]' LIMIT 5;"
 )
 
 
@@ -221,8 +235,8 @@ class Page(pagelib.Handler):
                        f'{copy_button("password", "Copy the password")}'
                        '<p class="hint">Keep it like any password: it opens every database admin owns.</p>'
                        "</section>")
-            out.append('<section><h2>Connection string</h2><p class="hint">For psql, Python with psycopg, and '
-                       "every other tool built on libpq. It holds the password.</p>"
+            out.append('<section><h2>Connection string</h2><p class="hint">For a tool or a setting that takes '
+                       "one URL. It holds the password.</p>"
                        '<details><summary>Show the connection string</summary>'
                        f'{pre("database-url", connection_url(shown, password))}</details>'
                        f'{copy_button("database-url", "Copy the connection string")}'
@@ -234,14 +248,21 @@ class Page(pagelib.Handler):
             out.append('<section class="error"><h2>Password</h2><p>The password cannot be read right now.</p>'
                        "</section>")
 
-        out.append('<section><h2>Examples</h2><p class="hint">Each one reads the password from the environment: '
-                   "<code>PGPASSWORD</code> holds the password, <code>DATABASE_URL</code> the connection "
-                   "string. In a shell, <code>read -rs PGPASSWORD &amp;&amp; export PGPASSWORD</code> takes "
-                   "the password you paste without showing it or keeping it in the history.</p>")
-        for i, (name, code) in enumerate(EXAMPLES):
-            out.append(f"<h3>{esc(name)}</h3>{pre(f'example-{i}', code.format(host=shown))}"
-                       f"{copy_button(f'example-{i}')}")
+        out.append('<section><h2>Examples</h2><p class="hint">Each one reads the password from the environment '
+                   "variable <code>PGPASSWORD</code>. In a shell, <code>read -rs PGPASSWORD &amp;&amp; export "
+                   "PGPASSWORD</code> takes the password you paste without showing it or keeping it in the "
+                   "history.</p>")
+        for i, (name, install, code) in enumerate(EXAMPLES):
+            out.append(f'<h3>{esc(name)}</h3><p class="hint">{install}</p>'
+                       f"{pre(f'example-{i}', code.format(host=shown))}{copy_button(f'example-{i}')}")
         out.append("</section>")
+
+        out.append('<section><h2>pgvector is ready</h2><p class="hint">The <code>vector</code> extension is '
+                   "already enabled in the database <code>app</code>. Try it in psql:</p>"
+                   f'{pre("pgvector", PGVECTOR)}{copy_button("pgvector")}'
+                   '<p class="hint">In another database admin creates, enable it over SSH with '
+                   "<code>rc psql -d &lt;database&gt; -c 'CREATE EXTENSION vector;'</code>: the extension is "
+                   "not trusted in this image, so admin cannot enable it itself.</p></section>")
 
         out.append('<section><h2>On the server</h2><p class="hint">Over SSH, <code>rc psql</code> opens psql '
                    "as the superuser <code>postgres</code>, for what admin cannot do, such as an extension "

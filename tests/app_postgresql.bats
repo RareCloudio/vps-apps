@@ -179,6 +179,18 @@ fake_caddy() {
       [ -e "$PG/stopped" ] || echo 0123456789ab
       return 0
     fi
+    # The container's state: PG/container_state when it exists, else none while fake_net's stack
+    # is down, running otherwise.
+    if [ "${1:-}" = compose ] && [[ " $* " == *" ps --all --format {{.State}} postgres " ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      [ ! -e "$PG/ps_fail" ] || return 1
+      if [ -e "$PG/container_state" ]; then
+        cat "$PG/container_state"
+      elif [ "$(cat "$NET/postgres" 2>/dev/null)" != down ]; then
+        echo running
+      fi
+      return 0
+    fi
     fake_postgres_docker "$@"
   }
 }
@@ -2042,6 +2054,8 @@ FAILED_MSG='The password was not changed. The old one still works.'
   [[ "$output" != *"$OLD"* && "$output" != *"$new"* ]]
 }
 
+CHANGED_MSG='The password shown here no longer opens the database: it was changed outside this page. Make a new password to get one that works again.'
+
 @test "--recover with no pending file: the recorded password is proved and the page copy follows it" {
   exposed_postgresql
   printf '%s\n' "$(printf 'f%.0s' {1..64})" >"$DATA/page-key/password"
@@ -2049,11 +2063,108 @@ FAILED_MSG='The password was not changed. The old one still works.'
   [ "$status" -eq 0 ]
   [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
   [ ! -s "$PG/sql" ]
-  # A role that lost the recorded password gets it again.
+  # A role whose password is not the recorded one, with no change of ours in flight, is the
+  # customer's own: it is left alone, and so are the files.
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
   printf 'e%.0s' {1..64} >"$PG/role_pw"
   run postgresql_newpass_recover
   [ "$status" -eq 0 ]
-  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  [ "$(cat "$PG/role_pw")" = "$(printf 'e%.0s' {1..64})" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
+  [ ! -s "$PG/sql" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$CHANGED_MSG" ]
+}
+
+@test "a password the customer set themselves survives every reboot, the page says so, and a new password still works" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  # The customer ran \password in psql: PostgreSQL has their own password now.
+  mine="$(printf '7%.0s' {1..64})"
+  printf '%s' "$mine" >"$PG/role_pw"
+  # Two reboots: the check at boot runs as its unit does, newpass.sh --recover.
+  for boot in 1 2; do
+    run postgresql_newpass_recover
+    [ "$status" -eq 0 ]
+    [ "$(cat "$PG/role_pw")" = "$mine" ]
+    cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+    refute_grep -qF PASSWORD "$PG/sql"
+    [ "$(jq -r .message "$DATA/page-status/status.json")" = "$CHANGED_MSG" ]
+    [[ "$output" == *"changed outside the page, and is left as it is"* ]]
+    [[ "$output" != *"$mine"* && "$output" != *"$OLD"* ]]
+  done
+  # Make a new password: set as the superuser over the socket, proved, and the files follow.
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -eq 0 ]
+  new="$(postgresql_password)"
+  [ "$new" != "$OLD" ] && [ "$new" != "$mine" ]
+  [ "$(cat "$PG/role_pw")" = "$new" ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$DONE_MSG" ]
+}
+
+@test "the warning about a password changed outside the page goes once the recorded one opens app again" {
+  exposed_postgresql
+  printf 'e%.0s' {1..64} >"$PG/role_pw"
+  postgresql_newpass_recover
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$CHANGED_MSG" ]
+  printf '%s' "$OLD" >"$PG/role_pw"
+  postgresql_newpass_recover
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = none ]
+}
+
+@test "--recover at boot leaves a stack with no PostgreSQL container, or one stopped on purpose, alone and waits for nothing" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  echo 999999 >"$PG/not_ready"
+  echo down >"$NET/postgres"
+  SECONDS=0
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"there is no PostgreSQL container"* ]]
+  for state in exited dead paused; do
+    echo "$state" >"$PG/container_state"
+    run postgresql_newpass_recover
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"PostgreSQL is stopped ($state)"* ]]
+  done
+  # Nothing waited for, nothing checked, nothing changed.
+  [ "$SECONDS" -lt 2 ]
+  refute_grep -qF 'pg_isready' "$STUB_TMP/docker.log"
+  [ "$(cat "$PENDING")" = "$new" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  # A state compose cannot report is not taken for a stopped stack.
+  : >"$PG/ps_fail"
+  run postgresql_newpass_recover
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PENDING")" = "$new" ]
+  # A container that is starting gets the bounded wait.
+  rm -f "$PG/ps_fail"
+  echo restarting >"$PG/container_state"
+  run postgresql_newpass_recover
+  [ "$status" -ne 0 ]
+  grep -qF 'pg_isready' "$STUB_TMP/docker.log"
+}
+
+@test "app_prepare writes the credentials under the new-password lock" {
+  command -v flock >/dev/null || skip "no flock on this machine"
+  app_prepare
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  flock "$DATA/.newpass.lock" sleep 4 &
+  holder=$!
+  sleep 0.5
+  rm -f "$CRED"
+  VA_POSTGRESQL_NEWPASS_LOCK_WAIT=1 run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$CRED" ]
+  grep -qF 'postgresql: cannot write the credentials file and the page' "$INSTALL_LOG"
+  wait "$holder"
+  cp "$BATS_TEST_TMPDIR/cred" "$CRED"
+  app_prepare
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
 }
 
 @test "--recover before exposure with no pending file leaves the install alone" {
@@ -2110,6 +2221,11 @@ FAILED_MSG='The password was not changed. The old one still works.'
   pending_is "$cut"
   postgresql_set_admin_password "$cut"
   : >"$NET/run_pw"
+  eval "traced_$(declare -f postgresql_write_status)"
+  postgresql_write_status() {
+    printf '%s\n' "$1" >>"$BATS_TEST_TMPDIR/states"
+    traced_postgresql_write_status "$@"
+  }
   new_pass_request
   run postgresql_newpass_request
   [ "$status" -eq 0 ]
@@ -2117,6 +2233,9 @@ FAILED_MSG='The password was not changed. The old one still works.'
   [ "$new" != "$cut" ] && [ "$new" != "$OLD" ]
   [ "$(cat "$PG/role_pw")" = "$new" ]
   [ ! -e "$PENDING" ]
+  # Settling the cut change wrote its own "done"; the page shows this change in progress again
+  # until it ends, so no second request is asked for from a "done" page meanwhile.
+  [ "$(paste -sd' ' "$BATS_TEST_TMPDIR/states")" = "working done working done" ]
   # The old password proved refused is the one that was in force: the cut run's.
   [ "$(cat "$NET/run_pw")" = "$(printf '%s\n' "$new" "$cut")" ]
 }
@@ -2213,6 +2332,9 @@ FAILED_MSG='The password was not changed. The old one still works.'
   run postgresql_newpass_request
   [ "$status" -eq 0 ]
   [ "$(postgresql_password)" != "$OLD" ]
+  # By default a run waits 300 seconds for the lock, well inside the units' 10 minute timeout.
+  grep -qF 'flock -w "${VA_POSTGRESQL_NEWPASS_LOCK_WAIT:-300}" 8' "$APP_DIR/app.sh"
+  grep -qxF 'TimeoutStartSec=10min' "$(p /etc/systemd/system/vps-apps-postgresql-newpass.service)"
 }
 
 @test "a run that dies while working leaves the status failed, not working" {

@@ -131,11 +131,6 @@ class PostgresqlPageTest(unittest.TestCase):
         m = re.search(r'<(\w+) id="' + re.escape(ident) + r'">(.*?)</\1>', html, re.S)
         return htmllib.unescape(m.group(2)) if m else None
 
-    @staticmethod
-    def blocks(html):
-        """Every <pre> on the page, unescaped."""
-        return [htmllib.unescape(b) for b in re.findall(r"<pre[^>]*>(.*?)</pre>", html, re.S)]
-
 
 class WhatItShows(PostgresqlPageTest):
     def test_nothing_without_the_login(self):
@@ -194,30 +189,55 @@ class WhatItShows(PostgresqlPageTest):
         self.assertIn("sslrootcert=system needs libpq 16 or newer", text)
         self.assertIn("/etc/ssl/certs/ca-certificates.crt on Debian and Ubuntu", text)
 
-    def test_the_examples_read_the_password_from_the_environment(self):
+    def test_the_examples_read_the_password_from_pgpassword(self):
         self.login()
         _, html = self.page()
-        blocks = self.blocks(html)
-        examples = [b for b in blocks if b != URL]
-        self.assertEqual(len(examples), 3)
+        examples = [self.element(html, f"example-{i}") for i in range(3)]
         for b in examples:
+            self.assertIsNotNone(b)
             self.assertNotIn(HEX64, b)
+            # One variable for all of them: the connection string with the password has its own box.
+            self.assertNotIn("DATABASE_URL", b)
+        self.assertNotIn("DATABASE_URL", html)
         psql, python, node = examples
-        # One line, so it pastes as one command; psql takes the password from PGPASSWORD, which the
+        bare = f"postgresql://admin@{HOST}:5432/app?sslmode=verify-full&sslrootcert=system"
+        # One line, so it pastes as one command; libpq takes the password from PGPASSWORD, which the
         # hint shows how to set without echoing it.
-        self.assertEqual(psql, f'psql "postgresql://admin@{HOST}:5432/app?sslmode=verify-full&sslrootcert=system"')
+        self.assertEqual(psql, f'psql "{bare}"')
         self.assertIn("<code>read -rs PGPASSWORD &amp;&amp; export PGPASSWORD</code>", html)
-        self.assertIn('psycopg.connect(os.environ["DATABASE_URL"])', python)
+        # psycopg is libpq too: the same URL without the password.
+        self.assertIn(f'URL = "{bare}"', python)
+        self.assertIn("psycopg.connect(URL)", python)
+        self.assertNotIn("import os", python)
         # Node.js pg reads sslrootcert as a file path: the example verifies against Node's own CA
         # store instead, and gives no sslrootcert.
         self.assertIn("ssl: { rejectUnauthorized: true }", node)
         self.assertIn("password: process.env.PGPASSWORD", node)
         self.assertIn(f"host: '{HOST}'", node)
         self.assertNotIn("sslrootcert", node)
-        # Each example has its own copy button.
+        # Each example has its own copy button and one line that says how to get the client.
         for i in range(3):
             self.assertIn(f'<button type="button" data-copy="example-{i}"', html)
-            self.assertEqual(self.element(html, f"example-{i}"), examples[i])
+        self.assertIn("<code>sudo apt install postgresql-client</code>", html)
+        self.assertIn('<code>pip install "psycopg[binary]"</code>', html)
+        self.assertIn("<code>npm install pg</code>", html)
+        # The Node example is an ES module (import, top-level await), and the page says so.
+        self.assertIn("It is an ES module", html)
+        self.assertIn("<code>.mjs</code>", html)
+        self.assertIn('<code>"type": "module"</code>', html)
+
+    def test_pgvector_is_ready(self):
+        self.login()
+        _, html = self.page()
+        self.assertIn("pgvector is ready", html)
+        sql = self.element(html, "pgvector")
+        self.assertIn("embedding vector(3)", sql)
+        self.assertIn("INSERT INTO items", sql)
+        self.assertIn("ORDER BY embedding <-> '[1,2,3]' LIMIT 5", sql)
+        self.assertIn('<button type="button" data-copy="pgvector"', html)
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "", html))
+        self.assertIn("already enabled in the database app", text)
+        self.assertIn("rc psql -d <database> -c 'CREATE EXTENSION vector;'", text)
 
     def test_no_weaker_ssl_mode_is_ever_offered(self):
         self.login()
@@ -365,7 +385,8 @@ class TheNewPassword(PostgresqlPageTest):
             ppage.now = lambda: 1_800_000_000 + ppage.STALE_WORKING + 1
             _, html = self.page()
             self.assertIn('class="state-failed"', html)
-            self.assertIn("cut off before it finished", html)
+            # The same words the host writes for a run that was cut.
+            self.assertIn("Setting the new password was interrupted. Make a new password again.", html)
             self.assertNotIn('http-equiv="refresh"', html)
             self.assertIn('action="/_server/new-password"', html)
         finally:
