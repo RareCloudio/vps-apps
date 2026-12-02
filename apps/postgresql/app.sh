@@ -281,7 +281,8 @@ postgresql_prepare_tls() {
 
 # app_prepare: the hba rules (every run), the superuser's password and the admin password (made
 # once, kept on a re-run), the page's paths, the .env (made once, so the pinned digests, PG_UID and
-# the memory settings stay on a re-run), and the TLS directory. Nothing is started or published.
+# the memory settings stay on a re-run), the TLS directory, and the certificate's timer. No
+# container is started and no port published.
 app_prepare() {
   local pw
   mkdir -p "$(app_data_dir)" || return 1
@@ -293,7 +294,8 @@ app_prepare() {
   if [ ! -f "$(app_data_dir)/.env" ]; then
     postgresql_write_env || return 1
   fi
-  postgresql_prepare_tls
+  postgresql_prepare_tls || return 1
+  postgresql_install_cert_units
 }
 
 app_up_setup() {
@@ -422,4 +424,295 @@ app_create_admin() {
     fi
   fi
   page_set_install_password "$1"
+}
+
+# --- The certificate (certsync.sh and its timer) ------------------------------------------------
+#
+# PostgreSQL serves the certificate the proxy obtains for the server's own name (the page is a site
+# on that name, so Caddy gets it and renews it). Caddy keeps it in the proxy's data volume as
+# caddy/certificates/<issuer>/<host>/<host>.crt (the chain, the server's own certificate first) and
+# <host>.key, with one issuer directory per ACME CA it has used. postgresql_cert_sync, run as root
+# by certsync.sh from vps-apps-postgresql-cert.timer twice a day and by app_expose once, copies the
+# pair for VA_HOST into tls/ when it differs from the one there, then asks PostgreSQL to reload:
+# open connections keep their session, new ones get the new certificate. A reload that finds a bad
+# pair keeps the old one (PostgreSQL logs "SSL configuration was not reloaded").
+
+# The proxy's Caddy data volume: caddy_data of the compose project vps-apps-proxy
+# (base/proxy/compose.yml).
+VA_POSTGRESQL_CADDY_VOLUME=vps-apps-proxy_caddy_data
+# A chain or key file larger than this is not one Caddy wrote: it is not read.
+VA_POSTGRESQL_CERT_MAX=65536
+
+postgresql_tls_dir() {
+  printf '%s/tls' "$(app_data_dir)"
+}
+
+postgresql_cert_expiry_file() {
+  printf '%s/page-status/cert-expiry' "$(app_data_dir)"
+}
+
+# postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its timer, enabled.
+# The service runs as root (no User=): it reads the proxy's volume and gives the files to
+# PostgreSQL's uid. Twice a day is enough for certificates of 90 days and shorter, which Caddy
+# renews at a third of their life left; the random delay spreads the servers' runs, and Persistent
+# runs a missed one at the next boot. Rewritten whole on every run.
+postgresql_install_cert_units() {
+  local unit_dir
+  unit_dir="$(p /etc/systemd/system)"
+  mkdir -p "$unit_dir" || return 1
+  write_atomic "$unit_dir/vps-apps-postgresql-cert.service" 0644 <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: give PostgreSQL the proxy's certificate for the server's name
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh
+UMask=0077
+TimeoutStartSec=10min
+UNIT
+  write_atomic "$unit_dir/vps-apps-postgresql-cert.timer" 0644 <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: check the proxy's certificate for PostgreSQL twice a day
+
+[Timer]
+OnCalendar=*-*-* 00/12:00:00
+RandomizedDelaySec=1h
+Persistent=true
+Unit=vps-apps-postgresql-cert.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+  systemctl daemon-reload || return 1
+  systemctl enable --now vps-apps-postgresql-cert.timer
+}
+
+# postgresql_cert_log <message>: to the install log and to stderr (the unit's journal).
+postgresql_cert_log() {
+  log "postgresql: $*"
+  printf 'postgresql: %s\n' "$*" >&2
+}
+
+# postgresql_caddy_certs: the directory where Caddy keeps its certificates, in the proxy's volume.
+postgresql_caddy_certs() {
+  local mnt
+  mnt="$(docker volume inspect --format '{{.Mountpoint}}' "$VA_POSTGRESQL_CADDY_VOLUME" 2>/dev/null)" || return 1
+  [[ "$mnt" == /* ]] || return 1
+  printf '%s/caddy/certificates\n' "$mnt"
+}
+
+# postgresql_cert_source_ok <storage> <file>: the file is a regular file inside the storage once
+# every link is followed, and no larger than VA_POSTGRESQL_CERT_MAX. The proxy's container writes
+# the storage; a link it left there must not make root copy a file from elsewhere on the host.
+postgresql_cert_source_ok() {
+  local root real size
+  root="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+  real="$(realpath -e -- "$2" 2>/dev/null)" || return 1
+  [[ "$real" == "$root"/* ]] && [ -f "$real" ] || return 1
+  size="$(stat -c %s -- "$real")" || return 1
+  [ "$size" -le "$VA_POSTGRESQL_CERT_MAX" ]
+}
+
+# postgresql_cert_names <crt>: the DNS names the certificate is for, one per line: its
+# subjectAltName DNS entries, or its subject's common name when it has none (what libpq's
+# verify-full checks).
+postgresql_cert_names() {
+  local san
+  san="$(openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | tail -n +2 | tr ',' '\n' |
+    sed -n 's/^[[:space:]]*DNS://p')"
+  if [ -n "$san" ]; then
+    printf '%s\n' "$san"
+    return
+  fi
+  openssl x509 -in "$1" -noout -subject -nameopt multiline 2>/dev/null |
+    sed -n 's/^[[:space:]]*commonName[[:space:]]*= //p'
+}
+
+# postgresql_cert_date <crt>: the certificate's notAfter as YYYY-MM-DD (UTC).
+postgresql_cert_date() {
+  local end
+  end="$(openssl x509 -in "$1" -noout -enddate 2>/dev/null)" || return 1
+  [ -n "${end#notAfter=}" ] || return 1
+  date -u -d "${end#notAfter=}" +%F 2>/dev/null
+}
+
+# postgresql_cert_check <crt> <key>: prints the certificate's notAfter in seconds since 1970 when
+# the pair can serve VA_HOST: the first certificate in the file (the server's own) parses, has not
+# expired, names VA_HOST exactly (a wildcard does not count), and its public key is the key's.
+# Otherwise prints why not and fails. openssl reads both files by path; nothing secret is on a
+# command line.
+postgresql_cert_check() {
+  local crt="$1" key="$2" end epoch names cpub kpub
+  if ! end="$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null)" || [ -z "${end#notAfter=}" ] ||
+    ! epoch="$(date -u -d "${end#notAfter=}" +%s 2>/dev/null)"; then
+    echo "it cannot be read as a certificate"
+    return 1
+  fi
+  if ! openssl x509 -in "$crt" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "it has expired"
+    return 1
+  fi
+  names="$(postgresql_cert_names "$crt")"
+  if ! grep -qxF -- "$VA_HOST" <<<"$names"; then
+    echo "it is not for $VA_HOST"
+    return 1
+  fi
+  # Both public keys through the same encoder, so the same key compares equal.
+  cpub="$(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null | openssl pkey -pubin -pubout 2>/dev/null)"
+  kpub="$(openssl pkey -in "$key" -pubout 2>/dev/null)"
+  if [ -z "$kpub" ] || [ "$kpub" != "$cpub" ]; then
+    echo "its key does not match it"
+    return 1
+  fi
+  printf '%s\n' "$epoch"
+}
+
+# postgresql_cert_expiry: the installed certificate's notAfter as YYYY-MM-DD; fails without one.
+postgresql_cert_expiry() {
+  local crt
+  crt="$(postgresql_tls_dir)/server.crt"
+  [ -f "$crt" ] || return 1
+  postgresql_cert_date "$crt"
+}
+
+# postgresql_write_cert_expiry: page-status/cert-expiry, the installed certificate's expiry date
+# for the page (root 0644 in the 0755 status directory, which the page mounts read-only), replaced
+# atomically; left alone when it already holds that date.
+postgresql_write_cert_expiry() {
+  local f day
+  f="$(postgresql_cert_expiry_file)"
+  day="$(postgresql_cert_expiry)" || return 1
+  [ "$(cat "$f" 2>/dev/null)" != "$day" ] || return 0
+  mkdir -p "$(dirname "$f")" || return 1
+  printf '%s\n' "$day" | write_atomic "$f" 0644
+}
+
+# postgresql_cert_sync: give PostgreSQL the proxy's certificate for VA_HOST. Returns 0 when tls/
+# holds the proxy's current pair (installed now, or there already), 1 when the proxy has no usable
+# certificate for the name yet (tls/ is left as it is), 2 on an error. One run at a time (flock on
+# fd 9, open only for the call), whether the timer or app_expose started it.
+postgresql_cert_sync() {
+  local lock rc=0
+  lock="$(app_data_dir)/.certsync.lock"
+  if ! { [ -d "$(app_data_dir)" ] && : >>"$lock"; } 2>/dev/null; then
+    postgresql_cert_log "cannot open the certificate sync's lock"
+    return 2
+  fi
+  (
+    if ! flock -w 300 9; then
+      postgresql_cert_log "another certificate sync still runs"
+      exit 2
+    fi
+    postgresql_cert_sync_locked
+  ) 9>>"$lock" || rc=$?
+  return "$rc"
+}
+
+# postgresql_cert_issuer <storage> <crt>: the issuer directory the certificate is in, for the log,
+# with any character outside A-Z a-z 0-9 . _ - shown as ?.
+postgresql_cert_issuer() {
+  local i="${2#"$1"/}"
+  i="${i%%/*}"
+  printf '%s' "${i//[^A-Za-z0-9._-]/?}"
+}
+
+# postgresql_cert_sync_locked: postgresql_cert_sync's work, under its lock.
+#   1. Every <issuer>/<VA_HOST>/<VA_HOST>.crt in Caddy's storage with its .key is a candidate; one
+#      that fails postgresql_cert_source_ok or postgresql_cert_check is skipped, with the reason
+#      logged. Another name's directory, an extra domain's included, is never looked at.
+#   2. The candidate with the latest notAfter wins. Byte for byte the pair in tls/: nothing is
+#      written and nothing reloaded.
+#   3. Otherwise both files are copied to temp files inside tls/, which get PG_UID and their mode
+#      (key 0600, which PostgreSQL requires of a key its own user owns; certificate 0644) before
+#      anything is renamed, and the copies are checked again (Caddy may have renewed in between).
+#   4. The key is renamed over server.key first, then the certificate over server.crt: a
+#      server.crt in place means its key is in place too, and a run cut between the two leaves a
+#      pair that differs from the proxy's, which the next run replaces.
+#   5. The expiry for the page, then a reload when PostgreSQL runs; when it does not, its next start
+#      reads the new pair.
+postgresql_cert_sync_locked() {
+  local dir pg_uid certs f key issuer out best="" best_end=-1 kt ct day
+  if ! valid_hostname "${VA_HOST:-}"; then
+    postgresql_cert_log "no valid server name to look the certificate up for"
+    return 2
+  fi
+  dir="$(postgresql_tls_dir)"
+  pg_uid="$(postgresql_env_get PG_UID)"
+  if ! [[ "$pg_uid" =~ ^[1-9][0-9]*$ ]] || [ ! -d "$dir" ]; then
+    postgresql_cert_log "the TLS directory or the .env's PG_UID is missing"
+    return 2
+  fi
+  if ! certs="$(postgresql_caddy_certs)"; then
+    postgresql_cert_log "cannot find the proxy's volume $VA_POSTGRESQL_CADDY_VOLUME"
+    return 2
+  fi
+  for f in "$certs"/*/"$VA_HOST/$VA_HOST.crt"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    issuer="$(postgresql_cert_issuer "$certs" "$f")"
+    key="${f%.crt}.key"
+    if ! postgresql_cert_source_ok "$certs" "$f" || ! postgresql_cert_source_ok "$certs" "$key"; then
+      postgresql_cert_log "skipped the certificate in $issuer: a file is missing, outside the proxy's storage or not a regular file"
+      continue
+    fi
+    if ! out="$(postgresql_cert_check "$f" "$key")"; then
+      postgresql_cert_log "skipped the certificate in $issuer: $out"
+      continue
+    fi
+    if [ "$out" -gt "$best_end" ]; then
+      best="$f"
+      best_end="$out"
+    fi
+  done
+  if [ -z "$best" ]; then
+    postgresql_cert_log "no certificate for $VA_HOST in the proxy's storage yet"
+    return 1
+  fi
+  key="${best%.crt}.key"
+  if cmp -s -- "$best" "$dir/server.crt" && cmp -s -- "$key" "$dir/server.key"; then
+    if ! postgresql_write_cert_expiry; then
+      postgresql_cert_log "cannot write the certificate's expiry for the page"
+      return 2
+    fi
+    return 0
+  fi
+  # Temp files a cut run left behind.
+  rm -f -- "$dir"/.new.*
+  kt="" ct=""
+  if ! { kt="$(mktemp "$dir/.new.XXXXXX")" && ct="$(mktemp "$dir/.new.XXXXXX")" &&
+    cat -- "$key" >"$kt" && cat -- "$best" >"$ct" &&
+    chown "$pg_uid" "$kt" && chmod 0600 "$kt" && chown "$pg_uid" "$ct" && chmod 0644 "$ct"; }; then
+    rm -f -- "$kt" "$ct"
+    postgresql_cert_log "cannot copy the certificate into the TLS directory"
+    return 2
+  fi
+  if ! out="$(postgresql_cert_check "$ct" "$kt")"; then
+    rm -f -- "$kt" "$ct"
+    postgresql_cert_log "the certificate changed while it was copied ($out): the next run takes it"
+    return 2
+  fi
+  if ! mv -f "$kt" "$dir/server.key"; then
+    rm -f -- "$kt" "$ct"
+    postgresql_cert_log "cannot put the new key in place"
+    return 2
+  fi
+  if ! mv -f "$ct" "$dir/server.crt"; then
+    rm -f -- "$ct"
+    postgresql_cert_log "cannot put the new certificate in place, after its key: the next run puts the pair right"
+    return 2
+  fi
+  day="$(postgresql_cert_expiry)" || day=unknown
+  issuer="$(postgresql_cert_issuer "$certs" "$best")"
+  postgresql_cert_log "installed the certificate for $VA_HOST from $issuer, valid until $day"
+  if ! postgresql_write_cert_expiry; then
+    postgresql_cert_log "cannot write the certificate's expiry for the page"
+    return 2
+  fi
+  if postgresql_ready; then
+    if ! postgresql_super_sql -d postgres 'SELECT pg_reload_conf();' >/dev/null; then
+      postgresql_cert_log "PostgreSQL did not reload its configuration"
+      return 2
+    fi
+  fi
+  return 0
 }

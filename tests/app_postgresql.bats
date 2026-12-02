@@ -31,6 +31,7 @@ setup() {
   fake_host
   fake_image_id
   fake_postgres
+  fake_caddy
 }
 
 # mem_total <kB>: the host's MemTotal, as app_prepare reads it from /proc/meminfo.
@@ -129,6 +130,98 @@ fake_postgres() {
 session_with() {
   awk -v t="$1" '/^--- / { if (hit) exit; buf = "" } { buf = buf $0 "\n" } index($0, t) { hit = 1 }
     END { if (hit) printf "%s", buf }' "$PG/sql"
+}
+
+# fake_caddy: "docker volume inspect --format {{.Mountpoint}} vps-apps-proxy_caddy_data" answers
+# CADDY, a directory that stands for the proxy's Caddy data volume (fails when STUB_TMP/no_caddy
+# exists); every other docker call goes to fake_postgres's docker.
+fake_caddy() {
+  CADDY="$BATS_TEST_TMPDIR/caddy-data"
+  mkdir -p "$CADDY"
+  eval "fake_postgres_$(declare -f docker)"
+  docker() {
+    if [ "$*" = "volume inspect --format {{.Mountpoint}} vps-apps-proxy_caddy_data" ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      [ ! -e "$STUB_TMP/no_caddy" ] || return 1
+      printf '%s\n' "$CADDY"
+      return 0
+    fi
+    fake_postgres_docker "$@"
+  }
+}
+
+# make_pair <dir> <base> <days> [<san>]: <dir>/<base>.crt and <dir>/<base>.key, a self-signed
+# ECDSA P-256 certificate valid for <days> days, its subject and its one SAN DNS name <san> (the
+# base by default).
+make_pair() {
+  local san="${4:-$2}"
+  mkdir -p "$1"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$1/$2.key" \
+    -out "$1/$2.crt" -subj "/CN=$san" -addext "subjectAltName=DNS:$san" -days "$3" 2>/dev/null
+}
+
+# caddy_pair <issuer> <host> <days> [<san>]: a pair where Caddy keeps it:
+# <volume>/caddy/certificates/<issuer>/<host>/<host>.crt and .key.
+caddy_pair() {
+  make_pair "$CADDY/caddy/certificates/$1/$2" "$2" "$3" "${4:-}"
+}
+
+# caddy_crt <issuer> [<host>]: the path of the certificate Caddy keeps for the host (VA_HOST).
+caddy_crt() {
+  local h="${2:-$VA_HOST}"
+  printf '%s/caddy/certificates/%s/%s/%s.crt' "$CADDY" "$1" "$h" "$h"
+}
+
+# expired_pair <dir> <base>: a self-signed pair for <base> that expired in 2020. openssl ca takes
+# explicit dates (req -x509 takes no past end date on OpenSSL 3.0, Ubuntu 24.04's).
+expired_pair() {
+  local ca="$BATS_TEST_TMPDIR/ca"
+  mkdir -p "$ca" "$1"
+  : >"$ca/index.txt"
+  echo 01 >"$ca/serial"
+  cat >"$ca/ca.cnf" <<CNF
+[ca]
+default_ca = d
+[d]
+database = $ca/index.txt
+serial = $ca/serial
+new_certs_dir = $ca
+default_md = sha256
+policy = p
+copy_extensions = copy
+[p]
+commonName = supplied
+CNF
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$1/$2.key" -out "$ca/csr" \
+    -subj "/CN=$2" -addext "subjectAltName=DNS:$2" 2>/dev/null
+  openssl ca -batch -config "$ca/ca.cnf" -selfsign -keyfile "$1/$2.key" -in "$ca/csr" -out "$1/$2.crt" \
+    -startdate 20200101000000Z -enddate 20200201000000Z -notext 2>/dev/null
+}
+
+# end_date <crt>: the certificate's notAfter as YYYY-MM-DD (UTC).
+end_date() {
+  date -u -d "$(openssl x509 -in "$1" -noout -enddate | cut -d= -f2)" +%F
+}
+
+# log_mv: every mv, logged into calls.log, then run.
+log_mv() {
+  mv() {
+    printf 'mv %s\n' "$*" >>"$STUB_TMP/calls.log"
+    command mv "$@"
+  }
+}
+
+# tls_state: the TLS directory's entries with their inode, size and mode, to tell a write.
+tls_state() {
+  local f
+  for f in "$DATA/tls"/.[!.]* "$DATA/tls"/*; do
+    [ ! -e "$f" ] || stat -c '%n %i %s %a %Y' "$f"
+  done
+}
+
+# reloads: the number of pg_reload_conf() calls PostgreSQL got.
+reloads() {
+  grep -c 'pg_reload_conf' "$PG/sql" || true
 }
 
 # digest_of <ref>: the digest the docker stub answers for a tag.
@@ -735,4 +828,252 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   root_shadow '$y$j9T$abc$def'
   app_create_admin "$PWF"
   [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
+}
+
+# --- The certificate (certsync.sh and its timer) ------------------------------------------------
+
+@test "certsync: no certificate for the host yet: exit 1, the TLS dir untouched" {
+  app_prepare
+  # The proxy has stored nothing yet.
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  # The proxy has a certificate for another name only.
+  caddy_pair acme-v02.api.letsencrypt.org-directory other.example.com 60
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  [ -z "$(ls -A "$DATA/tls")" ]
+  [ "$(reloads)" -eq 0 ]
+  [ ! -e "$DATA/page-status/cert-expiry" ]
+  grep -qF "postgresql: no certificate for pg.example.com in the proxy's storage yet" "$INSTALL_LOG"
+  run postgresql_cert_expiry
+  [ "$status" -eq 1 ]
+  [ -z "$output" ]
+}
+
+@test "certsync: a certificate for the host is installed by rename inside tls/, key first, then PostgreSQL is reloaded" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  src="$(caddy_crt acme-v02.api.letsencrypt.org-directory)"
+  log_mv
+  : >"$STUB_TMP/calls.log"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  cmp "$src" "$DATA/tls/server.crt"
+  cmp "${src%.crt}.key" "$DATA/tls/server.key"
+  [ "$(stat -c %a "$DATA/tls/server.key")" = 600 ]
+  [ "$(stat -c %a "$DATA/tls/server.crt")" = 644 ]
+  # Only the pair is left: no temp file.
+  [ "$(ls -A "$DATA/tls" | tr '\n' ' ')" = 'server.crt server.key ' ]
+  # Each file is a temp file inside tls/ that gets PG_UID and its mode, then the rename; the key is
+  # renamed before the certificate.
+  mapfile -t mvs < <(grep "^mv -f $DATA/tls/\.new\.[A-Za-z0-9]* $DATA/tls/server\.\(key\|crt\)$" "$STUB_TMP/calls.log")
+  [ "${#mvs[@]}" -eq 2 ]
+  [[ "${mvs[0]}" == *" $DATA/tls/server.key" ]]
+  [[ "${mvs[1]}" == *" $DATA/tls/server.crt" ]]
+  for m in "${mvs[@]}"; do
+    tmp="$(cut -d' ' -f3 <<<"$m")"
+    chown_line="$(grep -nxF "chown 999 $tmp" "$STUB_TMP/calls.log" | cut -d: -f1)"
+    mv_line="$(grep -nxF "$m" "$STUB_TMP/calls.log" | cut -d: -f1)"
+    [ -n "$chown_line" ] && [ "$chown_line" -lt "$mv_line" ]
+  done
+  # One reload, through the superuser's socket session.
+  [ "$(reloads)" -eq 1 ]
+  [ "$(session_with pg_reload_conf)" = $'--- postgres\nSELECT pg_reload_conf();' ]
+  # The expiry, for rc status and the page.
+  [ "$(cat "$DATA/page-status/cert-expiry")" = "$(end_date "$src")" ]
+  [ "$(stat -c %a "$DATA/page-status/cert-expiry")" = 644 ]
+  run postgresql_cert_expiry
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(end_date "$src")" ]
+  # The key is on no command line and in no log.
+  keyline="$(sed -n 2p "${src%.crt}.key")"
+  refute_grep -qF "$keyline" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log" "$INSTALL_LOG"
+}
+
+@test "certsync: the same certificate again: no write, no reload" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  postgresql_cert_sync
+  before="$(tls_state)"
+  expiry_before="$(stat -c '%i %Y' "$DATA/page-status/cert-expiry")"
+  : >"$PG/sql"
+  log_mv
+  : >"$STUB_TMP/calls.log"
+  sleep 1
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(tls_state)" = "$before" ]
+  [ "$(stat -c '%i %Y' "$DATA/page-status/cert-expiry")" = "$expiry_before" ]
+  [ "$(reloads)" -eq 0 ]
+  refute_grep -q '^\(mv\|chown\) ' "$STUB_TMP/calls.log"
+}
+
+@test "certsync: two certificates for the host under two issuers: the latest notAfter wins, and a renewal follows" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  zs=acme.zerossl.com-v2-dv90
+  caddy_pair "$le" pg.example.com 80
+  caddy_pair "$zs" pg.example.com 30
+  postgresql_cert_sync
+  cmp "$(caddy_crt "$le")" "$DATA/tls/server.crt"
+  cmp "$(caddy_crt "$le" | sed 's/\.crt$/.key/')" "$DATA/tls/server.key"
+  # The other issuer now holds the later one.
+  caddy_pair "$zs" pg.example.com 90
+  postgresql_cert_sync
+  cmp "$(caddy_crt "$zs")" "$DATA/tls/server.crt"
+  cmp "$(caddy_crt "$zs" | sed 's/\.crt$/.key/')" "$DATA/tls/server.key"
+  [ "$(cat "$DATA/page-status/cert-expiry")" = "$(end_date "$(caddy_crt "$zs")")" ]
+  [ "$(reloads)" -eq 2 ]
+}
+
+@test "certsync: a key that does not match its certificate is skipped" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  zs=acme.zerossl.com-v2-dv90
+  # The later certificate, with a key that is not its own.
+  caddy_pair "$le" pg.example.com 90
+  make_pair "$BATS_TEST_TMPDIR/other" pg.example.com 90
+  cp "$BATS_TEST_TMPDIR/other/pg.example.com.key" "$(caddy_crt "$le" | sed 's/\.crt$/.key/')"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  [ -z "$(ls -A "$DATA/tls")" ]
+  grep -qF "postgresql: skipped the certificate in $le: its key does not match it" "$INSTALL_LOG"
+  # A valid one under the other issuer is taken instead.
+  caddy_pair "$zs" pg.example.com 30
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  cmp "$(caddy_crt "$zs")" "$DATA/tls/server.crt"
+  # A key that is no key at all is skipped too.
+  rm -rf "$CADDY/caddy/certificates/$zs"
+  printf 'not a key\n' >"$(caddy_crt "$le" | sed 's/\.crt$/.key/')"
+  : >"$PG/sql"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  [ "$(reloads)" -eq 0 ]
+  # What was installed stays.
+  [ -s "$DATA/tls/server.crt" ]
+}
+
+@test "certsync: a certificate for an extra domain is never taken, only VA_HOST's, by its exact name" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  # The extra domain's own certificate, as Caddy keeps it for the page.
+  caddy_pair "$le" db.example.org 90
+  # In the host's directory, certificates that do not name the host exactly.
+  caddy_pair "$le" pg.example.com 90 db.example.org
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $le: it is not for pg.example.com" "$INSTALL_LOG"
+  caddy_pair "$le" pg.example.com 90 '*.example.com'
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  caddy_pair "$le" pg.example.com 90 pg.example.com.evil.test
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  [ -z "$(ls -A "$DATA/tls")" ]
+  [ "$(reloads)" -eq 0 ]
+}
+
+@test "certsync: an expired certificate is skipped" {
+  app_prepare
+  expired_pair "$CADDY/caddy/certificates/acme-v02.api.letsencrypt.org-directory/pg.example.com" pg.example.com
+  [ "$(end_date "$(caddy_crt acme-v02.api.letsencrypt.org-directory)")" = 2020-02-01 ]
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in acme-v02.api.letsencrypt.org-directory: it has expired" "$INSTALL_LOG"
+  [ -z "$(ls -A "$DATA/tls")" ]
+}
+
+@test "certsync: a file that leaves Caddy's storage through a link is refused" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  caddy_pair "$le" pg.example.com 90
+  key="$(caddy_crt "$le" | sed 's/\.crt$/.key/')"
+  mv "$key" "$BATS_TEST_TMPDIR/outside.key"
+  ln -s "$BATS_TEST_TMPDIR/outside.key" "$key"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $le: a file is missing, outside the proxy's storage or not a regular file" "$INSTALL_LOG"
+  [ -z "$(ls -A "$DATA/tls")" ]
+}
+
+@test "certsync: with PostgreSQL not running the pair is installed, nothing is reloaded, exit 0" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  echo 999999 >"$PG/not_ready"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
+  [ "$(reloads)" -eq 0 ]
+  [ -s "$DATA/page-status/cert-expiry" ]
+}
+
+@test "certsync: a failed reload is exit 2, with the new pair in place for the next start" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  : >"$PG/sql_fail"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
+  grep -qF 'postgresql: PostgreSQL did not reload its configuration' "$INSTALL_LOG"
+}
+
+@test "certsync: without the proxy's volume or the app's PG_UID it is exit 2, and nothing is written" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  : >"$STUB_TMP/no_caddy"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  rm -f "$STUB_TMP/no_caddy"
+  sed -i '/^PG_UID=/d' "$DATA/.env"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  [ -z "$(ls -A "$DATA/tls")" ]
+}
+
+@test "certsync.sh runs only on a PostgreSQL server, and passes the exit codes on" {
+  app_prepare
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'APP=qdrant\nVA_HOST=pg.example.com\nVA_IP=203.0.113.7\n' >"$(p /etc/vps-apps/app.env)"
+  run bash "$APP_DIR/certsync.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"postgresql is not the app installed on this server"* ]]
+  printf 'APP=postgresql\nVA_HOST=pg.example.com\nVA_IP=203.0.113.7\n' >"$(p /etc/vps-apps/app.env)"
+  # The fakes, for the script's own bash.
+  export -f docker fake_postgres_docker fake_image_id_docker chown id
+  export PG CADDY IMAGE_PG_UID USERS ME_UID ME_GID
+  run bash "$APP_DIR/certsync.sh"
+  [ "$status" -eq 1 ]
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  run bash "$APP_DIR/certsync.sh"
+  [ "$status" -eq 0 ]
+  cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
+  [ "$(reloads)" -eq 1 ]
+  [ -x "$APP_DIR/certsync.sh" ] || [ "$(git -C "$ROOT_DIR" ls-files -s apps/postgresql/certsync.sh | cut -d' ' -f1)" = 100755 ]
+}
+
+@test "the certificate units are written, the timer enabled, and needrestart has a decision for the service" {
+  app_prepare
+  svc="$(p /etc/systemd/system/vps-apps-postgresql-cert.service)"
+  timer="$(p /etc/systemd/system/vps-apps-postgresql-cert.timer)"
+  grep -qxF 'Type=oneshot' "$svc"
+  grep -qxF 'After=docker.service' "$svc"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh' "$svc"
+  grep -qxF 'UMask=0077' "$svc"
+  refute_grep -q '^User=' "$svc"
+  # Started by its timer only.
+  refute_grep -q '^\[Install\]' "$svc"
+  grep -qxF 'OnCalendar=*-*-* 00/12:00:00' "$timer"
+  grep -qxF 'RandomizedDelaySec=1h' "$timer"
+  grep -qxF 'Persistent=true' "$timer"
+  grep -qxF 'Unit=vps-apps-postgresql-cert.service' "$timer"
+  grep -qxF 'WantedBy=timers.target' "$timer"
+  [ "$(stat -c %a "$svc")" = 644 ]
+  [ "$(stat -c %a "$timer")" = 644 ]
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  refute_grep -qF 'enable vps-apps-postgresql-cert.service' "$STUB_TMP/systemctl.log"
+  # needrestart never restarts the sync after a package upgrade (tests/needrestart.bats has the
+  # inventory).
+  grep -qF '$nrconf{override_rc}->{qr(^vps-apps-postgresql-cert\.service$)} = 0;' "$ROOT_DIR/base/files/needrestart-vps-apps.conf"
 }

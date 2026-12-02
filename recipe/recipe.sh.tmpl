@@ -316,6 +316,9 @@ $nrconf{override_rc}->{qr(^vps-apps-install\.service$)} = 0;
 $nrconf{override_rc}->{qr(^vps-apps-(ghrunner|glrunner)-register\.service$)} = 0;
 # A new Qdrant API key, asked for once from the server page: a restart would cut the change halfway.
 $nrconf{override_rc}->{qr(^vps-apps-qdrant-newkey\.service$)} = 0;
+# The PostgreSQL certificate sync, twice a day: a restart only runs it again, and the upgrade waits
+# for it.
+$nrconf{override_rc}->{qr(^vps-apps-postgresql-cert\.service$)} = 0;
 # The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
