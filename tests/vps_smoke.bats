@@ -1,0 +1,168 @@
+load test_helper
+
+# tests/e2e/vps-smoke.sh talks to a real server; these tests cover only what it decides before it
+# reaches the network: the apps and checks it takes. The curl stub fails the codeload probe (exit
+# 22), so a run with valid arguments stops there with exit 2 and the codeload message.
+
+SMOKE="$BATS_TEST_DIRNAME/e2e/vps-smoke.sh"
+
+smoke_args() {
+  : >"$BATS_TEST_TMPDIR/key"
+  printf '%s' 'install-password' >"$BATS_TEST_TMPDIR/pw"
+  printf '%s\n' --ssh-key "$BATS_TEST_TMPDIR/key" --ip 203.0.113.10 \
+    --version 0123456789abcdef0123456789abcdef01234567 --password-file "$BATS_TEST_TMPDIR/pw"
+}
+
+run_smoke() {
+  local -a base
+  mapfile -t base < <(smoke_args)
+  echo 22 >"$STUB_TMP/curl_rc"
+  E2E_SSH=/bin/false run bash "$SMOKE" "${base[@]}" "$@"
+}
+
+@test "vps-smoke takes --app postgresql and runs its own check 23 by default" {
+  run_smoke --app postgresql
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,23,7,8,9,10,11,12,13"* ]]
+  [[ "$output" == *"codeload answers"* ]]
+}
+
+@test "vps-smoke takes check numbers up to 23 and refuses 24" {
+  run_smoke --app postgresql --checks 23
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"codeload answers"* ]]
+  run_smoke --app postgresql --checks 24
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--checks takes numbers from 1 to 23"* ]]
+}
+
+@test "vps-smoke names postgresql in its usage and its --app error" {
+  run_smoke --app nosuchapp
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"openwebui, qdrant, postgresql, ghrunner or glrunner"* ]]
+  [[ "$output" == *"|qdrant|postgresql|ghrunner|glrunner>"* ]]
+  [[ "$output" == *"23 postgresql"* ]]
+}
+
+# The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,
+# with docker and journalctl stubs first on PATH. LEAK holds what the stubs print or how they fail:
+# LEAK/journal (journalctl's output; LEAK/journal_rc its exit code), LEAK/ps_<service> (docker ps's
+# container id for the service, none when the file is missing; LEAK/ps_rc docker ps's exit code),
+# LEAK/logs (docker logs' output; LEAK/logs_rc its exit code).
+leak_setup() {
+  # Up to the next function: its here-documents hold lines that are a lone }.
+  eval "$(sed -n '/^leak_scan_script() {$/,/^leak_scan() {$/p' "$SMOKE" | sed '$d')"
+  declare -F leak_scan_script >/dev/null
+  LEAK="$BATS_TEST_TMPDIR/leak"
+  mkdir -p "$LEAK/bin"
+  cat >"$LEAK/bin/journalctl" <<STUB
+#!/bin/sh
+cat "$LEAK/journal" 2>/dev/null
+exit "\$(cat "$LEAK/journal_rc" 2>/dev/null || echo 0)"
+STUB
+  cat >"$LEAK/bin/docker" <<STUB
+#!/bin/sh
+case "\$1" in
+  ps)
+    rc="\$(cat "$LEAK/ps_rc" 2>/dev/null || echo 0)"
+    [ "\$rc" -eq 0 ] || exit "\$rc"
+    for a in "\$@"; do
+      case "\$a" in label=com.docker.compose.service=*) s="\${a#label=com.docker.compose.service=}" ;; esac
+    done
+    cat "$LEAK/ps_\$s" 2>/dev/null || true
+    ;;
+  logs)
+    cat "$LEAK/logs" 2>/dev/null
+    exit "\$(cat "$LEAK/logs_rc" 2>/dev/null || echo 0)"
+    ;;
+esac
+STUB
+  chmod +x "$LEAK/bin/journalctl" "$LEAK/bin/docker"
+  printf '%s\n' 'the-secret-one' 'the-secret-two' >"$LEAK/pat"
+  echo 0123abcd >"$LEAK/ps_page"
+  printf 'started\n' >"$LEAK/journal"
+  printf 'listening\n' >"$LEAK/logs"
+}
+
+# leak_run <reads>: the script with those reads, run by sh with the patterns on stdin, as ssh runs it.
+leak_run() {
+  run env PATH="$LEAK/bin:$PATH" sh -c "$(leak_scan_script "$1")" <"$LEAK/pat"
+}
+
+PAGE_READS='journalctl -u vps-apps-auth --no-pager || unread journalctl
+logs_of vps-apps-qdrant page'
+
+@test "the leak check says clean only when every log was read and none holds a secret" {
+  leak_setup
+  leak_run "$PAGE_READS"
+  [ "$status" -eq 0 ]
+  [ "$output" = clean ]
+  # The patterns reach the script on stdin only: the script itself holds none.
+  [[ "$(leak_scan_script "$PAGE_READS")" != *the-secret* ]]
+}
+
+@test "the leak check says leak when a journal or a container's log holds a secret" {
+  leak_setup
+  printf 'x the-secret-two y\n' >>"$LEAK/journal"
+  leak_run "$PAGE_READS"
+  [ "$output" = leak ]
+  printf 'started\n' >"$LEAK/journal"
+  printf 'the-secret-one\n' >>"$LEAK/logs"
+  leak_run "$PAGE_READS"
+  [ "$output" = leak ]
+  # A leak is a leak even when another log could not be read.
+  echo 1 >"$LEAK/journal_rc"
+  leak_run "$PAGE_READS"
+  [ "$output" = leak ]
+}
+
+@test "the leak check fails closed: a log it cannot read, or a container it cannot find, is never clean" {
+  leak_setup
+  echo 1 >"$LEAK/journal_rc"
+  leak_run "$PAGE_READS"
+  [ "$output" = 'unreadable: journalctl; ' ]
+  rm -f "$LEAK/journal_rc"
+  echo 1 >"$LEAK/logs_rc"
+  leak_run "$PAGE_READS"
+  [ "$output" = 'unreadable: docker logs page; ' ]
+  rm -f "$LEAK/logs_rc"
+  # No page container where one is expected.
+  rm -f "$LEAK/ps_page"
+  leak_run "$PAGE_READS"
+  [ "$output" = 'unreadable: no page container; ' ]
+  echo 0123abcd >"$LEAK/ps_page"
+  echo 1 >"$LEAK/ps_rc"
+  leak_run "$PAGE_READS"
+  [ "$output" = 'unreadable: docker ps for page; ' ]
+  rm -f "$LEAK/ps_rc"
+  # grep itself fails.
+  printf '#!/bin/sh\nexit 2\n' >"$LEAK/bin/grep"
+  chmod +x "$LEAK/bin/grep"
+  leak_run "$PAGE_READS"
+  [ "$output" = 'unreadable: grep exit 2' ]
+}
+
+@test "leak_scan refuses a pattern file that is empty or holds an empty line, before it reaches the server" {
+  eval "$(sed -n '/^leak_scan() {$/,/^}$/p' "$SMOKE")"
+  SSH_BIN="$BATS_TEST_TMPDIR/ssh"
+  printf '#!/bin/sh\necho ran >>"%s/ssh.log"\necho clean\n' "$BATS_TEST_TMPDIR" >"$SSH_BIN"
+  chmod +x "$SSH_BIN"
+  SSH_OPTS=()
+  IP=203.0.113.10
+  leak_scan_script() { echo true; }
+  : >"$BATS_TEST_TMPDIR/pat"
+  [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no secret to look for' ]
+  printf 'one\n\ntwo\n' >"$BATS_TEST_TMPDIR/pat"
+  [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no secret to look for' ]
+  [ ! -e "$BATS_TEST_TMPDIR/ssh.log" ]
+  printf 'one\ntwo\n' >"$BATS_TEST_TMPDIR/pat"
+  [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = clean ]
+  # No answer over ssh is not clean either.
+  printf '#!/bin/sh\nexit 255\n' >"$SSH_BIN"
+  [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no answer over ssh' ]
+}
+
+@test "the smoke script's three leak checks go through leak_scan, and none pipes into grep on its own" {
+  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 3 ]
+  refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
+}

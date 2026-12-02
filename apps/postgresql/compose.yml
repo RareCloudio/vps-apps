@@ -1,0 +1,113 @@
+# PostgreSQL with pgvector, and the server page beside it. The image digests, the page's user and the
+# memory settings come from the .env under /opt/vps-apps-data/postgresql (compose reads it through
+# --env-file); the defaults only keep the file valid on their own. Reached through compose.setup.yml
+# before exposure and compose.expose.yml after: each of them carries PostgreSQL's whole command line,
+# since the two differ in ssl and listen_addresses, and an override replaces a command whole.
+name: vps-apps-postgresql
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-pgvector/pgvector:pg18-trixie}
+    restart: unless-stopped
+    environment:
+      # The superuser's password, read once by the image's entrypoint when it makes the cluster, from
+      # a file app.sh generates, mounted read-only below. The superuser logs in by peer over the socket
+      # only (the hba file), so the value is used nowhere after that.
+      POSTGRES_PASSWORD_FILE: /etc/vps-apps/superuser-password
+      # The builtin locale provider (PostgreSQL 17 and newer) sorts text without glibc, so an image on
+      # a newer Debian release cannot change the order under existing indexes.
+      POSTGRES_INITDB_ARGS: "--locale-provider=builtin --builtin-locale=C.UTF-8"
+    # Docker's default of 64 MB is too small for the shared memory of parallel queries.
+    shm_size: 256m
+    # The image stops PostgreSQL with SIGINT (a fast shutdown); give it time to write its checkpoint
+    # before Docker kills it.
+    stop_grace_period: 60s
+    volumes:
+      # The data, where PostgreSQL 18 images keep it (PGDATA is /var/lib/postgresql/18/docker).
+      - postgres_data:/var/lib/postgresql
+      # The app's hba rules (hba_file=/etc/vps-apps/hba/pg_hba.conf in the command line), written by
+      # app.sh. Its directory, not the file, so a file replaced by rename is seen by a reload.
+      - type: bind
+        source: /opt/vps-apps-data/postgresql/hba
+        target: /etc/vps-apps/hba
+        read_only: true
+        bind:
+          create_host_path: false
+      # The certificate and key for the server's name, copied from the proxy's storage. A directory,
+      # not the files one by one, so a pair replaced by rename is seen without a restart.
+      - type: bind
+        source: /opt/vps-apps-data/postgresql/tls
+        target: /etc/vps-apps/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/postgresql/superuser-password
+        target: /etc/vps-apps/superuser-password
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # The server page (apps/postgresql/page.py, on the shared login of apps/_page-common): the host's
+  # unprivileged user vps-apps-page, a read-only root filesystem, no capabilities, no Docker socket,
+  # no published port. It reads the password's copy and the status read-only, asks the password check
+  # through its socket's directory (read-only too: connecting needs no write access to the mount),
+  # and its only writable path is the inbox on the host's /run, where it leaves a new-password
+  # request. Missing host paths fail the start instead of being created as root.
+  page:
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
+    command: ["python3", "-I", "/app/postgresql/page.py"]
+    volumes:
+      - type: bind
+        source: ./page.py
+        target: /app/postgresql/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-postgresql/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/postgresql/page-key
+        target: /key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/postgresql/page-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_server/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  postgres_data:

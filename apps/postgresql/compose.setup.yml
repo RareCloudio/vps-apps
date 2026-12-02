@@ -1,0 +1,22 @@
+# Before exposure: PostgreSQL runs with ssl off, listens on no TCP address (an empty
+# listen_addresses leaves only its socket inside the container) and publishes no port, so the
+# database and its account are made over the socket before anyone else can reach it. The page joins
+# no network but its default one, so the proxy cannot reach it either.
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - listen_addresses=
+      - -c
+      - ssl=off
+      - -c
+      - hba_file=/etc/vps-apps/hba/pg_hba.conf
+      - -c
+      - authentication_timeout=10s
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:?PG_SHARED_BUFFERS is not set}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:?PG_EFFECTIVE_CACHE_SIZE is not set}

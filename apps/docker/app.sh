@@ -19,6 +19,7 @@
 #   app_update_env <env> <out>  optional: write to <out> what rc update makes of the app .env, without
 #                               writing <env>; fails when an image cannot be resolved. Without it, rc
 #                               update re-resolves the images (resolve_env_images in lib/images.sh)
+#   app_status                  optional: print the app's own lines at the end of rc status
 # In site mode app the app's own caddy labels carry VA_HOST; the base Caddyfile has no block for it.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

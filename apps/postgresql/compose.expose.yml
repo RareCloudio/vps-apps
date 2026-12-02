@@ -1,0 +1,55 @@
+# After exposure: PostgreSQL publishes 5432 on every address, TLS only, and the server page is served
+# on the server's own name and every extra domain (VA_SITE_ADDRS in the app .env).
+#   - ssl = on with the certificate and key for the server's name: PostgreSQL does not start without
+#     them, so it never answers on the public port without TLS. TLS 1.2 is the oldest version taken.
+#     The hba file refuses a TCP connection without TLS before a password is asked, and the superuser
+#     over the network. The firewall keeps 5432 closed until app_expose has proved all of that and
+#     opens it.
+#   - PostgreSQL never joins web: the proxy has no reason to reach it.
+#   - The page has the name to itself: / is sent to /_server/ for every client (Caddy runs redir
+#     before reverse_proxy: https://caddyserver.com/docs/caddyfile/directives#directive-order), and
+#     every other path goes to the page, which answers 404 outside /_server. The proxy reads a request
+#     body for the page (up to 16 KiB; the page takes 4) whole before it passes the request on, so a
+#     client that trickles its body holds a proxy goroutine, not one of the page's 16 slots (checked
+#     with Caddy 2.11.4, the one in caddy-docker-proxy 2.13.1:
+#     https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#request_buffers). web is the
+#     proxy's network; the page joins it alone.
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - listen_addresses=*
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/vps-apps/tls/server.crt
+      - -c
+      - ssl_key_file=/etc/vps-apps/tls/server.key
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - hba_file=/etc/vps-apps/hba/pg_hba.conf
+      - -c
+      - authentication_timeout=10s
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:?PG_SHARED_BUFFERS is not set}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:?PG_EFFECTIVE_CACHE_SIZE is not set}
+    ports:
+      - "5432:5432"
+
+  page:
+    networks:
+      - web
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.redir: "/ /_server/ 302"
+      caddy.reverse_proxy: "{{upstreams 8080}}"
+      caddy.reverse_proxy.request_buffers: 16KiB
+
+networks:
+  web:
+    external: true

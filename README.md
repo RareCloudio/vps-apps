@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-Turn a fresh Ubuntu 24.04 server into a properly set up app server, with HTTPS and an admin account, in minutes: a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI or Qdrant, or a self-hosted runner for GitHub Actions or GitLab CI.
+Turn a fresh Ubuntu 24.04 server into a properly set up app server, with HTTPS and an admin account, in minutes: a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant or PostgreSQL, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 You get:
 
@@ -38,10 +38,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `ghrunner` or `glrunner` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `ghrunner` or `glrunner` |
 | `--host` | A domain name for this server. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps and Qdrant have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key is always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant and PostgreSQL have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and PostgreSQL's password are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -362,6 +362,40 @@ Add more domains with `rc domain add <domain>`: Qdrant and the server page answe
 
 Qdrant runs from its newest release line at install, for example `v1.20`, which follows its newest patch release. Qdrant must not skip a release line when it upgrades, so `rc update` takes one step at a time: first the newest patch of its line, then the next line, and it says which. It moves to the next line only when Qdrant itself answers that it runs the current one and is ready, and its container runs the image the `.env` names; when Qdrant does not answer, or still runs an older line or an older image because an earlier update did not finish, it applies the current line again and says so. When Qdrant runs a newer line than the `.env` names, or more than one line behind it, `rc update` changes nothing and fails. After each step, wait until Qdrant answers before running `rc update` again, until it no longer says that Qdrant moves. It never moves to another major version. Back up the `vps-apps-qdrant_qdrant_storage` volume, and `vps-apps-qdrant_qdrant_snapshots`, where the snapshots you ask Qdrant for are written.
 
+### postgresql
+
+PostgreSQL 18 with pgvector, for vector search, open to your apps on port 5432 over TLS. It comes with one database, `app`, and one account, `admin`, which owns `app` and can create more databases and accounts. pgvector is already enabled in `app`. `admin` is not a superuser, so a leaked password reaches your data but not the server itself. The superuser, `postgres`, logs in only on the server: over SSH, `rc psql` opens psql as `postgres`, for the few things `admin` cannot do.
+
+The password of `admin` is always generated on the server, 64 random hex characters. The password you set when you ordered the server is never the database password. It is on the [server page](#the-server-page) at `https://<your host>/_server/`, behind a login with the server's root password (opening `https://<your host>/` takes you there): the host, the port, the database, the user, the password (hidden until you show it), a connection string, and short examples for `psql`, Python (`psycopg`) and Node.js (`pg`) that read the password from the `PGPASSWORD` environment variable. The same details are in `/root/vps-apps-credentials.txt`, which only root can read, for SSH (`cat /root/vps-apps-credentials.txt`).
+
+Every network connection uses TLS (`rc psql` on the server goes through PostgreSQL's local socket, not the network). A connection without it is refused before PostgreSQL asks for a password, and TLS 1.2 is the oldest version it takes. The certificate is the one the proxy gets for the server's own name from a public certificate authority, so your clients check it with the CA certificates their system already has, with no file from you. Connect with `sslmode=verify-full`, which checks the certificate and the name. The certificate renews by itself: twice a day the server gives PostgreSQL the newest one the proxy holds, and PostgreSQL loads it without a restart, so open connections keep their session. `rc status` shows when the certificate expires, and warns when that is less than 14 days away, which most often means the server's name no longer points at the server.
+
+- **psql, Python (`psycopg`) and other clients built on libpq:** `postgresql://admin@<your host>:5432/app?sslmode=verify-full&sslrootcert=system`, with the password in `PGPASSWORD`. `sslrootcert=system` needs libpq 16 or newer. With an older client, or one built without the system's certificates, point `sslrootcert` at the system's CA bundle file instead, such as `/etc/ssl/certs/ca-certificates.crt` on Debian and Ubuntu.
+- **Node.js (`pg`):** give it the host, port, database and user with `ssl: { rejectUnauthorized: true }`, as the page's example does; Node's own CA certificates cover the server's. Do not hand `pg` the connection string above: it reads `sslrootcert` as the name of a file.
+
+Apps on the same server connect like any other client, to the server's name over TLS, whether they run in a container on their own Docker network or on the host itself; a connection to `localhost` without TLS is refused.
+
+`admin` can make an account for each of your apps, a read-only one for reports, for example: they log in over TLS with their password, as `admin` does. In a database `admin` creates, enable pgvector over SSH with `rc psql -d <database> -c 'CREATE EXTENSION vector'`; `vector` is not a trusted extension, so `admin` cannot enable it itself.
+
+**Make a new password** on the page replaces the password of `admin`: the server makes a new one, puts it in force, and proves that it opens `app` over TLS and that the old one no longer does; if it cannot prove that, `admin` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. If you change the password of `admin` yourself (`ALTER ROLE` or psql's `\password`), the server leaves it as it is: the page and the credentials file keep showing the old one, and after the next reboot the page says that it no longer opens the database. Make a new password on the page to get back to one the page shows.
+
+The connection rules, `/opt/vps-apps-data/postgresql/hba/pg_hba.conf`, belong to the app, and `rc update` writes them again, so a change made there does not last. They let every account but `postgres` log in over TLS with its password, from any address.
+
+PostgreSQL's memory settings come from the server's memory at install: a quarter of it for `shared_buffers`, three quarters for `effective_cache_size`.
+
+Back up with `pg_dump`. On the server, as root, this writes a dump of everything in `app`, made as `postgres`:
+
+```bash
+cd /opt/vps-apps/current/apps/postgresql
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/postgresql/.env exec -T -u postgres postgres pg_dump -Fc app > /root/app.dump
+```
+
+From another machine, over TLS, `pg_dump -Fc -f app.dump "postgresql://admin@<your host>:5432/app?sslmode=verify-full&sslrootcert=system"`, with the password in `PGPASSWORD`, dumps what `admin` can read. Use `pg_dump` 18 or newer: an older one refuses a newer server. Restore into a database `admin` owns with `pg_restore --no-owner`, so the objects belong to the account that restores them. The data itself is in the `vps-apps-postgresql_postgres_data` volume; a copy of it is consistent only while PostgreSQL is stopped, or as part of a snapshot of the whole server.
+
+Add more domains with `rc domain add <domain>`: the server page answers on every name. PostgreSQL keeps the certificate of the server's own name, so clients connect with that name, the one the page shows.
+
+PostgreSQL runs from pgvector's `pg18-trixie` image: PostgreSQL 18 on Debian 13. `rc update` moves it to the newest build of that image, and never to another PostgreSQL major or Debian release: if the tag ever points at one, `rc update` changes nothing and says why. When a newer build brings a newer pgvector, `rc psql -d app -c 'ALTER EXTENSION vector UPDATE'` after `rc update` gives `app` its new functions (do the same in each database where you enabled it); the ones you use keep working without it. A new major cannot open the data without an upgrade, and a new Debian release can change how text sorts in indexes that use the system's collations. Moving to a new major is not automatic. The simple way is a dump with `pg_dump` and a restore with `pg_restore` on a new server that runs the new major.
+
 ### ghrunner
 
 A GitHub Actions self-hosted runner. The runner is GitHub's own `actions/runner`, from its newest release, checked against the SHA-256 GitHub publishes for it, and runs on the server itself as the user `ghrunner`, which can use the server's Docker. Jobs that use `container:` and `services:` work as GitHub documents them.
@@ -388,7 +422,7 @@ GitLab Runner runs from the newest release at install, pinned to that version. `
 
 ## The server page
 
-Qdrant and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
+Qdrant, PostgreSQL and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, PostgreSQL's password and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
 
 - **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
 - **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
@@ -404,13 +438,14 @@ rc logs [service]               follow the logs
 rc update                       refresh each image to its tag's newest digest and restart
 rc restart                      restart the app's containers and wait until the app answers
 rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
+rc psql [args]                  PostgreSQL only: run psql on the server as the superuser, postgres
 rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL server it waits for the server page and for PostgreSQL to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
 On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there.
 
@@ -418,7 +453,7 @@ On the Docker server, extra domains go on your own containers with the labels ab
 
 The installer runs a fixed list of steps: network (an IPv6 gateway outside the server's own prefix gets the on-link flag it needs, at install and at every boot, so IPv6 works), packages, swap, kernel settings, Docker, firewall, proxy, SSH, login message, then the app. Each finished step leaves a marker, so a second run picks up where the first one stopped.
 
-A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations, Qdrant's new API key and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer that installs or upgrades a package, for example unattended-upgrades on a day it installs an update. Until then, a service that uses a library the install upgraded keeps the old copy.
+A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations, Qdrant's new API key, PostgreSQL's new password, its check at boot and its certificate sync, and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer that installs or upgrades a package, for example unattended-upgrades on a day it installs an update. Until then, a service that uses a library the install upgraded keeps the old copy.
 
 Images are pinned by digest at install. `rc update` looks each image's tag up again and moves to the digest it points to now, so the proxy stays on its pinned release tag and Postgres on version 16, while n8n follows its `stable` tag within its major version. On n8n, the database password, the encryption key and the Valkey password are generated on the server, once, and stay there. On an n8n server installed by an earlier release, `rc update` also adds the settings that release did not have to the `.env`, and keeps every value already there. App data and the proxy's certificates live in Docker named volumes, so back those up.
 

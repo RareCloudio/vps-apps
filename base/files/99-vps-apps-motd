@@ -67,6 +67,15 @@ elif [ "$app" = qdrant ]; then
     echo "  Server page: https://$host/_server/, log in with the server's root password"
     echo "  Dashboard: https://$host/dashboard"
   fi
+# PostgreSQL's account is not the order password: its password is always generated on the server,
+# shown on the server page after a login with the root password and kept in the credentials file.
+# The password itself is never printed.
+elif [ "$app" = postgresql ]; then
+  if [ -n "$host" ]; then
+    echo "  Log in to https://$host/_server/ with the root password for the database password."
+  else
+    echo "  Database password: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
+  fi
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
 elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
   echo "  Login: the server's root password, the one root uses over SSH."
