@@ -295,3 +295,131 @@ app_prepare() {
   fi
   postgresql_prepare_tls
 }
+
+app_up_setup() {
+  # PostgreSQL alone: the page starts only in app_expose, once there is something safe to show.
+  app_compose up -d postgres
+}
+
+# postgresql_ready: PostgreSQL accepts connections on its socket inside the container, and it is
+# the server for good: during its first start the image's entrypoint runs a temporary server on the
+# same socket (to make the cluster's first database), then stops it and execs PostgreSQL as PID 1.
+postgresql_ready() {
+  # shellcheck disable=SC2016 # expanded by the container's sh, not here
+  app_compose exec -T postgres sh -c 'pg_isready -q && [ "$(cat /proc/1/comm)" = postgres ]' >/dev/null 2>&1
+}
+
+# postgresql_wait_ready: wait, bounded by VA_POSTGRESQL_WAIT (300 seconds), until PostgreSQL is
+# ready on its socket; a first start makes the cluster before it serves.
+postgresql_wait_ready() {
+  local deadline
+  deadline=$((SECONDS + ${VA_POSTGRESQL_WAIT:-300}))
+  until postgresql_ready; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      log "postgresql: not ready on its socket"
+      return 1
+    fi
+    sleep "${VA_POSTGRESQL_INTERVAL:-2}"
+  done
+}
+
+# postgresql_super_sql [-d <db>] <sql>: run SQL as the superuser, over the socket inside the
+# container (peer, as the OS user postgres), connected to <db> (app by default). The SQL reaches
+# psql on its stdin through printf, a builtin, so it is on no command line; psql stops at the first
+# error, and runs each statement on its own (CREATE DATABASE cannot run in a transaction).
+postgresql_super_sql() {
+  local db=app
+  if [ "${1:-}" = -d ]; then
+    db="$2"
+    shift 2
+  fi
+  printf '%s\n' "$1" | app_compose exec -T -u postgres postgres psql -X -v ON_ERROR_STOP=1 -d "$db"
+}
+
+# postgresql_password_sql <password>: the SQL that gives admin this password, for a superuser
+# session. A failing statement is written to the server log with its text by default
+# (log_min_error_statement = error), and a customer may turn on log_statement or a duration log
+# later, so the session first turns every statement log off for itself (these settings are the
+# superuser's to change), then sends the password. The password is a quoted literal; only one of
+# the generated shape (64 lowercase hex characters) is taken, so it has nothing to escape.
+postgresql_password_sql() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "SET log_statement = 'none';" "SET log_min_error_statement = 'panic';" \
+    'SET log_min_duration_statement = -1;' 'SET log_min_duration_sample = -1;' \
+    'SET log_transaction_sample_rate = 0;' "ALTER ROLE admin PASSWORD '$1';"
+}
+
+# postgresql_set_admin_password <password>: admin's password, set over the socket, in the
+# maintenance database. Nothing is logged: neither the SQL nor, by the settings above, the server.
+postgresql_set_admin_password() {
+  local sql
+  sql="$(postgresql_password_sql "$1")" || return 1
+  postgresql_super_sql -d postgres "$sql"
+}
+
+# postgresql_socket_login <password>: admin opens app over the socket inside the container with
+# this password (hba rule 2, scram-sha-256). PGPASSWORD is exported only in the subshell that runs
+# the exec, and named on its command line without a value, so docker compose reads the value from
+# its environment. -w: never prompt.
+postgresql_socket_login() {
+  local out
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 1
+  out="$(
+    export PGPASSWORD="$1"
+    app_compose exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c 'SELECT 1'
+  )" || return 1
+  [ "$out" = 1 ]
+}
+
+# postgresql_admin_sql: the role admin (not a superuser) and the database app it owns, for the
+# maintenance database. Both are made only when missing: the role in a DO block that checks
+# pg_roles (an existing one gets the same attributes again); the database by \gexec, as a statement
+# of its own, since CREATE DATABASE runs in no block or transaction.
+postgresql_admin_sql() {
+  cat <<'SQL'
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'admin') THEN
+    CREATE ROLE admin LOGIN CREATEDB CREATEROLE NOSUPERUSER;
+  ELSE
+    ALTER ROLE admin LOGIN CREATEDB CREATEROLE NOSUPERUSER;
+  END IF;
+END
+$$;
+SELECT 'CREATE DATABASE app OWNER admin' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'app')\gexec
+ALTER DATABASE app OWNER TO admin;
+SQL
+}
+
+# app_create_admin <password-file>: admin and app, made as the superuser over the socket, pgvector
+# in app, then admin's recorded password proven to open app over the socket. On a rerun the
+# statements make nothing twice, and the password is set only when the recorded one does not open
+# app already. The password file is read for one thing only: the page login's fallback, the install
+# password's hash, for a server whose root has no password (page_set_install_password).
+app_create_admin() {
+  local pw
+  if ! pw="$(postgresql_password)"; then
+    log "postgresql: no generated admin password in the credentials file"
+    return 1
+  fi
+  postgresql_wait_ready || return 1
+  if ! postgresql_super_sql -d postgres "$(postgresql_admin_sql)"; then
+    log "postgresql: cannot create the admin role and the app database"
+    return 1
+  fi
+  if ! postgresql_super_sql -d app 'CREATE EXTENSION IF NOT EXISTS vector;'; then
+    log "postgresql: cannot create the vector extension in app"
+    return 1
+  fi
+  if ! postgresql_socket_login "$pw" 2>/dev/null; then
+    if ! postgresql_set_admin_password "$pw"; then
+      log "postgresql: cannot set the admin password"
+      return 1
+    fi
+    if ! postgresql_socket_login "$pw"; then
+      log "postgresql: the admin password does not open the app database over the socket"
+      return 1
+    fi
+  fi
+  page_set_install_password "$1"
+}

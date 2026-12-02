@@ -24,8 +24,13 @@ setup() {
   # The uid of the user postgres in the image, as the one-off container answers it.
   IMAGE_PG_UID=999
   mem_total 4194304
+  PWF="$BATS_TEST_TMPDIR/password"
+  KEY32='Kq7!x#Order-Pass_for:Postgres=26'
+  printf '%s' "$KEY32" >"$PWF"
+  export VA_POSTGRESQL_WAIT=2 VA_POSTGRESQL_INTERVAL=0
   fake_host
   fake_image_id
+  fake_postgres
 }
 
 # mem_total <kB>: the host's MemTotal, as app_prepare reads it from /proc/meminfo.
@@ -70,6 +75,60 @@ fake_image_id() {
     fi
     command docker "$@"
   }
+}
+
+# fake_postgres: "docker compose ... exec" answers as the running PostgreSQL would, on top of
+# fake_image_id's docker. The fake's state, in PG: sql (every superuser session: a "--- <db>" line,
+# then the SQL it read on stdin), role_pw (the admin password the last ALTER ROLE set, empty
+# without one), login_pw (the PGPASSWORD of every admin login, one per line), not_ready (the number
+# of readiness checks that fail first). Failure injection: PG/sql_fail fails every superuser
+# session, PG/login_fail every admin login.
+fake_postgres() {
+  PG="$BATS_TEST_TMPDIR/pg"
+  mkdir -p "$PG"
+  : >"$PG/sql"
+  : >"$PG/role_pw"
+  : >"$PG/login_pw"
+  eval "fake_image_id_$(declare -f docker)"
+  docker() {
+    if [ "${1:-}" != compose ] || [[ " $* " != *" exec "* ]]; then
+      fake_image_id_docker "$@"
+      return
+    fi
+    printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+    local n db pw
+    case " $* " in
+      *" exec -T postgres sh -c pg_isready "*)
+        n="$(cat "$PG/not_ready" 2>/dev/null || echo 0)"
+        if [ "$n" -gt 0 ]; then
+          echo "$((n - 1))" >"$PG/not_ready"
+          return 1
+        fi
+        ;;
+      *" exec -T -u postgres postgres psql -X -v ON_ERROR_STOP=1 -d "*)
+        db="$(sed -n 's/.* -d \([a-z]*\)$/\1/p' <<<"$*")"
+        printf -- '--- %s\n' "$db" >>"$PG/sql"
+        cat >"$PG/stdin"
+        cat "$PG/stdin" >>"$PG/sql"
+        [ ! -e "$PG/sql_fail" ] || return 3
+        pw="$(sed -n "s/^ALTER ROLE admin PASSWORD '\([0-9a-f]*\)';\$/\1/p" "$PG/stdin")"
+        [ -z "$pw" ] || printf '%s' "$pw" >"$PG/role_pw"
+        ;;
+      *" exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c SELECT 1 ")
+        printf '%s\n' "${PGPASSWORD:-}" >>"$PG/login_pw"
+        [ ! -e "$PG/login_fail" ] || return 2
+        [ -n "${PGPASSWORD:-}" ] && [ "$PGPASSWORD" = "$(cat "$PG/role_pw")" ] || return 2
+        echo 1
+        ;;
+      *) return 99 ;;
+    esac
+  }
+}
+
+# session_with <text>: the superuser session (its "--- <db>" line and its SQL) that holds the text.
+session_with() {
+  awk -v t="$1" '/^--- / { if (hit) exit; buf = "" } { buf = buf $0 "\n" } index($0, t) { hit = 1 }
+    END { if (hit) printf "%s", buf }' "$PG/sql"
 }
 
 # digest_of <ref>: the digest the docker stub answers for a tag.
@@ -510,4 +569,170 @@ setting_named() {
   printf 'db.example.org\nnot a domain\n$(id).example.net\npg.example.com\n' >"$(p /etc/vps-apps/domains)"
   app_prepare
   grep -qxF 'VA_SITE_ADDRS="pg.example.com db.example.org"' "$DATA/.env"
+}
+
+@test "app_up_setup starts PostgreSQL alone with the setup file, and exposes nothing" {
+  app_prepare
+  : >"$STUB_TMP/docker.log"
+  app_up_setup
+  [ "$(cat "$STUB_TMP/docker.log")" = "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.setup.yml --env-file $DATA/.env up -d postgres" ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+}
+
+@test "app_create_admin creates admin without superuser, the app database owned by admin, and the vector extension in app" {
+  app_prepare
+  pw="$(postgresql_password)"
+  app_up_setup
+  : >"$STUB_TMP/docker.log"
+  app_create_admin "$PWF"
+  # The role and the database, made in the maintenance database: the role in a DO block that checks
+  # pg_roles, the database as a statement of its own (CREATE DATABASE runs in no block or
+  # transaction), only when pg_database has no app.
+  roles="$(session_with 'CREATE ROLE admin')"
+  [ "$(head -n 1 <<<"$roles")" = '--- postgres' ]
+  grep -qF 'CREATE ROLE admin LOGIN CREATEDB CREATEROLE NOSUPERUSER' <<<"$roles"
+  grep -qF "FROM pg_roles WHERE rolname = 'admin'" <<<"$roles"
+  grep -qxF "SELECT 'CREATE DATABASE app OWNER admin' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'app')\\gexec" <<<"$roles"
+  refute_grep -qE 'SUPERUSER' <(grep -vF 'NOSUPERUSER' <<<"$roles")
+  # The extension, in app.
+  ext="$(session_with 'CREATE EXTENSION')"
+  [ "$(head -n 1 <<<"$ext")" = '--- app' ]
+  grep -qxF 'CREATE EXTENSION IF NOT EXISTS vector;' <<<"$ext"
+  # The password reached psql on stdin only, as an ALTER ROLE ... PASSWORD.
+  grep -qxF "ALTER ROLE admin PASSWORD '$pw';" "$PG/sql"
+  [ "$(cat "$PG/role_pw")" = "$pw" ]
+  refute_grep -qF "$pw" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log"
+  [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$pw" "$INSTALL_LOG"
+  # Then proven: admin opens app over the socket with it, through PGPASSWORD named on the command
+  # line and valued from the environment.
+  [ "$(tail -n 1 "$PG/login_pw")" = "$pw" ]
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.setup.yml --env-file $DATA/.env exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c SELECT 1" \
+    "$STUB_TMP/docker.log"
+  # Every superuser session goes through the setup files, as the OS user postgres (peer).
+  refute_grep -qF 'compose.expose.yml' "$STUB_TMP/docker.log"
+  [ "$(grep -c ' exec -T -u postgres postgres psql ' "$STUB_TMP/docker.log")" -eq "$(grep -c '^--- ' "$PG/sql")" ]
+}
+
+@test "the session that sends the password turns statement logging off before the ALTER ROLE" {
+  app_prepare
+  pw="$(postgresql_password)"
+  app_create_admin "$PWF"
+  s="$(session_with 'PASSWORD')"
+  [ "$(head -n 1 <<<"$s")" = '--- postgres' ]
+  at() { grep -nxF "$1" <<<"$s" | head -n 1 | cut -d: -f1; }
+  a="$(at "SET log_statement = 'none';")"
+  b="$(at "SET log_min_error_statement = 'panic';")"
+  c="$(at 'SET log_min_duration_statement = -1;')"
+  d="$(at "ALTER ROLE admin PASSWORD '$pw';")"
+  [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ]
+  [ "$a" -lt "$d" ] && [ "$b" -lt "$d" ] && [ "$c" -lt "$d" ]
+  # The helper the new-password flow reuses gives the same SQL, and refuses a password of any other
+  # shape before building any.
+  [ "$(postgresql_password_sql "$pw")" = "$(tail -n +2 <<<"$s")" ]
+  run postgresql_password_sql "x'; DROP ROLE admin; --"
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  run postgresql_password_sql "$(printf 'A%.0s' {1..64})"
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+}
+
+@test "a rerun after the role exists changes nothing and still proves the login" {
+  app_prepare
+  pw="$(postgresql_password)"
+  app_create_admin "$PWF"
+  : >"$PG/sql"
+  : >"$PG/login_pw"
+  app_create_admin "$PWF"
+  [ "$(cat "$PG/role_pw")" = "$pw" ]
+  # The role and the database statements are guarded, so a rerun makes nothing twice; the password
+  # already opens app, so it is not set again.
+  grep -qF "IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'admin')" "$PG/sql"
+  grep -qF "WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'app')\\gexec" "$PG/sql"
+  grep -qxF 'CREATE EXTENSION IF NOT EXISTS vector;' "$PG/sql"
+  refute_grep -qF 'PASSWORD' "$PG/sql"
+  [ "$(cat "$PG/login_pw")" = "$pw" ]
+}
+
+@test "a rerun sets the recorded password again when it does not open app" {
+  app_prepare
+  pw="$(postgresql_password)"
+  app_create_admin "$PWF"
+  printf 'c%.0s' {1..64} >"$PG/role_pw"
+  app_create_admin "$PWF"
+  [ "$(cat "$PG/role_pw")" = "$pw" ]
+  [ "$(tail -n 1 "$PG/login_pw")" = "$pw" ]
+}
+
+@test "app_create_admin fails when the socket login with the recorded password fails" {
+  app_prepare
+  : >"$PG/login_fail"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: the admin password does not open the app database over the socket' "$INSTALL_LOG"
+  refute_grep -qF "$(postgresql_password)" "$INSTALL_LOG"
+  # No page fallback hash is written for a step that failed.
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
+}
+
+@test "app_create_admin fails when a superuser statement fails, and sets no password" {
+  app_prepare
+  : >"$PG/sql_fail"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: cannot create the admin role and the app database' "$INSTALL_LOG"
+  [ -z "$(cat "$PG/role_pw")" ]
+}
+
+@test "app_create_admin fails without a recorded password, before it touches PostgreSQL" {
+  app_prepare
+  printf 'Password: not-a-generated-one\n' >"$CRED"
+  : >"$STUB_TMP/docker.log"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: no generated admin password in the credentials file' "$INSTALL_LOG"
+  refute_grep -qF ' exec ' "$STUB_TMP/docker.log"
+}
+
+@test "postgresql_wait_ready waits for the socket, and fails, bounded, when PostgreSQL never answers" {
+  app_prepare
+  echo 3 >"$PG/not_ready"
+  postgresql_wait_ready
+  [ "$(cat "$PG/not_ready")" = 0 ]
+  [ "$(grep -c 'exec -T postgres sh -c pg_isready' "$STUB_TMP/docker.log")" -eq 4 ]
+  echo 999999 >"$PG/not_ready"
+  run postgresql_wait_ready
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: not ready on its socket' "$INSTALL_LOG"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  [ ! -s "$PG/sql" ]
+}
+
+@test "postgresql_socket_login refuses a password of any other shape without running anything" {
+  app_prepare
+  : >"$STUB_TMP/docker.log"
+  run postgresql_socket_login "x' OR '1"
+  [ "$status" -ne 0 ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+}
+
+@test "page_set_install_password is called for a root without a password" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  app_prepare
+  app_create_admin "$PWF"
+  h="$(cat "$(p /etc/vps-apps-auth/install.hash)")"
+  [[ "$h" == '$y$'* ]]
+  run python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import auth
+sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "$ROOT_DIR/apps/_page-common" "$KEY32" "$h"
+  [ "$status" -eq 0 ]
+  # The order password is read for that hash only: it is never the database password and lands in
+  # no SQL, credentials file or log.
+  refute_grep -qF "$KEY32" "$PG/sql" "$CRED" "$DATA/page-key/password" "$STUB_TMP/docker.log"
+  [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$KEY32" "$INSTALL_LOG"
+  # With a root password set, no install hash is kept.
+  root_shadow '$y$j9T$abc$def'
+  app_create_admin "$PWF"
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
 }
