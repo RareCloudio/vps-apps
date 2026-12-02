@@ -543,7 +543,10 @@ postgresql_unit_running() {
 # The service runs as root (no User=): it reads the proxy's volume and gives the files to
 # PostgreSQL's uid. Twice a day is enough for certificates of 90 days and shorter, which Caddy
 # renews at a third of their life left; the random delay spreads the servers' runs, and Persistent
-# runs a missed one at the next boot. Each file is written only when it differs, and systemd is
+# runs a missed one at the next boot. OnBootSec runs it within minutes of every boot as well, so a
+# pair left unmatched by a run cut between its two renames is put right soon after the server comes
+# back, not at the next calendar run (systemd also runs it at once when the timer starts more than
+# two minutes after boot, as at install). Each file is written only when it differs, and systemd is
 # reloaded and the timer enabled only when a file was written, systemd still has an older copy, or
 # the timer is not enabled, so on a server that has them (rc update) nothing changes. A timer that
 # is enabled but not active (stopped) is started again.
@@ -569,6 +572,7 @@ Description=vps-apps: check the proxy's certificate for PostgreSQL twice a day
 
 [Timer]
 OnCalendar=*-*-* 00/12:00:00
+OnBootSec=2min
 RandomizedDelaySec=1h
 Persistent=true
 Unit=vps-apps-postgresql-cert.service
@@ -635,9 +639,9 @@ postgresql_cert_date() {
 
 # postgresql_cert_check <crt> <key>: prints the certificate's notAfter in seconds since 1970 when
 # the pair can serve VA_HOST: the first certificate in the file (the server's own) parses, has not
-# expired, names VA_HOST exactly (a wildcard does not count), and its public key is the key's.
-# Otherwise prints why not and fails. openssl reads both files by path; nothing secret is on a
-# command line.
+# expired, names VA_HOST exactly (a wildcard does not count), its public key is the key's, and it
+# verifies against the system's CA bundle (postgresql_cert_verifies). Otherwise prints why not and
+# fails. openssl reads both files by path; nothing secret is on a command line.
 postgresql_cert_check() {
   local crt="$1" key="$2" end epoch names cpub kpub
   if ! end="$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null)" || [ -z "${end#notAfter=}" ] ||
@@ -661,7 +665,24 @@ postgresql_cert_check() {
     echo "its key does not match it"
     return 1
   fi
+  if ! postgresql_cert_verifies "$crt"; then
+    echo "it does not verify against the system's CA certificates"
+    return 1
+  fi
   printf '%s\n' "$epoch"
+}
+
+# postgresql_cert_verifies <crt>: the first certificate in the file chains to a root in the system's
+# CA bundle (postgresql_ca_bundle), the trust store a customer's client checks it against too,
+# through the intermediates the CA sent with it, which Caddy stores after it in the same file and
+# which count only as links of the chain (-untrusted), never as roots. No other store of the host's
+# OpenSSL counts. A certificate that signs itself, or one from a CA the system does not trust, fails:
+# whatever lies in the proxy's storage, PostgreSQL only ever gets a certificate a public CA issued.
+postgresql_cert_verifies() {
+  local bundle
+  bundle="$(postgresql_ca_bundle)"
+  [ -f "$bundle" ] || return 1
+  openssl verify -no-CApath -no-CAstore -CAfile "$bundle" -untrusted "$1" -- "$1" >/dev/null 2>&1
 }
 
 # postgresql_cert_expiry: the installed certificate's notAfter as YYYY-MM-DD; fails without one.
@@ -747,9 +768,13 @@ postgresql_cert_reload() {
 #      logged. Another name's directory, an extra domain's included, is never looked at.
 #   2. The candidate with the latest notAfter wins. Byte for byte the pair in tls/: nothing is
 #      written, and nothing reloaded unless an earlier run's reload is still pending (step 5).
-#   3. Otherwise both files are copied to temp files inside tls/, which get PG_UID and their mode
-#      (key 0600, which PostgreSQL requires of a key its own user owns; certificate 0644) before
-#      anything is renamed, and the copies are checked again (Caddy may have renewed in between).
+#   3. Otherwise both files are copied to temp files inside tls/, at most one byte more than
+#      VA_POSTGRESQL_CERT_MAX each, and the copies are checked again while they are still root's
+#      0600 files: no larger than the limit, then postgresql_cert_check, the CA verification
+#      included. The source checks of step 1 and the copy are apart in time (Caddy may renew in
+#      between, and the proxy's container writes the storage), so the copies, which are what gets
+#      installed, decide. Only then do they get PG_UID and their mode (key 0600, which PostgreSQL
+#      requires of a key its own user owns; certificate 0644), before anything is renamed.
 #   4. The key is renamed over server.key first, then the certificate over server.crt: a
 #      server.crt in place means its key is in place too, and a run cut between the two leaves a
 #      pair that differs from the proxy's, which the next run replaces.
@@ -757,7 +782,7 @@ postgresql_cert_reload() {
 #      first rename and cleared only once it is done, so a run that misses it leaves it to the next
 #      one, which finds the pair unchanged and reloads all the same. Then the expiry for the page.
 postgresql_cert_sync_locked() {
-  local dir pg_uid certs f key issuer out best="" best_end=-1 kt ct day
+  local dir pg_uid certs f key issuer out ok best="" best_end=-1 kt ct day
   if ! valid_hostname "${VA_HOST:-}"; then
     postgresql_cert_log "no valid server name to look the certificate up for"
     return 2
@@ -809,15 +834,28 @@ postgresql_cert_sync_locked() {
   rm -f -- "$dir"/.new.*
   kt="" ct=""
   if ! { kt="$(mktemp "$dir/.new.XXXXXX")" && ct="$(mktemp "$dir/.new.XXXXXX")" &&
-    cat -- "$key" >"$kt" && cat -- "$best" >"$ct" &&
-    chown "$pg_uid" "$kt" && chmod 0600 "$kt" && chown "$pg_uid" "$ct" && chmod 0644 "$ct"; }; then
+    head -c "$((VA_POSTGRESQL_CERT_MAX + 1))" -- "$key" >"$kt" &&
+    head -c "$((VA_POSTGRESQL_CERT_MAX + 1))" -- "$best" >"$ct"; }; then
     rm -f -- "$kt" "$ct"
     postgresql_cert_log "cannot copy the certificate into the TLS directory"
     return 2
   fi
-  if ! out="$(postgresql_cert_check "$ct" "$kt")"; then
+  # The copies are what gets installed, so they are what is checked, while they are still root's.
+  ok=no
+  if [ "$(stat -c %s -- "$kt")" -gt "$VA_POSTGRESQL_CERT_MAX" ] ||
+    [ "$(stat -c %s -- "$ct")" -gt "$VA_POSTGRESQL_CERT_MAX" ]; then
+    out="a file is larger than $VA_POSTGRESQL_CERT_MAX bytes"
+  elif out="$(postgresql_cert_check "$ct" "$kt")"; then
+    ok=yes
+  fi
+  if [ "$ok" != yes ]; then
     rm -f -- "$kt" "$ct"
     postgresql_cert_log "the certificate changed while it was copied ($out): the next run takes it"
+    return 2
+  fi
+  if ! { chown "$pg_uid" "$kt" && chmod 0600 "$kt" && chown "$pg_uid" "$ct" && chmod 0644 "$ct"; }; then
+    rm -f -- "$kt" "$ct"
+    postgresql_cert_log "cannot give the certificate's copies to PostgreSQL's user"
     return 2
   fi
   # Before the first rename: from here on, a run that ends before its reload leaves it pending.

@@ -257,6 +257,57 @@ vscript_t() {
 # vscript [args...]: vscript_t with the default ceiling.
 vscript() { vscript_t 120 "$@"; }
 
+# leak_scan_script <reads>: the script for the server that looks for the secrets of the pattern
+# file it gets on stdin (grep -F, one per line) in the logs <reads> writes to its stdout. <reads> is
+# shell that calls `unread <what>` for every log it cannot read, and may call `logs_of <compose
+# project> <service>` for a container's log (one container of that service must exist, running or
+# not). Prints leak when grep finds a secret, clean when it finds none and every log was read, and
+# unreadable: <what> otherwise: a log that could not be read, a missing container or a grep error is
+# never clean. Every read failure is collected in a file, since the reads run in a subshell.
+leak_scan_script() {
+  cat <<'EOF'
+exec 3<&0 0</dev/null
+e="$(mktemp)" || { echo 'unreadable: mktemp'; exit 0; }
+unread() { printf '%s; ' "$1" >>"$e"; }
+logs_of() {
+  c="$(docker ps -aq --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2")" ||
+    { unread "docker ps for $2"; return 0; }
+  c="$(printf '%s\n' "$c" | head -n 1)"
+  [ -n "$c" ] || { unread "no $2 container"; return 0; }
+  docker logs "$c" || unread "docker logs $2"
+}
+{
+EOF
+  printf '%s\n' "$1"
+  cat <<'EOF'
+} 2>&1 | grep -qF -f /dev/fd/3
+g=$?
+r="$(cat "$e")"
+rm -f "$e"
+if [ "$g" -eq 0 ]; then
+  echo leak
+elif [ "$g" -eq 1 ] && [ -z "$r" ]; then
+  echo clean
+else
+  echo "unreadable: ${r:-grep exit $g}"
+fi
+EOF
+}
+
+# leak_scan <pattern file> <reads>: leak_scan_script run on the server, the pattern file on ssh
+# stdin, so no secret is on a command line there. A pattern file that is empty or holds an empty
+# line (which would match nothing, or everything) never reaches the server. Prints what the script
+# prints, or unreadable: <why>.
+leak_scan() {
+  local out
+  if [ ! -s "$1" ] || grep -qx '' "$1"; then
+    echo 'unreadable: no secret to look for'
+    return 0
+  fi
+  out="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" "$(leak_scan_script "$2")" <"$1" 2>/dev/null | tr -d '\r\n')" || out=""
+  printf '%s\n' "${out:-unreadable: no answer over ssh}"
+}
+
 wait_ssh() {
   local deadline=$((SECONDS + $1))
   until vcmd true >/dev/null 2>&1; do
@@ -544,10 +595,10 @@ echo ok
 EOF
   )" || { fail "on the server: $r"; return 1; }
   # The root password goes to the server on ssh stdin, as grep's pattern file: on no command line.
-  leak="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" \
-    "exec 3<&0; c=\$(docker ps -q --filter label=com.docker.compose.project=vps-apps-$APP --filter label=com.docker.compose.service=page | head -n 1); { journalctl -u vps-apps-auth --no-pager; docker logs \"\$c\"; } 2>&1 | grep -qF -f /dev/fd/3 && echo leak || echo clean" \
-    <"$ROOT_PW_FILE" 2>/dev/null | tr -d '\r\n')" || leak=""
-  [ "$leak" = clean ] || { fail "the password check's journal or the page's log holds the root password (or could not be read: '$leak')"; return 1; }
+  leak="$(leak_scan "$ROOT_PW_FILE" "journalctl -u vps-apps-auth --no-pager || unread 'journalctl -u vps-apps-auth'
+logs_of vps-apps-$APP page")"
+  [ "$leak" != leak ] || { fail "the password check's journal or the page's log holds the root password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the password check's journal or the page's log: $leak"; return 1; }
   if tcp_open "$IP" 8080; then
     fail "the page's port 8080 answers from outside"
     return 1
@@ -2367,11 +2418,13 @@ EOF
   # line, which would match everything): on no command line there.
   { cat "$oldf"; echo; cat "$pwf"; echo; } >"$TMP/pg-leak.pat"
   rm -f "$oldf" "$pwf"
-  leak="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" \
-    "exec 3<&0 0</dev/null; { journalctl -u vps-apps-postgresql-newpass -u vps-apps-postgresql-recover -u vps-apps-postgresql-cert --no-pager; for s in postgres page; do docker logs \"\$(docker ps -aq --filter label=com.docker.compose.project=vps-apps-postgresql --filter label=com.docker.compose.service=\$s | head -n 1)\"; done; cat /var/log/vps-apps-install.log; } 2>&1 | grep -qF -f /dev/fd/3 && echo leak || echo clean" \
-    <"$TMP/pg-leak.pat" 2>/dev/null | tr -d '\r\n')" || leak=""
+  leak="$(leak_scan "$TMP/pg-leak.pat" 'journalctl -u vps-apps-postgresql-newpass -u vps-apps-postgresql-recover -u vps-apps-postgresql-cert --no-pager || unread journalctl
+logs_of vps-apps-postgresql postgres
+logs_of vps-apps-postgresql page
+cat /var/log/vps-apps-install.log || unread "the install log"')"
   rm -f "$TMP/pg-leak.pat"
-  [ "$leak" = clean ] || { fail "a log on the server holds a database password (or could not be read: '$leak')"; return 1; }
+  [ "$leak" != leak ] || { fail "a log on the server holds a database password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the logs on the server: $leak"; return 1; }
   if ! tcp_open "$IP" 5432; then
     [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 5432 was not really tested"; return 1; }
     fail "5432 does not answer from outside"
@@ -2485,11 +2538,10 @@ EOF
     return 1
   fi
   # The token goes to the server on ssh stdin, as grep's pattern file: on no command line there.
-  leak="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" \
-    "exec 3<&0; journalctl -u vps-apps-$app-register --no-pager 2>/dev/null | grep -qF -f /dev/fd/3 && echo leak || echo clean" \
-    <"$tok" 2>/dev/null | tr -d '\r\n')" || leak=""
+  leak="$(leak_scan "$tok" "journalctl -u vps-apps-$app-register --no-pager || unread 'journalctl -u vps-apps-$app-register'")"
   rm -f "$tok"
-  [ "$leak" = clean ] || { fail "the register unit's journal holds the token (or could not be read: '$leak')"; return 1; }
+  [ "$leak" != leak ] || { fail "the register unit's journal holds the token"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the register unit's journal: $leak"; return 1; }
   NOTE="${NOTE:+$NOTE; }registered with $E2E_RUNNER_URL: remove the runner there when done"
 }
 

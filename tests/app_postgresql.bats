@@ -304,14 +304,51 @@ fake_net() {
   }
 }
 
-# make_pair <dir> <base> <days> [<san>]: <dir>/<base>.crt and <dir>/<base>.key, a self-signed
-# ECDSA P-256 certificate valid for <days> days, its subject and its one SAN DNS name <san> (the
-# base by default).
+# fixture_ca [<name>]: a test certificate authority in BATS_TEST_TMPDIR/ca-<name> (fixture by
+# default), made once: a root and an intermediate it signs, as a public CA has. The fixture CA's
+# root is the host's CA bundle (postgresql_ca_bundle), the system trust store the certificate sync
+# verifies against; another name's root is in no bundle. Prints the directory.
+fixture_ca() {
+  local d="$BATS_TEST_TMPDIR/ca-${1:-fixture}"
+  if [ ! -f "$d/int.crt" ]; then
+    mkdir -p "$d"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$d/root.key" \
+      -out "$d/root.crt" -subj "/CN=Test Root ${1:-fixture}" -days 3650 2>/dev/null || return 1
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$d/int.key" \
+      -out "$d/int.csr" -subj "/CN=Test Intermediate ${1:-fixture}" 2>/dev/null || return 1
+    printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' >"$d/int.ext"
+    openssl x509 -req -in "$d/int.csr" -CA "$d/root.crt" -CAkey "$d/root.key" \
+      -set_serial "0x$(openssl rand -hex 8)" -days 3650 -extfile "$d/int.ext" -out "$d/int.crt" 2>/dev/null || return 1
+    if [ -z "${1:-}" ]; then
+      mkdir -p "$(dirname "$(postgresql_ca_bundle)")"
+      cp "$d/root.crt" "$(postgresql_ca_bundle)"
+    fi
+  fi
+  printf '%s\n' "$d"
+}
+
+# make_pair <dir> <base> <days> [<san>] [<ca>]: <dir>/<base>.crt and <dir>/<base>.key, an ECDSA
+# P-256 certificate valid for <days> days, its subject and its one SAN DNS name <san> (the base by
+# default), issued by fixture_ca's intermediate (of <ca>'s, when given). The .crt holds the
+# certificate, then the intermediate, as Caddy stores the chain a CA sends.
 make_pair() {
-  local san="${4:-$2}"
+  local san="${4:-$2}" ca
+  ca="$(fixture_ca "${5:-}")" || return 1
+  mkdir -p "$1"
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$1/$2.key" \
+    -out "$BATS_TEST_TMPDIR/leaf.csr" -subj "/CN=$san" 2>/dev/null || return 1
+  printf 'subjectAltName=DNS:%s\nbasicConstraints=CA:FALSE\n' "$san" >"$BATS_TEST_TMPDIR/leaf.ext"
+  openssl x509 -req -in "$BATS_TEST_TMPDIR/leaf.csr" -CA "$ca/int.crt" -CAkey "$ca/int.key" \
+    -set_serial "0x$(openssl rand -hex 8)" -days "$3" -extfile "$BATS_TEST_TMPDIR/leaf.ext" \
+    -out "$BATS_TEST_TMPDIR/leaf.crt" 2>/dev/null || return 1
+  cat "$BATS_TEST_TMPDIR/leaf.crt" "$ca/int.crt" >"$1/$2.crt"
+}
+
+# self_signed_pair <dir> <base> <days>: a pair for <base> that signs itself, which no CA issued.
+self_signed_pair() {
   mkdir -p "$1"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$1/$2.key" \
-    -out "$1/$2.crt" -subj "/CN=$san" -addext "subjectAltName=DNS:$san" -days "$3" 2>/dev/null
+    -out "$1/$2.crt" -subj "/CN=$2" -addext "subjectAltName=DNS:$2" -days "$3" 2>/dev/null
 }
 
 # caddy_pair <issuer> <host> <days> [<san>]: a pair where Caddy keeps it:
@@ -1206,6 +1243,87 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ -z "$(ls -A "$DATA/tls")" ]
 }
 
+@test "certsync: a certificate for the host that no CA in the system's bundle issued is skipped" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  zs=acme.zerossl.com-v2-dv90
+  # One that signs itself, for the host, with its own key: everything else about it is right.
+  self_signed_pair "$CADDY/caddy/certificates/$le/pg.example.com" pg.example.com 90
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $le: it does not verify against the system's CA certificates" "$INSTALL_LOG"
+  [ -z "$(ls -A "$DATA/tls")" ]
+  # One a CA issued that is in no bundle of this system, chain and all.
+  make_pair "$CADDY/caddy/certificates/$zs/pg.example.com" pg.example.com 90 pg.example.com rogue
+  : >"$INSTALL_LOG"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $zs: it does not verify against the system's CA certificates" "$INSTALL_LOG"
+  [ -z "$(ls -A "$DATA/tls")" ]
+  [ "$(reloads)" -eq 0 ]
+  # The fixture CA's own, beside them, is taken.
+  caddy_pair "$le" pg.example.com 30
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  cmp "$(caddy_crt "$le")" "$DATA/tls/server.crt"
+}
+
+@test "certsync: the intermediate in the stored chain is what lets the certificate verify" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  caddy_pair "$le" pg.example.com 60
+  crt="$(caddy_crt "$le")"
+  # The certificate alone, without the intermediate the CA sent with it: the bundle has the root only.
+  openssl x509 -in "$crt" -out "$BATS_TEST_TMPDIR/leaf-only.crt"
+  cp "$BATS_TEST_TMPDIR/leaf-only.crt" "$crt"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $le: it does not verify against the system's CA certificates" "$INSTALL_LOG"
+}
+
+@test "certsync: the copies get PostgreSQL's uid and their mode only after every check passed" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  caddy_pair "$le" pg.example.com 60
+  # The proxy's file changes between the check of the source and the check of the copy.
+  eval "real_$(declare -f postgresql_cert_check)"
+  postgresql_cert_check() {
+    case "$1" in
+      "$DATA/tls/"*) echo "it is not for pg.example.com"; return 1 ;;
+    esac
+    real_postgresql_cert_check "$@"
+  }
+  : >"$STUB_TMP/calls.log"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: the certificate changed while it was copied (it is not for pg.example.com): the next run takes it" "$INSTALL_LOG"
+  # Nothing was handed to PostgreSQL's uid, and no copy is left.
+  refute_grep -q '^chown ' "$STUB_TMP/calls.log"
+  [ -z "$(ls -A "$DATA/tls")" ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+}
+
+@test "certsync: a source that grows past the size limit while it is copied is not installed" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  caddy_pair "$le" pg.example.com 60
+  # The size is checked on the source; a file swapped in after that check is copied only up to the
+  # limit and refused.
+  eval "real_$(declare -f postgresql_cert_source_ok)"
+  postgresql_cert_source_ok() {
+    real_postgresql_cert_source_ok "$@" || return 1
+    case "$2" in
+      *.key) head -c $((VA_POSTGRESQL_CERT_MAX * 2)) /dev/zero >>"$2" ;;
+    esac
+  }
+  : >"$STUB_TMP/calls.log"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: the certificate changed while it was copied" "$INSTALL_LOG"
+  refute_grep -q '^chown ' "$STUB_TMP/calls.log"
+  [ -z "$(ls -A "$DATA/tls")" ]
+}
+
 @test "certsync: with the PostgreSQL container not running the pair is installed, nothing is reloaded, exit 0" {
   app_prepare
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
@@ -1353,6 +1471,8 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   grep -qxF 'OnCalendar=*-*-* 00/12:00:00' "$timer"
   grep -qxF 'RandomizedDelaySec=1h' "$timer"
   grep -qxF 'Persistent=true' "$timer"
+  # A run soon after every boot, so a pair a cut run left unmatched is put right within minutes.
+  grep -qxF 'OnBootSec=2min' "$timer"
   grep -qxF 'Unit=vps-apps-postgresql-cert.service' "$timer"
   grep -qxF 'WantedBy=timers.target' "$timer"
   [ "$(stat -c %a "$svc")" = 644 ]
@@ -1376,8 +1496,7 @@ ready_to_expose() {
   app_prepare
   app_up_setup
   app_create_admin "$PWF"
-  mkdir -p "$(p /etc/ssl/certs)"
-  : >"$(p /etc/ssl/certs/ca-certificates.crt)"
+  fixture_ca >/dev/null
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
   : >"$STUB_TMP/docker.log"
 }
@@ -2599,6 +2718,25 @@ unit_files() {
   refute_grep -qE '^enable .*vps-apps-postgresql' "$STUB_TMP/systemctl.log"
   # The hba file has the rules already: nothing to reload.
   [ "$(reloads)" -eq 0 ]
+}
+
+@test "app_update_host replaces a timer written by an older release, reloads systemd and keeps the timer enabled" {
+  ready_to_expose
+  app_expose
+  timer="$(p /etc/systemd/system/vps-apps-postgresql-cert.timer)"
+  # The timer as the first release wrote it: no run after boot.
+  sed -i '/^OnBootSec=/d' "$timer"
+  refute_grep -q '^OnBootSec=' "$timer"
+  svc_before="$(stat -c '%i %Y' "$(p /etc/systemd/system/vps-apps-postgresql-cert.service)")"
+  : >"$STUB_TMP/systemctl.log"
+  sleep 1
+  app_update_host
+  grep -qxF 'OnBootSec=2min' "$timer"
+  [ "$(stat -c %a "$timer")" = 644 ]
+  # Only the timer changed; systemd is reloaded so it takes the new text, and the timer stays enabled.
+  [ "$(stat -c '%i %Y' "$(p /etc/systemd/system/vps-apps-postgresql-cert.service)")" = "$svc_before" ]
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
 }
 
 @test "app_update_host enables a unit that is there but not enabled, and reloads systemd when it still needs it" {
