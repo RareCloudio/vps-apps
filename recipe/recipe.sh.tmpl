@@ -182,7 +182,7 @@ while IFS='=' read -r key value; do
   esac
 done <"$ENV_FILE"
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | ghrunner | glrunner) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner) ;;
   *) bad_env "bad APP" ;;
 esac
 case "$MODE" in "" | starter | pro) ;; *) bad_env "bad MODE" ;; esac

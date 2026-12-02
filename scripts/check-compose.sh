@@ -63,6 +63,11 @@ check $ow/compose.yml $ow/compose.expose.yml
 qd=apps/qdrant
 check $qd/compose.yml $qd/compose.setup.yml
 check $qd/compose.yml $qd/compose.expose.yml
+# PostgreSQL: its memory settings, besides VA_SITE_ADDRS and the page's user and group set above.
+export PG_SHARED_BUFFERS=128MB PG_EFFECTIVE_CACHE_SIZE=384MB
+pg=apps/postgresql
+check $pg/compose.yml $pg/compose.setup.yml
+check $pg/compose.yml $pg/compose.expose.yml
 # The CI runner apps have no setup overlay: before exposure the stack is compose.yml alone. They need
 # the page's user and group, set above.
 for rn in apps/ghrunner apps/glrunner; do

@@ -415,8 +415,10 @@ APP
   run "$MOTD_SRC"
   [ "$status" -eq 0 ]
   refute_grep -qF 'S3cretMarker' <<<"$output"
-  # The text may name the password you set and the server's root password, never read one.
-  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" | grep -v "password you set\|server's root password")
+  # The text may name the password you set, the server's root password and where PostgreSQL's
+  # generated password is, never read one.
+  refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" |
+    grep -v "password you set\|server's root password\|with the root password for the database password\.\"$\|\"  Database password: generated on this server")
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {
@@ -595,6 +597,10 @@ loads_app() {
   loads_app qdrant
 }
 
+@test "rc takes APP=postgresql and loads its hooks" {
+  loads_app postgresql
+}
+
 @test "rc takes APP=ghrunner and loads its hooks" {
   loads_app ghrunner
 }
@@ -692,6 +698,23 @@ motd_for() {
   [[ "$output" == *"  Dashboard: https://app.example.com/dashboard"* ]]
   refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'd%.0s' $(seq 64))" <<<"$output"
+}
+
+@test "the motd sends a PostgreSQL customer to the server page for the database password, and never prints it" {
+  local hint="  Log in to https://app.example.com/_server/ with the root password for the database password."
+  motd_for postgresql
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'Login:' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  # The password is always generated, so the credentials file holds it: that is not a password
+  # that broke the rules, and the password itself is never printed.
+  mkdir -p "$(p /root)"
+  printf 'PostgreSQL user: admin\nPassword: %s\n' "$(printf 'e%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for postgresql
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'does not meet' <<<"$output"
+  refute_grep -qF "$(printf 'e%.0s' $(seq 64))" <<<"$output"
 }
 
 @test "the motd names the runner page login, the root password, and where to register, for each runner app" {
