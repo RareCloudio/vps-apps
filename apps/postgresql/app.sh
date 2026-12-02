@@ -617,20 +617,49 @@ postgresql_cert_issuer() {
   printf '%s' "${i//[^A-Za-z0-9._-]/?}"
 }
 
+# postgresql_cert_reload_marker: the file that says tls/ holds a pair PostgreSQL may not have
+# reloaded yet. In the data directory, root's: tls/ is mounted into the container and holds only
+# the pair.
+postgresql_cert_reload_marker() {
+  printf '%s/cert-reload-pending' "$(app_data_dir)"
+}
+
+# postgresql_cert_reload: PostgreSQL reloads its configuration (pg_reload_conf() over the socket)
+# when its container runs, by the container's state. A container that does not run reads the files
+# at its next start, so there is nothing to reload. The pending marker is cleared only then, or
+# after a reload that succeeded; a state that cannot be read, or a running container whose reload
+# fails, returns 2 with the marker kept.
+postgresql_cert_reload() {
+  local state
+  if ! state="$(app_compose ps --status running --quiet postgres 2>/dev/null)"; then
+    postgresql_cert_log "cannot read the PostgreSQL container's state: the reload is left for the next run"
+    return 2
+  fi
+  if [ -n "$state" ] && ! postgresql_super_sql -d postgres 'SELECT pg_reload_conf();' >/dev/null; then
+    postgresql_cert_log "PostgreSQL did not reload its configuration: the next run tries again"
+    return 2
+  fi
+  if ! rm -f -- "$(postgresql_cert_reload_marker)"; then
+    postgresql_cert_log "cannot clear the pending reload"
+    return 2
+  fi
+}
+
 # postgresql_cert_sync_locked: postgresql_cert_sync's work, under its lock.
 #   1. Every <issuer>/<VA_HOST>/<VA_HOST>.crt in Caddy's storage with its .key is a candidate; one
 #      that fails postgresql_cert_source_ok or postgresql_cert_check is skipped, with the reason
 #      logged. Another name's directory, an extra domain's included, is never looked at.
 #   2. The candidate with the latest notAfter wins. Byte for byte the pair in tls/: nothing is
-#      written and nothing reloaded.
+#      written, and nothing reloaded unless an earlier run's reload is still pending (step 5).
 #   3. Otherwise both files are copied to temp files inside tls/, which get PG_UID and their mode
 #      (key 0600, which PostgreSQL requires of a key its own user owns; certificate 0644) before
 #      anything is renamed, and the copies are checked again (Caddy may have renewed in between).
 #   4. The key is renamed over server.key first, then the certificate over server.crt: a
 #      server.crt in place means its key is in place too, and a run cut between the two leaves a
 #      pair that differs from the proxy's, which the next run replaces.
-#   5. The expiry for the page, then a reload when PostgreSQL runs; when it does not, its next start
-#      reads the new pair.
+#   5. The reload (postgresql_cert_reload). It is marked pending in the data directory before the
+#      first rename and cleared only once it is done, so a run that misses it leaves it to the next
+#      one, which finds the pair unchanged and reloads all the same. Then the expiry for the page.
 postgresql_cert_sync_locked() {
   local dir pg_uid certs f key issuer out best="" best_end=-1 kt ct day
   if ! valid_hostname "${VA_HOST:-}"; then
@@ -670,6 +699,10 @@ postgresql_cert_sync_locked() {
   fi
   key="${best%.crt}.key"
   if cmp -s -- "$best" "$dir/server.crt" && cmp -s -- "$key" "$dir/server.key"; then
+    # The pair of an earlier run whose reload did not happen.
+    if [ -e "$(postgresql_cert_reload_marker)" ]; then
+      postgresql_cert_reload || return 2
+    fi
     if ! postgresql_write_cert_expiry; then
       postgresql_cert_log "cannot write the certificate's expiry for the page"
       return 2
@@ -691,6 +724,12 @@ postgresql_cert_sync_locked() {
     postgresql_cert_log "the certificate changed while it was copied ($out): the next run takes it"
     return 2
   fi
+  # Before the first rename: from here on, a run that ends before its reload leaves it pending.
+  if ! : >"$(postgresql_cert_reload_marker)"; then
+    rm -f -- "$kt" "$ct"
+    postgresql_cert_log "cannot mark the reload as pending"
+    return 2
+  fi
   if ! mv -f "$kt" "$dir/server.key"; then
     rm -f -- "$kt" "$ct"
     postgresql_cert_log "cannot put the new key in place"
@@ -704,15 +743,10 @@ postgresql_cert_sync_locked() {
   day="$(postgresql_cert_expiry)" || day=unknown
   issuer="$(postgresql_cert_issuer "$certs" "$best")"
   postgresql_cert_log "installed the certificate for $VA_HOST from $issuer, valid until $day"
+  postgresql_cert_reload || return 2
   if ! postgresql_write_cert_expiry; then
     postgresql_cert_log "cannot write the certificate's expiry for the page"
     return 2
-  fi
-  if postgresql_ready; then
-    if ! postgresql_super_sql -d postgres 'SELECT pg_reload_conf();' >/dev/null; then
-      postgresql_cert_log "PostgreSQL did not reload its configuration"
-      return 2
-    fi
   fi
   return 0
 }

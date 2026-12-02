@@ -134,7 +134,9 @@ session_with() {
 
 # fake_caddy: "docker volume inspect --format {{.Mountpoint}} vps-apps-proxy_caddy_data" answers
 # CADDY, a directory that stands for the proxy's Caddy data volume (fails when STUB_TMP/no_caddy
-# exists); every other docker call goes to fake_postgres's docker.
+# exists). "docker compose ... ps --status running --quiet postgres" answers the container's state:
+# a container id while it runs, nothing once PG/stopped exists, a failure when PG/ps_fail exists.
+# Every other docker call goes to fake_postgres's docker.
 fake_caddy() {
   CADDY="$BATS_TEST_TMPDIR/caddy-data"
   mkdir -p "$CADDY"
@@ -144,6 +146,12 @@ fake_caddy() {
       printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
       [ ! -e "$STUB_TMP/no_caddy" ] || return 1
       printf '%s\n' "$CADDY"
+      return 0
+    fi
+    if [ "${1:-}" = compose ] && [[ " $* " == *" ps --status running --quiet postgres " ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      [ ! -e "$PG/ps_fail" ] || return 1
+      [ -e "$PG/stopped" ] || echo 0123456789ab
       return 0
     fi
     fake_postgres_docker "$@"
@@ -997,25 +1005,103 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ -z "$(ls -A "$DATA/tls")" ]
 }
 
-@test "certsync: with PostgreSQL not running the pair is installed, nothing is reloaded, exit 0" {
+@test "certsync: with the PostgreSQL container not running the pair is installed, nothing is reloaded, exit 0" {
   app_prepare
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
-  echo 999999 >"$PG/not_ready"
+  : >"$PG/stopped"
   run postgresql_cert_sync
   [ "$status" -eq 0 ]
   cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
   [ "$(reloads)" -eq 0 ]
   [ -s "$DATA/page-status/cert-expiry" ]
+  # Its next start reads the files: nothing is left to reload.
+  [ ! -e "$DATA/cert-reload-pending" ]
+  # The state comes from the container, not from a readiness check.
+  grep -q ' ps --status running --quiet postgres$' "$STUB_TMP/docker.log"
+  refute_grep -q 'pg_isready' "$STUB_TMP/docker.log"
+  # A later run, with the container running, has nothing to reload.
+  rm -f "$PG/stopped"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(reloads)" -eq 0 ]
 }
 
-@test "certsync: a failed reload is exit 2, with the new pair in place for the next start" {
+@test "certsync: a failed reload is exit 2 and kept pending; the next run reloads exactly once" {
   app_prepare
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  # The container runs, but the reload's exec fails.
   : >"$PG/sql_fail"
   run postgresql_cert_sync
   [ "$status" -eq 2 ]
   cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
   grep -qF 'postgresql: PostgreSQL did not reload its configuration' "$INSTALL_LOG"
+  [ -e "$DATA/cert-reload-pending" ]
+  # The marker is kept outside tls/, which holds only the pair.
+  [ "$(ls -A "$DATA/tls" | tr '\n' ' ')" = 'server.crt server.key ' ]
+  rm -f "$PG/sql_fail"
+  : >"$PG/sql"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(reloads)" -eq 1 ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+  # Then nothing more.
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(reloads)" -eq 1 ]
+}
+
+@test "certsync: when the container's state cannot be read, it is exit 2 and the reload stays pending" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  : >"$PG/ps_fail"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  [ "$(reloads)" -eq 0 ]
+  [ -e "$DATA/cert-reload-pending" ]
+  rm -f "$PG/ps_fail"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(reloads)" -eq 1 ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+}
+
+@test "certsync: the reload comes before the page's expiry, so a failed expiry write misses no reload" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  chmod 0555 "$DATA/page-status"
+  run postgresql_cert_sync
+  chmod 0755 "$DATA/page-status"
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: cannot write the certificate's expiry for the page" "$INSTALL_LOG"
+  [ "$(reloads)" -eq 1 ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+  [ ! -e "$DATA/page-status/cert-expiry" ]
+  # The next run writes the expiry and reloads nothing more.
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DATA/page-status/cert-expiry")" = "$(end_date "$(caddy_crt acme-v02.api.letsencrypt.org-directory)")" ]
+  [ "$(reloads)" -eq 1 ]
+}
+
+@test "certsync: the pending marker is written before the first rename" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  # A rename that records whether the marker is already there.
+  mv() {
+    if [[ "${*: -1}" == "$DATA/tls/server."* ]]; then
+      if [ -e "$DATA/cert-reload-pending" ]; then
+        echo "rename marker=present" >>"$STUB_TMP/calls.log"
+      else
+        echo "rename marker=missing" >>"$STUB_TMP/calls.log"
+      fi
+    fi
+    command mv "$@"
+  }
+  : >"$STUB_TMP/calls.log"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(grep '^rename marker=' "$STUB_TMP/calls.log" | sort -u)" = 'rename marker=present' ]
+  [ ! -e "$DATA/cert-reload-pending" ]
 }
 
 @test "certsync: without the proxy's volume or the app's PG_UID it is exit 2, and nothing is written" {
