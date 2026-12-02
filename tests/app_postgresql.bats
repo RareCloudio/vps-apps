@@ -14,10 +14,16 @@ setup() {
   . "$ROOT_DIR/lib/compose.sh"
   # shellcheck source=../lib/images.sh
   . "$ROOT_DIR/lib/images.sh"
+  # shellcheck source=../base/50-firewall.sh
+  . "$ROOT_DIR/base/50-firewall.sh"
+  # shellcheck source=../base/60-proxy.sh
+  . "$ROOT_DIR/base/60-proxy.sh"
   # shellcheck source=../apps/postgresql/app.sh
   . "$APP_DIR/app.sh"
   VA_HOST=pg.example.com
-  export VA_HOST
+  # The server's address, from the documentation range.
+  VA_IP=203.0.113.10
+  export VA_HOST VA_IP
   DATA="$(p /opt/vps-apps-data/postgresql)"
   CRED="$(p /root/vps-apps-credentials.txt)"
   INSTALL_LOG="$(p /var/log/vps-apps-install.log)"
@@ -32,6 +38,13 @@ setup() {
   fake_image_id
   fake_postgres
   fake_caddy
+  fake_net
+  # The password check's ping (page.sh), logged in order with the docker calls; PG/auth_down makes
+  # it fail.
+  page_auth_answers() {
+    printf 'auth-ping\n' >>"$STUB_TMP/docker.log"
+    [ ! -e "$PG/auth_down" ]
+  }
 }
 
 # mem_total <kB>: the host's MemTotal, as app_prepare reads it from /proc/meminfo.
@@ -155,6 +168,94 @@ fake_caddy() {
       return 0
     fi
     fake_postgres_docker "$@"
+  }
+}
+
+# fake_net: on top of fake_caddy's docker, the stack's state as the compose calls leave it, and the
+# answers a client gets on the server's address:
+#   - NET/postgres and NET/page hold setup, expose or down: "up -d" with the setup or the expose
+#     file sets every service it names (all of them when it names none), "down" sets both down. A
+#     compose call that is exactly the line in NET/up_fail fails and changes nothing;
+#   - "exec -T page python3 ..." (page_login_enforced_inside) answers the page's closed answers:
+#     the 303 to the login and the login form; NET/page_open makes it show a page without a session;
+#   - "run ... --entrypoint psql ..." is a client on the host network. PostgreSQL answers on 5432
+#     only while it runs with the expose file: a TLS login (sslmode=verify-full) gets in when tls/
+#     holds the pair and PGPASSWORD is admin's password; a plain one (sslmode=disable) gets the hba
+#     refusal before any password. NET/tls_fail fails every TLS login; NET/plain_in lets a plain one
+#     in; NET/plain_nopw lets a plain one reach the password stage. Every run's PGPASSWORD is
+#     appended to NET/run_pw.
+fake_net() {
+  NET="$BATS_TEST_TMPDIR/net"
+  mkdir -p "$NET"
+  echo down >"$NET/postgres"
+  echo down >"$NET/page"
+  eval "fake_caddy_$(declare -f docker)"
+  docker() {
+    local mode svc rest refused all="$*"
+    if [ "${1:-}" = compose ] && [[ " $* " == *" up -d"* || " $* " == *" down "* ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      if [ -s "$NET/up_fail" ] && [ "$*" = "$(cat "$NET/up_fail")" ]; then
+        return 1
+      fi
+      if [[ " $* " == *" down "* ]]; then
+        echo down >"$NET/postgres"
+        echo down >"$NET/page"
+        return 0
+      fi
+      mode=setup
+      [[ "$*" != *compose.expose.yml* ]] || mode=expose
+      rest="${all##* up -d}"
+      if [ -z "${rest// /}" ]; then
+        rest="postgres page"
+      fi
+      for svc in $rest; do
+        echo "$mode" >"$NET/$svc"
+      done
+      return 0
+    fi
+    if [ "${1:-}" = compose ] && [[ " $* " == *" exec -T page python3 "* ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      if [ -e "$NET/page_open" ]; then
+        printf 'HTTP/1.1 200 x\nLocation: \n\n<p>admin</p>'
+      else
+        printf 'HTTP/1.1 303 x\nLocation: /_server/login\n\n<form method="post" action="/_server/login"><input name="password" type="password"></form>'
+      fi
+      return 0
+    fi
+    if [ "${1:-}" = run ] && [[ " $* " == *" --entrypoint psql "* ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      printf '%s\n' "${PGPASSWORD:-}" >>"$NET/run_pw"
+      refused="psql: error: connection to server at \"$VA_HOST\" ($VA_IP), port 5432 failed"
+      if [ "$(cat "$NET/postgres")" != expose ]; then
+        echo "$refused: Connection refused" >&2
+        return 2
+      fi
+      case " $* " in
+        *" sslmode=verify-full "*)
+          if [ -e "$NET/tls_fail" ] || [ ! -f "$DATA/tls/server.crt" ] || [ -z "${PGPASSWORD:-}" ] ||
+            [ "$PGPASSWORD" != "$(cat "$PG/role_pw")" ]; then
+            echo "$refused: FATAL:  password authentication failed for user \"admin\"" >&2
+            return 2
+          fi
+          echo 1
+          ;;
+        *" sslmode=disable "*)
+          if [ -e "$NET/plain_in" ]; then
+            echo 1
+            return 0
+          fi
+          if [ -e "$NET/plain_nopw" ]; then
+            echo "$refused: fe_sendauth: no password supplied" >&2
+            return 2
+          fi
+          echo "$refused: FATAL:  pg_hba.conf rejects connection for host \"$VA_IP\", user \"admin\", database \"app\", no encryption" >&2
+          return 2
+          ;;
+        *) return 99 ;;
+      esac
+      return 0
+    fi
+    fake_caddy_docker "$@"
   }
 }
 
@@ -386,7 +487,30 @@ setting_named() {
   [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
 }
 
-@test "PostgreSQL keeps its data in a volume and mounts the hba directory, the TLS directory and the CA bundle read-only" {
+@test "PostgreSQL is never published with ssl off: only the expose file publishes, always with ssl on, its certificate and key" {
+  need_real_docker
+  config_env
+  published=""
+  for files in "compose.yml" "compose.yml compose.setup.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # the file names, one word each
+    cfg="$(merged_config $files)"
+    [ "$(jq -r '[.services[] | select(has("ports"))] | map(.ports | length) | add // 0' <<<"$cfg")" = \
+      "$(jq -r '.services.postgres.ports // [] | length' <<<"$cfg")" ]
+    if [ "$(jq -r '.services.postgres.ports // [] | length' <<<"$cfg")" != 0 ]; then
+      published+="$files;"
+      # PostgreSQL with ssl = on does not start without these files, so it cannot answer there
+      # without TLS.
+      setting "$cfg" ssl=on
+      [ "$(setting_named "$cfg" ssl)" = 1 ]
+      setting "$cfg" ssl_cert_file=/etc/vps-apps/tls/server.crt
+      setting "$cfg" ssl_key_file=/etc/vps-apps/tls/server.key
+      [ "$(jq -r '[.services.postgres.volumes[] | select(.target == "/etc/vps-apps/tls")] | length' <<<"$cfg")" = 1 ]
+    fi
+  done
+  [ "$published" = "compose.yml compose.expose.yml;" ]
+}
+
+@test "PostgreSQL keeps its data in a volume and mounts the hba directory and the TLS directory read-only" {
   need_real_docker
   config_env
   for over in compose.setup.yml compose.expose.yml; do
@@ -394,7 +518,10 @@ setting_named() {
     [ "$(jq -r '[.services.postgres.volumes[] | select(.type == "volume")] | map("\(.source) \(.target)") | join(",")' <<<"$cfg")" = \
       "postgres_data /var/lib/postgresql" ]
     [ "$(jq -r '[.services.postgres.volumes[] | select(.type == "bind") | "\(.source) \(.target) \(.read_only // false)"] | join(",")' <<<"$cfg")" = \
-      "/opt/vps-apps-data/postgresql/hba /etc/vps-apps/hba true,/opt/vps-apps-data/postgresql/tls /etc/vps-apps/tls true,/etc/ssl/certs/ca-certificates.crt /etc/vps-apps/ca.crt true,/opt/vps-apps-data/postgresql/superuser-password /etc/vps-apps/superuser-password true" ]
+      "/opt/vps-apps-data/postgresql/hba /etc/vps-apps/hba true,/opt/vps-apps-data/postgresql/tls /etc/vps-apps/tls true,/opt/vps-apps-data/postgresql/superuser-password /etc/vps-apps/superuser-password true" ]
+    # Nothing in the container reads the host's CA bundle: the TLS proofs run in a container of
+    # their own (postgresql_net_psql).
+    refute_grep -qF ca-certificates <<<"$cfg"
     # A missing host path fails the start: Docker never makes an empty directory in its place.
     [ "$(jq -r '[.services.postgres.volumes[] | select(.type == "bind") | .bind.create_host_path // false] | unique | join(",")' <<<"$cfg")" = false ]
     [ "$(jq -r '.volumes | keys | join(",")' <<<"$cfg")" = postgres_data ]
@@ -1126,8 +1253,8 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [[ "$output" == *"postgresql is not the app installed on this server"* ]]
   printf 'APP=postgresql\nVA_HOST=pg.example.com\nVA_IP=203.0.113.7\n' >"$(p /etc/vps-apps/app.env)"
   # The fakes, for the script's own bash.
-  export -f docker fake_postgres_docker fake_image_id_docker chown id
-  export PG CADDY IMAGE_PG_UID USERS ME_UID ME_GID
+  export -f docker fake_caddy_docker fake_postgres_docker fake_image_id_docker chown id
+  export PG CADDY NET IMAGE_PG_UID USERS ME_UID ME_GID
   run bash "$APP_DIR/certsync.sh"
   [ "$status" -eq 1 ]
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
@@ -1162,4 +1289,406 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   # needrestart never restarts the sync after a package upgrade (tests/needrestart.bats has the
   # inventory).
   grep -qF '$nrconf{override_rc}->{qr(^vps-apps-postgresql-cert\.service$)} = 0;' "$ROOT_DIR/base/files/needrestart-vps-apps.conf"
+}
+
+# --- Exposure: the page, the certificate, the proofs, then the port -----------------------------
+
+EXPOSED="marker=yes files=compose.yml,compose.expose.yml postgres=expose page=expose ports=5432/tcp mode=app"
+BACK_TO_SETUP="marker=no files=compose.yml,compose.setup.yml postgres=setup page=setup ports= mode=failed"
+
+# ready_to_expose: the server as install.sh leaves it before app_expose: the setup stack up, admin
+# made with its password, the host's CA bundle, and the proxy holding a certificate for the host.
+ready_to_expose() {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  mkdir -p "$(p /etc/ssl/certs)"
+  : >"$(p /etc/ssl/certs/ca-certificates.crt)"
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  : >"$STUB_TMP/docker.log"
+}
+
+# trace_steps: set_site_mode and firewall_apply, logged in order with the docker calls, then run.
+trace_steps() {
+  eval "traced_$(declare -f set_site_mode)"
+  eval "traced_$(declare -f firewall_apply)"
+  set_site_mode() {
+    printf 'set_site_mode %s\n' "$*" >>"$STUB_TMP/docker.log"
+    traced_set_site_mode "$@"
+  }
+  firewall_apply() {
+    printf 'firewall_apply\n' >>"$STUB_TMP/docker.log"
+    traced_firewall_apply "$@"
+  }
+}
+
+# line_of <text>: the number of the first docker.log line that holds the text; line_is <line>: of
+# the first line that is exactly it. 0 without one.
+line_of() {
+  local n
+  n="$(grep -nF -- "$1" "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
+  echo "${n:-0}"
+}
+
+line_is() {
+  local n
+  n="$(grep -nxF -- "$1" "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
+  echo "${n:-0}"
+}
+
+# compose_line <setup|expose> <args>: a compose call with the app's files and its .env.
+compose_line() {
+  printf 'compose -f %s/compose.yml -f %s/compose.%s.yml --env-file %s/.env %s' "$APP_DIR" "$APP_DIR" "$1" "$DATA" "$2"
+}
+
+# stack_state: the marker, the compose files rc uses, what runs, the open ports and the site mode.
+stack_state() {
+  local ports="" mode=""
+  [ ! -f "$(p /etc/vps-apps/open-ports)" ] || ports="$(paste -sd, "$(p /etc/vps-apps/open-ports)")"
+  [ ! -f "$(p /var/lib/vps-apps/site-mode)" ] || mode="$(cat "$(p /var/lib/vps-apps/site-mode)")"
+  printf 'marker=%s files=%s postgres=%s page=%s ports=%s mode=%s\n' \
+    "$([ -e "$DATA/exposed" ] && echo yes || echo no)" "$(app_compose_files | xargs -n1 basename | paste -sd,)" \
+    "$(cat "$NET/postgres")" "$(cat "$NET/page")" "$ports" "$mode"
+}
+
+@test "app_expose in order: the page check, the page exposed, the certificate, PostgreSQL with the expose file, the TLS login, the plain refusal, then the port" {
+  ready_to_expose
+  trace_steps
+  app_expose
+  [ "$(stack_state)" = "$EXPOSED" ]
+  ping="$(line_is auth-ping)"
+  setup="$(line_is "$(compose_line setup 'up -d')")"
+  inside="$(line_of ' exec -T page python3 -I -c ')"
+  mode="$(line_is 'set_site_mode app')"
+  page="$(line_is "$(compose_line expose 'up -d page')")"
+  cert="$(line_is 'volume inspect --format {{.Mountpoint}} vps-apps-proxy_caddy_data')"
+  pg="$(line_is "$(compose_line expose 'up -d postgres')")"
+  ready="$(grep -n ' exec -T postgres sh -c pg_isready' "$STUB_TMP/docker.log" | tail -n 1 | cut -d: -f1)"
+  tls="$(line_of ' sslmode=verify-full ')"
+  plain="$(line_of ' sslmode=disable ')"
+  fw="$(line_is firewall_apply)"
+  [ "$ping" -gt 0 ]
+  [ "$ping" -lt "$setup" ]
+  [ "$setup" -lt "$inside" ]
+  [ "$inside" -lt "$mode" ]
+  [ "$mode" -lt "$page" ]
+  [ "$page" -lt "$cert" ]
+  [ "$cert" -lt "$pg" ]
+  [ "$pg" -lt "$ready" ]
+  [ "$ready" -lt "$tls" ]
+  [ "$tls" -lt "$plain" ]
+  [ "$plain" -lt "$fw" ]
+  # The port is the last thing done, and each service gets one exposed start.
+  [ "$fw" -eq "$(wc -l <"$STUB_TMP/docker.log")" ]
+  [ "$(grep -c 'compose.expose.yml.* up -d' "$STUB_TMP/docker.log")" -eq 2 ]
+  # PostgreSQL was recreated with the certificate already in tls/.
+  cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
+  # Both layers of the firewall let 5432 in.
+  grep -qxF '    tcp dport 5432 accept' "$(p /etc/vps-apps/vps-apps.nft)"
+  grep -qF -- '--ctorigdstport 5432 -j RETURN' "$(p /etc/vps-apps/docker-user.v4)"
+}
+
+@test "the proofs run in a one-off container of the pinned image on the host network, unprivileged, with the password by name only" {
+  ready_to_expose
+  pw="$(postgresql_password)"
+  image="$(postgresql_env_get POSTGRES_IMAGE)"
+  [[ "$image" =~ ^pgvector/pgvector@sha256:[0-9a-f]{64}$ ]]
+  app_expose
+  ca="$(p /etc/ssl/certs/ca-certificates.crt)"
+  flags="run --rm --pull never --network host --read-only --cap-drop ALL --security-opt no-new-privileges --user 999"
+  mount="--mount type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly"
+  conn="host=pg.example.com hostaddr=203.0.113.10 port=5432 dbname=app user=admin"
+  opts="sslrootcert=/etc/vps-apps/ca.crt gssencmode=disable connect_timeout=10"
+  grep -qxF "$flags -e PGPASSWORD $mount --entrypoint psql $image $conn sslmode=verify-full $opts -X -w -tA -c SELECT 1" "$STUB_TMP/docker.log"
+  # The plain attempt gets no password at all: the hba rule refuses it before one is asked.
+  grep -qxF "$flags $mount --entrypoint psql $image $conn sslmode=disable $opts -X -w -tA -c SELECT 1" "$STUB_TMP/docker.log"
+  [ "$(cat "$NET/run_pw")" = "$(printf '%s\n' "$pw" '')" ]
+  refute_grep -qF "$pw" "$STUB_TMP/docker.log" "$INSTALL_LOG"
+  [ ! -e "$STUB_TMP/calls.log" ] || refute_grep -qF "$pw" "$STUB_TMP/calls.log"
+  # Never inside the PostgreSQL container: its own traffic to the public address is dropped.
+  refute_grep -qE 'exec .*postgres psql .*(sslmode|hostaddr)' "$STUB_TMP/docker.log"
+}
+
+@test "postgresql_tls_login and postgresql_plain_refused refuse to run without a password of the generated shape, the pinned image, PostgreSQL's uid, a valid address or the CA bundle" {
+  ready_to_expose
+  echo expose >"$NET/postgres"
+  postgresql_cert_sync
+  pw="$(postgresql_password)"
+  postgresql_tls_login "$pw"
+  postgresql_plain_refused
+  : >"$STUB_TMP/docker.log"
+  for bad in '' short "${pw^^}" "$pw$pw"; do
+    run postgresql_tls_login "$bad"
+    [ "$status" -ne 0 ]
+  done
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  sed -i 's|^POSTGRES_IMAGE=.*|POSTGRES_IMAGE=pgvector/pgvector:pg18-trixie|' "$DATA/.env"
+  run postgresql_tls_login "$pw"
+  [ "$status" -ne 0 ]
+  run postgresql_plain_refused
+  [ "$status" -ne 0 ]
+  cp "$BATS_TEST_TMPDIR/env" "$DATA/.env"
+  sed -i 's|^PG_UID=.*|PG_UID=0|' "$DATA/.env"
+  run postgresql_tls_login "$pw"
+  [ "$status" -ne 0 ]
+  cp "$BATS_TEST_TMPDIR/env" "$DATA/.env"
+  VA_IP=203.0.113 run postgresql_tls_login "$pw"
+  [ "$status" -ne 0 ]
+  mv "$(p /etc/ssl/certs/ca-certificates.crt)" "$BATS_TEST_TMPDIR/ca.moved"
+  run postgresql_tls_login "$pw"
+  [ "$status" -ne 0 ]
+  refute_grep -q 'entrypoint psql' "$STUB_TMP/docker.log"
+}
+
+@test "postgresql_plain_refused holds only for PostgreSQL's hba refusal of a connection without encryption" {
+  ready_to_expose
+  # Nothing answers on 5432: refused, but not by PostgreSQL's rule.
+  run postgresql_plain_refused
+  [ "$status" -ne 0 ]
+  echo expose >"$NET/postgres"
+  postgresql_plain_refused
+  : >"$NET/plain_nopw"
+  run postgresql_plain_refused
+  [ "$status" -ne 0 ]
+  mv "$NET/plain_nopw" "$NET/plain_in"
+  run postgresql_plain_refused
+  [ "$status" -ne 0 ]
+}
+
+@test "no certificate in time: the step fails after 60 tries 5 seconds apart, PostgreSQL stays on the setup file, the port is not opened" {
+  ready_to_expose
+  mv "$CADDY/caddy" "$BATS_TEST_TMPDIR/caddy.moved"
+  sleep() { printf 'sleep %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  trace_steps
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'volume inspect --format' "$STUB_TMP/docker.log")" -eq 60 ]
+  [ "$(grep -cx 'sleep 5' "$STUB_TMP/calls.log")" -eq 59 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  [ "$(line_is "$(compose_line expose 'up -d postgres')")" -eq 0 ]
+  refute_grep -q 'entrypoint psql' "$STUB_TMP/docker.log"
+  refute_grep -qx firewall_apply "$STUB_TMP/docker.log"
+  [ -z "$(ls -A "$DATA/tls")" ]
+  grep -qF 'postgresql: no certificate for pg.example.com from the proxy after 60 tries' "$INSTALL_LOG"
+}
+
+@test "a certificate that comes during the wait is installed, and the exposure goes on" {
+  ready_to_expose
+  mv "$CADDY/caddy" "$BATS_TEST_TMPDIR/caddy.moved"
+  sleep() {
+    printf 'sleep %s\n' "$*" >>"$STUB_TMP/calls.log"
+    if [ "$(grep -cx 'sleep 5' "$STUB_TMP/calls.log")" -eq 2 ]; then
+      caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+    fi
+  }
+  app_expose
+  [ "$(grep -c 'volume inspect --format' "$STUB_TMP/docker.log")" -eq 3 ]
+  [ "$(stack_state)" = "$EXPOSED" ]
+}
+
+@test "a certificate sync that errors fails the step at once, back on the setup file" {
+  ready_to_expose
+  : >"$STUB_TMP/no_caddy"
+  sleep() { printf 'sleep %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(grep -c 'volume inspect --format' "$STUB_TMP/docker.log")" -eq 1 ]
+  refute_grep -qx 'sleep 5' "$STUB_TMP/calls.log"
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  grep -qF 'postgresql: the certificate for pg.example.com could not be installed' "$INSTALL_LOG"
+}
+
+@test "TLS proof fails: the stack goes back to setup, the marker is removed, the port is not opened" {
+  ready_to_expose
+  trace_steps
+  : >"$NET/tls_fail"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  # PostgreSQL had been recreated with the expose file; the setup start after the proof takes the
+  # published port away, then the failed page is shown.
+  tls="$(line_of ' sslmode=verify-full ')"
+  back="$(grep -nxF "$(compose_line setup 'up -d')" "$STUB_TMP/docker.log" | tail -n 1 | cut -d: -f1)"
+  failed="$(line_is 'set_site_mode failed')"
+  [ "$(line_is "$(compose_line expose 'up -d postgres')")" -lt "$tls" ]
+  [ "$tls" -lt "$back" ]
+  [ "$back" -lt "$failed" ]
+  refute_grep -qF ' sslmode=disable ' "$STUB_TMP/docker.log"
+  refute_grep -qx firewall_apply "$STUB_TMP/docker.log"
+  grep -qF 'postgresql: refusing to expose, admin cannot log in over TLS on pg.example.com:5432' "$INSTALL_LOG"
+}
+
+@test "a plain connection that is not refused by PostgreSQL's hba rule stops the exposure, back on the setup file" {
+  ready_to_expose
+  : >"$NET/plain_in"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  mv "$NET/plain_in" "$NET/plain_nopw"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  refute_grep -qx firewall_apply "$STUB_TMP/docker.log"
+  grep -qF 'postgresql: refusing to expose, a connection without TLS is not refused by the hba rules' "$INSTALL_LOG"
+}
+
+@test "a failed start of the exposed page or of PostgreSQL goes back to the setup file, the port closed" {
+  ready_to_expose
+  for step in 'up -d page' 'up -d postgres'; do
+    compose_line expose "$step" >"$NET/up_fail"
+    run app_expose
+    [ "$status" -ne 0 ]
+    [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  done
+  refute_grep -q 'entrypoint psql' "$STUB_TMP/docker.log"
+}
+
+@test "a setup start that fails while going back takes the stack down" {
+  ready_to_expose
+  : >"$NET/tls_fail"
+  eval "outer_$(declare -f docker)"
+  docker() {
+    if [[ " $* " == *" sslmode=verify-full "* ]]; then
+      compose_line setup 'up -d' >"$NET/up_fail"
+    fi
+    outer_docker "$@"
+  }
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(cat "$NET/postgres") $(cat "$NET/page")" = "down down" ]
+  [ ! -e "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
+}
+
+@test "a firewall that cannot open 5432 stops the exposure, back on the setup file" {
+  ready_to_expose
+  : >"$STUB_TMP/fail_nft_check"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  [ "$(find "$(p /etc/vps-apps)" -name '.open-ports.*' | wc -l)" -eq 0 ]
+}
+
+@test "app_expose refuses, and changes nothing, while the password check does not answer or the page shows anything without a session" {
+  ready_to_expose
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0 VA_PAGE_AUTH_WAIT=0
+  : >"$PG/auth_down"
+  run app_expose
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: refusing to expose, the password check does not answer' "$INSTALL_LOG"
+  mv "$PG/auth_down" "$NET/page_open"
+  run app_expose
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: refusing to expose, the server page does not enforce its login' "$INSTALL_LOG"
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$(p /var/lib/vps-apps/site-mode)" ]
+  [ "$(cat "$NET/page")" != expose ]
+  refute_grep -q 'compose.expose.yml' "$STUB_TMP/docker.log"
+  [ ! -e "$(p /etc/vps-apps/open-ports)" ]
+}
+
+@test "app_expose refuses without a valid server address or a recorded password, before it touches the stack" {
+  ready_to_expose
+  VA_IP=not-an-ip run app_expose
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: refusing to expose, no valid server address' "$INSTALL_LOG"
+  sed -i 's/^Password: .*/Password: x/' "$CRED"
+  run app_expose
+  [ "$status" -ne 0 ]
+  grep -qF 'postgresql: refusing to expose, no generated admin password in the credentials file' "$INSTALL_LOG"
+  refute_grep -q 'compose' "$STUB_TMP/docker.log"
+  [ ! -e "$DATA/exposed" ]
+}
+
+@test "a retry after a failure half way ends in the same state as a clean run" {
+  ready_to_expose
+  : >"$NET/tls_fail"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  mv "$NET/tls_fail" "$BATS_TEST_TMPDIR/tls_fail.moved"
+  app_expose
+  [ "$(stack_state)" = "$EXPOSED" ]
+  cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
+}
+
+@test "an earlier run's 5432 stays listed through a failure, with nothing published, and is never listed twice" {
+  ready_to_expose
+  mkdir -p "$(p /etc/vps-apps)"
+  printf '8443/tcp\n5432/tcp\n' >"$(p /etc/vps-apps/open-ports)"
+  : >"$NET/plain_in"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(cat "$(p /etc/vps-apps/open-ports)")" = $'8443/tcp\n5432/tcp' ]
+  [ "$(cat "$NET/postgres")" = setup ]
+  mv "$NET/plain_in" "$BATS_TEST_TMPDIR/plain_in.moved"
+  app_expose
+  [ "$(cat "$(p /etc/vps-apps/open-ports)")" = $'8443/tcp\n5432/tcp' ]
+  [ "$(cat "$NET/postgres") $(cat "$NET/page")" = "expose expose" ]
+  [ -e "$DATA/exposed" ]
+}
+
+# fake_https: curl as a browser on https://<host> through the proxy: /_server/ sends to the login
+# (303) and /_server/login is the form; NET/https_open makes /_server/ show a page without a session.
+fake_https() {
+  curl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
+    case " $* " in
+      *" --resolve pg.example.com:443:127.0.0.1 https://pg.example.com/_server/ ")
+        if [ -e "$NET/https_open" ]; then
+          printf 'HTTP/2 200\r\n\r\n'
+        else
+          printf 'HTTP/2 303\r\nlocation: /_server/login\r\n\r\n'
+        fi
+        ;;
+      *" --resolve pg.example.com:443:127.0.0.1 https://pg.example.com/_server/login ")
+        printf '<form method="post" action="/_server/login"><input name="password" type="password"></form>'
+        ;;
+      *) return 7 ;;
+    esac
+  }
+}
+
+@test "app_ready_check needs the page login over HTTPS and the TLS login" {
+  ready_to_expose
+  app_expose
+  fake_https
+  app_ready_check
+  grep -qF 'https://pg.example.com/_server/login' "$STUB_TMP/curl.log"
+  [ "$(grep -c ' sslmode=verify-full ' "$STUB_TMP/docker.log")" -eq 2 ]
+  : >"$NET/https_open"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  mv "$NET/https_open" "$PG/auth_down"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  mv "$PG/auth_down" "$NET/tls_fail"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  mv "$NET/tls_fail" "$BATS_TEST_TMPDIR/tls_fail.moved"
+  echo setup >"$NET/postgres"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  echo expose >"$NET/postgres"
+  app_ready_check
+}
+
+@test "app_domain_added updates VA_SITE_ADDRS and recreates the page only" {
+  ready_to_expose
+  app_expose
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'db.example.org\n' >"$(p /etc/vps-apps/domains)"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
+  before="$(tls_state)"
+  sql_before="$(cat "$PG/sql")"
+  : >"$STUB_TMP/docker.log"
+  app_domain_added db.example.org
+  grep -qxF 'VA_SITE_ADDRS="pg.example.com db.example.org"' "$DATA/.env"
+  [ "$(grep -v '^VA_SITE_ADDRS=' "$DATA/.env")" = "$(grep -v '^VA_SITE_ADDRS=' "$BATS_TEST_TMPDIR/env.before")" ]
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # One compose call: the page, recreated with the expose file. PostgreSQL is not restarted, and
+  # the certificate is not touched.
+  [ "$(cat "$STUB_TMP/docker.log")" = "$(compose_line expose 'up -d page')" ]
+  [ "$(tls_state)" = "$before" ]
+  [ "$(cat "$PG/sql")" = "$sql_before" ]
 }

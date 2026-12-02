@@ -367,6 +367,7 @@ postgresql_socket_login() {
   local out
   [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 1
   out="$(
+    # shellcheck disable=SC2030 # local to this subshell on purpose: it must not outlive the client
     export PGPASSWORD="$1"
     app_compose exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c 'SELECT 1'
   )" || return 1
@@ -749,4 +750,283 @@ postgresql_cert_sync_locked() {
     return 2
   fi
   return 0
+}
+
+# --- Exposure (app_expose, app_ready_check, app_domain_added) ------------------------------------
+#
+# app_expose puts PostgreSQL on the internet only after a client on the server's own address has
+# proved what a customer gets there: admin opens app over TLS with the certificate verified against
+# the system's CA store, and a connection without TLS is refused by the hba rules before a password
+# is asked. The firewall opens 5432 last. Until then the host's rules drop 5432 from the outside
+# even while PostgreSQL publishes it (DOCKER-USER drops the outside interface for any port that
+# /etc/vps-apps/open-ports does not list).
+
+# The page's path prefix on the server's names, and PostgreSQL's port.
+VA_POSTGRESQL_PAGE_PREFIX=/_server
+VA_POSTGRESQL_PORT=5432
+
+# postgresql_page_exec <command...>: a command in the page's container.
+postgresql_page_exec() {
+  app_compose exec -T page "$@"
+}
+
+# postgresql_ca_bundle: the host's CA bundle, the system trust store a customer's client also has,
+# which the proofs give psql as sslrootcert.
+postgresql_ca_bundle() {
+  p /etc/ssl/certs/ca-certificates.crt
+}
+
+# postgresql_reason <output>: the line of psql's or docker's output that says why it failed (the
+# first that names an error, else the first), printable characters only, at most 300, for the log.
+postgresql_reason() {
+  local line
+  line="$(grep -m 1 -iE 'error|fatal' <<<"$1")" || line="$(grep -m 1 . <<<"$1")" || line=""
+  line="${line//[^[:print:]]/}"
+  printf '%s' "${line:0:300}"
+}
+
+# postgresql_net_psql <sslmode> [-e PGPASSWORD]: psql as a client of the server's own address
+# (host=VA_HOST for the certificate's name, hostaddr=VA_IP so no DNS answer decides where it goes),
+# SELECT 1 as admin in app. Prints psql's output and its errors. It runs in a one-off container of the image PostgreSQL
+# runs (pinned in the .env and on the host already: --pull never) on the host network, never inside
+# PostgreSQL's container: that container's traffic to the public address enters the host's input
+# chain, which drops it. From the host's own network namespace, Docker's nat rule takes the
+# connection to the published port: the path a customer's connection takes once the firewall lets
+# the outside in. The container runs as PostgreSQL's uid with a read-only root, no capabilities and
+# no way to gain privileges; the CA bundle is mounted read-only (--mount fails on a missing file
+# instead of making an empty directory). With -e PGPASSWORD the caller's PGPASSWORD is passed by
+# name only, so its value is on no command line; without it the client gets no password at all.
+# gssencmode=disable: the connection asks for TLS or nothing, never GSSAPI encryption.
+postgresql_net_psql() {
+  local mode="$1" image uid ca
+  local -a env=()
+  if [ "$#" -eq 3 ] && [ "$2" = -e ] && [ "$3" = PGPASSWORD ]; then
+    env=(-e PGPASSWORD)
+  elif [ "$#" -ne 1 ]; then
+    echo "error: postgresql_net_psql takes <sslmode> [-e PGPASSWORD]"
+    return 1
+  fi
+  image="$(postgresql_env_get POSTGRES_IMAGE)"
+  uid="$(postgresql_env_get PG_UID)"
+  ca="$(postgresql_ca_bundle)"
+  if ! [[ "$image" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]] || ! [[ "$uid" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: the .env has no pinned PostgreSQL image or no PG_UID"
+    return 1
+  fi
+  if ! valid_hostname "${VA_HOST:-}" || ! valid_ipv4 "${VA_IP:-}"; then
+    echo "error: no valid server name or address"
+    return 1
+  fi
+  if [ ! -f "$ca" ]; then
+    echo "error: no CA bundle at $ca"
+    return 1
+  fi
+  docker run --rm --pull never --network host --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user "$uid" "${env[@]}" \
+    --mount "type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly" --entrypoint psql "$image" \
+    "host=$VA_HOST hostaddr=$VA_IP port=$VA_POSTGRESQL_PORT dbname=app user=admin sslmode=$mode sslrootcert=/etc/vps-apps/ca.crt gssencmode=disable connect_timeout=10" \
+    -X -w -tA -c 'SELECT 1' 2>&1
+}
+
+# postgresql_tls_login <password>: admin opens app over TLS on the server's address with this
+# password, the certificate verified for VA_HOST against the CA bundle (sslmode=verify-full).
+# PGPASSWORD is exported only in the subshell that runs the client. On a failure the reason goes to
+# stderr; only a password of the generated shape is tried.
+postgresql_tls_login() {
+  local out rc=0
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  out="$(
+    # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
+    export PGPASSWORD="$1"
+    postgresql_net_psql verify-full -e PGPASSWORD
+  )" || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(tail -n 1 <<<"$out")" = 1 ]; then
+    return 0
+  fi
+  postgresql_reason "$out" >&2
+  return 1
+}
+
+# postgresql_plain_refused: a connection without TLS to the same address is refused by PostgreSQL's
+# hba rules, before any password is asked ("no encryption"). Any other end does not count: one
+# that got in, one that reached the password stage, or one that PostgreSQL never answered
+# (connection refused, a timeout), which proves nothing about the rules. No password is given. On
+# a failure the reason goes to stderr.
+postgresql_plain_refused() {
+  local out rc=0
+  out="$(postgresql_net_psql disable)" || rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$out" == *"pg_hba.conf rejects connection for host "*", no encryption"* ]]; then
+    return 0
+  fi
+  if [ "$rc" -eq 0 ]; then
+    echo "a connection without TLS got in" >&2
+  else
+    postgresql_reason "$out" >&2
+  fi
+  return 1
+}
+
+# postgresql_wait_cert: postgresql_cert_sync until tls/ holds the proxy's certificate for VA_HOST,
+# VA_POSTGRESQL_CERT_TRIES times (60), VA_POSTGRESQL_CERT_INTERVAL seconds apart (5): five minutes
+# for the proxy to obtain it. A sync that errors (exit 2) ends the wait at once. The sync's own
+# lines still reach the install log; its stderr copy of them is dropped.
+postgresql_wait_cert() {
+  local i rc tries="${VA_POSTGRESQL_CERT_TRIES:-60}"
+  for ((i = 1; i <= tries; i++)); do
+    rc=0
+    postgresql_cert_sync 2>/dev/null || rc=$?
+    case "$rc" in
+      0) return 0 ;;
+      1) ;;
+      *)
+        log "postgresql: the certificate for $VA_HOST could not be installed"
+        return 1
+        ;;
+    esac
+    [ "$i" -eq "$tries" ] || sleep "${VA_POSTGRESQL_CERT_INTERVAL:-5}"
+  done
+  log "postgresql: no certificate for $VA_HOST from the proxy after $tries tries"
+  return 1
+}
+
+# postgresql_open_port: list 5432/tcp in /etc/vps-apps/open-ports through the firewall's own apply
+# (base/50-firewall.sh, as rc port open does), so the host and the DOCKER-USER rules let customers
+# in. Every port already listed is kept; one already there is left as it is, never listed twice.
+# On a failure nothing changes.
+postgresql_open_port() {
+  local file cand current entry="$VA_POSTGRESQL_PORT/tcp"
+  file="$(p /etc/vps-apps/open-ports)"
+  fw_lock
+  current="$(fw_open_ports "$file")" || return 1
+  if grep -qxF "$entry" <<<"$current"; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$file")" || return 1
+  cand="$(mktemp "$(dirname "$file")/.open-ports.XXXXXX")" || return 1
+  {
+    [ -z "$current" ] || printf '%s\n' "$current"
+    printf '%s\n' "$entry"
+  } >"$cand"
+  if ! firewall_apply "$cand"; then
+    rm -f "$cand"
+    log "postgresql: the firewall did not take $entry"
+    return 1
+  fi
+}
+
+# postgresql_back_to_setup: after a failure once the page went on the server's names. The marker
+# goes first, so rc names the setup file again; then the stack starts again from it, which
+# recreates PostgreSQL on its socket only, publishing nothing, and the page off the proxy's
+# network; then the failed page is shown on the server's name, which the page no longer serves.
+# When that start fails, or the marker cannot be removed, the stack is taken down, so nothing stays
+# published either way. The firewall is left alone: a 5432 an earlier run listed stays listed, and
+# with nothing published it reaches nothing.
+postgresql_back_to_setup() {
+  rm -f "$(app_data_dir)/exposed"
+  if [ -e "$(app_data_dir)/exposed" ] || ! app_compose up -d; then
+    log "postgresql: cannot start the setup stack again, taking it down"
+    app_compose down || true
+  fi
+  set_site_mode failed
+}
+
+# app_expose: refuses unless the password check answers (page_auth_ready: a service that cannot
+# start fails here in seconds), the server has a valid address and the credentials file holds the
+# admin password. Then, in this order:
+#   1. the stack back in setup state (marker removed, PostgreSQL on its socket only, the page on no
+#      proxy network), so a retry after a failed or cut run starts from the same place;
+#   2. the page, asked in its own container, must answer a request without a session with the login
+#      and nothing else (page_login_enforced_inside);
+#   3. the marker, the site mode app, and the page recreated on the server's names (the expose
+#      file; only the page: PostgreSQL keeps running from the setup file), so the proxy serves it
+#      and keeps the certificate for VA_HOST;
+#   4. the wait for that certificate, and its install in tls/ (postgresql_wait_cert);
+#   5. PostgreSQL recreated from the expose file: ssl on with that certificate, 5432 published, still
+#      closed to the outside by the firewall;
+#   6. the TLS login proved, then the connection without TLS proved refused, on the server's
+#      address;
+#   7. 5432 opened in the firewall.
+# A failure from step 3 on goes back to setup (postgresql_back_to_setup) and leaves 5432 as it was.
+app_expose() {
+  local pw err
+  if ! page_auth_ready; then
+    log "postgresql: refusing to expose, the password check does not answer"
+    return 1
+  fi
+  if ! valid_ipv4 "${VA_IP:-}"; then
+    log "postgresql: refusing to expose, no valid server address"
+    return 1
+  fi
+  if ! pw="$(postgresql_password)"; then
+    log "postgresql: refusing to expose, no generated admin password in the credentials file"
+    return 1
+  fi
+  rm -f "$(app_data_dir)/exposed"
+  if ! app_compose up -d; then
+    log "postgresql: cannot bring the setup stack up before exposing"
+    return 1
+  fi
+  postgresql_wait_ready || return 1
+  if ! page_retry page_login_enforced_inside postgresql_page_exec "$VA_POSTGRESQL_PAGE_PREFIX"; then
+    log "postgresql: refusing to expose, the server page does not enforce its login or the password check does not answer"
+    return 1
+  fi
+  if ! : >"$(app_data_dir)/exposed"; then
+    log "postgresql: cannot write the exposed marker"
+    return 1
+  fi
+  set_site_mode app
+  if ! app_compose up -d page; then
+    log "postgresql: starting the exposed page failed"
+    postgresql_back_to_setup
+    return 1
+  fi
+  if ! postgresql_wait_cert; then
+    postgresql_back_to_setup
+    return 1
+  fi
+  if ! app_compose up -d postgres || ! postgresql_wait_ready; then
+    log "postgresql: starting PostgreSQL with TLS failed"
+    postgresql_back_to_setup
+    return 1
+  fi
+  if ! err="$(postgresql_tls_login "$pw" 2>&1 >/dev/null)"; then
+    log "postgresql: refusing to expose, admin cannot log in over TLS on $VA_HOST:$VA_POSTGRESQL_PORT${err:+ ($err)}"
+    postgresql_back_to_setup
+    return 1
+  fi
+  if ! err="$(postgresql_plain_refused 2>&1 >/dev/null)"; then
+    log "postgresql: refusing to expose, a connection without TLS is not refused by the hba rules${err:+ ($err)}"
+    postgresql_back_to_setup
+    return 1
+  fi
+  if ! postgresql_open_port; then
+    postgresql_back_to_setup
+    return 1
+  fi
+}
+
+# app_ready_check: over HTTPS on the server's own name the page sends a visitor without a session
+# to its login and the password check answers (page_login_enforced_https), and admin opens app over
+# TLS on the server's address with the recorded password (postgresql_tls_login).
+app_ready_check() {
+  local pw
+  page_login_enforced_https "$VA_POSTGRESQL_PAGE_PREFIX" || return 1
+  pw="$(postgresql_password)" || return 1
+  postgresql_tls_login "$pw"
+}
+
+# app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains, so
+# every name stays served, and recreate the page with the new labels. PostgreSQL is not restarted
+# and keeps the certificate of the server's own name: an extra domain reaches the page only.
+app_domain_added() {
+  local env_file line out="" site_addrs
+  env_file="$(app_data_dir)/.env"
+  site_addrs="$(app_site_addrs)"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" != VA_SITE_ADDRS=* ]] || line="VA_SITE_ADDRS=\"$site_addrs\""
+    out+="$line"$'\n'
+  done <"$env_file"
+  printf '%s' "$out" | write_atomic "$env_file" 0600 || return 1
+  app_compose up -d page
 }

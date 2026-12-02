@@ -41,13 +41,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      # The host's CA bundle, which the TLS checks give psql as sslrootcert.
-      - type: bind
-        source: /etc/ssl/certs/ca-certificates.crt
-        target: /etc/vps-apps/ca.crt
-        read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: /opt/vps-apps-data/postgresql/superuser-password
         target: /etc/vps-apps/superuser-password
