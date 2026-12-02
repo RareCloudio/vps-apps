@@ -204,9 +204,13 @@ fake_caddy() {
 #     the 303 to the login and the login form; NET/page_open makes it show a page without a session;
 #   - "run ... --entrypoint psql ..." is a client on the host network. PostgreSQL answers on 5432
 #     only while it runs with the expose file: a TLS login (sslmode=verify-full) gets in when tls/
-#     holds the pair and PGPASSWORD is admin's password; a plain one (sslmode=disable) gets the hba
-#     refusal before any password. NET/tls_fail fails every TLS login; NET/tls_any lets any password
-#     in over TLS; NET/tls_down answers every TLS login as a server that does not answer;
+#     holds the pair and PGPASSWORD is admin's password, and gets PostgreSQL's refusal of the
+#     password otherwise; a plain one (sslmode=disable) gets the hba refusal before any password.
+#     Without tls/server.crt a TLS login gets libpq's "server does not support SSL" error, before any
+#     password; NET/tls_badcert makes it get libpq's line in that file (a certificate that does not
+#     verify or does not match the name), before any password too. NET/tls_fail refuses the password
+#     of every TLS login; NET/tls_any lets any password in over TLS; NET/tls_down answers every TLS
+#     login as a server that does not answer;
 #     NET/plain_in lets a plain one in; NET/plain_nopw lets a plain one reach the password stage.
 #     Every run's PGPASSWORD is appended to NET/run_pw.
 fake_net() {
@@ -261,11 +265,19 @@ fake_net() {
             echo "$refused: Connection timed out" >&2
             return 2
           fi
-          if [ -e "$NET/tls_any" ] && [ -f "$DATA/tls/server.crt" ]; then
+          if [ ! -f "$DATA/tls/server.crt" ]; then
+            echo "$refused: server does not support SSL, but SSL was required" >&2
+            return 2
+          fi
+          if [ -s "$NET/tls_badcert" ]; then
+            echo "$refused: $(cat "$NET/tls_badcert")" >&2
+            return 2
+          fi
+          if [ -e "$NET/tls_any" ]; then
             echo 1
             return 0
           fi
-          if [ -e "$NET/tls_fail" ] || [ ! -f "$DATA/tls/server.crt" ] || [ -z "${PGPASSWORD:-}" ] ||
+          if [ -e "$NET/tls_fail" ] || [ -z "${PGPASSWORD:-}" ] ||
             [ "$PGPASSWORD" != "$(cat "$PG/role_pw")" ]; then
             echo "$refused: FATAL:  password authentication failed for user \"admin\"" >&2
             return 2
@@ -2660,4 +2672,114 @@ unit_files() {
   printf '%s' "$(printf 'c%.0s' $(seq 64))" >"$PG/role_pw"
   app_update_check
   grep -qF ' sslmode=verify-full ' "$STUB_TMP/docker.log"
+}
+
+# The answers libpq gives before any password when TLS cannot be trusted or is not there: a
+# certificate that does not verify, one for another name, and a server without TLS.
+TLS_ERRORS=(
+  'SSL error: certificate verify failed'
+  'server certificate for "other.example.com" does not match host name "pg.example.com"'
+  'server does not support SSL, but SSL was required'
+)
+
+@test "app_update_check and app_restart_check fail on every TLS error before the password, with the recorded password and with one the customer set" {
+  ready_to_expose
+  app_expose
+  fake_https
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  recorded="$(cat "$PG/role_pw")"
+  for pw in "$recorded" "$(printf 'c%.0s' $(seq 64))"; do
+    printf '%s' "$pw" >"$PG/role_pw"
+    for e in "${TLS_ERRORS[@]}"; do
+      printf '%s\n' "$e" >"$NET/tls_badcert"
+      run app_update_check
+      [ "$status" -ne 0 ]
+      grep -qF "$e" "$INSTALL_LOG"
+      run app_restart_check
+      [ "$status" -ne 0 ]
+    done
+    rm -f "$NET/tls_badcert"
+    app_update_check
+    app_restart_check
+  done
+  # No certificate in tls/: the fake answers that server without TLS, before any password.
+  rm -f "$DATA/tls/server.crt"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  run app_restart_check
+  [ "$status" -ne 0 ]
+}
+
+@test "app_update_check runs the TLS client once per try and logs the reason of the last one" {
+  ready_to_expose
+  app_expose
+  fake_https
+  export VA_PAGE_CHECK_TRIES=3 VA_PAGE_CHECK_INTERVAL=0
+  printf 'SSL error: certificate verify failed\n' >"$NET/tls_badcert"
+  : >"$STUB_TMP/docker.log"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  [ "$(grep -c ' sslmode=verify-full ' "$STUB_TMP/docker.log")" -eq 3 ]
+  grep -qF 'does not answer over TLS on pg.example.com:5432 after rc update (' "$INSTALL_LOG"
+}
+
+@test "rc restart's check on PostgreSQL: the page's login over HTTPS and TLS, and a password the customer set does not make it fail" {
+  ready_to_expose
+  app_expose
+  fake_https
+  declare -F app_restart_check
+  app_restart_check
+  printf '%s' "$(printf 'c%.0s' $(seq 64))" >"$PG/role_pw"
+  app_restart_check
+  # app_ready_check, which rc restart would wait for otherwise, fails there.
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  : >"$NET/https_open"
+  : >"$STUB_TMP/docker.log"
+  run app_restart_check
+  [ "$status" -ne 0 ]
+  # One try, and it closes nothing.
+  refute_grep -qE ' stop page$' "$STUB_TMP/docker.log"
+  rm -f "$NET/https_open"
+  : >"$NET/tls_down"
+  run app_restart_check
+  [ "$status" -ne 0 ]
+}
+
+@test "app_update_host starts the timer and the path unit when they are enabled but not active, and writes no file" {
+  ready_to_expose
+  app_expose
+  before="$(unit_files)"
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    case "$*" in
+      "is-active --quiet vps-apps-postgresql-cert.timer" | "is-active --quiet vps-apps-postgresql-newpass.path") return 3 ;;
+    esac
+    return 0
+  }
+  : >"$STUB_TMP/systemctl.log"
+  sleep 1
+  app_update_host
+  [ "$(unit_files)" = "$before" ]
+  grep -qxF 'reset-failed vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
+  grep -qxF 'reset-failed vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  refute_grep -qE '^enable .*vps-apps-postgresql' "$STUB_TMP/systemctl.log"
+  # A start that fails stops rc update.
+  eval "inactive_$(declare -f systemctl)"
+  systemctl() {
+    [ "$*" != "start vps-apps-postgresql-newpass.path" ] || return 1
+    inactive_systemctl "$@"
+  }
+  run app_update_host
+  [ "$status" -ne 0 ]
+}
+
+@test "app_update_host leaves running units alone: nothing is started" {
+  ready_to_expose
+  app_expose
+  : >"$STUB_TMP/systemctl.log"
+  app_update_host
+  refute_grep -qE '^(start|reset-failed) vps-apps-postgresql' "$STUB_TMP/systemctl.log"
 }

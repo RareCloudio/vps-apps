@@ -531,13 +531,22 @@ postgresql_units_settled() {
   done
 }
 
+# postgresql_unit_running <unit>: the unit active, started when it is not (a failed state cleared
+# first: a path unit that hit its trigger limit stays failed until then). No file changes.
+postgresql_unit_running() {
+  systemctl is-active --quiet "$1" 2>/dev/null && return 0
+  systemctl reset-failed "$1" >/dev/null 2>&1 || true
+  systemctl start "$1"
+}
+
 # postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its timer, enabled.
 # The service runs as root (no User=): it reads the proxy's volume and gives the files to
 # PostgreSQL's uid. Twice a day is enough for certificates of 90 days and shorter, which Caddy
 # renews at a third of their life left; the random delay spreads the servers' runs, and Persistent
 # runs a missed one at the next boot. Each file is written only when it differs, and systemd is
 # reloaded and the timer enabled only when a file was written, systemd still has an older copy, or
-# the timer is not enabled, so on a server that has them (rc update) nothing changes.
+# the timer is not enabled, so on a server that has them (rc update) nothing changes. A timer that
+# is enabled but not active (stopped) is started again.
 postgresql_install_cert_units() {
   local unit_dir
   unit_dir="$(p /etc/systemd/system)"
@@ -567,12 +576,12 @@ Unit=vps-apps-postgresql-cert.service
 [Install]
 WantedBy=timers.target
 UNIT
-  if postgresql_units_settled vps-apps-postgresql-cert.service vps-apps-postgresql-cert.timer &&
-    systemctl is-enabled --quiet vps-apps-postgresql-cert.timer 2>/dev/null; then
-    return 0
+  if ! { postgresql_units_settled vps-apps-postgresql-cert.service vps-apps-postgresql-cert.timer &&
+    systemctl is-enabled --quiet vps-apps-postgresql-cert.timer 2>/dev/null; }; then
+    systemctl daemon-reload || return 1
+    systemctl enable --now vps-apps-postgresql-cert.timer || return 1
   fi
-  systemctl daemon-reload || return 1
-  systemctl enable --now vps-apps-postgresql-cert.timer
+  postgresql_unit_running vps-apps-postgresql-cert.timer
 }
 
 # postgresql_cert_log <message>: to the install log and to stderr (the unit's journal).
@@ -1149,7 +1158,9 @@ postgresql_pending_file() {
 # on its socket and gives up without touching anything when it does not come (a failed oneshot does
 # not fail the boot). TMPDIR keeps anything bash or a tool writes on the tmpfs. As for the
 # certificate's units, a file is written only when it differs, and systemd reloaded and the units
-# enabled only when a file was written, systemd still has an older copy, or one is not enabled.
+# enabled only when a file was written, systemd still has an older copy, or one is not enabled. A
+# path unit that is enabled but not active (stopped, or failed on its trigger limit) is started
+# again.
 postgresql_install_newpass_units() {
   local unit_dir
   unit_dir="$(p /etc/systemd/system)"
@@ -1193,15 +1204,15 @@ TimeoutStartSec=10min
 [Install]
 WantedBy=multi-user.target
 UNIT
-  if postgresql_units_settled vps-apps-postgresql-newpass.path vps-apps-postgresql-newpass.service \
+  if ! { postgresql_units_settled vps-apps-postgresql-newpass.path vps-apps-postgresql-newpass.service \
     vps-apps-postgresql-recover.service &&
     systemctl is-enabled --quiet vps-apps-postgresql-recover.service 2>/dev/null &&
-    systemctl is-enabled --quiet vps-apps-postgresql-newpass.path 2>/dev/null; then
-    return 0
+    systemctl is-enabled --quiet vps-apps-postgresql-newpass.path 2>/dev/null; }; then
+    systemctl daemon-reload || return 1
+    systemctl enable vps-apps-postgresql-recover.service || return 1
+    systemctl enable --now vps-apps-postgresql-newpass.path || return 1
   fi
-  systemctl daemon-reload || return 1
-  systemctl enable vps-apps-postgresql-recover.service || return 1
-  systemctl enable --now vps-apps-postgresql-newpass.path
+  postgresql_unit_running vps-apps-postgresql-newpass.path
 }
 
 # postgresql_say <message>: one line on stdout, which the unit's journal keeps.
@@ -1645,8 +1656,9 @@ postgresql_update_refused() {
 # (postgresql_image_facts), and rc update is refused unless both are the same. A new major cannot
 # read the cluster on disk without pg_upgrade or a dump and restore; a new Debian release can change
 # how glibc sorts text under existing indexes. Refused, or when either image cannot be read: fails,
-# so rc update changes nothing, pulls nothing and restarts nothing. <env-file> itself is not
-# written. Says what it did on stdout.
+# so rc update writes no .env and restarts nothing; the candidate image, pulled by digest to be read,
+# stays on the server unused. <env-file> itself is not written. Says what it did on stdout, and why
+# it refused on stderr.
 app_update_env() {
   local ref cur new have want
   resolve_env_images "$1" "$2" || return 1
@@ -1716,10 +1728,36 @@ app_update_host() {
 }
 
 # postgresql_tls_answers <password>: PostgreSQL answers admin over TLS on the server's address with
-# the certificate verified for VA_HOST: it lets the password in, or refuses that password itself
-# (postgresql_tls_refused), which it can only do once the certificate was verified.
+# the certificate verified for VA_HOST (sslmode=verify-full): it lets the password in, or refuses
+# that password itself, with PostgreSQL's own "password authentication failed" line, which it can
+# only send once libpq verified the certificate and the TLS session is up (the hba rules ask no
+# password without TLS). Anything else fails, with the reason on stderr: a certificate that does not
+# verify or does not match the name, a server without TLS, one that does not answer. One client run.
 postgresql_tls_answers() {
-  postgresql_tls_login "$1" 2>/dev/null || postgresql_tls_refused "$1" 2>/dev/null
+  local out rc=0
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  out="$(
+    # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
+    export PGPASSWORD="$1"
+    postgresql_net_psql verify-full -e PGPASSWORD
+  )" || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(tail -n 1 <<<"$out")" = 1 ]; then
+    return 0
+  fi
+  if [ "$rc" -ne 0 ] && [[ "$out" == *'password authentication failed for user "admin"'* ]]; then
+    return 0
+  fi
+  postgresql_reason "$out" >&2
+  return 1
+}
+
+# postgresql_tls_try <password>: postgresql_tls_answers for page_retry, its reason kept in
+# VA_POSTGRESQL_TLS_ERR instead of printed on every try.
+postgresql_tls_try() {
+  local err
+  err="$(postgresql_tls_answers "$1" 2>&1 >/dev/null)" && return 0
+  VA_POSTGRESQL_TLS_ERR="$err"
+  return 1
 }
 
 # app_update_check: rc update's last hook: what app_ready_check proves, each part retried while the
@@ -1742,8 +1780,20 @@ app_update_check() {
     log "postgresql: no generated admin password in the credentials file to check PostgreSQL with after rc update"
     return 1
   fi
-  page_retry postgresql_tls_answers "$pw" && return 0
-  err="$(postgresql_tls_login "$pw" 2>&1 >/dev/null)"
+  VA_POSTGRESQL_TLS_ERR=""
+  page_retry postgresql_tls_try "$pw" && return 0
+  err="$VA_POSTGRESQL_TLS_ERR"
   log "postgresql: PostgreSQL does not answer over TLS on $VA_HOST:$VA_POSTGRESQL_PORT after rc update${err:+ ($err)}"
   return 1
+}
+
+# app_restart_check: rc restart's check, one try (rc restart retries it until its wait ends):
+# app_update_check's two proofs, without closing anything. The server page's login over HTTPS, and
+# PostgreSQL answering admin over verified TLS (postgresql_tls_answers), so a password the customer
+# set outside the page does not make rc restart wait in vain, as app_ready_check would.
+app_restart_check() {
+  local pw
+  page_login_enforced_https "$VA_POSTGRESQL_PAGE_PREFIX" || return 1
+  pw="$(postgresql_password)" || return 1
+  postgresql_tls_answers "$pw"
 }

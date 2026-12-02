@@ -39,14 +39,18 @@ rc_update() {
 
   tmp="$(mktemp -d)"
   # What the hook says (on stdout) is held back until every image resolved and both files are
-  # written, so it never announces a change that did not happen.
-  if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" && resolve_env_images "$proxy/.env" "$tmp/proxy"; }; then
+  # written, so it never announces a change that did not happen. What it says on stderr (why it
+  # refused, for the apps that refuse a move) is held back too, so on a failure it comes last,
+  # after the line that says nothing changed, where the customer reads it.
+  if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" 2>"$tmp/why" && resolve_env_images "$proxy/.env" "$tmp/proxy"; }; then
+    echo "rc update: could not resolve every image digest, or the app refused the update; no image changed" >&2
+    cat "$tmp/why" >&2
     rm -rf "$tmp"
-    echo "rc update: could not resolve every image digest, no image changed" >&2
     exit 1
   fi
   apply_env_images "$app_env" "$tmp/app"
   apply_env_images "$proxy/.env" "$tmp/proxy"
+  cat "$tmp/why" >&2
   cat "$tmp/said"
   rm -rf "$tmp"
 

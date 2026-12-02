@@ -1224,3 +1224,29 @@ postgresql_status_server() {
   refute_grep -q 'TLS certificate' <<<"$output"
   refute_grep -q '^Warning' <<<"$output"
 }
+
+@test "rc update ends with the app's own reason when its app_update_env refuses the update" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_env() { echo "rc update: the app refuses, for this reason" >&2; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [ "$(tail -n 1 <<<"$output")" = "rc update: the app refuses, for this reason" ]
+  [[ "$output" == *"no image changed"* ]]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+}
+
+@test "rc update passes on what the app's app_update_env says on stderr when it succeeds" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_env() { echo "a note from the app" >&2; resolve_env_images "$1" "$2"; }
+APP
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"a note from the app"* ]]
+}
