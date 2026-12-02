@@ -96,7 +96,9 @@ fake_image_id() {
 # then the SQL it read on stdin), role_pw (the admin password the last ALTER ROLE set, empty
 # without one), login_pw (the PGPASSWORD of every admin login, one per line), not_ready (the number
 # of readiness checks that fail first). Failure injection: PG/sql_fail fails every superuser
-# session, PG/login_fail every admin login.
+# session, PG/pw_sql_fail only a session that holds PASSWORD (it changes nothing), PG/login_fail
+# every admin login with an error that is not about the password. A login with a wrong password
+# fails with PostgreSQL's own line for it.
 fake_postgres() {
   PG="$BATS_TEST_TMPDIR/pg"
   mkdir -p "$PG"
@@ -119,19 +121,29 @@ fake_postgres() {
           return 1
         fi
         ;;
-      *" exec -T -u postgres postgres psql -X -v ON_ERROR_STOP=1 -d "*)
+      *" exec -T -u postgres postgres psql -X -q -v ON_ERROR_STOP=1 -d "*)
         db="$(sed -n 's/.* -d \([a-z]*\)$/\1/p' <<<"$*")"
         printf -- '--- %s\n' "$db" >>"$PG/sql"
         cat >"$PG/stdin"
         cat "$PG/stdin" >>"$PG/sql"
         [ ! -e "$PG/sql_fail" ] || return 3
+        if [ -e "$PG/pw_sql_fail" ] && grep -qF PASSWORD "$PG/stdin"; then
+          echo 'psql:<stdin>:9: ERROR:  could not set the password' >&2
+          return 3
+        fi
         pw="$(sed -n "s/^ALTER ROLE admin PASSWORD '\([0-9a-f]*\)';\$/\1/p" "$PG/stdin")"
         [ -z "$pw" ] || printf '%s' "$pw" >"$PG/role_pw"
         ;;
       *" exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c SELECT 1 ")
         printf '%s\n' "${PGPASSWORD:-}" >>"$PG/login_pw"
-        [ ! -e "$PG/login_fail" ] || return 2
-        [ -n "${PGPASSWORD:-}" ] && [ "$PGPASSWORD" = "$(cat "$PG/role_pw")" ] || return 2
+        if [ -e "$PG/login_fail" ]; then
+          echo 'psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: No such file or directory' >&2
+          return 2
+        fi
+        if [ -z "${PGPASSWORD:-}" ] || [ "$PGPASSWORD" != "$(cat "$PG/role_pw")" ]; then
+          echo 'psql: error: connection to server on socket "/var/run/postgresql/.s.PGSQL.5432" failed: FATAL:  password authentication failed for user "admin"' >&2
+          return 2
+        fi
         echo 1
         ;;
       *) return 99 ;;
@@ -181,9 +193,10 @@ fake_caddy() {
 #   - "run ... --entrypoint psql ..." is a client on the host network. PostgreSQL answers on 5432
 #     only while it runs with the expose file: a TLS login (sslmode=verify-full) gets in when tls/
 #     holds the pair and PGPASSWORD is admin's password; a plain one (sslmode=disable) gets the hba
-#     refusal before any password. NET/tls_fail fails every TLS login; NET/plain_in lets a plain one
-#     in; NET/plain_nopw lets a plain one reach the password stage. Every run's PGPASSWORD is
-#     appended to NET/run_pw.
+#     refusal before any password. NET/tls_fail fails every TLS login; NET/tls_any lets any password
+#     in over TLS; NET/tls_down answers every TLS login as a server that does not answer;
+#     NET/plain_in lets a plain one in; NET/plain_nopw lets a plain one reach the password stage.
+#     Every run's PGPASSWORD is appended to NET/run_pw.
 fake_net() {
   NET="$BATS_TEST_TMPDIR/net"
   mkdir -p "$NET"
@@ -232,6 +245,14 @@ fake_net() {
       fi
       case " $* " in
         *" sslmode=verify-full "*)
+          if [ -e "$NET/tls_down" ]; then
+            echo "$refused: Connection timed out" >&2
+            return 2
+          fi
+          if [ -e "$NET/tls_any" ] && [ -f "$DATA/tls/server.crt" ]; then
+            echo 1
+            return 0
+          fi
           if [ -e "$NET/tls_fail" ] || [ ! -f "$DATA/tls/server.crt" ] || [ -z "${PGPASSWORD:-}" ] ||
             [ "$PGPASSWORD" != "$(cat "$PG/role_pw")" ]; then
             echo "$refused: FATAL:  password authentication failed for user \"admin\"" >&2
@@ -788,6 +809,13 @@ setting_named() {
   grep -qxF "chown $ME_UID:$ME_GID $run_dir/inbox" "$STUB_TMP/calls.log"
   [ "$(stat -c %a "$DATA/page-status")" = 755 ]
   grep -qxF 'd /run/vps-apps-postgresql/inbox 0700 vps-apps-page vps-apps-page -' "$(p /etc/tmpfiles.d/vps-apps-postgresql.conf)"
+  # The root unit's work directory, where it takes the request.
+  [ "$(stat -c %a "$run_dir/work")" = 700 ]
+  grep -qxF 'd /run/vps-apps-postgresql/work 0700 root root -' "$(p /etc/tmpfiles.d/vps-apps-postgresql.conf)"
+  # The server's own name for the page (the certificate's name), and no status yet.
+  [ "$(cat "$DATA/page-status/host")" = pg.example.com ]
+  [ "$(stat -c %a "$DATA/page-status/host")" = 644 ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = none ]
   # The password check the page logs in through.
   [ -f "$(p /etc/systemd/system/vps-apps-auth.socket)" ]
 }
@@ -852,9 +880,14 @@ setting_named() {
   a="$(at "SET log_statement = 'none';")"
   b="$(at "SET log_min_error_statement = 'panic';")"
   c="$(at 'SET log_min_duration_statement = -1;')"
+  e="$(at 'SET pg_stat_statements.track_utility = off;')"
   d="$(at "ALTER ROLE admin PASSWORD '$pw';")"
-  [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ]
-  [ "$a" -lt "$d" ] && [ "$b" -lt "$d" ] && [ "$c" -lt "$d" ]
+  [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ -n "$e" ]
+  [ "$a" -lt "$d" ] && [ "$b" -lt "$d" ] && [ "$c" -lt "$d" ] && [ "$e" -lt "$d" ]
+  # psql itself prints an error without the statement's text, from the session's first line on.
+  [ "$(at '\set VERBOSITY terse')" = 2 ]
+  # psql runs quietly (no command tags) and stops at the first error.
+  grep -qF ' exec -T -u postgres postgres psql -X -q -v ON_ERROR_STOP=1 -d postgres' "$STUB_TMP/docker.log"
   # The helper the new-password flow reuses gives the same SQL, and refuses a password of any other
   # shape before building any.
   [ "$(postgresql_password_sql "$pw")" = "$(tail -n +2 <<<"$s")" ]
@@ -911,6 +944,23 @@ setting_named() {
   [ "$status" -ne 0 ]
   grep -qF 'postgresql: cannot create the admin role and the app database' "$INSTALL_LOG"
   [ -z "$(cat "$PG/role_pw")" ]
+}
+
+@test "app_create_admin fails with its own line when only the session that sets the password fails" {
+  app_prepare
+  pw="$(postgresql_password)"
+  : >"$PG/pw_sql_fail"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+  # The role, the database and the extension were made; the password session alone failed.
+  grep -qF 'CREATE ROLE admin' "$PG/sql"
+  grep -qxF 'CREATE EXTENSION IF NOT EXISTS vector;' "$PG/sql"
+  grep -qF 'postgresql: cannot set the admin password' "$INSTALL_LOG"
+  refute_grep -qF 'postgresql: cannot create' "$INSTALL_LOG"
+  [ -z "$(cat "$PG/role_pw")" ]
+  refute_grep -qF "$pw" "$INSTALL_LOG" "$STUB_TMP/docker.log"
+  [[ "$output" != *"$pw"* ]]
+  [ ! -e "$(p /etc/vps-apps-auth/install.hash)" ]
 }
 
 @test "app_create_admin fails without a recorded password, before it touches PostgreSQL" {
@@ -1691,4 +1741,543 @@ fake_https() {
   [ "$(cat "$STUB_TMP/docker.log")" = "$(compose_line expose 'up -d page')" ]
   [ "$(tls_state)" = "$before" ]
   [ "$(cat "$PG/sql")" = "$sql_before" ]
+}
+
+# --- The server page ---------------------------------------------------------------------------
+
+teardown() {
+  if [ -n "${PAGE_PID:-}" ]; then
+    kill "$PAGE_PID" 2>/dev/null || true
+    wait "$PAGE_PID" 2>/dev/null || true
+  fi
+  stop_auth
+}
+
+# real_curl: the system curl (the stub is first on PATH).
+real_curl() {
+  local d
+  while IFS= read -r d; do
+    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
+    [ -x "$d/curl" ] && { "$d/curl" "$@"; return; }
+  done < <(tr ':' '\n' <<<"$PATH")
+  return 127
+}
+
+py_class() {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  run bash -c 'cd "$1" && python3 -B -m unittest "$2"' _ "$ROOT_DIR/tests/py" "$1"
+  [ "$status" -eq 0 ] || printf '%s\n' "$output"
+  [ "$status" -eq 0 ]
+}
+
+@test "page.py: after the login it shows the connection details, the password behind a show control, and examples that read it from the environment" {
+  py_class test_postgresql_page.WhatItShows
+}
+
+@test "page.py: Make a new password asks to confirm, then drops one empty request and shows it waiting" {
+  py_class test_postgresql_page.TheNewPassword
+}
+
+@test "the real page, after a login with the root password, shows the password and the name the install recorded" {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  app_prepare
+  pw="$(postgresql_password)"
+  printf '2027-03-01\n' >"$DATA/page-status/cert-expiry"
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  PAGE_LOG="$BATS_TEST_TMPDIR/page.log"
+  POSTGRESQL_PAGE_PASSWORD="$DATA/page-key/password" POSTGRESQL_PAGE_STATUS_DIR="$DATA/page-status" \
+    POSTGRESQL_PAGE_INBOX="$(p /run/vps-apps-postgresql/inbox)" POSTGRESQL_PAGE_BIND=127.0.0.1 POSTGRESQL_PAGE_PORT=0 \
+    PAGE_AUTH_SOCKET="$(p /run/vps-apps-auth/auth.sock)" python3 -I "$APP_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
+  PAGE_PID=$!
+  wait_listening "$PAGE_LOG"
+  PAGE_URL="http://127.0.0.1:$PAGE_PORT"
+  # Asked on an extra domain, it still names the server's own name.
+  PAGE_HOST=db.example.org
+  head="$(real_curl -sS -D - -o /dev/null -H "Host: $PAGE_HOST" "$PAGE_URL/_server/")"
+  [[ "$head" == "HTTP/1.0 303 "* ]]
+  page_login "$PAGE_URL" /_server
+  [ "$LOGIN_CODE" = 303 ]
+  real_curl -sS -o "$BATS_TEST_TMPDIR/page.html" -b "$COOKIE" -H "Host: $PAGE_HOST" "$PAGE_URL/_server/"
+  grep -qF "<code id=\"password\">$pw</code>" "$BATS_TEST_TMPDIR/page.html"
+  grep -qF '<code id="host">pg.example.com</code>' "$BATS_TEST_TMPDIR/page.html"
+  grep -qF '2027-03-01' "$BATS_TEST_TMPDIR/page.html"
+  refute_grep -qF 'db.example.org:5432' "$BATS_TEST_TMPDIR/page.html"
+  refute_grep -qF "$pw" "$PAGE_LOG" "$BATS_TEST_TMPDIR/auth.log"
+}
+
+# --- A new password (newpass.sh and its units) --------------------------------------------------
+
+# exposed_postgresql: installed and exposed, admin's recorded password in force; OLD is it. The
+# logs start empty.
+exposed_postgresql() {
+  ready_to_expose
+  app_expose
+  OLD="$(postgresql_password)"
+  PENDING="$DATA/password.pending"
+  : >"$STUB_TMP/docker.log"
+  : >"$STUB_TMP/calls.log"
+  : >"$PG/sql"
+  : >"$PG/login_pw"
+  : >"$NET/run_pw"
+}
+
+# new_pass_request: what the page leaves in the inbox, as the page user (the test's own uid).
+new_pass_request() {
+  (
+    umask 077
+    : >"$(p /run/vps-apps-postgresql/inbox)/request"
+  )
+}
+
+# trace_writes: every write_atomic and page_install_file, logged with its target in order with the
+# docker calls, then run.
+trace_writes() {
+  eval "traced_$(declare -f write_atomic)"
+  eval "traced_$(declare -f page_install_file)"
+  write_atomic() {
+    printf 'write %s\n' "$1" >>"$STUB_TMP/docker.log"
+    traced_write_atomic "$@"
+  }
+  page_install_file() {
+    printf 'write %s\n' "$1" >>"$STUB_TMP/docker.log"
+    traced_page_install_file "$@"
+  }
+}
+
+# pending_is <password>: the pending file, 0600, with the password alone.
+pending_is() {
+  printf '%s\n' "$1" >"$PENDING"
+  chmod 0600 "$PENDING"
+}
+
+DONE_MSG='The new password is in force. Apps still connected keep their session; give the others the new password.'
+FAILED_MSG='The password was not changed. The old one still works.'
+
+@test "a new password: pending written first, ALTER ROLE over the socket, new proved over TLS, old refused, then the credentials and page copy rewritten and pending removed" {
+  exposed_postgresql
+  trace_writes
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -eq 0 ]
+  new="$(postgresql_password)"
+  [[ "$new" =~ ^[0-9a-f]{64}$ ]]
+  [ "$new" != "$OLD" ]
+  [ "$(cat "$PG/role_pw")" = "$new" ]
+  [ "$(cat "$DATA/page-key/password")" = "$new" ]
+  [ "$(stat -c %a "$CRED")" = 600 ]
+  [ "$(stat -c %a "$DATA/page-key/password")" = 640 ]
+  grep -qxF "Connection string: postgresql://admin:$new@pg.example.com:5432/app?sslmode=verify-full&sslrootcert=system" "$CRED"
+  [ ! -e "$PENDING" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = done ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$DONE_MSG" ]
+  [ -z "$(ls -A "$(p /run/vps-apps-postgresql/inbox)")" ]
+  # In this order: the pending file, the ALTER ROLE as the superuser over the socket, the TLS login
+  # with the new password, the TLS login with the old one, then the credentials and the page copy.
+  pending="$(line_is "write $PENDING")"
+  alter="$(line_of ' exec -T -u postgres postgres psql ')"
+  tls_new="$(grep -n ' sslmode=verify-full ' "$STUB_TMP/docker.log" | sed -n 1p | cut -d: -f1)"
+  tls_old="$(grep -n ' sslmode=verify-full ' "$STUB_TMP/docker.log" | sed -n 2p | cut -d: -f1)"
+  cred="$(line_is "write $CRED")"
+  copy="$(line_is "write $DATA/page-key/password")"
+  [ "$pending" -gt 0 ] && [ "$pending" -lt "$alter" ] && [ "$alter" -lt "$tls_new" ] && [ "$tls_new" -lt "$tls_old" ]
+  [ "$tls_old" -lt "$cred" ] && [ "$cred" -lt "$copy" ]
+  [ "$(grep -c ' sslmode=verify-full ' "$STUB_TMP/docker.log")" -eq 2 ]
+  [ "$(cat "$NET/run_pw")" = "$(printf '%s\n' "$new" "$OLD")" ]
+  # The ALTER ROLE ran in the maintenance database with statement logging off.
+  s="$(session_with "ALTER ROLE admin PASSWORD '$new';")"
+  [ "$(head -n 1 <<<"$s")" = '--- postgres' ]
+  grep -qxF "SET log_statement = 'none';" <<<"$s"
+  for k in "$OLD" "$new"; do
+    refute_grep -qF "$k" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log" "$DATA/page-status/status.json"
+    [[ "$output" != *"$k"* ]]
+  done
+}
+
+@test "the new password is not proved: ALTER ROLE back to the old one, files unchanged, pending removed, status failed" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  cp "$DATA/page-key/password" "$BATS_TEST_TMPDIR/copy"
+  : >"$NET/tls_fail"
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  cmp "$DATA/page-key/password" "$BATS_TEST_TMPDIR/copy"
+  [ ! -e "$PENDING" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$FAILED_MSG" ]
+  # Two password sessions: the new one, then the old one back; the old one proved over the socket.
+  [ "$(grep -c '^ALTER ROLE admin PASSWORD ' "$PG/sql")" -eq 2 ]
+  [ "$(grep '^ALTER ROLE admin PASSWORD ' "$PG/sql" | tail -n 1)" = "ALTER ROLE admin PASSWORD '$OLD';" ]
+  [ "$(tail -n 1 "$PG/login_pw")" = "$OLD" ]
+  [[ "$output" == *"the new password could not be proved"* ]]
+  [[ "$output" != *"$OLD"* ]]
+}
+
+@test "a new password the old one still opens is not proved, and the old one comes back" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  # PostgreSQL lets any password in over TLS: the old one is not refused.
+  : >"$NET/tls_any"
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ ! -e "$PENDING" ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$FAILED_MSG" ]
+}
+
+@test "the old password failing by a network error does not count as refused" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new_pass_request
+  # The new password gets in; then the server stops answering, so the old one is never refused by
+  # its password.
+  eval "net_$(declare -f docker)"
+  docker() {
+    if [[ " $* " == *" sslmode=verify-full "* ]] && [ "$(grep -c ' sslmode=verify-full ' "$STUB_TMP/docker.log")" -ge 1 ]; then
+      : >"$NET/tls_down"
+    fi
+    net_docker "$@"
+  }
+  run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+}
+
+@test "the old password cannot be put back: the pending file stays for the next run, and the page says so" {
+  exposed_postgresql
+  : >"$NET/tls_fail"
+  new_pass_request
+  # The first password session (the new one) works; every later one fails.
+  eval "pg_$(declare -f docker)"
+  docker() {
+    if [[ " $* " == *" exec -T -u postgres postgres psql "* ]] && grep -q '^ALTER ROLE' "$PG/sql"; then
+      : >"$PG/pw_sql_fail"
+    fi
+    pg_docker "$@"
+  }
+  run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  new="$(cat "$PG/role_pw")"
+  [ "$new" != "$OLD" ]
+  [ "$(cat "$PENDING")" = "$new" ]
+  [ "$(stat -c %a "$PENDING")" = 600 ]
+  [ "$(postgresql_password)" = "$OLD" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [[ "$(jq -r .message "$DATA/page-status/status.json")" == "The password was not changed, and the old one could not be put back yet."* ]]
+  # The next run makes the files agree with the password that works.
+  rm -f "$PG/pw_sql_fail" "$NET/tls_fail"
+  eval "$(declare -f pg_docker | sed '1s/^pg_docker/docker/')"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(postgresql_password)" = "$new" ]
+  [ "$(cat "$DATA/page-key/password")" = "$new" ]
+  [ ! -e "$PENDING" ]
+}
+
+@test "interrupted after ALTER ROLE: --recover finds the pending password works and the recorded one does not, and rewrites the files to the pending one" {
+  exposed_postgresql
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  postgresql_set_admin_password "$new"
+  postgresql_write_status working "The new password is being set and checked."
+  : >"$STUB_TMP/docker.log"
+  : >"$PG/sql"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(postgresql_password)" = "$new" ]
+  [ "$(cat "$DATA/page-key/password")" = "$new" ]
+  [ "$(cat "$PG/role_pw")" = "$new" ]
+  [ ! -e "$PENDING" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = done ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$DONE_MSG" ]
+  # Decided over the socket: no password was set, no client went over the network.
+  [ ! -s "$PG/sql" ]
+  refute_grep -qF ' sslmode=' "$STUB_TMP/docker.log"
+  [[ "$output" == *"the pending password"* ]]
+  for k in "$OLD" "$new"; do
+    refute_grep -qF "$k" "$STUB_TMP/docker.log"
+    [[ "$output" != *"$k"* ]]
+  done
+}
+
+@test "interrupted before ALTER ROLE: --recover finds the recorded password works and drops the pending one" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  postgresql_write_status working "The new password is being set and checked."
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  [ ! -e "$PENDING" ]
+  [ ! -s "$PG/sql" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$FAILED_MSG" ]
+}
+
+@test "--recover when neither the pending nor the recorded password works: admin gets the recorded one again, proved" {
+  exposed_postgresql
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  # A password neither file holds, as after a credentials line that app_prepare had to make again.
+  printf 'e%.0s' {1..64} >"$PG/role_pw"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+  [ "$(postgresql_password)" = "$OLD" ]
+  [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
+  [ ! -e "$PENDING" ]
+  [ "$(tail -n 1 "$PG/login_pw")" = "$OLD" ]
+  s="$(session_with 'PASSWORD')"
+  grep -qxF "SET log_statement = 'none';" <<<"$s"
+  [[ "$output" == *"neither the pending nor the recorded password opens app"* ]]
+  [[ "$output" != *"$OLD"* && "$output" != *"$new"* ]]
+}
+
+@test "--recover with no pending file: the recorded password is proved and the page copy follows it" {
+  exposed_postgresql
+  printf '%s\n' "$(printf 'f%.0s' {1..64})" >"$DATA/page-key/password"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
+  [ ! -s "$PG/sql" ]
+  # A role that lost the recorded password gets it again.
+  printf 'e%.0s' {1..64} >"$PG/role_pw"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(cat "$PG/role_pw")" = "$OLD" ]
+}
+
+@test "--recover before exposure with no pending file leaves the install alone" {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  printf 'e%.0s' {1..64} >"$PG/role_pw"
+  : >"$STUB_TMP/docker.log"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+  [ "$(cat "$PG/role_pw")" = "$(printf 'e%.0s' {1..64})" ]
+}
+
+@test "--recover waits, bounded, for PostgreSQL, then fails without touching anything" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  echo 999999 >"$PG/not_ready"
+  run postgresql_newpass_recover
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PENDING")" = "$new" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ ! -s "$PG/sql" ]
+  [[ "$output" == *"not ready"* ]]
+}
+
+@test "--recover that cannot tell whether a password works changes nothing" {
+  exposed_postgresql
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new="$(printf 'd%.0s' {1..64})"
+  pending_is "$new"
+  : >"$PG/login_fail"
+  run postgresql_newpass_recover
+  [ "$status" -ne 0 ]
+  [ "$(cat "$PENDING")" = "$new" ]
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ ! -s "$PG/sql" ]
+}
+
+@test "a pending file that holds no generated password is dropped" {
+  exposed_postgresql
+  printf 'not a password\n' >"$PENDING"
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ ! -e "$PENDING" ]
+  [ "$(postgresql_password)" = "$OLD" ]
+}
+
+@test "a run with a request first finishes an earlier interrupted change, then makes the new password" {
+  exposed_postgresql
+  cut="$(printf 'd%.0s' {1..64})"
+  pending_is "$cut"
+  postgresql_set_admin_password "$cut"
+  : >"$NET/run_pw"
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -eq 0 ]
+  new="$(postgresql_password)"
+  [ "$new" != "$cut" ] && [ "$new" != "$OLD" ]
+  [ "$(cat "$PG/role_pw")" = "$new" ]
+  [ ! -e "$PENDING" ]
+  # The old password proved refused is the one that was in force: the cut run's.
+  [ "$(cat "$NET/run_pw")" = "$(printf '%s\n' "$new" "$cut")" ]
+}
+
+@test "the password never appears in argv" {
+  exposed_postgresql
+  new_pass_request
+  postgresql_newpass_request
+  new="$(postgresql_password)"
+  cut="$(printf 'd%.0s' {1..64})"
+  pending_is "$cut"
+  printf 'e%.0s' {1..64} >"$PG/role_pw"
+  postgresql_newpass_recover
+  : >"$NET/tls_fail"
+  new_pass_request
+  postgresql_newpass_request || true
+  # Every docker call (compose exec, the one-off clients) and every recorded command line.
+  [ -s "$STUB_TMP/docker.log" ]
+  for k in "$OLD" "$new" "$cut"; do
+    refute_grep -qF "$k" "$STUB_TMP/docker.log" "$STUB_TMP/calls.log" "$DATA/page-status/status.json"
+    [ ! -e "$INSTALL_LOG" ] || refute_grep -qF "$k" "$INSTALL_LOG"
+  done
+  # The passwords reached the clients through PGPASSWORD, named on their command lines only.
+  grep -qF ' -e PGPASSWORD ' "$STUB_TMP/docker.log"
+}
+
+@test "a request that is not an empty file of the page user is dropped without a new password" {
+  exposed_postgresql
+  inbox="$(p /run/vps-apps-postgresql/inbox)"
+  for kind in symlink dir big hardlink other-user; do
+    rm -rf "${inbox:?}/request" "$BATS_TEST_TMPDIR/target"
+    case "$kind" in
+      symlink) : >"$BATS_TEST_TMPDIR/target" && ln -s "$BATS_TEST_TMPDIR/target" "$inbox/request" ;;
+      dir) mkdir "$inbox/request" ;;
+      big) head -c 65 /dev/zero >"$inbox/request" ;;
+      hardlink) : >"$BATS_TEST_TMPDIR/target" && ln "$BATS_TEST_TMPDIR/target" "$inbox/request" ;;
+      other-user) new_pass_request ;;
+    esac
+    if [ "$kind" = other-user ]; then
+      id() {
+        if [ "$#" -eq 2 ] && [ "$1" = -u ] && [ "$2" = vps-apps-page ]; then echo 12345; return 0; fi
+        command id "$@"
+      }
+    fi
+    run postgresql_newpass_request
+    [ "$status" -ne 0 ] || { echo "taken: $kind"; return 1; }
+    [ ! -e "$inbox/request" ] && [ ! -L "$inbox/request" ]
+    [ "$(postgresql_password)" = "$OLD" ]
+    [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  done
+  # No password session ran, and nothing is left in the work directory.
+  [ ! -s "$PG/sql" ]
+  [ -z "$(ls -A "$(p /run/vps-apps-postgresql/work)")" ]
+}
+
+@test "no request: nothing changes" {
+  exposed_postgresql
+  cp "$DATA/page-status/status.json" "$BATS_TEST_TMPDIR/before"
+  run postgresql_newpass_request
+  [ "$status" -eq 0 ]
+  cmp "$DATA/page-status/status.json" "$BATS_TEST_TMPDIR/before"
+  [ ! -s "$STUB_TMP/docker.log" ]
+}
+
+@test "before exposure a request changes nothing and says so" {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  pw="$(postgresql_password)"
+  : >"$PG/sql"
+  new_pass_request
+  run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  [ "$(postgresql_password)" = "$pw" ]
+  [ ! -s "$PG/sql" ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+}
+
+@test "one change at a time: a request that comes while another run holds the lock waits for it" {
+  command -v flock >/dev/null || skip "no flock on this machine"
+  exposed_postgresql
+  new_pass_request
+  : >>"$DATA/.newpass.lock"
+  flock "$DATA/.newpass.lock" sleep 4 &
+  holder=$!
+  sleep 0.5
+  VA_POSTGRESQL_NEWPASS_LOCK_WAIT=1 run postgresql_newpass_request
+  [ "$status" -ne 0 ]
+  # The request is left for the run after the one that holds the lock; nothing changed.
+  [ -e "$(p /run/vps-apps-postgresql/inbox)/request" ]
+  [ "$(postgresql_password)" = "$OLD" ]
+  [ ! -s "$PG/sql" ]
+  wait "$holder"
+  run postgresql_newpass_request
+  [ "$status" -eq 0 ]
+  [ "$(postgresql_password)" != "$OLD" ]
+}
+
+@test "a run that dies while working leaves the status failed, not working" {
+  exposed_postgresql
+  postgresql_write_status working "The new password is being set and checked."
+  postgresql_newpass_interrupted
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "Setting the new password was interrupted. Make a new password again." ]
+  postgresql_write_status done "$DONE_MSG"
+  postgresql_newpass_interrupted
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = done ]
+}
+
+@test "--recover at boot marks a run that was cut before it wrote its pending file as failed" {
+  exposed_postgresql
+  postgresql_write_status working "The new password is being set and checked."
+  run postgresql_newpass_recover
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .state "$DATA/page-status/status.json")" = failed ]
+}
+
+@test "the new-password units: the path unit on the inbox, its service, and the recovery at boot; needrestart has a decision for both services" {
+  app_prepare
+  path="$(p /etc/systemd/system/vps-apps-postgresql-newpass.path)"
+  svc="$(p /etc/systemd/system/vps-apps-postgresql-newpass.service)"
+  rec="$(p /etc/systemd/system/vps-apps-postgresql-recover.service)"
+  grep -qxF 'PathExists=/run/vps-apps-postgresql/inbox/request' "$path"
+  grep -qxF 'Unit=vps-apps-postgresql-newpass.service' "$path"
+  grep -qxF 'WantedBy=multi-user.target' "$path"
+  grep -qxF 'Type=oneshot' "$svc"
+  grep -qxF 'After=docker.service' "$svc"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/newpass.sh' "$svc"
+  grep -qxF 'Environment=TMPDIR=/run/vps-apps-postgresql/work' "$svc"
+  grep -qxF 'UMask=0077' "$svc"
+  refute_grep -q '^User=' "$svc"
+  # Started by the path unit only.
+  refute_grep -q '^\[Install\]' "$svc"
+  grep -qxF 'Type=oneshot' "$rec"
+  grep -qxF 'After=docker.service' "$rec"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/newpass.sh --recover' "$rec"
+  grep -qxF 'UMask=0077' "$rec"
+  grep -qxF 'WantedBy=multi-user.target' "$rec"
+  refute_grep -q '^User=' "$rec"
+  for f in "$path" "$svc" "$rec"; do [ "$(stat -c %a "$f")" = 644 ]; done
+  grep -qxF 'enable --now vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
+  refute_grep -qF 'enable --now vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
+  grep -qF '$nrconf{override_rc}->{qr(^vps-apps-postgresql-newpass\.service$)} = 0;' "$ROOT_DIR/base/files/needrestart-vps-apps.conf"
+  grep -qF '$nrconf{override_rc}->{qr(^vps-apps-postgresql-recover\.service$)} = 0;' "$ROOT_DIR/base/files/needrestart-vps-apps.conf"
+  [ -x "$APP_DIR/newpass.sh" ] || [ "$(git -C "$ROOT_DIR" ls-files -s apps/postgresql/newpass.sh | cut -d' ' -f1)" = 100755 ]
+}
+
+@test "newpass.sh runs only on a PostgreSQL server; with no request it exits 0, and it takes --recover and nothing else" {
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'APP=qdrant\nVA_HOST=pg.example.com\nVA_IP=203.0.113.10\n' >"$(p /etc/vps-apps/app.env)"
+  run bash "$APP_DIR/newpass.sh"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"postgresql is not the app installed on this server"* ]]
+  printf 'APP=postgresql\nVA_HOST=pg.example.com\nVA_IP=203.0.113.10\n' >"$(p /etc/vps-apps/app.env)"
+  app_prepare
+  run bash "$APP_DIR/newpass.sh"
+  [ "$status" -eq 0 ]
+  run bash "$APP_DIR/newpass.sh" --other
+  [ "$status" -eq 2 ]
+  # Not exposed and nothing pending: the boot check has nothing to do.
+  run bash "$APP_DIR/newpass.sh" --recover
+  [ "$status" -eq 0 ]
 }

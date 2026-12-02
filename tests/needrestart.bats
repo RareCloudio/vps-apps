@@ -35,6 +35,12 @@ $nrconf{override_rc}->{qr(^vps-apps-qdrant-newkey\.service$)} = 0;
 # The PostgreSQL certificate sync, twice a day: a restart only runs it again, and the upgrade waits
 # for it.
 $nrconf{override_rc}->{qr(^vps-apps-postgresql-cert\.service$)} = 0;
+# A new PostgreSQL password, asked for once from the server page: a restart would cut the change
+# halfway.
+$nrconf{override_rc}->{qr(^vps-apps-postgresql-newpass\.service$)} = 0;
+# The check at boot that makes the PostgreSQL password files agree with the password in force: a
+# restart would cut it halfway, and the upgrade waits for it.
+$nrconf{override_rc}->{qr(^vps-apps-postgresql-recover\.service$)} = 0;
 # The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
@@ -53,6 +59,8 @@ UNITS=(
   "vps-apps-glrunner-register.service 0"
   "vps-apps-qdrant-newkey.service 0"
   "vps-apps-postgresql-cert.service 0"
+  "vps-apps-postgresql-newpass.service 0"
+  "vps-apps-postgresql-recover.service 0"
   "vps-apps-docker-prune.service 0"
   "vps-apps-ghrunner.service 1"
   # The server page's password check: a restart forgets its locks and waits on nothing.
@@ -142,9 +150,11 @@ STUB
   want+=$'fwupd.service 1\nupower.service 1\ndbus.service 0\ndocker.service 0\n'
   # Near misses: the dot is a literal dot and both ends are anchored.
   names+=(vps-apps-installXservice xvps-apps-install.service vps-apps-install.service.bak vps-apps-ghrunner-registerXservice
-    vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice)
+    vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice vps-apps-postgresql-newpassXservice
+    vps-apps-postgresql-recoverXservice)
   want+=$'vps-apps-installXservice 1\nxvps-apps-install.service 1\nvps-apps-install.service.bak 1\nvps-apps-ghrunner-registerXservice 1\n'
-  want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\n'
+  want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\nvps-apps-postgresql-newpassXservice 1\n'
+  want+=$'vps-apps-postgresql-recoverXservice 1\n'
   run nr_decide "$NR_SRC" "${names[@]}"
   [ "$status" -eq 0 ]
   [ "$output" = "${want%$'\n'}" ]

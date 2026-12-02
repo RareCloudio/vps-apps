@@ -164,30 +164,61 @@ postgresql_write_credentials() {
   printf '%s\n' "$pw" | page_install_file "$(postgresql_page_password_file)" 0640 "root:$VA_PAGE_USER"
 }
 
+postgresql_status_file() {
+  printf '%s/page-status/status.json' "$(app_data_dir)"
+}
+
+# postgresql_page_host_file: the server's own name for the page, the one PostgreSQL's certificate
+# is for. The page is also served on every extra domain, so it cannot take the name from the
+# request.
+postgresql_page_host_file() {
+  printf '%s/page-status/host' "$(app_data_dir)"
+}
+
+# postgresql_write_status <state> <message>: the status the page shows, replaced atomically, mode
+# 0644. state is none, working, done or failed. Never carries a password.
+postgresql_write_status() {
+  local f
+  f="$(postgresql_status_file)"
+  mkdir -p "$(dirname "$f")" || return 1
+  jq -n --arg s "$1" --arg m "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{state: $s, message: $m, updated: $t}' | write_atomic "$f" 0644
+}
+
 # postgresql_prepare_page: what the host keeps for the page: the page's user and the password check
-# (page_auth_prepare); /run/vps-apps-postgresql/inbox (the page user's, 0700), now and at every boot;
-# the password copy's directory (root:vps-apps-page 0750); and the status directory (0755). Every
-# step checks its result, since callers run it inside a condition, where errexit is off.
+# (page_auth_prepare); /run/vps-apps-postgresql/inbox (the page user's, 0700) and work (root's,
+# 0700, where the root unit takes a request), now and at every boot; the password copy's directory
+# (root:vps-apps-page 0750); the status directory (0755) with the server's name and, the first
+# time, an empty status. Every step checks its result, since callers run it inside a condition,
+# where errexit is off.
 postgresql_prepare_page() {
-  local uid gid run keydir status_dir tmpfiles
+  local uid gid run keydir status_dir tmpfiles host_file
   page_auth_prepare || return 1
   uid="$(id -u "$VA_PAGE_USER")" || return 1
   gid="$(id -g "$VA_PAGE_USER")" || return 1
   run="$(postgresql_run_dir)"
   keydir="$(dirname "$(postgresql_page_password_file)")"
   status_dir="$(app_data_dir)/page-status"
-  if ! { mkdir -p "$run/inbox" "$keydir" "$status_dir" && chmod 0755 "$run" "$status_dir" &&
-    chown "$uid:$gid" "$run/inbox" && chmod 0700 "$run/inbox" &&
+  if ! { mkdir -p "$run/inbox" "$run/work" "$keydir" "$status_dir" && chmod 0755 "$run" "$status_dir" &&
+    chown "$uid:$gid" "$run/inbox" && chmod 0700 "$run/inbox" "$run/work" &&
     chown "root:$VA_PAGE_USER" "$keydir" && chmod 0750 "$keydir"; }; then
     log "postgresql: cannot make the page's directories"
     return 1
   fi
+  host_file="$(postgresql_page_host_file)"
+  if [ "$(cat "$host_file" 2>/dev/null)" != "$VA_HOST" ]; then
+    printf '%s\n' "$VA_HOST" | write_atomic "$host_file" 0644 || return 1
+  fi
+  if [ ! -f "$(postgresql_status_file)" ]; then
+    postgresql_write_status none "" || return 1
+  fi
   tmpfiles="$(p /etc/tmpfiles.d)"
   mkdir -p "$tmpfiles" || return 1
   write_atomic "$tmpfiles/vps-apps-postgresql.conf" 0644 <<CONF
-# vps-apps postgresql: the server page's inbox (tmpfs).
+# vps-apps postgresql: the server page's inbox and the root unit's work directory (tmpfs).
 d /run/vps-apps-postgresql 0755 root root -
 d /run/vps-apps-postgresql/inbox 0700 $VA_PAGE_USER $VA_PAGE_USER -
+d /run/vps-apps-postgresql/work 0700 root root -
 CONF
 }
 
@@ -281,8 +312,8 @@ postgresql_prepare_tls() {
 
 # app_prepare: the hba rules (every run), the superuser's password and the admin password (made
 # once, kept on a re-run), the page's paths, the .env (made once, so the pinned digests, PG_UID and
-# the memory settings stay on a re-run), the TLS directory, and the certificate's timer. No
-# container is started and no port published.
+# the memory settings stay on a re-run), the TLS directory, the certificate's timer and the
+# new-password units. No container is started and no port published.
 app_prepare() {
   local pw
   mkdir -p "$(app_data_dir)" || return 1
@@ -295,7 +326,8 @@ app_prepare() {
     postgresql_write_env || return 1
   fi
   postgresql_prepare_tls || return 1
-  postgresql_install_cert_units
+  postgresql_install_cert_units || return 1
+  postgresql_install_newpass_units
 }
 
 app_up_setup() {
@@ -328,27 +360,32 @@ postgresql_wait_ready() {
 # postgresql_super_sql [-d <db>] <sql>: run SQL as the superuser, over the socket inside the
 # container (peer, as the OS user postgres), connected to <db> (app by default). The SQL reaches
 # psql on its stdin through printf, a builtin, so it is on no command line; psql stops at the first
-# error, and runs each statement on its own (CREATE DATABASE cannot run in a transaction).
+# error, runs each statement on its own (CREATE DATABASE cannot run in a transaction), and prints
+# no command tags (-q).
 postgresql_super_sql() {
   local db=app
   if [ "${1:-}" = -d ]; then
     db="$2"
     shift 2
   fi
-  printf '%s\n' "$1" | app_compose exec -T -u postgres postgres psql -X -v ON_ERROR_STOP=1 -d "$db"
+  printf '%s\n' "$1" | app_compose exec -T -u postgres postgres psql -X -q -v ON_ERROR_STOP=1 -d "$db"
 }
 
 # postgresql_password_sql <password>: the SQL that gives admin this password, for a superuser
 # session. A failing statement is written to the server log with its text by default
-# (log_min_error_statement = error), and a customer may turn on log_statement or a duration log
-# later, so the session first turns every statement log off for itself (these settings are the
-# superuser's to change), then sends the password. The password is a quoted literal; only one of
-# the generated shape (64 lowercase hex characters) is taken, so it has nothing to escape.
+# (log_min_error_statement = error), and a customer may turn on log_statement, a duration log or
+# pg_stat_statements later, so the session first turns each of them off for itself (these settings
+# are the superuser's to change; pg_stat_statements.track_utility is a plain placeholder when the
+# module is not loaded), then sends the password. psql's own error lines carry the failing
+# statement's text at the default verbosity, so the session starts with terse errors. The password
+# is a quoted literal; only one of the generated shape (64 lowercase hex characters) is taken, so
+# it has nothing to escape.
 postgresql_password_sql() {
   [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 1
-  printf '%s\n' "SET log_statement = 'none';" "SET log_min_error_statement = 'panic';" \
+  printf '%s\n' '\set VERBOSITY terse' "SET log_statement = 'none';" "SET log_min_error_statement = 'panic';" \
     'SET log_min_duration_statement = -1;' 'SET log_min_duration_sample = -1;' \
-    'SET log_transaction_sample_rate = 0;' "ALTER ROLE admin PASSWORD '$1';"
+    'SET log_transaction_sample_rate = 0;' 'SET pg_stat_statements.track_utility = off;' \
+    "ALTER ROLE admin PASSWORD '$1';"
 }
 
 # postgresql_set_admin_password <password>: admin's password, set over the socket, in the
@@ -1029,4 +1066,409 @@ app_domain_added() {
   done <"$env_file"
   printf '%s' "$out" | write_atomic "$env_file" 0600 || return 1
   app_compose up -d page
+}
+
+# --- A new password (newpass.sh and its units) --------------------------------------------------
+#
+# "Make a new password" on the server page drops an empty request into
+# /run/vps-apps-postgresql/inbox; the path unit vps-apps-postgresql-newpass.path starts the root
+# service that runs newpass.sh. PostgreSQL keeps only a SCRAM hash of a password, so a change that
+# is cut off half way leaves nothing to rebuild a lost password from. So the new password is written
+# to a pending file (root 0600, password.pending in the data directory) before anything changes,
+# and it is the record of a change in flight: the credentials file and the page's copy are written
+# one after the other, never as one atomic pair, so neither of them alone is trusted after a cut.
+# Every run starts by settling an earlier cut one (postgresql_recover_locked), and so does
+# vps-apps-postgresql-recover.service at every boot (newpass.sh --recover): it proves which password
+# opens app over the socket, and makes both files say that one. One run at a time, either way (a
+# lock in the data directory). No password reaches a command line, a log line or the status.
+
+# The largest request file the page may leave; it writes an empty one.
+VA_POSTGRESQL_MAX_REQUEST=64
+# The page's two outcome messages, also written when a boot check settles a cut change.
+VA_POSTGRESQL_NEWPASS_DONE="The new password is in force. Apps still connected keep their session; give the others the new password."
+VA_POSTGRESQL_NEWPASS_FAILED="The password was not changed. The old one still works."
+VA_POSTGRESQL_NEWPASS_DETAILS="Details: journalctl -u vps-apps-postgresql-newpass"
+
+postgresql_pending_file() {
+  printf '%s/password.pending' "$(app_data_dir)"
+}
+
+# postgresql_install_newpass_units: the path unit on the inbox and the service it starts, and the
+# oneshot that runs the check at boot, all as root (no User=): they run the superuser's SQL in
+# PostgreSQL's container and write root's credentials file. The check at boot is ordered after
+# Docker; the stack has no unit of its own, so newpass.sh --recover waits, bounded, for PostgreSQL
+# on its socket and gives up without touching anything when it does not come (a failed oneshot does
+# not fail the boot). TMPDIR keeps anything bash or a tool writes on the tmpfs. Rewritten whole on
+# every run.
+postgresql_install_newpass_units() {
+  local unit_dir
+  unit_dir="$(p /etc/systemd/system)"
+  mkdir -p "$unit_dir" || return 1
+  write_atomic "$unit_dir/vps-apps-postgresql-newpass.path" 0644 <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: a new PostgreSQL password asked for from the server page
+
+[Path]
+PathExists=/run/vps-apps-postgresql/inbox/request
+Unit=vps-apps-postgresql-newpass.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  write_atomic "$unit_dir/vps-apps-postgresql-newpass.service" 0644 <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: give the PostgreSQL account admin a new password and prove it
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/newpass.sh
+Environment=TMPDIR=/run/vps-apps-postgresql/work
+UMask=0077
+TimeoutStartSec=10min
+UNIT
+  write_atomic "$unit_dir/vps-apps-postgresql-recover.service" 0644 <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: make the PostgreSQL password files agree with the password in force
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/newpass.sh --recover
+Environment=TMPDIR=/run/vps-apps-postgresql/work
+UMask=0077
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload || return 1
+  systemctl enable vps-apps-postgresql-recover.service || return 1
+  systemctl enable --now vps-apps-postgresql-newpass.path
+}
+
+# postgresql_say <message>: one line on stdout, which the unit's journal keeps.
+postgresql_say() {
+  printf 'postgresql: %s\n' "$*"
+}
+
+# postgresql_take_request: the page's request, moved out of the inbox into the root-only work
+# directory (a rename, so the page cannot change it afterwards), checked to be what the page writes
+# (a regular file of the page user, one link, at most VA_POSTGRESQL_MAX_REQUEST bytes) and deleted,
+# whatever it is. Its content is never read: the request carries nothing. 1 when there is none; 2
+# when there was one that is not what the page writes. A symlink or a hard link is never followed.
+postgresql_take_request() {
+  local inbox work req info uid type owner links size
+  inbox="$(postgresql_run_dir)/inbox/request"
+  work="$(postgresql_run_dir)/work"
+  req="$work/request"
+  [ -e "$inbox" ] || [ -L "$inbox" ] || return 1
+  if ! { mkdir -p "$work" && chmod 0700 "$work"; }; then
+    rm -rf -- "$inbox"
+    return 2
+  fi
+  rm -rf -- "$req"
+  if ! mv -fT -- "$inbox" "$req" 2>/dev/null; then
+    rm -rf -- "$inbox"
+    return 2
+  fi
+  uid="$(id -u "$VA_PAGE_USER" 2>/dev/null)" || uid=""
+  info="$(stat -c '%F|%u|%h|%s' -- "$req" 2>/dev/null)" || info=""
+  IFS='|' read -r type owner links size <<<"$info"
+  rm -rf -- "$req"
+  if [[ "$type" != "regular file" && "$type" != "regular empty file" ]] || [ -z "$uid" ] || [ "$owner" != "$uid" ] ||
+    [ "$links" != 1 ] || ! [[ "$size" =~ ^[0-9]+$ ]] || [ "$size" -gt "$VA_POSTGRESQL_MAX_REQUEST" ]; then
+    return 2
+  fi
+}
+
+# postgresql_read_pending: the pending password on stdout. 1 without a pending file, 2 with one
+# that holds no password of the generated shape. Read with the read builtin.
+postgresql_read_pending() {
+  local f pw=""
+  f="$(postgresql_pending_file)"
+  [ -e "$f" ] || [ -L "$f" ] || return 1
+  if [ ! -f "$f" ] || [ -L "$f" ]; then
+    return 2
+  fi
+  IFS= read -r pw <"$f" || [ -n "$pw" ] || return 2
+  [[ "$pw" =~ ^[0-9a-f]{64}$ ]] || return 2
+  printf '%s\n' "$pw"
+}
+
+# postgresql_write_pending <password>: the pending file, root 0600, replaced atomically.
+postgresql_write_pending() {
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 1
+  (
+    umask 077
+    printf '%s\n' "$1" | write_atomic "$(postgresql_pending_file)" 0600
+  )
+}
+
+# postgresql_files_agree <password>: the credentials file and the page's copy both hold it.
+postgresql_files_agree() {
+  local rec copy=""
+  rec="$(postgresql_password)" || return 1
+  IFS= read -r copy 2>/dev/null <"$(postgresql_page_password_file)" || [ -n "$copy" ] || return 1
+  [ "$rec" = "$1" ] && [ "$copy" = "$1" ]
+}
+
+# postgresql_socket_check <password>: whether admin opens app with it over the socket inside the
+# container (hba rule 2): 0 it does, 1 PostgreSQL refused the password, 2 anything else (the
+# container does not answer, no client), which says nothing about the password. PGPASSWORD is
+# exported only in the subshell that runs the client and named on its command line without a value.
+postgresql_socket_check() {
+  local out rc=0
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 2
+  out="$(
+    # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
+    export PGPASSWORD="$1"
+    app_compose exec -T -e PGPASSWORD postgres psql -X -w -U admin -d app -tA -c 'SELECT 1' 2>&1
+  )" || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(tail -n 1 <<<"$out")" = 1 ]; then
+    return 0
+  fi
+  if [[ "$out" == *'password authentication failed for user "admin"'* ]]; then
+    return 1
+  fi
+  postgresql_reason "$out" >&2
+  return 2
+}
+
+# postgresql_tls_refused <password>: a TLS login on the server's address with this password is
+# refused by PostgreSQL for the password itself. A client that never reached PostgreSQL (refused,
+# timed out, a certificate it did not take) proves nothing and does not count. On a failure the
+# reason goes to stderr.
+postgresql_tls_refused() {
+  local out rc=0
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  out="$(
+    # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
+    export PGPASSWORD="$1"
+    postgresql_net_psql verify-full -e PGPASSWORD
+  )" || rc=$?
+  if [ "$rc" -ne 0 ] && [[ "$out" == *'password authentication failed for user "admin"'* ]]; then
+    return 0
+  fi
+  if [ "$rc" -eq 0 ]; then
+    echo "the old password still opens app over TLS" >&2
+  else
+    postgresql_reason "$out" >&2
+  fi
+  return 1
+}
+
+# postgresql_with_lock <command...>: the command under the new-password lock (flock on fd 8, open
+# only for the call), waiting at most VA_POSTGRESQL_NEWPASS_LOCK_WAIT seconds (900) for a run that
+# holds it. 1 when the lock cannot be had.
+postgresql_with_lock() {
+  local lock rc=0
+  lock="$(app_data_dir)/.newpass.lock"
+  if ! { [ -d "$(app_data_dir)" ] && : >>"$lock"; } 2>/dev/null; then
+    postgresql_say "cannot open the new password's lock"
+    return 1
+  fi
+  (
+    if ! flock -w "${VA_POSTGRESQL_NEWPASS_LOCK_WAIT:-900}" 8; then
+      postgresql_say "another run still changes or checks the password: this request waits for it"
+      exit 1
+    fi
+    "$@"
+  ) 8>>"$lock" || rc=$?
+  return "$rc"
+}
+
+# postgresql_recover_locked: the files made to agree with the password that opens app.
+#   1. A pending file that holds no generated password is dropped. Without a pending file and
+#      before exposure there is nothing to check: app_create_admin owns the password then.
+#   2. PostgreSQL must answer on its socket (postgresql_wait_ready, bounded); else nothing changes.
+#   3. Each password is proved over the socket: the pending one first, then the recorded one. The
+#      first that opens app is in force. A check that cannot tell (anything but PostgreSQL's own
+#      refusal of the password) stops here and changes nothing.
+#   4. When neither opens app (a credentials line app_prepare had to make again, say), admin is
+#      given the recorded password over the socket as the superuser, and it is proved.
+#   5. The credentials file and the page's copy are written with the password in force when either
+#      differs; then the pending file goes, and the status says how a cut change ended.
+postgresql_recover_locked() {
+  local pending="" rec="" target="" rc=0 how
+  postgresql_read_pending >/dev/null || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    postgresql_say "dropped a pending password file that holds no generated password"
+    rm -f -- "$(postgresql_pending_file)" || return 1
+  elif [ "$rc" -eq 0 ]; then
+    pending="$(postgresql_read_pending)" || return 1
+  fi
+  if [ -z "$pending" ] && [ ! -f "$(app_data_dir)/exposed" ]; then
+    return 0
+  fi
+  if ! postgresql_wait_ready; then
+    postgresql_say "PostgreSQL is not ready on its socket: the password files are left as they are"
+    return 1
+  fi
+  rec="$(postgresql_password)" || rec=""
+  if [ -n "$pending" ]; then
+    rc=0
+    postgresql_socket_check "$pending" || rc=$?
+    case "$rc" in
+      0) target="$pending" how="the pending password opens app" ;;
+      1) ;;
+      *)
+        postgresql_say "cannot tell whether the pending password opens app: the password files are left as they are"
+        return 1
+        ;;
+    esac
+  fi
+  if [ -z "$target" ] && [ -n "$rec" ]; then
+    rc=0
+    postgresql_socket_check "$rec" || rc=$?
+    case "$rc" in
+      0) target="$rec" how="the recorded password opens app" ;;
+      1) ;;
+      *)
+        postgresql_say "cannot tell whether the recorded password opens app: the password files are left as they are"
+        return 1
+        ;;
+    esac
+  fi
+  if [ -z "$target" ]; then
+    target="${rec:-$pending}"
+    if [ -z "$target" ]; then
+      postgresql_say "no password is recorded or pending: nothing to check"
+      return 1
+    fi
+    postgresql_say "neither the pending nor the recorded password opens app: admin gets the recorded one again"
+    if ! postgresql_set_admin_password "$target" >/dev/null || ! postgresql_socket_check "$target"; then
+      postgresql_say "admin's password could not be set and proved: the password files are left as they are"
+      return 1
+    fi
+    how="admin has the recorded password again"
+  fi
+  if ! postgresql_files_agree "$target"; then
+    if ! postgresql_write_credentials "$target"; then
+      postgresql_say "the credentials file and the page's copy could not be written"
+      return 1
+    fi
+    postgresql_say "$how: the credentials file and the page's copy now hold it"
+  fi
+  if [ -n "$pending" ]; then
+    rm -f -- "$(postgresql_pending_file)" || return 1
+    if [ "$target" = "$pending" ]; then
+      postgresql_say "an interrupted change was finished: the pending password opens app"
+      postgresql_write_status "done" "$VA_POSTGRESQL_NEWPASS_DONE"
+    else
+      postgresql_say "an interrupted change was dropped: the pending password does not open app"
+      postgresql_write_status failed "$VA_POSTGRESQL_NEWPASS_FAILED"
+    fi
+  fi
+}
+
+# postgresql_newpass_change: the forward flow, after the check. Sets POSTGRESQL_RESULT, the message
+# the page shows.
+#   1. The pending file with a new password (openssl rand, made here as root) before anything
+#      changes.
+#   2. ALTER ROLE admin over the socket as the superuser (postgresql_set_admin_password).
+#   3. The new password proved over TLS on the server's address (postgresql_tls_login), then the
+#      old one proved refused there for its password (postgresql_tls_refused).
+#   4. The credentials file and the page's copy with the new password; then the pending file goes.
+# A new password that is not proved: admin gets the old one back over the socket, and once the old
+# one is proved to open app the pending file goes and nothing else changed. When the old one cannot
+# be put back, the pending file stays, so the next run or boot settles it (postgresql_recover_locked).
+postgresql_newpass_change() {
+  local old new err=""
+  POSTGRESQL_RESULT="$VA_POSTGRESQL_NEWPASS_FAILED"
+  if [ ! -f "$(app_data_dir)/exposed" ]; then
+    postgresql_say "PostgreSQL is not open to the network yet: no new password"
+    POSTGRESQL_RESULT="The password was not changed: the server is not ready yet."
+    return 1
+  fi
+  if ! old="$(postgresql_password)"; then
+    postgresql_say "no generated password in the credentials file: no new password"
+    POSTGRESQL_RESULT="The password was not changed: the current one cannot be read. $VA_POSTGRESQL_NEWPASS_DETAILS"
+    return 1
+  fi
+  if ! new="$(postgresql_new_secret)" || [ "$new" = "$old" ]; then
+    postgresql_say "a new password could not be made"
+    return 1
+  fi
+  if ! postgresql_write_pending "$new"; then
+    postgresql_say "the pending password could not be written: nothing changed"
+    return 1
+  fi
+  if postgresql_set_admin_password "$new" >/dev/null && err="$(postgresql_tls_login "$new" 2>&1)" &&
+    err="$(postgresql_tls_refused "$old" 2>&1)"; then
+    if postgresql_write_credentials "$new" && rm -f -- "$(postgresql_pending_file)"; then
+      POSTGRESQL_RESULT="$VA_POSTGRESQL_NEWPASS_DONE"
+      return 0
+    fi
+    postgresql_say "the new password is in force, but the credentials file or the page's copy could not be written"
+    POSTGRESQL_RESULT="The new password is in force, but this page could not be updated yet. Make a new password again. $VA_POSTGRESQL_NEWPASS_DETAILS"
+    return 1
+  fi
+  postgresql_say "the new password could not be proved${err:+ ($err)}; putting the old one back"
+  if postgresql_set_admin_password "$old" >/dev/null && postgresql_socket_check "$old" 2>/dev/null &&
+    rm -f -- "$(postgresql_pending_file)"; then
+    return 1
+  fi
+  postgresql_say "the old password could not be put back and proved: the pending file stays for the next run"
+  POSTGRESQL_RESULT="The password was not changed, and the old one could not be put back yet. Make a new password again. $VA_POSTGRESQL_NEWPASS_DETAILS"
+  return 1
+}
+
+# postgresql_newpass_locked: one run of the newpass unit, under the lock. Takes the request
+# (postgresql_take_request), settles an earlier cut change (postgresql_recover_locked), changes the
+# password (postgresql_newpass_change) and writes the status the page shows.
+postgresql_newpass_locked() {
+  local rc=0
+  postgresql_take_request || rc=$?
+  case "$rc" in
+    1) return 0 ;;
+    2)
+      postgresql_say "a request that is not an empty file of the page user was dropped"
+      postgresql_write_status failed "The request could not be read. Try again."
+      return 1
+      ;;
+  esac
+  postgresql_write_status working "The new password is being set and checked."
+  if ! postgresql_recover_locked; then
+    postgresql_write_status failed "The password was not changed: the current one could not be checked. Try again in a minute. $VA_POSTGRESQL_NEWPASS_DETAILS"
+    return 1
+  fi
+  postgresql_say "making a new password"
+  POSTGRESQL_RESULT=""
+  rc=0
+  postgresql_newpass_change || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    postgresql_say "the new password is in force"
+    postgresql_write_status "done" "$POSTGRESQL_RESULT"
+    return 0
+  fi
+  postgresql_write_status failed "${POSTGRESQL_RESULT:-$VA_POSTGRESQL_NEWPASS_FAILED}"
+  return 1
+}
+
+# postgresql_newpass_request: newpass.sh with no argument, the path unit's run.
+postgresql_newpass_request() {
+  postgresql_with_lock postgresql_newpass_locked
+}
+
+# postgresql_newpass_recover: newpass.sh --recover, the check at boot. A status still "working"
+# afterwards is a run a reboot cut before it wrote its pending file: it is marked failed.
+postgresql_newpass_recover() {
+  postgresql_with_lock postgresql_recover_boot
+}
+
+postgresql_recover_boot() {
+  postgresql_recover_locked || return 1
+  postgresql_newpass_interrupted
+}
+
+# postgresql_newpass_interrupted: newpass.sh's exit trap, and the end of the check at boot. A run
+# that ended while the status said "working" says so, so the page does not wait for ever. A new
+# password asked for again settles the change first.
+postgresql_newpass_interrupted() {
+  local state
+  state="$(jq -r '.state // ""' "$(postgresql_status_file)" 2>/dev/null)" || return 0
+  if [ "$state" = working ]; then
+    postgresql_write_status failed "Setting the new password was interrupted. Make a new password again."
+  fi
 }
