@@ -25,10 +25,11 @@ services:
     volumes:
       # The data, where PostgreSQL 18 images keep it (PGDATA is /var/lib/postgresql/18/docker).
       - postgres_data:/var/lib/postgresql
-      # The app's hba rules (hba_file in the command line), written by app.sh.
+      # The app's hba rules (hba_file=/etc/vps-apps/hba/pg_hba.conf in the command line), written by
+      # app.sh. Its directory, not the file, so a file replaced by rename is seen by a reload.
       - type: bind
-        source: /opt/vps-apps-data/postgresql/hba/pg_hba.conf
-        target: /etc/vps-apps/pg_hba.conf
+        source: /opt/vps-apps-data/postgresql/hba
+        target: /etc/vps-apps/hba
         read_only: true
         bind:
           create_host_path: false

@@ -11,7 +11,7 @@ services:
       - -c
       - ssl=off
       - -c
-      - hba_file=/etc/vps-apps/pg_hba.conf
+      - hba_file=/etc/vps-apps/hba/pg_hba.conf
       - -c
       - authentication_timeout=10s
       - -c
