@@ -4,11 +4,11 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
-#   For ghrunner, glrunner and qdrant, --root-password-file is the test server's root password: their
-#   server page takes it (checks 19, 20 and 22 fail without it, and say so).
+#   For ghrunner, glrunner, qdrant and postgresql, --root-password-file is the test server's root
+#   password: their server page takes it (checks 19, 20, 22 and 23 fail without it, and say so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
 #
@@ -28,7 +28,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|ghrunner|glrunner>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -61,15 +61,22 @@ checks:
                    collection made and dropped), / sends a browser to the server page and stays Qdrant's for
                    API clients, the page's root password login and lockout, the key it shows works, a new key
                    from it (the old one refused), 6333, 6334 and 8080 closed (qdrant only)
+  23 postgresql     the page's root password login and lockout, the password it shows; psql over the
+                   internet: TLS verified as admin, pgvector in app, no TLS refused before a password,
+                   postgres and a wrong password refused; a new password from the page (the old one
+                   refused), the passwords in no log, 5432 open (postgresql only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, ghrunner and glrunner 1 2 3, their own
-check (14 to 22), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by itself, so it
-cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 7
-8 10 12 13 9 11.
-Checks 19, 20 and 22 log in to the server page with the server's root password, from
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner and glrunner 1 2 3,
+their own check (14 to 23), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by
+itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18
+19 20 21 22 23 7 8 10 12 13 9 11.
+Checks 19, 20, 22 and 23 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
 token) are set.
+Check 23 runs psql in a container of the server's own PostgreSQL image: on this machine when Docker
+runs here (it verifies the certificate with this machine's CA bundle, or E2E_CA_BUNDLE), else on
+the server over ssh, from the server's own address. E2E_PSQL=runner or E2E_PSQL=server picks one.
 USAGE
   exit 2
 }
@@ -100,10 +107,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | ghrunner | glrunner) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, ghrunner or glrunner" >&2
+      "qdrant, postgresql, ghrunner or glrunner" >&2
     usage
     ;;
 esac
@@ -122,7 +129,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -134,6 +141,7 @@ if [ -z "$CHECKS" ]; then
     grafana) CHECKS="1,2,3,18,7,8,9,10,11,12,13" ;;
     openwebui) CHECKS="1,2,3,21,7,8,9,10,11,12,13" ;;
     qdrant) CHECKS="1,2,3,22,7,8,9,10,11,12,13" ;;
+    postgresql) CHECKS="1,2,3,23,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
   esac
@@ -141,7 +149,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-2])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 22" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-3])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 23" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -325,7 +333,8 @@ curl_cred() {
 
 # app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant
 # answer once they are up (the one their ready check reads); nothing for docker and n8n. Uptime
-# Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok).
+# Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok), and
+# so does PostgreSQL's server page, under /_server.
 app_health_path() {
   case "$APP" in
     nextcloud) echo /status.php ;;
@@ -335,16 +344,17 @@ app_health_path() {
     grafana) echo /api/health ;;
     openwebui) echo /health ;;
     qdrant | ghrunner | glrunner) echo /healthz ;;
+    postgresql) echo /_server/healthz ;;
   esac
 }
 
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
 # home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
-# runner app's page answers ok (page_health_ok).
+# runner app's page and PostgreSQL's server page answer ok (page_health_ok).
 app_health_ok() {
   local out
-  if is_runner_app; then
+  if is_runner_app || [ "$APP" = postgresql ]; then
     page_health_ok "$1"
     return
   fi
@@ -376,14 +386,15 @@ app_pw_file() {
   gen=""
 }
 
-# --- the server page (ghrunner, glrunner, qdrant) -----------------------------------------------
+# --- the server page (ghrunner, glrunner, qdrant, postgresql) ----------------------------------
 
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
-is_page_app() { is_runner_app || [ "$APP" = qdrant ]; }
+is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ]; }
 
-# The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest).
+# The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest)
+# and on PostgreSQL (where / sends every visitor to /_server/).
 PAGE_PREFIX=""
-[ "$APP" != qdrant ] || PAGE_PREFIX=/_server
+case "$APP" in qdrant | postgresql) PAGE_PREFIX=/_server ;; esac
 # PAGE_JAR keeps the page's cookies (the session and the login form's CSRF value): they are Secure,
 # so curl sends them back over HTTPS only, which is what these checks use.
 PAGE_JAR="$TMP/page.jar"
@@ -730,7 +741,7 @@ check_3_https() {
   local body="$TMP/https.body" vr
   say "waiting for a valid certificate on https://$HOST/"
   ensure_ready || return 1
-  if is_runner_app; then
+  if is_runner_app || [ "$APP" = postgresql ]; then
     # The page answers nothing but its login without a session: the gate closed is the reply to wait for.
     retry 300 5 page_gate_closed "$HOST" ||
       { fail "https://$HOST/ never sent a visitor to the page login over a valid certificate"; return 1; }
@@ -1221,11 +1232,12 @@ EOF
 }
 
 # check_7_app_domain <domain>: check 7 for Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI,
-# Qdrant and the runner apps. The new name serves the app (a runner app's page behind the same
-# login), the .env and the recreated container's caddy label list both names (Grafana's Loki
-# container too), the app's own settings follow the newest name (Forgejo's URL variables, Grafana's
-# root URL, Nextcloud's overwrite.cli.url and trusted_domains) or list both (Open WebUI's CORS
-# origins), and the server's own name keeps serving.
+# Qdrant, PostgreSQL and the runner apps. The new name serves the app (a runner app's page, and
+# PostgreSQL's, behind the same login), the .env and the recreated container's caddy label list both
+# names (Grafana's Loki container too), the app's own settings follow the newest name (Forgejo's URL
+# variables, Grafana's root URL, Nextcloud's overwrite.cli.url and trusted_domains) or list both
+# (Open WebUI's CORS origins), PostgreSQL keeps the certificate of the server's own name, and the
+# server's own name keeps serving.
 check_7_app_domain() {
   local domain="$1" r
   vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
@@ -1239,7 +1251,7 @@ check_7_app_domain() {
 envf="/opt/vps-apps-data/$1/.env"
 case "$1" in
   uptimekuma) svc=uptime-kuma ;;
-  ghrunner | glrunner) svc=page ;;
+  ghrunner | glrunner | postgresql) svc=page ;;
   *) svc="$1" ;;
 esac
 grep -qxF "VA_SITE_ADDRS=\"$2 $3\"" "$envf" || { echo "env VA_SITE_ADDRS"; exit 1; }
@@ -1272,6 +1284,12 @@ case "$1" in
     t="$(occ config:system:get trusted_domains)"
     printf '%s\n' "$t" | grep -qxF "$2" || { echo "trusted_domains without $2"; exit 1; }
     printf '%s\n' "$t" | grep -qxF "$3" || { echo "trusted_domains without $3"; exit 1; }
+    ;;
+  postgresql)
+    # The new name reaches the page only: PostgreSQL keeps the certificate of the server's own name.
+    s="$(openssl x509 -in /opt/vps-apps-data/postgresql/tls/server.crt -noout -ext subjectAltName 2>/dev/null)"
+    printf '%s\n' "$s" | grep -qF "DNS:$2" || { echo "PostgreSQL's certificate is not for $2"; exit 1; }
+    printf '%s\n' "$s" | grep -qF "DNS:$3" && { echo "PostgreSQL's certificate names $3"; exit 1; }
     ;;
 esac
 echo ok
@@ -1370,32 +1388,37 @@ EOF
   [ "$(status_now)" = ready ] || { fail "the status is not ready after reboot"; return 1; }
 }
 
+# check_12_rc_port: the port opened and closed again is 5432, except on a PostgreSQL server, where
+# 5432 is the app's own: there it is 5433, and 5432 must still be open at the end.
 check_12_rc_port() {
-  local out
+  local out tp=5432 keep=""
   ensure_ready || return 1
-  out="$(vscript <<'EOF' 2>&1
+  [ "$APP" != postgresql ] || { tp=5433 keep=5432; }
+  out="$(vscript "$tp" "$keep" <<'EOF' 2>&1
 set -e
+tp="$1" keep="${2:-}"
 inspect() { # <iptables|ip6tables> <label>
   rules="$($1 -S DOCKER-USER)"
   [ -n "$rules" ] || { echo "$2: DOCKER-USER is empty or missing"; exit 1; }
-  if printf '%s\n' "$rules" | grep -q -- '--ctorigdstport 5432 '; then echo "$2: stale 5432 rule"; rc port close 6000 >/dev/null; exit 1; fi
+  if printf '%s\n' "$rules" | grep -q -- "--ctorigdstport $tp "; then echo "$2: stale $tp rule"; rc port close 6000 >/dev/null; exit 1; fi
   n="$(printf '%s\n' "$rules" | grep -c -- '--ctorigdstport 6000 ' || true)"
   if [ "$n" -ne 1 ]; then echo "$2: port 6000 has $n rules"; rc port close 6000 >/dev/null; exit 1; fi
   d="$(printf '%s\n' "$rules" | sort | uniq -d)"
   if [ -n "$d" ]; then echo "$2: duplicate rules: $d"; rc port close 6000 >/dev/null; exit 1; fi
 }
-rc port open 5432 >/dev/null
+rc port open "$tp" >/dev/null
 rc port open 6000 >/dev/null
-rc port close 5432 >/dev/null
+rc port close "$tp" >/dev/null
 inspect iptables v4
 v6=no
 if [ -e /etc/vps-apps/docker-user.v6 ]; then inspect ip6tables v6; v6=yes; fi
-if grep -qx '5432/tcp' /etc/vps-apps/open-ports; then echo "5432/tcp still in open-ports"; rc port close 6000 >/dev/null; exit 1; fi
+if grep -qx "$tp/tcp" /etc/vps-apps/open-ports; then echo "$tp/tcp still in open-ports"; rc port close 6000 >/dev/null; exit 1; fi
 rc port close 6000 >/dev/null
 for t in iptables ip6tables; do
   [ "$t" = ip6tables ] && [ "$v6" = no ] && continue
   if $t -S DOCKER-USER | grep -q -- '--ctorigdstport 6000 '; then echo "$t: stale 6000 rule after close"; exit 1; fi
 done
+if [ -n "$keep" ] && ! grep -qx "$keep/tcp" /etc/vps-apps/open-ports; then echo "the app's $keep/tcp is no longer in open-ports"; exit 1; fi
 echo "ok v6=$v6"
 EOF
   )" || { fail "$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"; return 1; }
@@ -2090,6 +2113,277 @@ check_22_qdrant() {
   done
 }
 
+# --- postgresql ---------------------------------------------------------------------------------
+
+# Where check 23's psql runs (pg_setup): "runner", in a container on this machine, over the
+# internet as a customer's client connects; or "server", in a one-off container on the server over
+# ssh, on the host network, so it reaches PostgreSQL from the server's own address (the second best:
+# the firewall is not on that path, so check 23 also probes 5432 from here). Both run psql from the
+# PostgreSQL image the server's .env pins, which has no CA bundle of its own: the runner's mounts
+# this machine's (PG_CA), the server's the server's.
+PG_VIA="" PG_IMAGE="" PG_CA="$TMP/pg-ca.crt" PG_CA_FROM="" PG_IN="$TMP/pg.in"
+
+# pg_ca_bundle: this machine's CA bundle, the one its clients trust: E2E_CA_BUNDLE when set (it must
+# exist), else the first of the usual places on Linux, macOS and Git Bash that exists.
+pg_ca_bundle() {
+  local f
+  if [ -n "${E2E_CA_BUNDLE:-}" ]; then
+    [ -s "$E2E_CA_BUNDLE" ] || return 1
+    printf '%s' "$E2E_CA_BUNDLE"
+    return 0
+  fi
+  for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem \
+    /mingw64/etc/ssl/certs/ca-bundle.crt /usr/ssl/certs/ca-bundle.crt; do
+    [ -s "$f" ] && { printf '%s' "$f"; return 0; }
+  done
+  return 1
+}
+
+# pg_setup: PG_IMAGE from the server's .env, and PG_VIA: E2E_PSQL (runner or server) when set, else
+# runner when Docker answers on this machine and can pull the image, else server.
+pg_setup() {
+  local want="${E2E_PSQL:-}" ca
+  PG_IMAGE="$(vcmd "sed -n 's/^POSTGRES_IMAGE=//p' /opt/vps-apps-data/postgresql/.env | head -n 1" 2>/dev/null | tr -d '\r\n')" || PG_IMAGE=""
+  [[ "$PG_IMAGE" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]] ||
+    { fail "the server's .env pins no PostgreSQL image by digest ('$PG_IMAGE')"; return 1; }
+  case "$want" in
+    "" | runner | server) ;;
+    *) fail "E2E_PSQL must be runner or server"; return 1 ;;
+  esac
+  if [ -z "$want" ]; then
+    want=server
+    if command -v docker >/dev/null 2>&1 && timeout 30 docker info >/dev/null 2>&1; then want=runner; fi
+  fi
+  if [ "$want" = runner ]; then
+    if ! ca="$(pg_ca_bundle)"; then
+      [ -z "${E2E_PSQL:-}" ] || { fail "no CA bundle on this machine for psql: set E2E_CA_BUNDLE"; return 1; }
+      want=server
+    elif ! { cp "$ca" "$PG_CA" && chmod 644 "$PG_CA"; }; then
+      fail "cannot copy the CA bundle $ca"
+      return 1
+    else
+      PG_CA_FROM="$ca"
+      say "postgresql: pulling $PG_IMAGE here for psql"
+      if ! timeout 900 docker pull -q "$PG_IMAGE" >/dev/null 2>&1; then
+        [ -z "${E2E_PSQL:-}" ] || { fail "docker pull $PG_IMAGE failed on this machine"; return 1; }
+        want=server
+      fi
+    fi
+  fi
+  PG_VIA="$want"
+}
+
+# pg_psql <sslmode> <user> <password file, or - for none> <sql>: psql as <user> in the database app
+# on <host>:5432 (hostaddr the server's IP, so no DNS answer decides where it goes), the certificate
+# checked against the CA bundle as sslmode says, never prompting, the SQL on stdin, one row per line.
+# Prints psql's output and errors; returns psql's exit code. The password reaches psql as PGPASSWORD,
+# passed to docker by name only: here from a subshell's environment, on the server read from ssh
+# stdin by the read builtin (the SQL follows it there). It is on no command line on either side.
+pg_psql() {
+  local mode="$1" user="$2" pwf="$3" sql="$4" ci remote rc=0
+  local -a env=()
+  ci="host=$HOST hostaddr=$IP port=5432 dbname=app user=$user sslmode=$mode sslrootcert=/etc/vps-smoke/ca.crt"
+  ci+=" gssencmode=disable connect_timeout=15"
+  if [ "$PG_VIA" = runner ]; then
+    printf '%s\n' "$sql" >"$PG_IN"
+    (
+      if [ "$pwf" != - ]; then
+        PGPASSWORD="$(cat "$pwf")"
+        export PGPASSWORD
+        env=(-e PGPASSWORD)
+      fi
+      MSYS_NO_PATHCONV=1 timeout 120 docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 65534:65534 "${env[@]}" --mount "type=bind,source=$(winpath "$PG_CA"),target=/etc/vps-smoke/ca.crt,readonly" \
+        --entrypoint psql "$PG_IMAGE" "$ci" -X -w -tA -v ON_ERROR_STOP=1 <"$PG_IN" 2>&1
+    ) || rc=$?
+  else
+    {
+      [ "$pwf" = - ] || cat "$pwf"
+      printf '\n%s\n' "$sql"
+    } >"$PG_IN"
+    remote='IFS= read -r p || true; e=(); if [ -n "$p" ]; then export PGPASSWORD="$p"; e=(-e PGPASSWORD); fi; p=""; '
+    remote+="docker run --rm -i --pull never --network host --read-only --cap-drop ALL --security-opt no-new-privileges"
+    remote+=" --user 65534:65534 \"\${e[@]}\""
+    remote+=" --mount type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/etc/vps-smoke/ca.crt,readonly"
+    remote+=" --entrypoint psql $PG_IMAGE '$ci' -X -w -tA -v ON_ERROR_STOP=1 2>&1"
+    timeout 180 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" "$remote" <"$PG_IN" || rc=$?
+  fi
+  rm -f "$PG_IN"
+  return "$rc"
+}
+
+# pg_reason <output>: the first line of psql's output that names an error, else the first line.
+pg_reason() {
+  local line
+  line="$(tr -d '\r' <<<"$1" | grep -m 1 -iE 'error|fatal')" || line="$(tr -d '\r' <<<"$1" | head -n 1)"
+  printf '%s' "${line:0:300}"
+}
+
+# pg_page_password <file>: the password the page in BODY shows, into <file>. Fails without one of the
+# generated shape (64 lowercase hex characters).
+pg_page_password() {
+  local pw
+  pw="$(sed -n 's/.*<code id="password">\([0-9a-f]\{64\}\)<\/code>.*/\1/p' "$BODY" | head -n 1)"
+  [[ "$pw" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$pw" >"$1"
+}
+
+# pg_cred_matches <file>: the credentials file on the server holds the password in <file>, compared
+# by its SHA-256, so the password itself does not come back over ssh.
+pg_cred_matches() {
+  local remote_sum
+  remote_sum="$(vcmd 'sed -n "s/^Password: //p" /root/vps-apps-credentials.txt | head -n 1 | tr -d "\n" | sha256sum | cut -d" " -f1' 2>/dev/null | tr -d '\r\n')" || remote_sum=""
+  [ -n "$remote_sum" ] && [ "$remote_sum" = "$(sha256sum <"$1" | cut -d' ' -f1)" ]
+}
+
+# postgresql_page_settled: the server page, logged in, shows the new password's outcome, done or
+# failed (the page is then in BODY).
+postgresql_page_settled() {
+  [ "$(page_get /_server/)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
+# PG_PROBE_SQL: who psql is, over what, on which major, the extensions in app, and a pgvector
+# distance (2 between these two vectors), each on a line of its own with a name in front.
+PG_PROBE_SQL="SELECT 'user=' || current_user;
+SELECT 'ssl=' || ssl::text || ' ' || version FROM pg_stat_ssl WHERE pid = pg_backend_pid();
+SELECT 'major=' || current_setting('server_version_num')::int / 10000;
+SELECT 'ext=' || extname FROM pg_extension ORDER BY extname;
+SELECT 'distance=' || ('[1,2,3]'::vector <-> '[1,2,5]'::vector);"
+
+# pg_admin_in <password file>: admin logs in over TLS with that password, the certificate verified
+# for HOST (sslmode=verify-full), and PG_PROBE_SQL says it is admin over TLS 1.2 or newer, on
+# PostgreSQL 18, with the vector extension in app working. PG_TLS gets the TLS version.
+PG_TLS=""
+pg_admin_in() {
+  local out rc=0
+  out="$(pg_psql verify-full admin "$1" "$PG_PROBE_SQL")" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  [ "$rc" -eq 0 ] || { fail "admin over TLS (sslmode=verify-full) failed: $(pg_reason "$out")"; return 1; }
+  grep -qx 'user=admin' <<<"$out" || { fail "psql over TLS is not admin: $(head -c 200 <<<"$out")"; return 1; }
+  PG_TLS="$(sed -n 's/^ssl=true \(TLSv1\.[23]\)$/\1/p' <<<"$out" | head -n 1)"
+  [ -n "$PG_TLS" ] || { fail "pg_stat_ssl does not show TLS 1.2 or newer for the session: $(grep '^ssl=' <<<"$out")"; return 1; }
+  grep -qx 'major=18' <<<"$out" || { fail "the server is not PostgreSQL 18: $(grep '^major=' <<<"$out")"; return 1; }
+  grep -qx 'ext=vector' <<<"$out" || { fail "SELECT extname FROM pg_extension does not list vector: $(grep '^ext=' <<<"$out" | tr '\n' ' ')"; return 1; }
+  grep -qx 'distance=2' <<<"$out" || { fail "the pgvector distance is not 2: $(grep '^distance=' <<<"$out")"; return 1; }
+}
+
+# pg_refused <sslmode> <user> <password file or -> <pattern> <what>: psql fails, and its output has
+# PostgreSQL's own refusal (the glob pattern). A client that never reached PostgreSQL does not count.
+pg_refused() {
+  local out rc=0
+  out="$(pg_psql "$1" "$2" "$3" 'SELECT 1;')" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  if [ "$rc" -eq 0 ]; then
+    fail "$5 got in"
+    return 1
+  fi
+  # shellcheck disable=SC2053 # $4 is a glob pattern on purpose
+  [[ "$out" == $4 ]] || { fail "$5 was not refused by PostgreSQL as expected: $(pg_reason "$out")"; return 1; }
+}
+
+# check_23_postgresql: / sends every visitor to the server page; the page's login (check_page_login);
+# logged in, the page shows the server's own name, 5432, app, admin and a generated password, the
+# same as the credentials file's, with a connection string that verifies the certificate and
+# examples that read PGPASSWORD. Then psql (pg_psql, where pg_setup put it): admin with that password
+# over verified TLS, pgvector in app; without TLS refused by the hba rules before any password;
+# postgres refused over TLS; a wrong password refused. "Make a new password" asks to confirm (a form
+# from another Origin answers 403), then the page shows the new password in force: it opens app over
+# TLS, the old one is refused, and the credentials file holds it. On the server: rc status shows the
+# certificate's date, 5432 is listed in open-ports, and neither password is in the newpass and boot
+# units' journals, the containers' logs or the install log. 5432 answers from outside.
+check_23_postgresql() {
+  local pwf="$TMP/pg.pw" oldf="$TMP/pg-old.pw" badf="$TMP/pg-bad.pw" code head csrf r leak n
+  [ "$APP" = postgresql ] || { fail "needs --app postgresql"; return 1; }
+  ensure_ready || return 1
+  pg_setup || return 1
+  say "postgresql: psql runs $([ "$PG_VIA" = runner ] && echo "here, in a container" || echo "on the server, over ssh")"
+  say "postgresql: / sends every visitor to the server page"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$HOST/" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /_server/'$'\r''\?$' <<<"$head"; } ||
+    { fail "GET / is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+  check_page_login || return 1
+  say "postgresql: the server page shows the connection details and the password"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  pg_page_password "$pwf" || { fail "the server page shows no generated password (64 hex characters)"; return 1; }
+  [ "$(cat "$pwf")" != "$PW" ] || { fail "the database password is the install password"; return 1; }
+  grep -qF "<code id=\"host\">$HOST</code>" "$BODY" || { fail "the server page does not show the host $HOST"; return 1; }
+  grep -qF '<code id="port">5432</code>' "$BODY" || { fail "the server page does not show the port 5432"; return 1; }
+  grep -qF '<code id="database">app</code>' "$BODY" || { fail "the server page does not show the database app"; return 1; }
+  grep -qF '<code id="user">admin</code>' "$BODY" || { fail "the server page does not show the user admin"; return 1; }
+  grep -qF "@$HOST:5432/app?sslmode=verify-full&amp;sslrootcert=system" "$BODY" ||
+    { fail "the server page's connection string does not verify the certificate for $HOST"; return 1; }
+  if grep -qE 'sslmode=(disable|allow|prefer|require)' "$BODY"; then
+    fail "the server page offers a TLS mode that does not verify the certificate"
+    return 1
+  fi
+  grep -qF 'process.env.PGPASSWORD' "$BODY" || { fail "the server page's Node.js example does not read PGPASSWORD"; return 1; }
+  # The password shows twice: on its own and in the connection string, in no example.
+  n="$(grep -oF -f "$pwf" "$BODY" | wc -l | tr -d ' ')" || n=0
+  [ "$n" = 2 ] || { fail "the server page shows the password $n times, expected 2 (on its own and in the connection string)"; return 1; }
+  pg_cred_matches "$pwf" || { fail "the password on the page is not the one in /root/vps-apps-credentials.txt"; return 1; }
+  say "postgresql: admin over TLS with the page's password, the certificate verified for $HOST; pgvector in app"
+  pg_admin_in "$pwf" || return 1
+  say "postgresql: refused before a password without TLS, postgres refused over TLS, a wrong password refused"
+  pg_refused disable admin - '*pg_hba.conf rejects connection for host *", no encryption*' "a connection without TLS" || return 1
+  pg_refused verify-full postgres - '*pg_hba.conf rejects connection for host *user "postgres"*' "the superuser postgres over TLS" || return 1
+  printf '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$badf"
+  pg_refused verify-full admin "$badf" '*password authentication failed for user "admin"*' "a wrong password" || return 1
+  rm -f "$badf"
+  say "postgresql: Make a new password: the new one opens app over TLS, the old one is refused"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  csrf="$(page_csrf)"
+  code="$(page_post /_server/new-password "$csrf" "https://$HOST")"
+  { [ "$code" = 200 ] && grep -qF 'action="/_server/new-password/confirm"' "$BODY"; } ||
+    { fail "Make a new password answered HTTP $code without the confirmation"; return 1; }
+  code="$(page_post /_server/new-password "$csrf" "https://evil.example.com")"
+  [ "$code" = 403 ] || { fail "a new-password form from another origin answered HTTP $code, expected 403"; return 1; }
+  code="$(page_post /_server/new-password/confirm "$csrf" "https://$HOST")"
+  [ "$code" = 303 ] || { fail "the confirmation answered HTTP $code, expected 303"; return 1; }
+  if ! retry 300 5 postgresql_page_settled || ! grep -qF 'class="state-done"' "$BODY"; then
+    fail "the server page does not show the new password in force: $(sed -n 's/.*class="state-[a-z]*"><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  mv -f "$pwf" "$oldf"
+  pg_page_password "$pwf" || { fail "the server page shows no password after the new one"; return 1; }
+  if cmp -s "$pwf" "$oldf"; then
+    fail "the password did not change"
+    return 1
+  fi
+  pg_refused verify-full admin "$oldf" '*password authentication failed for user "admin"*' "the old password" || return 1
+  pg_admin_in "$pwf" || return 1
+  pg_cred_matches "$pwf" || { fail "the credentials file does not hold the new password"; return 1; }
+  say "postgresql: on the server, the certificate's date in rc status, 5432 open, no password in a log"
+  r="$(vscript <<'EOF'
+rc status 2>&1 | grep -qE '^TLS certificate: valid until [0-9]{4}-[0-9]{2}-[0-9]{2}$' ||
+  { echo "rc status does not show the certificate's date"; exit 1; }
+grep -qx '5432/tcp' /etc/vps-apps/open-ports || { echo "5432/tcp is not in /etc/vps-apps/open-ports"; exit 1; }
+[ "$(stat -c '%U %a' /root/vps-apps-credentials.txt)" = "root 600" ] || { echo "the credentials file is not root 0600"; exit 1; }
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
+  # Both passwords go to the server on ssh stdin, as grep's pattern file (one per line, no empty
+  # line, which would match everything): on no command line there.
+  { cat "$oldf"; echo; cat "$pwf"; echo; } >"$TMP/pg-leak.pat"
+  rm -f "$oldf" "$pwf"
+  leak="$(timeout 120 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" \
+    "exec 3<&0 0</dev/null; { journalctl -u vps-apps-postgresql-newpass -u vps-apps-postgresql-recover -u vps-apps-postgresql-cert --no-pager; for s in postgres page; do docker logs \"\$(docker ps -aq --filter label=com.docker.compose.project=vps-apps-postgresql --filter label=com.docker.compose.service=\$s | head -n 1)\"; done; cat /var/log/vps-apps-install.log; } 2>&1 | grep -qF -f /dev/fd/3 && echo leak || echo clean" \
+    <"$TMP/pg-leak.pat" 2>/dev/null | tr -d '\r\n')" || leak=""
+  rm -f "$TMP/pg-leak.pat"
+  [ "$leak" = clean ] || { fail "a log on the server holds a database password (or could not be read: '$leak')"; return 1; }
+  if ! tcp_open "$IP" 5432; then
+    [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 5432 was not really tested"; return 1; }
+    fail "5432 does not answer from outside"
+    return 1
+  fi
+  if [ "$PG_VIA" = runner ]; then
+    NOTE="psql from this machine, in a container, over the internet, CA bundle $PG_CA_FROM, $PG_TLS"
+  else
+    NOTE="psql on the server over ssh, from the server's own address (second best: no Docker client here, or E2E_PSQL=server), $PG_TLS; 5432 probed from outside"
+  fi
+}
+
 # --- ghrunner and glrunner -----------------------------------------------------------------------
 
 # check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page's login (check_page_login: the
@@ -2208,7 +2502,7 @@ name_of() {
     6) echo resume ;; 7) echo domain ;; 8) echo hub-64 ;; 9) echo timer ;; 10) echo docker-info ;;
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
-    21) echo openwebui ;; 22) echo qdrant ;;
+    21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;;
   esac
 }
 func_of() {
@@ -2219,7 +2513,7 @@ func_of() {
     12) echo check_12_rc_port ;; 13) echo check_13_ssh ;; 14) echo check_14_nextcloud ;;
     15) echo check_15_forgejo ;; 16) echo check_16_wordpress ;; 17) echo check_17_uptimekuma ;;
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
-    21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;;
+    21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
   esac
 }
 
