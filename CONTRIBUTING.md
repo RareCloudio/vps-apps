@@ -230,7 +230,9 @@ These are what the existing apps do, and what review checks first.
    before exposing (`grafana_signup_closed`, the Forgejo and WordPress checks in the smoke test).
 3. **HTTPS through the proxy labels.** The app joins the `web` network and carries the `caddy`
    labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
-   terminates TLS itself.
+   terminates TLS itself on the web. The one exception is a protocol the proxy does not carry: PostgreSQL
+   serves TLS itself on 5432, with the certificate Caddy obtained for the server's name, copied to
+   it by a timer (`apps/postgresql/`).
 4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
    `rc port open`. A database or other service that an app uses internally publishes nothing, or only
    on `127.0.0.1`. An app that really needs a public port opens it in `app_expose` through the

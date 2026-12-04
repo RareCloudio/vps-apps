@@ -15,7 +15,7 @@ details to yourself until a fix is out.
 
 A useful report says:
 
-- the commit you tested (`readlink /opt/vps-apps/current` on the server shows it, for an install at first boot and an install by hand alike);
+- the commit you tested (`readlink /opt/vps-apps/current` on the server shows it, or `git rev-parse HEAD` in a clone);
 - the app, and the mode for n8n;
 - the steps that reproduce it, and what an attacker gets;
 - a proof of concept, if you have one.

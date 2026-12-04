@@ -175,7 +175,7 @@ the install finishes in normal time.
 
 | date | commit | app/mode | where tested | result |
 |------|--------|----------|--------------|--------|
-| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS, 2 GB (Virtualizor) | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (the server's IPv6 route had no on-link flag) |
+| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS, 2 GB | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (the server's IPv6 route had no on-link flag) |
 | 2026-11-27 | 8c764df | docker | a VPS in a second location, 2 GB, probe host in the same location | 11/11 (check 5 re-run alone after the probe host's own reboot; IPv4 and IPv6 probed, IPv6 route added by hand on both VPS, whose IPv6 route had no on-link flag) |
 | 2026-11-27 | 8c764df | n8n starter | a VPS in a second location, 4 GB | 11/11 |
 | 2026-11-27 | 8c764df | n8n pro | a VPS in a second location, 8 GB | 11/11 |
