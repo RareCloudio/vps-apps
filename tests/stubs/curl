@@ -4,12 +4,45 @@
 # fake install.sh that logs its argv and exits with the code in $STUB_TMP/install_rc.
 # Called as `install.sh --site-failed`, the fake only logs and exits with the code in
 # $STUB_TMP/site_failed_rc (0 without it), like the quick real entry point.
-# Without -o it prints $STUB_TMP/curl_body when that file exists (an API answer).
+# Without -o it prints $STUB_TMP/curl_body when that file exists (an API answer). The git ref
+# advertisement of this repo (the stable lookup) prints $STUB_TMP/refs_body when that file exists,
+# else an advertisement in GitHub's format whose refs/heads/stable is $STUB_TMP/stable_sha (a fixed
+# commit without it), or exits with the code in $STUB_TMP/curl_refs_rc. A tarball download exits
+# with the code in $STUB_TMP/curl_tar_rc when that file exists. With $STUB_TMP/after_finish_hook,
+# the tarball holds that file as lib/after-finish.sh. When $STUB_TMP/tar_src is a directory, the
+# tarball holds a copy of it instead of the fake install.sh (a real code tree, for contract tests).
 set -eu
 printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
 if [ -f "$STUB_TMP/curl_rc" ]; then
   exit "$(cat "$STUB_TMP/curl_rc")"
 fi
+# pkt <text>: one pkt-line, its length as 4 hex digits first. <text> is a printf %b argument, so a
+# NUL is written as \0.
+pkt() {
+  printf '%04x' $(($(printf '%b' "$1" | wc -c) + 4))
+  printf '%b' "$1"
+}
+case "$*" in
+  *"https://github.com/RareCloudio/vps-apps.git/info/refs?service=git-upload-pack"*)
+    if [ -f "$STUB_TMP/curl_refs_rc" ]; then exit "$(cat "$STUB_TMP/curl_refs_rc")"; fi
+    if [ -f "$STUB_TMP/refs_body" ]; then
+      cat "$STUB_TMP/refs_body"
+      exit 0
+    fi
+    sha=fedcba9876543210fedcba9876543210fedcba98
+    [ ! -f "$STUB_TMP/stable_sha" ] || sha="$(cat "$STUB_TMP/stable_sha")"
+    pkt '# service=git-upload-pack\n'
+    printf '0000'
+    pkt '1111111111111111111111111111111111111111 HEAD\0multi_ack thin-pack side-band ofs-delta symref=HEAD:refs/heads/main agent=git/github-0000\n'
+    pkt '1111111111111111111111111111111111111111 refs/heads/main\n'
+    pkt '2222222222222222222222222222222222222222 refs/heads/stable-old\n'
+    pkt '3333333333333333333333333333333333333333 refs/heads/stable/next\n'
+    pkt "$sha refs/heads/stable\n"
+    pkt '4444444444444444444444444444444444444444 refs/tags/stable\n'
+    printf '0000'
+    exit 0
+    ;;
+esac
 out=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -19,6 +52,11 @@ while [ $# -gt 0 ]; do
 done
 if [ -z "$out" ]; then
   [ ! -f "$STUB_TMP/curl_body" ] || cat "$STUB_TMP/curl_body"
+  exit 0
+fi
+if [ -f "$STUB_TMP/curl_tar_rc" ]; then exit "$(cat "$STUB_TMP/curl_tar_rc")"; fi
+if [ -d "$STUB_TMP/tar_src" ]; then
+  tar -C "$STUB_TMP" --transform 's,^tar_src,vps-apps-x,' -czf "$out" tar_src
   exit 0
 fi
 work="$(mktemp -d)"
@@ -33,5 +71,9 @@ if [ -f "$STUB_TMP/install_rc" ]; then exit "\$(cat "$STUB_TMP/install_rc")"; fi
 exit 0
 SH
 chmod +x "$work/vps-apps-x/install.sh"
+if [ -f "$STUB_TMP/after_finish_hook" ]; then
+  mkdir "$work/vps-apps-x/lib"
+  cp "$STUB_TMP/after_finish_hook" "$work/vps-apps-x/lib/after-finish.sh"
+fi
 tar -C "$work" -czf "$out" vps-apps-x
 rm -rf "$work"

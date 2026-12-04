@@ -16,12 +16,33 @@ One command gives you all of it, with the same result on every server.
 
 There are two ways to use it. [Run it](#run-it) by hand on a server you already have. Or let a hosting panel run it when it creates the server, so the person who orders a server gets the app without typing anything: see [Install at first boot](#install-at-first-boot). That second way is what this repo was built for.
 
+## The apps at a glance
+
+| `--app` | What you get | First login |
+| --- | --- | --- |
+| `docker` | Docker Engine with Compose, an HTTPS proxy for your own containers, and a landing page that shows how to publish one | No app login: SSH as root |
+| `n8n` (`--mode starter`, the default) | n8n, the workflow automation tool, on Postgres | Your `--admin-email` and your password |
+| `n8n` (`--mode pro`) | n8n in queue mode with Valkey and two workers, for heavier workflows | Your `--admin-email` and your password |
+| `nextcloud` | Nextcloud files, with Calendar and Contacts, on Postgres and Valkey | `admin` and your password |
+| `forgejo` | Forgejo, a self-hosted Git service, with Git over SSH on port 2222 | `gitadmin` and your password |
+| `wordpress` | WordPress on MariaDB, with WP-CLI | `admin` and your password, at `/wp-admin/` |
+| `uptimekuma` | Uptime Kuma 2, uptime monitoring and status pages | `admin` and your password |
+| `grafana` | Grafana with Loki for logs, Prometheus for metrics and a dashboard for the server | `admin` and your password |
+| `openwebui` | Open WebUI, a chat interface for AI models from a provider or from Ollama | Your `--admin-email` and your password |
+| `qdrant` | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
+| `postgresql` | PostgreSQL 18 with pgvector, open to your apps on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
+| `ghrunner` | A GitHub Actions self-hosted runner | The server page, where you register the runner |
+| `glrunner` | GitLab Runner with the Docker executor | The server page, where you register the runner |
+
+"Your password" is the one in `--password-file`, the password chosen for the server when it installs at first boot. Your `--admin-email` is `admin@<your host>` when it is not given. When an app does not accept your password, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. The server page logs in with the server's root password. [The apps](#the-apps) has the details of each.
+
 ## Run it
 
-On any Ubuntu 24.04 server, as root. Pick a release commit from this repo and use its full SHA.
+On any Ubuntu 24.04 server, as root. Releases are the commits of the `stable` branch. Download the one it points at now, by its full commit SHA, so the code's directory says which release the server runs:
 
 ```bash
-VERSION=<full commit sha>
+VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
+echo "$VERSION"   # 40 hex characters
 mkdir -p /opt/vps-apps && cd /opt/vps-apps
 curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz
 mv "vps-apps-$VERSION" "$VERSION"
@@ -71,11 +92,11 @@ On a server that installed itself at first boot, the installer retries on its ow
 
 ## Install at first boot
 
-A hosting panel can install the app while it creates the server. `bin/render-recipe` prints the script for that, a first-boot recipe:
+A hosting panel can install the app while it creates the server. `bin/render-recipe` prints the script for that, a first-boot recipe, one per app (and one per n8n mode):
 
 ```bash
-bin/render-recipe --app nextcloud --version <full commit sha> > nextcloud-recipe.sh
-bin/render-recipe --app n8n --mode pro --version <full commit sha> > n8n-pro-recipe.sh
+bin/render-recipe --app nextcloud > nextcloud-recipe.sh
+bin/render-recipe --app n8n --mode pro > n8n-pro-recipe.sh
 ```
 
 The recipe is a POSIX `sh` script, written for [Virtualizor](https://www.virtualizor.com/) recipes, where the panel runs it once as root on the new server. Three values are left in it for the panel to fill in when it creates the server:
@@ -86,11 +107,15 @@ The recipe is a POSIX `sh` script, written for [Virtualizor](https://www.virtual
 | `{{root_pass}}` | The password chosen for the server, which becomes the content of `--password-file` |
 | `{{username}}` | The customer's email, which becomes `--admin-email` when it is a plain address |
 
-The recipe itself needs no internet and installs nothing. It writes those values to root-only files and leaves a systemd timer behind. The timer runs a bootstrap that downloads the one commit of this repo that the recipe names, never a branch, and runs `install.sh` from it with the arguments above and the server's own IPv4 address. A failed run is tried again every minute, for up to 45 minutes or 30 attempts. When the install is ready, or when it gives up, the bootstrap destroys the password file and switches the timer off.
+The recipe itself needs no internet and installs nothing. It writes those values to root-only files and leaves a systemd timer behind. The timer runs a bootstrap that gets the code and runs `install.sh` from it with the arguments above and the server's own public IPv4 address (on a server with a second, private network card, the public one). A failed run is tried again every minute, for up to 45 minutes or 30 attempts. When the install is ready, or when it gives up, the bootstrap destroys the password file and switches the timer off.
 
-The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (the commit could not be downloaded), `failed:args` (a value from the panel is not valid), `failed:os` (not Ubuntu 24.04) and `failed:timeout`. A `failed` status can still turn into `ready` while the bootstrap retries.
+How the server gets the code: on its first attempt the bootstrap asks GitHub which commit the `stable` branch points at, keeps the answer in `/var/lib/vps-apps/commit`, and downloads that commit. Every later attempt on the same server installs the same commit, even if `stable` moves in the meantime, so one server never mixes two releases. The code lands in `/opt/vps-apps/<commit>`, and `/opt/vps-apps/current` points at it, so the directory name tells which release a server runs. A recipe rendered with `--version <full commit sha>` installs that commit instead and never asks GitHub about `stable`; recipes rendered that way before the `stable` branch existed keep working as they did.
 
-To release a newer version to your customers, render the recipes again from the new commit and point the panel at them. Servers already installed keep the code they were installed with until [they are moved](#move-a-server-to-newer-code).
+So a new release needs no change in the panel: once a commit is on `stable`, every server created after that installs it. The recipe text changes only when the recipe itself must change, which is rare (see [CONTRIBUTING.md](CONTRIBUTING.md#releases-and-the-first-boot-recipe)). Servers already installed keep the code they were installed with until [they are moved](#move-a-server-to-newer-code).
+
+The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (GitHub could not say which commit is on `stable`, or the commit could not be downloaded), `failed:args` (a value from the panel is not valid, or `install.sh` does not know the app), `failed:os` (not Ubuntu 24.04), `failed:timeout` and `failed:install` (an attempt failed before any step said why). A `failed` status can still turn into `ready` while the bootstrap retries.
+
+When the bootstrap is done, ready or failed for good, it writes `/var/lib/vps-apps/finished`, one line with the final status (`ready` or `failed:<reason>`). Software that runs as root can wait for that file (`/var/lib/vps-apps` is readable by root only). The bootstrap writes it through `lib/after-finish.sh` of the installed code, after the password is gone, with a timeout, and an error there changes nothing about the install. The file comes from the downloaded code, so a bootstrap that gives up before it has any code (`failed:download`, or `failed:args` for a panel value it refuses before the download) writes none: software that waits for it also needs a limit of its own, or stops waiting once `vps-apps-install.timer` is no longer active.
 
 Another provisioning system can run the same script if it fills in the three values first. That includes cloud-init user data, where the script also needs a `#!/bin/sh` first line. Only the Virtualizor path is tested here.
 
@@ -463,10 +488,11 @@ The proxy's Docker network is IPv4 only. Docker passes a connection that arrives
 
 ## Move a server to newer code
 
-A server keeps the code it was installed with. To move it to a newer release commit, as root:
+A server keeps the code it was installed with. To move it to the release on `stable` now, as root:
 
 ```bash
-VERSION=<full commit sha>
+VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
+echo "$VERSION"   # 40 hex characters
 cd /opt/vps-apps
 curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz
 mv "vps-apps-$VERSION" "$VERSION"

@@ -48,13 +48,13 @@ network:
       dhcp4: false
       dhcp6: false
       addresses:
-        - 85.121.55.177/24
-        - 2a06:a880:0005:32c0:0000:0000:0000:0001/64
+        - 198.51.100.177/24
+        - 2001:db8:0005:32c0:0000:0000:0000:0001/64
       routes:
         - to: 0.0.0.0/0
-          via: 85.121.55.1
+          via: 198.51.100.1
         - to: ::/0
-          via: 2a06:a880:5::1
+          via: 2001:db8:5::1
       nameservers:
         addresses: [8.8.8.8, 1.1.1.1, 2001:4860:4860::8888, 2001:4860:4860::8844]
 YAML
@@ -88,21 +88,21 @@ nothing_done() {
   [ "$status" -eq 0 ]
   run diff "$BATS_TEST_TMPDIR/99-virt-eth0.yaml.before" "$VIRT"
   [ "$output" = "$(printf '15a16\n>           on-link: true')" ]
-  [ "$(sed -n 15p "$VIRT")" = "          via: 2a06:a880:5::1" ]
+  [ "$(sed -n 15p "$VIRT")" = "          via: 2001:db8:5::1" ]
   # The original is kept; netplan generate accepted the files before the change and the new file
   # after it; nothing called netplan apply.
   cmp "$BATS_TEST_TMPDIR/99-virt-eth0.yaml.before" "$BACKUP/99-virt-eth0.yaml.orig"
   [ "$(cat "$STUB_TMP/netplan.log")" = "$(printf 'generate --root-dir %s\n' "$VPS_APPS_ROOT" "$VPS_APPS_ROOT")" ]
   grep -qx '          on-link: true' "$STUB_TMP/netplan.seen"
-  grep -qF "network: $VIRT: on-link added to the IPv6 default route via 2a06:a880:5::1 on eth0" "$LOG"
+  grep -qF "network: $VIRT: on-link added to the IPv6 default route via 2001:db8:5::1 on eth0" "$LOG"
 }
 
 @test "the route is made effective now with ip, on-link, for the device and gateway of the fix" {
   virt_file
   network_step
   [ "$status" -eq 0 ]
-  [ "$(cat "$STUB_TMP/ip.log")" = "$(printf '%s\n' '-6 route replace 2a06:a880:5::1 dev eth0' \
-    '-6 route replace default via 2a06:a880:5::1 dev eth0 onlink')" ]
+  [ "$(cat "$STUB_TMP/ip.log")" = "$(printf '%s\n' '-6 route replace 2001:db8:5::1 dev eth0' \
+    '-6 route replace default via 2001:db8:5::1 dev eth0 onlink')" ]
 }
 
 @test "a failing ip is logged, both commands are tried, and the step still succeeds" {
@@ -112,8 +112,8 @@ nothing_done() {
   [ "$status" -eq 0 ]
   [ "$(grep -c 'route replace' "$STUB_TMP/ip.log")" -eq 2 ]
   grep -qx '          on-link: true' "$VIRT"
-  grep -qF 'network: ip -6 route replace 2a06:a880:5::1 dev eth0 failed' "$LOG"
-  grep -qF 'network: ip -6 route replace default via 2a06:a880:5::1 dev eth0 onlink failed' "$LOG"
+  grep -qF 'network: ip -6 route replace 2001:db8:5::1 dev eth0 failed' "$LOG"
+  grep -qF 'network: ip -6 route replace default via 2001:db8:5::1 dev eth0 onlink failed' "$LOG"
 }
 
 @test "to: default with an IPv6 gateway gets on-link too (compact list, quoted values, no last newline)" {
@@ -140,9 +140,9 @@ network:
         macaddress: "52:54:00:12:34:56"
       set-name: eth0
       addresses:
-        - 2a06:a880:5:32c0::1/64  # the VPS
+        - 2001:db8:5:32c0::1/64  # the VPS
       routes:
-        - via: 2a06:a880:5::1  # the node's gateway
+        - via: 2001:db8:5::1  # the node's gateway
           to: "::/0"
 YAML
   keep_copies "$NETPLAN/50-cloud-init.yaml"
@@ -150,12 +150,12 @@ YAML
   [ "$status" -eq 0 ]
   run diff "$BATS_TEST_TMPDIR/50-cloud-init.yaml.before" "$NETPLAN/50-cloud-init.yaml"
   [ "$output" = "$(printf '11a12\n>           on-link: true')" ]
-  grep -qxF -- '-6 route replace default via 2a06:a880:5::1 dev eth0 onlink' "$STUB_TMP/ip.log"
+  grep -qxF -- '-6 route replace default via 2001:db8:5::1 dev eth0 onlink' "$STUB_TMP/ip.log"
 }
 
 @test "a route that already says on-link (true or false) is left alone, with no backup" {
   virt_file
-  sed -i 's/^          via: 2a06:a880:5::1$/&\n          on-link: true/' "$VIRT"
+  sed -i 's/^          via: 2001:db8:5::1$/&\n          on-link: true/' "$VIRT"
   sed 's/eth0/eth1/; s/on-link: true/on-link: false/' "$VIRT" >"$NETPLAN/99-virt-eth1.yaml"
   grep -qx '          on-link: false' "$NETPLAN/99-virt-eth1.yaml"
   keep_copies "$VIRT" "$NETPLAN/99-virt-eth1.yaml"
@@ -167,8 +167,8 @@ YAML
 
 @test "a gateway inside the interface's own prefix, or a link-local one, is left alone" {
   virt_file
-  sed -i 's/via: 2a06:a880:5::1$/via: 2a06:a880:5:32c0::ffff/' "$VIRT"
-  sed 's/eth0/eth1/; s/via: 2a06:a880:5:32c0::ffff$/via: fe80::1/' "$VIRT" >"$NETPLAN/99-virt-eth1.yaml"
+  sed -i 's/via: 2001:db8:5::1$/via: 2001:db8:5:32c0::ffff/' "$VIRT"
+  sed 's/eth0/eth1/; s/via: 2001:db8:5:32c0::ffff$/via: fe80::1/' "$VIRT" >"$NETPLAN/99-virt-eth1.yaml"
   grep -qx '          via: fe80::1' "$NETPLAN/99-virt-eth1.yaml"
   keep_copies "$VIRT" "$NETPLAN/99-virt-eth1.yaml"
   network_step
@@ -184,12 +184,12 @@ network:
   ethernets:
     eth0:
       addresses:
-        - 85.121.55.177/24
+        - 198.51.100.177/24
       routes:
         - to: default
           via: 10.0.0.1
         - to: 0.0.0.0/0
-          via: 85.121.55.1
+          via: 198.51.100.1
 YAML
   keep_copies "$VIRT"
   network_step
@@ -200,8 +200,8 @@ YAML
 
 @test "an interface without a static IPv6 address is left alone: IPv6 DNS servers do not count" {
   virt_file
-  sed -i '/2a06:a880:0005:32c0/d' "$VIRT"
-  refute_grep -q 2a06:a880:0005 "$VIRT"
+  sed -i '/2001:db8:0005:32c0/d' "$VIRT"
+  refute_grep -q 2001:db8:0005 "$VIRT"
   keep_copies "$VIRT"
   network_step
   [ "$status" -eq 0 ]
@@ -211,7 +211,7 @@ YAML
 
 @test "two netplan files are each fixed, backed up and validated" {
   virt_file
-  sed 's/eth0:/eth1:/; s/^          via: 2a06:a880:5::1$/          via: 2a06:a880:5::1  # gateway/' "$VIRT" >"$NETPLAN/99-virt-eth1.yaml"
+  sed 's/eth0:/eth1:/; s/^          via: 2001:db8:5::1$/          via: 2001:db8:5::1  # gateway/' "$VIRT" >"$NETPLAN/99-virt-eth1.yaml"
   chmod 600 "$NETPLAN/99-virt-eth1.yaml"
   keep_copies "$VIRT" "$NETPLAN/99-virt-eth1.yaml"
   network_step
@@ -224,8 +224,8 @@ YAML
   done
   # One check of the files as they were, then one per changed file.
   [ "$(grep -c '^generate' "$STUB_TMP/netplan.log")" -eq 3 ]
-  grep -qxF -- '-6 route replace default via 2a06:a880:5::1 dev eth0 onlink' "$STUB_TMP/ip.log"
-  grep -qxF -- '-6 route replace default via 2a06:a880:5::1 dev eth1 onlink' "$STUB_TMP/ip.log"
+  grep -qxF -- '-6 route replace default via 2001:db8:5::1 dev eth0 onlink' "$STUB_TMP/ip.log"
+  grep -qxF -- '-6 route replace default via 2001:db8:5::1 dev eth1 onlink' "$STUB_TMP/ip.log"
   # IPv6 is checked once before the first live route (and once at the end), not again per device.
   [ "$(grep -c . "$STUB_TMP/ping.log")" -eq 2 ]
 }
@@ -444,12 +444,12 @@ PY
   grep -qx '          on-link: true' "$VIRT"
   [ ! -e "$STUB_TMP/ip.log" ]
   [ "$(sed -n 1p "$STUB_TMP/ping.log")" = "-6 -c1 -W3 2606:4700:4700::1111" ]
-  grep -qF 'network: IPv6 already answers, so the live route via 2a06:a880:5::1 on eth0 is not added; netplan sets it up at the next boot' "$LOG"
+  grep -qF 'network: IPv6 already answers, so the live route via 2001:db8:5::1 on eth0 is not added; netplan sets it up at the next boot' "$LOG"
 }
 
 @test "a route with table, metric, from, type or scope gets the file fix but no live route" {
   virt_file
-  sed -i 's/^          via: 2a06:a880:5::1$/&\n          metric: 100\n          table: 200/' "$VIRT"
+  sed -i 's/^          via: 2001:db8:5::1$/&\n          metric: 100\n          table: 200/' "$VIRT"
   local k
   for k in from type scope; do
     sed "s/eth0:/$k-if:/; s/^          metric: 100\$/          $k: x/; /^          table: 200\$/d" "$VIRT" >"$NETPLAN/99-$k.yaml"
@@ -458,10 +458,10 @@ PY
   [ "$status" -eq 0 ]
   grep -qx '          on-link: true' "$VIRT"
   [ ! -e "$STUB_TMP/ip.log" ]
-  grep -qF 'network: the route via 2a06:a880:5::1 on eth0 has metric, table, so the live route is not added; netplan sets it up at the next boot' "$LOG"
+  grep -qF 'network: the route via 2001:db8:5::1 on eth0 has metric, table, so the live route is not added; netplan sets it up at the next boot' "$LOG"
   for k in from type scope; do
     grep -qx '          on-link: true' "$NETPLAN/99-$k.yaml"
-    grep -qF "network: the route via 2a06:a880:5::1 on $k-if has $k, so the live route is not added" "$LOG"
+    grep -qF "network: the route via 2001:db8:5::1 on $k-if has $k, so the live route is not added" "$LOG"
   done
 }
 
@@ -509,7 +509,7 @@ PY
   boot_runner
   [ "$status" -eq 0 ]
   grep -qx '          on-link: true' "$VIRT"
-  [[ "$output" == *"$VIRT: on-link added to the IPv6 default route via 2a06:a880:5::1 on eth0"* ]]
+  [[ "$output" == *"$VIRT: on-link added to the IPv6 default route via 2001:db8:5::1 on eth0"* ]]
   [ ! -e "$STUB_TMP/ip.log" ]
   [ ! -e "$STUB_TMP/ping.log" ]
   [ ! -e "$LOG" ]
