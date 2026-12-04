@@ -6,7 +6,7 @@
 # app: install.sh and rc load apps/<slug>/app.sh only for a slug on their allowlist, and
 # "_runner-common" can never be one.
 #
-# Why a page: an order cannot carry the registration token (WHMCS and Virtualizor pass no custom
+# Why a page: an order cannot carry the registration token (the hosting panel passes no custom
 # field to the recipe), so the runner is installed unregistered and the customer registers it from
 # https://<host>/ with the token from GitHub or GitLab. In order:
 #   1. The page's login is the shared server page's (apps/_page-common): the page asks the host's
