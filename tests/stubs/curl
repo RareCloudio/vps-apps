@@ -4,12 +4,23 @@
 # fake install.sh that logs its argv and exits with the code in $STUB_TMP/install_rc.
 # Called as `install.sh --site-failed`, the fake only logs and exits with the code in
 # $STUB_TMP/site_failed_rc (0 without it), like the quick real entry point.
-# Without -o it prints $STUB_TMP/curl_body when that file exists (an API answer).
+# Without -o it prints $STUB_TMP/curl_body when that file exists (an API answer). A GitHub API
+# request for the stable branch's commit prints $STUB_TMP/stable_sha (a fixed commit without it), or
+# exits with the code in $STUB_TMP/curl_api_rc. A tarball download exits with the code in
+# $STUB_TMP/curl_tar_rc when that file exists. With $STUB_TMP/after_finish_hook, the tarball holds
+# that file as lib/after-finish.sh.
 set -eu
 printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
 if [ -f "$STUB_TMP/curl_rc" ]; then
   exit "$(cat "$STUB_TMP/curl_rc")"
 fi
+case "$*" in
+  *api.github.com/repos/RareCloudio/vps-apps/commits/stable*)
+    if [ -f "$STUB_TMP/curl_api_rc" ]; then exit "$(cat "$STUB_TMP/curl_api_rc")"; fi
+    if [ -f "$STUB_TMP/stable_sha" ]; then cat "$STUB_TMP/stable_sha"; else printf '%s' fedcba9876543210fedcba9876543210fedcba98; fi
+    exit 0
+    ;;
+esac
 out=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -21,6 +32,7 @@ if [ -z "$out" ]; then
   [ ! -f "$STUB_TMP/curl_body" ] || cat "$STUB_TMP/curl_body"
   exit 0
 fi
+if [ -f "$STUB_TMP/curl_tar_rc" ]; then exit "$(cat "$STUB_TMP/curl_tar_rc")"; fi
 work="$(mktemp -d)"
 mkdir "$work/vps-apps-x"
 cat >"$work/vps-apps-x/install.sh" <<SH
@@ -33,5 +45,9 @@ if [ -f "$STUB_TMP/install_rc" ]; then exit "\$(cat "$STUB_TMP/install_rc")"; fi
 exit 0
 SH
 chmod +x "$work/vps-apps-x/install.sh"
+if [ -f "$STUB_TMP/after_finish_hook" ]; then
+  mkdir "$work/vps-apps-x/lib"
+  cp "$STUB_TMP/after_finish_hook" "$work/vps-apps-x/lib/after-finish.sh"
+fi
 tar -C "$work" -czf "$out" vps-apps-x
 rm -rf "$work"

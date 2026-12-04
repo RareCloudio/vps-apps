@@ -1,11 +1,15 @@
 # shellcheck shell=sh
 # First-boot recipe run once by the Virtualizor panel (POSIX sh, run by dash).
 # It only leaves files and a systemd timer behind. The timer-driven bootstrap later
-# downloads one pinned commit of this repo and runs install.sh. Nothing here needs
-# the internet, and nothing here prints the password (the recipe log is world-readable).
-# bin/render-recipe fills in the app, mode and version; the panel fills in the
+# downloads one commit of this repo (the one the stable branch points at, or the commit
+# VERSION names) and runs install.sh. Nothing here needs the internet, and nothing here
+# prints the password (the recipe log is world-readable).
+# bin/render-recipe fills in the app, mode and version (the channel name stable by
+# default, so the text stays the same across releases); the panel fills in the
 # Virtualizor tokens at provisioning. Panel values only ever sit in QUOTED heredocs,
 # so no character in them is interpreted by this shell.
+# This text lives in the panel for months: the env file keys and the install.sh
+# arguments only ever evolve additively (CONTRIBUTING.md).
 set -eu
 umask 077
 
@@ -13,7 +17,31 @@ R="${VPS_APPS_ROOT:-}"
 
 mkdir -p "$R/etc/vps-apps" "$R/var/lib/vps-apps" "$R/usr/local/sbin" "$R/etc/systemd/system"
 
-VA_IP="$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.][0-9.]*\).*/\1/p' | head -n 1)"
+# va_public_ipv4: the server's public IPv4 address, for the app's DNS name and certificate. The
+# first global address that is not private (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16,
+# 127/8, 0/8) on the interface of the default route, else such an address on any interface, else
+# the source address of the route to 1.1.1.1 (a private address on a server that has nothing else).
+# The route to 1.1.1.1 alone is not enough: on a server with a second, private NIC, DHCP can push a
+# host route through that NIC. POSIX sh, the same text in the recipe and the bootstrap (tests check).
+va_public_ipv4() {
+  va_dev="$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+  va_addr="$(ip -4 -o addr show scope global 2>/dev/null | awk -v dev="$va_dev" '
+    $3 == "inet" {
+      split($4, a, "/"); split(a[1], o, "."); o1 = o[1] + 0; o2 = o[2] + 0
+      if (o1 == 0 || o1 == 10 || o1 == 127 || (o1 == 100 && o2 >= 64 && o2 <= 127) ||
+        (o1 == 169 && o2 == 254) || (o1 == 172 && o2 >= 16 && o2 <= 31) || (o1 == 192 && o2 == 168)) next
+      d = $2; sub(/@.*/, "", d)
+      if (d == dev && on_dev == "") on_dev = a[1]
+      if (any == "") any = a[1]
+    }
+    END { if (on_dev != "") print on_dev; else if (any != "") print any }')"
+  if [ -z "$va_addr" ]; then
+    va_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.][0-9.]*\).*/\1/p' | head -n 1)"
+  fi
+  printf '%s\n' "$va_addr"
+}
+
+VA_IP="$(va_public_ipv4)"
 
 cat >"$R/etc/vps-apps/env" <<'ENV_END'
 APP=__APP__
@@ -62,9 +90,13 @@ STATUS_FILE="$STATUS_DIR/rarecloud-app-status"
 FIRST="$STATE/first-attempt"
 ATTEMPTS="$STATE/attempts"
 LAST_FAILURE="$STATE/last-failure"
+# The commit VERSION=stable resolved to on the first attempt: every later attempt installs the same
+# one, so a server never mixes two releases.
+COMMIT_FILE="$STATE/commit"
 MAX_ATTEMPTS=30
 MAX_SECONDS=2700
 TIMER=vps-apps-install.timer
+AFTER_FINISH_TIMEOUT="${VPS_APPS_AFTER_FINISH_TIMEOUT:-60}"
 
 current_status() { cat "$STATUS_FILE" 2>/dev/null || true; }
 
@@ -92,13 +124,30 @@ mark_failed() {
   write_status "failed:$1" || true
 }
 
-# finish: the timer is switched off and the password (and install.sh's copy of it) is destroyed.
+# after_finish: the optional lib/after-finish.sh of the installed code, run once the password is
+# gone and the timer is off, so later additions need no new recipe. Best effort: a clean environment
+# (only PATH, VPS_APPS_ROOT and VPS_APPS_FINAL_STATUS, the status the server ended with), no input,
+# umask 022, a timeout, and its exit status ignored. It never stops finish.
+after_finish() {
+  local hook="$R/opt/vps-apps/current/lib/after-finish.sh" final
+  [ -f "$hook" ] || return 0
+  final="$(current_status)"
+  (
+    umask 022
+    env -i PATH="$PATH" VPS_APPS_ROOT="$R" VPS_APPS_FINAL_STATUS="$final" \
+      timeout --kill-after=5 "$AFTER_FINISH_TIMEOUT" bash "$hook" </dev/null
+  ) || echo "vps-apps-bootstrap: $hook failed, ignored" >&2
+}
+
+# finish: the timer is switched off and the password (and install.sh's copy of it) is destroyed,
+# then the optional after-finish step runs.
 finish() {
   local f
   for f in "$PW_FILE" "$PW_COPY"; do
     if [ -e "$f" ]; then shred -u "$f" 2>/dev/null || rm -f "$f"; fi
   done
   systemctl disable --now "$TIMER" || true
+  after_finish || true
 }
 
 # site_failed: best effort, the HTTPS page then says the install failed instead of "being set up"
@@ -158,8 +207,10 @@ if [ "$(current_status)" = ready ]; then
 fi
 
 # The env file is only trusted after it is checked: five known keys and the optional ADMIN_EMAIL,
-# each once, and VERSION pinned to a commit. A missing file is final too: a failed redirect would
-# kill this script before any attempt is counted, and the timer would run it forever.
+# each once, APP and MODE plain names (install.sh decides which apps and modes exist, so a new app
+# needs no new recipe), and VERSION a 40 character commit or the channel name stable. A missing
+# file is final too: a failed redirect would kill this script before any attempt is counted, and the
+# timer would run it forever.
 bad_env() {
   echo "vps-apps-bootstrap: $ENV_FILE: $1" >&2
   finish_failed args
@@ -181,12 +232,11 @@ while IFS='=' read -r key value; do
     *) bad_env "unknown line" ;;
   esac
 done <"$ENV_FILE"
-case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner) ;;
-  *) bad_env "bad APP" ;;
-esac
-case "$MODE" in "" | starter | pro) ;; *) bad_env "bad MODE" ;; esac
-[[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || bad_env "VERSION is not a 40 character commit"
+name_re='^[a-z0-9][a-z0-9-]{0,31}$'
+[[ "$APP" =~ $name_re ]] || bad_env "APP is not a plain name"
+[ -z "$MODE" ] || [[ "$MODE" =~ $name_re ]] || bad_env "MODE is not a plain name"
+[[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || [ "$VERSION" = stable ] ||
+  bad_env "VERSION is neither a 40 character commit nor stable"
 [[ "$VA_HOST" =~ ^[A-Za-z0-9.-]+$ ]] || bad_env "VA_HOST has characters outside A-Za-z0-9.-"
 VA_HOST="${VA_HOST,,}"
 # The owner email is optional and never fatal: anything but a plain address (the rule of valid_email
@@ -209,23 +259,79 @@ mkdir -p "$STATE"
 if [ ! -f "$FIRST" ]; then date +%s >"$FIRST"; fi
 echo $(($(attempts_made) + 1)) >"$ATTEMPTS"
 
+# va_public_ipv4: the server's public IPv4 address, for the app's DNS name and certificate. The
+# first global address that is not private (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16,
+# 127/8, 0/8) on the interface of the default route, else such an address on any interface, else
+# the source address of the route to 1.1.1.1 (a private address on a server that has nothing else).
+# The route to 1.1.1.1 alone is not enough: on a server with a second, private NIC, DHCP can push a
+# host route through that NIC. POSIX sh, the same text in the recipe and the bootstrap (tests check).
+va_public_ipv4() {
+  va_dev="$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+  va_addr="$(ip -4 -o addr show scope global 2>/dev/null | awk -v dev="$va_dev" '
+    $3 == "inet" {
+      split($4, a, "/"); split(a[1], o, "."); o1 = o[1] + 0; o2 = o[2] + 0
+      if (o1 == 0 || o1 == 10 || o1 == 127 || (o1 == 100 && o2 >= 64 && o2 <= 127) ||
+        (o1 == 169 && o2 == 254) || (o1 == 172 && o2 >= 16 && o2 <= 31) || (o1 == 192 && o2 == 168)) next
+      d = $2; sub(/@.*/, "", d)
+      if (d == dev && on_dev == "") on_dev = a[1]
+      if (any == "") any = a[1]
+    }
+    END { if (on_dev != "") print on_dev; else if (any != "") print any }')"
+  if [ -z "$va_addr" ]; then
+    va_addr="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.][0-9.]*\).*/\1/p' | head -n 1)"
+  fi
+  printf '%s\n' "$va_addr"
+}
+
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 ip_re="^${octet}(\\.${octet}){3}\$"
 if ! [[ "$VA_IP" =~ $ip_re ]]; then
-  VA_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.][0-9.]*\).*/\1/p' | head -n 1)"
+  VA_IP="$(va_public_ipv4)"
   if ! [[ "$VA_IP" =~ $ip_re ]]; then
     echo "vps-apps-bootstrap: no IPv4 address yet" >&2
     retry_later args
   fi
 fi
 
-CODE="$R/opt/vps-apps/$VERSION"
+# stable_commit: the commit the stable branch points at, asked of GitHub once and kept in
+# COMMIT_FILE (0644, replaced by a rename). A kept value that is not 40 hex is asked again. A
+# failed or odd answer is a download failure, retried like one.
+commit_re='^[0-9a-f]{40}$'
+stable_commit() {
+  local kept="" answer tmp
+  [ ! -f "$COMMIT_FILE" ] || kept="$(cat "$COMMIT_FILE" 2>/dev/null || true)"
+  if [[ "$kept" =~ $commit_re ]]; then
+    COMMIT="$kept"
+    return 0
+  fi
+  if ! answer="$(curl -fsSL --retry 2 --max-time 30 -H 'Accept: application/vnd.github.sha' \
+    https://api.github.com/repos/RareCloudio/vps-apps/commits/stable)" ||
+    ! [[ "$answer" =~ $commit_re ]]; then
+    echo "vps-apps-bootstrap: could not look up the stable commit" >&2
+    return 1
+  fi
+  # Called in a condition, where errexit does not apply: every step is checked.
+  tmp="$(mktemp "$STATE/.commit.XXXXXX")" || return 1
+  if ! { printf '%s\n' "$answer" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$COMMIT_FILE"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  COMMIT="$answer"
+}
+
+COMMIT="$VERSION"
+if [ "$VERSION" = stable ] && ! stable_commit; then
+  mark_failed download
+  retry_later download
+fi
+
+CODE="$R/opt/vps-apps/$COMMIT"
 if [ ! -x "$CODE/install.sh" ]; then
   mkdir -p "$R/opt/vps-apps"
   work="$(mktemp -d "$R/opt/vps-apps/.dl.XXXXXX")"
   mkdir "$work/src"
   if ! curl -fsSL --retry 2 --max-time 120 -o "$work/src.tar.gz" \
-    "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/${VERSION}" ||
+    "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/${COMMIT}" ||
     ! tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1; then
     rm -rf "$work"
     mark_failed download

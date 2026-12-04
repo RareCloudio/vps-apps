@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Prints the first-boot recipe for an app. Used by tests and by the release endpoint.
+# Prints the first-boot recipe for an app, the text that goes into the Virtualizor panel.
 # Usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner>
-#          [--mode starter|pro] --version <40 hex chars>
+#          [--mode starter|pro] [--version stable|<40 hex chars>]
+# --version defaults to stable: the server installs the commit the stable branch points at when it
+# boots, so the recipe text stays the same across releases. A commit pins one release (for a test).
 # Replaces only __APP__, __MODE__ and __VERSION__; the Virtualizor {{tokens}} stay as they are.
 set -euo pipefail
 
 die() {
   echo "render-recipe: $1" >&2
   echo "usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner>" \
-    "[--mode starter|pro] --version <sha40>" >&2
+    "[--mode starter|pro] [--version stable|<sha40>]" >&2
   exit 2
 }
 
-app="" mode="" version=""
+app="" mode="" version="stable"
 while [ $# -gt 0 ]; do
   case "$1" in
     --app | --mode | --version)
@@ -40,7 +42,8 @@ if [ -n "$mode" ]; then
     *) die "--mode must be starter or pro" ;;
   esac
 fi
-[[ "$version" =~ ^[0-9a-f]{40}$ ]] || die "--version must be 40 lowercase hex characters"
+[[ "$version" =~ ^[0-9a-f]{40}$ ]] || [ "$version" = stable ] ||
+  die "--version must be stable or 40 lowercase hex characters"
 
 tmpl="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/recipe/recipe.sh.tmpl"
 content="$(cat "$tmpl"; printf x)"

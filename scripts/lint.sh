@@ -37,7 +37,7 @@ shellcheck -S style "${files[@]}"
 if [ -f recipe/recipe.sh.tmpl ] && [ -x bin/render-recipe ]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  bin/render-recipe --app n8n --mode pro --version 0123456789abcdef0123456789abcdef01234567 >"$tmp/recipe.sh"
+  bin/render-recipe --app n8n --mode pro >"$tmp/recipe.sh"
   shellcheck -S style -s sh "$tmp/recipe.sh"
   sed -n "/^cat >.*vps-apps-bootstrap\" <<'VPS_APPS_BOOTSTRAP_END_7f3a'\$/,/^VPS_APPS_BOOTSTRAP_END_7f3a\$/p" "$tmp/recipe.sh" |
     sed '1d;$d' >"$tmp/bootstrap.sh"

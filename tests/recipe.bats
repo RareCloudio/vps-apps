@@ -59,10 +59,79 @@ install_recipe() {
   refute_grep -q 'Zz9Secret' "$BATS_TEST_TMPDIR/recipe.out"
 }
 
-@test "VA_IP comes from the default route" {
+@test "VA_IP is the address on the default route's interface" {
   install_recipe
   grep -q '^VA_IP=85.121.120.207$' "$VPS_APPS_ROOT/etc/vps-apps/env"
-  grep -q 'route get 1.1.1.1' "$STUB_TMP/ip.log"
+}
+
+# ip_fixture <route default> <addr lines> <route get>: what `ip` answers, as on a real server.
+ip_fixture() {
+  printf '%s\n' "$1" >"$STUB_TMP/ip_route_default"
+  printf '%s\n' "$2" >"$STUB_TMP/ip_addr"
+  printf '%s\n' "$3" >"$STUB_TMP/ip_route_get"
+}
+
+two_nics_host_route_via_private() {
+  ip_fixture 'default via 203.0.113.1 dev eth0 proto dhcp src 203.0.113.10 metric 100' \
+    '2: eth0    inet 203.0.113.10/24 metric 100 brd 203.0.113.255 scope global dynamic eth0\       valid_lft 86313sec preferred_lft 86313sec
+3: eth1    inet 10.0.0.5/24 metric 200 brd 10.0.0.255 scope global dynamic eth1\       valid_lft 86313sec preferred_lft 86313sec' \
+    '1.1.1.1 via 10.0.0.1 dev eth1 src 10.0.0.5 uid 0'
+}
+
+@test "one NIC with a public address: VA_IP is that address" {
+  ip_fixture 'default via 198.51.100.1 dev ens3 proto static' \
+    '2: ens3    inet 198.51.100.7/24 brd 198.51.100.255 scope global ens3\       valid_lft forever preferred_lft forever' \
+    '1.1.1.1 via 198.51.100.1 dev ens3 src 198.51.100.7 uid 0'
+  install_recipe
+  grep -qx 'VA_IP=198.51.100.7' "$VPS_APPS_ROOT/etc/vps-apps/env"
+}
+
+@test "two NICs, the 1.1.1.1 host route via the private one: VA_IP is still the public address" {
+  two_nics_host_route_via_private
+  install_recipe
+  grep -qx 'VA_IP=203.0.113.10' "$VPS_APPS_ROOT/etc/vps-apps/env"
+}
+
+@test "a public address off the default route's interface is preferred to a private one on it" {
+  ip_fixture 'default via 172.16.0.1 dev eth1 proto dhcp' \
+    '2: eth0    inet 203.0.113.10/24 brd 203.0.113.255 scope global eth0\       valid_lft forever preferred_lft forever
+3: eth1    inet 172.16.0.9/16 brd 172.16.255.255 scope global eth1\       valid_lft forever preferred_lft forever
+4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\       valid_lft forever preferred_lft forever' \
+    '1.1.1.1 via 172.16.0.1 dev eth1 src 172.16.0.9 uid 0'
+  install_recipe
+  grep -qx 'VA_IP=203.0.113.10' "$VPS_APPS_ROOT/etc/vps-apps/env"
+}
+
+@test "only private addresses: VA_IP is the source of the route to 1.1.1.1, as before" {
+  local a
+  for a in 10.0.0.5 172.31.4.4 192.168.1.20 100.64.3.3 169.254.9.9; do
+    rm -rf "$VPS_APPS_ROOT"
+    mkdir -p "$VPS_APPS_ROOT"
+    ip_fixture 'default via 10.0.0.1 dev eth0 proto dhcp' \
+      "2: eth0    inet $a/16 brd 10.0.255.255 scope global eth0\\       valid_lft forever preferred_lft forever" \
+      "1.1.1.1 via 10.0.0.1 dev eth0 src $a uid 0"
+    install_recipe
+    grep -qx "VA_IP=$a" "$VPS_APPS_ROOT/etc/vps-apps/env"
+  done
+}
+
+@test "the bootstrap's own IPv4 pick prefers the public address too" {
+  two_nics_host_route_via_private
+  install_recipe
+  sed -i 's/^VA_IP=.*/VA_IP=/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  grep -q -- "--ip 203.0.113.10 " "$STUB_TMP/install.log"
+}
+
+@test "the recipe and the bootstrap pick the IPv4 address with the same function" {
+  local tmpl="$BATS_TEST_DIRNAME/../recipe/recipe.sh.tmpl" n
+  n="$(grep -c '^va_public_ipv4() {$' "$tmpl")"
+  [ "$n" -eq 2 ]
+  awk '/^va_public_ipv4\(\) \{$/ { on = 1; n++ } on { print > (dir "/fn" n) } on && /^}$/ { on = 0 }' \
+    dir="$BATS_TEST_TMPDIR" "$tmpl"
+  [ -s "$BATS_TEST_TMPDIR/fn1" ]
+  cmp "$BATS_TEST_TMPDIR/fn1" "$BATS_TEST_TMPDIR/fn2"
 }
 
 @test "only the timer is enabled, with --now" {
@@ -81,11 +150,130 @@ install_recipe() {
   grep -q '^WantedBy=timers.target$' "$tmr"
 }
 
-@test "a VERSION that is not 40 hex is refused" {
+@test "a VERSION that is not 40 hex or stable is refused" {
   run "$RENDER" --app docker --version main
   [ "$status" -eq 2 ]
   run "$RENDER" --app docker --version v1.0
   [ "$status" -eq 2 ]
+  run "$RENDER" --app docker --version Stable
+  [ "$status" -eq 2 ]
+}
+
+# The release channel: one recipe per app, the same text across releases.
+
+STABLE=fedcba9876543210fedcba9876543210fedcba98
+
+# run_stable_recipe [app args...]: render with no --version (the stable channel) and run it.
+run_stable_recipe() {
+  local body
+  body="$("$RENDER" "$@"; printf x)"
+  body="${body%x}"
+  body="${body//'{{root_pass}}'/Secret9A}"
+  body="${body//'{{vps_hostname}}'/h1.example.com}"
+  body="${body//'{{username}}'/}"
+  printf '%s' "$body" >"$BATS_TEST_TMPDIR/recipe.sh"
+  sh "$BATS_TEST_TMPDIR/recipe.sh" >"$BATS_TEST_TMPDIR/recipe.out" 2>&1
+}
+
+@test "render-recipe defaults to the stable channel and still takes a commit" {
+  "$RENDER" --app docker >"$BATS_TEST_TMPDIR/a.sh"
+  grep -qx 'VERSION=stable' "$BATS_TEST_TMPDIR/a.sh"
+  "$RENDER" --app docker --version stable | cmp - "$BATS_TEST_TMPDIR/a.sh"
+  "$RENDER" --app docker --version "$SHA" | grep -qx "VERSION=$SHA"
+}
+
+@test "two releases render the same recipe text" {
+  "$RENDER" --app n8n --mode pro >"$BATS_TEST_TMPDIR/a.sh"
+  refute_grep -qE '[0-9a-f]{40}' "$BATS_TEST_TMPDIR/a.sh"
+}
+
+@test "stable: the bootstrap resolves the branch once, keeps the commit and installs that commit" {
+  run_stable_recipe --app docker
+  grep -qx 'VERSION=stable' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  grep -q 'https://api.github.com/repos/RareCloudio/vps-apps/commits/stable' "$STUB_TMP/curl.log"
+  grep -q 'Accept: application/vnd.github.sha' "$STUB_TMP/curl.log"
+  grep -q "codeload.github.com/RareCloudio/vps-apps/tar.gz/$STABLE\$" "$STUB_TMP/curl.log"
+  [ "$(cat "$VPS_APPS_ROOT$STATE/commit")" = "$STABLE" ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATE/commit")" = 644 ]
+  [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$STABLE" ]
+  grep -q -- "--app docker --host h1.example.com " "$STUB_TMP/install.log"
+}
+
+@test "stable: a later attempt reuses the commit of the first, even when the branch moved" {
+  run_stable_recipe --app docker
+  echo 7 >"$STUB_TMP/curl_tar_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = "failed:download" ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/commit")" = "$STABLE" ]
+  rm "$STUB_TMP/curl_tar_rc"
+  printf '%s' 1111111111111111111111111111111111111111 >"$STUB_TMP/stable_sha"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'api.github.com' "$STUB_TMP/curl.log")" -eq 1 ]
+  [ "$(grep -c "tar.gz/$STABLE\$" "$STUB_TMP/curl.log")" -eq 2 ]
+  refute_grep -q 'tar.gz/1111111111111111111111111111111111111111' "$STUB_TMP/curl.log"
+  [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$STABLE" ]
+}
+
+@test "stable: a failed lookup is a retryable download failure and stores nothing" {
+  run_stable_recipe --app docker
+  echo 22 >"$STUB_TMP/curl_api_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = "failed:download" ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/attempts")" = 1 ]
+  [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
+  refute_grep -q 'codeload' "$STUB_TMP/curl.log"
+  [ -f "$VPS_APPS_ROOT$pw_file" ]
+  refute_grep -q 'disable' "$STUB_TMP/systemctl.log"
+}
+
+@test "stable: an answer that is not a 40 character commit is a retryable download failure" {
+  local bad
+  for bad in 'main' '<html>rate limited</html>' "${STABLE}0" "$(printf '%s\n%s' "$STABLE" "$STABLE")" ''; do
+    rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/curl.log"
+    mkdir -p "$VPS_APPS_ROOT"
+    run_stable_recipe --app docker
+    printf '%s' "$bad" >"$STUB_TMP/stable_sha"
+    run bootstrap
+    [ "$status" -eq 0 ]
+    [ "$(status_now)" = "failed:download" ]
+    [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
+    refute_grep -q 'codeload' "$STUB_TMP/curl.log"
+  done
+}
+
+@test "stable: a stored commit that is not 40 hex is looked up again" {
+  run_stable_recipe --app docker
+  mkdir -p "$VPS_APPS_ROOT$STATE"
+  printf 'junk' >"$VPS_APPS_ROOT$STATE/commit"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/commit")" = "$STABLE" ]
+  grep -q "tar.gz/$STABLE\$" "$STUB_TMP/curl.log"
+}
+
+@test "stable: the lookup failing until the budget ends is final as failed:download" {
+  run_stable_recipe --app docker
+  echo 22 >"$STUB_TMP/curl_api_rc"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = "failed:download" ]
+  [ ! -e "$VPS_APPS_ROOT$pw_file" ]
+  grep -qx 'disable --now vps-apps-install.timer' "$STUB_TMP/systemctl.log"
+}
+
+@test "a pinned commit never asks GitHub which commit is stable" {
+  install_recipe
+  run bootstrap
+  [ "$status" -eq 0 ]
+  refute_grep -q 'api.github.com' "$STUB_TMP/curl.log"
+  [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
 }
 
 @test "a successful run installs, shreds the password and disables the timer" {
@@ -170,13 +358,55 @@ renders_and_installs() {
   renders_and_installs glrunner
 }
 
-@test "the bootstrap refuses an APP it does not know: failed:args" {
+@test "the bootstrap refuses an APP that is not a plain name before any download: failed:args" {
+  local app
+  for app in '' Foo '../x' 'a b' '-x' 'a_b' 'a.b' "$(printf 'a%.0s' {1..33})"; do
+    rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/curl.log"
+    mkdir -p "$VPS_APPS_ROOT"
+    install_recipe
+    sed -i "s|^APP=.*|APP=$app|" "$VPS_APPS_ROOT/etc/vps-apps/env"
+    run bootstrap
+    [ "$status" -eq 2 ]
+    [ ! -e "$STUB_TMP/curl.log" ]
+    [ "$(status_now)" = "failed:args" ]
+  done
+}
+
+@test "the bootstrap has no app list: a new app's name reaches install.sh, which decides" {
   install_recipe
-  sed -i 's/^APP=.*/APP=foo/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  sed -i 's/^APP=.*/APP=newapp-2/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  echo 2 >"$STUB_TMP/install_rc"
+  run bootstrap
+  [ "$status" -eq 2 ]
+  grep -q -- '--app newapp-2 ' "$STUB_TMP/install.log"
+  [ "$(status_now)" = "failed:args" ]
+  [ ! -e "$VPS_APPS_ROOT$pw_file" ]
+}
+
+@test "the bootstrap takes MODE as a plain name or empty, and refuses anything else" {
+  install_recipe
+  sed -i 's/^MODE=.*/MODE=lite-2/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  grep -q -- '--mode lite-2$' "$STUB_TMP/install.log"
+  rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/curl.log"
+  mkdir -p "$VPS_APPS_ROOT"
+  install_recipe
+  sed -i 's/^MODE=.*/MODE=pro;x/' "$VPS_APPS_ROOT/etc/vps-apps/env"
   run bootstrap
   [ "$status" -eq 2 ]
   [ ! -e "$STUB_TMP/curl.log" ]
   [ "$(status_now)" = "failed:args" ]
+}
+
+@test "the real install.sh refuses an app it does not have with exit 2, which the bootstrap makes failed:args" {
+  mkdir -p "$VPS_APPS_ROOT/etc"
+  printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$VPS_APPS_ROOT/etc/os-release"
+  printf 'x' >"$BATS_TEST_TMPDIR/pw"
+  run "$BATS_TEST_DIRNAME/../install.sh" --app newapp --host h1.example.com --ip 198.51.100.7 \
+    --password-file "$BATS_TEST_TMPDIR/pw"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--app must be"* ]]
 }
 
 @test "a download failure counts an attempt and exits 0" {
@@ -643,4 +873,106 @@ APP=n8n' run_recipe 'Secret9A' --app docker
     prev="$line"
   done <"$tmpl"
   [ "$n" -eq 3 ]
+}
+
+# The optional step after finish, from the downloaded code (lib/after-finish.sh).
+
+# with_hook <body>: the tarball's lib/after-finish.sh runs <body> after it records, in
+# $VPS_APPS_ROOT/af.log, what it was given and what it could reach.
+with_hook() {
+  cat >"$STUB_TMP/after_finish_hook" <<HOOK
+#!/usr/bin/env bash
+{
+  echo "status=\${VPS_APPS_FINAL_STATUS-unset}"
+  if [ -e "\$VPS_APPS_ROOT/etc/vps-apps/password" ]; then echo pw=present; else echo pw=gone; fi
+  if grep -qx 'disable --now vps-apps-install.timer' "\$(dirname "\$VPS_APPS_ROOT")/systemctl.log"; then echo timer=off; else echo timer=on; fi
+  echo "stub_tmp=\${STUB_TMP-unset} email=\${ADMIN_EMAIL-unset}"
+  echo "umask=\$(umask)"
+} >>"\$VPS_APPS_ROOT/af.log"
+$1
+HOOK
+}
+af_log() { cat "$VPS_APPS_ROOT/af.log"; }
+
+@test "after a ready install the hook runs once the password is gone and the timer is off, with status ready" {
+  with_hook 'exit 0'
+  install_recipe
+  run bootstrap
+  [ "$status" -eq 0 ]
+  printf 'ready' >"$VPS_APPS_ROOT$STATUS"
+  rm -f "$VPS_APPS_ROOT/af.log"
+  # install.sh writes ready itself; the stub does not, so the status is seeded and the run repeated.
+  install_recipe
+  run bootstrap
+  [ "$status" -eq 0 ]
+  grep -qx 'status=ready' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'pw=gone' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'timer=off' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'stub_tmp=unset email=unset' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'umask=0022' "$VPS_APPS_ROOT/af.log"
+}
+
+@test "after install.sh succeeds the hook runs with the status install.sh wrote" {
+  with_hook 'exit 0'
+  printf 'ready' >"$STUB_TMP/install_status"
+  install_recipe
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^status=' "$VPS_APPS_ROOT/af.log")" -eq 1 ]
+  grep -qx 'status=ready' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'pw=gone' "$VPS_APPS_ROOT/af.log"
+}
+
+@test "after a final failure the hook runs with the failed status" {
+  with_hook 'exit 0'
+  install_recipe
+  echo 3 >"$STUB_TMP/install_rc"
+  run bootstrap
+  [ "$status" -eq 3 ]
+  grep -qx 'status=failed:os' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'pw=gone' "$VPS_APPS_ROOT/af.log"
+  grep -qx 'timer=off' "$VPS_APPS_ROOT/af.log"
+}
+
+@test "a retryable failure does not run the hook" {
+  with_hook 'exit 0'
+  install_recipe
+  echo 1 >"$STUB_TMP/install_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ ! -e "$VPS_APPS_ROOT/af.log" ]
+}
+
+@test "a failing hook changes nothing: same exit, password gone, timer off" {
+  with_hook 'exit 9'
+  install_recipe
+  echo 2 >"$STUB_TMP/install_rc"
+  run bootstrap
+  [ "$status" -eq 2 ]
+  grep -qx 'status=failed:args' "$VPS_APPS_ROOT/af.log"
+  [ "$(status_now)" = "failed:args" ]
+  [ ! -e "$VPS_APPS_ROOT$pw_file" ]
+}
+
+@test "a hook that hangs is stopped by its timeout" {
+  with_hook 'exec sleep 60'
+  install_recipe
+  echo 2 >"$STUB_TMP/install_rc"
+  local start
+  start="$(date +%s)"
+  VPS_APPS_AFTER_FINISH_TIMEOUT=2 run bootstrap
+  [ "$status" -eq 2 ]
+  [ $(($(date +%s) - start)) -lt 30 ]
+  grep -qx 'status=failed:args' "$VPS_APPS_ROOT/af.log"
+}
+
+@test "no hook in the code, or no code at all, is fine" {
+  install_recipe
+  echo 7 >"$STUB_TMP/curl_rc"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = "failed:download" ]
+  [ ! -e "$VPS_APPS_ROOT$pw_file" ]
 }
