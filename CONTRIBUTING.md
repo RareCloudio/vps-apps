@@ -29,7 +29,7 @@ request.
 | `base/` | The base steps (`05-network.sh` to `80-motd.sh`), the proxy (`base/proxy/`) and the files they install (`base/files/`) |
 | `apps/<slug>/` | One directory per app. `apps/_runner-common/` is code shared by the two runner apps, and `apps/_page-common/` the server page (a login with the root password) shared by the apps that serve a page of their own; neither is an app |
 | `bin/rc`, `bin/rc.d/` | The `rc` command, one file per subcommand |
-| `recipe/recipe.sh.tmpl`, `bin/render-recipe` | The first-boot recipe a hosting panel runs once, and the script that fills in its app, mode and version. Its bootstrap downloads one pinned commit and runs `install.sh` |
+| `recipe/recipe.sh.tmpl`, `bin/render-recipe` | The first-boot recipe a hosting panel runs once, and the script that fills in its app, mode and version. Its bootstrap downloads the commit the `stable` branch points at (or the commit the recipe names) and runs `install.sh`. See [Releases and the first-boot recipe](#releases-and-the-first-boot-recipe) |
 | `tests/` | The bats suite, with stand-ins for `docker`, `curl`, `systemctl` and the rest in `tests/stubs/` |
 | `tests/e2e/` | The smoke test for a real server (`vps-smoke.sh`) and its run log |
 | `scripts/` | `lint.sh`, `check-compose.sh` and `check-caddyfile.sh`, shared by CI and your machine |
@@ -105,7 +105,9 @@ root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`)
 ### 4. Add the slug everywhere it is allowlisted
 
 The app list is spelled out on purpose in each entry point, so a typo can never load the wrong
-code. `git grep -n uptimekuma -- ':!apps/uptimekuma' ':!tests/app_uptimekuma.bats' ':!CONTRIBUTING.md'` lists
+code. The one exception is the bootstrap in the first-boot recipe: it lives in the hosting panel for
+months, so it only checks that the app is a plain name and leaves the list to `install.sh`, and a
+new app needs no new recipe. `git grep -n uptimekuma -- ':!apps/uptimekuma' ':!tests/app_uptimekuma.bats' ':!CONTRIBUTING.md'` lists
 every place an app is named by its slug, and `git grep -in 'uptime.kuma'` the places that use its
 display name (usage text, README prose). They are:
 
@@ -113,7 +115,6 @@ display name (usage text, README prose). They are:
 | --- | --- |
 | `install.sh` | The usage comment at the top, the usage line in `usage_error`, and the `case "$VA_APP"` in `parse_args` with its error message |
 | `bin/render-recipe` | The usage comment, the usage line in `die`, and the `case "$app"` with its error message |
-| `recipe/recipe.sh.tmpl` | The `case "$APP"` in the embedded bootstrap, which ends the install with `failed:args` for any other app |
 | `bin/rc` | The `case "$VA_APP"` in `rc_load_env` |
 | `base/files/99-vps-apps-motd` | A branch for the login hint shown over SSH: who logs in, and where. Without one, a generic line shows |
 | `scripts/check-compose.sh` | Placeholder exports for your `.env` variables, and one `check` line per combination the app runs (`compose.yml` with `compose.setup.yml`, and `compose.yml` with `compose.expose.yml`). The script fails when a compose file is in no combination |
@@ -287,6 +288,61 @@ With Docker only, the test runner image runs `bats tests/` and `scripts/lint.sh`
 ```bash
 docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-test
 ```
+
+## Releases and the first-boot recipe
+
+`main` is where work lands. A release is a commit of `main` that the `stable` branch points at, and
+`stable` is what new servers install.
+
+1. Merge to `main` as usual, with CI green.
+2. Run the smoke test (`tests/e2e/vps-smoke.sh`) on a fresh server with that `main` commit as
+   `--version`, for the apps the change touches, and add the result to the run log.
+3. Move `stable` forward to that commit, without a force push:
+   ```bash
+   git fetch origin
+   git push origin <full commit sha>:refs/heads/stable
+   ```
+   The push is refused unless the commit comes after the one `stable` holds, which is the point.
+   Every server created from then on installs it. Servers already running keep their code until
+   they are [moved to newer code](README.md#move-a-server-to-newer-code).
+4. To take a release back, revert the change on `main`, smoke-test the revert, and move `stable`
+   forward to it the same way. `stable` never moves backwards.
+
+Only maintainers move `stable`; the branch is protected against force pushes and deletion.
+
+### The recipe is a long-lived contract
+
+The recipe text sits in the hosting panel and stays there for months, and servers created from
+an older recipe run its bootstrap against today's code. So `recipe/recipe.sh.tmpl` and what it
+hands over change only additively:
+
+- The keys of `/etc/vps-apps/env` (`APP`, `MODE`, `VERSION`, `VA_IP`, `VA_HOST`, `ADMIN_EMAIL`) keep
+  their names and meaning. A new key is optional, and a new bootstrap must still accept an env file
+  without it.
+- The `install.sh` arguments the bootstrap passes (`--app`, `--host`, `--ip`, `--password-file`,
+  `--mode`, `--admin-email`) keep working as they are. New arguments are optional.
+- `install.sh` keeps its exit codes: 0 done, 1 retry, 2 bad arguments, 3 the wrong OS.
+- `VERSION` is `stable` or a 40 character commit, and both keep working.
+- The bootstrap runs `lib/after-finish.sh` from the installed code, when it exists, after the
+  password is shredded. Keep that file quick, local and safe to run twice.
+
+Put anything that can live in the downloaded code there, not in the recipe: the recipe only holds
+what must exist before the code is downloaded. Change the recipe only when that is really needed,
+and then say so in the pull request, so the panel's recipes are rendered again once the change is on
+`stable`.
+
+### Render a recipe
+
+```bash
+bin/render-recipe --app docker > docker-recipe.sh
+bin/render-recipe --app n8n --mode starter > n8n-starter-recipe.sh
+bin/render-recipe --app n8n --mode pro > n8n-pro-recipe.sh
+```
+
+The output is the same for every release, so the panel needs one recipe per app (two for n8n),
+rendered again only when the recipe changes. `--version <full commit sha>` pins one commit instead,
+which is what the smoke test does. The panel fills in `{{vps_hostname}}`, `{{root_pass}}` and
+`{{username}}` when it creates the server.
 
 ## Commits and pull requests
 
