@@ -1,8 +1,12 @@
-# Grafana with Loki (logs), Prometheus (metrics) and node-exporter (this server's own metrics). The
-# secrets and image digests come from the .env under /opt/vps-apps-data/grafana (compose reads it
-# through --env-file); the image defaults only keep the file valid on its own. The config files
-# mounted below are the ones in this directory, copied to /opt/vps-apps-data/grafana/config by
-# app.sh. Reached through compose.setup.yml before exposure and compose.expose.yml after.
+# Grafana with Loki (logs), Tempo (traces), Prometheus (metrics) and node-exporter (this server's
+# own metrics). The secrets and image digests come from the .env under /opt/vps-apps-data/grafana
+# (compose reads it through --env-file); the image defaults only keep the file valid on its own.
+# Each default is pinned to the digest of the release in its comment (multi-arch index, checked on
+# 2026-11-29), so a missing .env line never pulls a moving tag. They are a fallback only: what runs
+# is the digest in the .env, which app_prepare and rc update resolve from the <NAME>_IMAGE_REF tags.
+# The config files mounted below are the ones in this directory, copied to
+# /opt/vps-apps-data/grafana/config by app.sh. Reached through compose.setup.yml before exposure
+# and compose.expose.yml after.
 #
 # node-exporter must run in the host's network namespace to see the server's own network
 # interfaces (https://github.com/prometheus/node_exporter#docker), and there it listens on the
@@ -14,15 +18,17 @@
 #
 # The memory limits keep one heavy query from starving the rest on the 2 GB plan. At idle the
 # processes hold about 200 MB (Grafana), 45 MB (Loki), 37 MB (Prometheus), 32 MB (the agent) and
-# 8 MB (node-exporter) of anonymous memory, measured on 13.3.2, 3.7.11, 3.16.0 and 1.13.1.
+# 8 MB (node-exporter) of anonymous memory, measured on 13.3.2, 3.7.11, 3.16.0 and 1.13.1. Tempo
+# holds about 24 MB at idle and 65 MB while it refuses a flood over its ingestion limit (3.1.1).
 name: vps-apps-grafana
 
 services:
   grafana:
-    image: ${GRAFANA_IMAGE:-grafana/grafana:13.3}
+    image: ${GRAFANA_IMAGE:-grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101} # 13.3.2
     restart: unless-stopped
     depends_on:
       - loki
+      - tempo
       - prometheus
     environment:
       # Grafana reads GF_<SECTION>_<KEY> over its config file
@@ -50,6 +56,10 @@ services:
       # Grafana's own /metrics needs no login by default and nothing here scrapes it.
       GF_METRICS_ENABLED: "false"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/vps-apps-dashboards/server.json
+      # Grafana reads its provisioned data sources only when it starts. app.sh writes the checksum
+      # of those files here (grafana_provisioning_sum), so when rc update brings new ones, compose
+      # sees a changed environment and recreates Grafana, which then reads them. Grafana ignores it.
+      VA_PROVISIONING_SUM: ${GRAFANA_PROVISIONING_SUM:-}
       # Go's garbage collector works harder before the container's memory limit is reached.
       GOMEMLIMIT: 512MiB
     mem_limit: 640m
@@ -61,7 +71,7 @@ services:
       - /opt/vps-apps-data/grafana/config/grafana/dashboards:/etc/grafana/vps-apps-dashboards:ro
 
   loki:
-    image: ${LOKI_IMAGE:-grafana/loki:3}
+    image: ${LOKI_IMAGE:-grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e} # 3.7.11
     restart: unless-stopped
     # -config.expand-env fills ${...} in loki.yaml from this environment
     # (https://grafana.com/docs/loki/v3.7.x/configure/#use-environment-variables-in-the-configuration).
@@ -76,9 +86,26 @@ services:
       - loki_data:/loki
       - /opt/vps-apps-data/grafana/config/loki:/etc/loki/vps-apps:ro
 
+  # Tempo publishes only X.Y.Z tags, so app.sh holds it on major version 3 (grafana_tempo_newest).
+  tempo:
+    image: ${TEMPO_IMAGE:-grafana/tempo:3.1.1@sha256:64e2fbd56d9c2b3412a4b430a58ea59e91a670b1e75f920a0c702213ad145044} # 3.1.1
+    restart: unless-stopped
+    # -config.expand-env fills ${...} in tempo.yaml from this environment
+    # (https://grafana.com/docs/tempo/latest/configuration/#use-environment-variables-in-the-configuration).
+    command: ["-target=all", "-config.file=/etc/tempo/vps-apps/tempo.yaml", "-config.expand-env=true"]
+    environment:
+      GOMEMLIMIT: 100MiB
+      # Spans a second, in bytes (tempo.yaml).
+      TEMPO_INGESTION_RATE_BYTES: ${TEMPO_INGESTION_RATE_BYTES:-250000}
+    mem_limit: 128m
+    volumes:
+      # The write-ahead log and the blocks, owned by the image's tempo user.
+      - tempo_data:/var/tempo
+      - /opt/vps-apps-data/grafana/config/tempo:/etc/tempo/vps-apps:ro
+
   # Prometheus 3 sets GOMEMLIMIT from the container's memory limit on its own (--auto-gomemlimit).
   prometheus:
-    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3}
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06} # v3.16.0
     restart: unless-stopped
     command:
       - --config.file=/etc/prometheus/vps-apps/prometheus.yml
@@ -93,7 +120,7 @@ services:
       - /opt/vps-apps-data/grafana/config/prometheus:/etc/prometheus/vps-apps:ro
 
   prometheus-agent:
-    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3}
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06} # v3.16.0
     restart: unless-stopped
     network_mode: host
     depends_on:
@@ -111,7 +138,7 @@ services:
       - /opt/vps-apps-data/grafana/config/prometheus:/etc/prometheus/vps-apps:ro
 
   node-exporter:
-    image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1}
+    image: ${NODE_EXPORTER_IMAGE:-prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe} # v1.13.1
     restart: unless-stopped
     network_mode: host
     pid: host
@@ -125,5 +152,6 @@ services:
 volumes:
   grafana_data:
   loki_data:
+  tempo_data:
   prometheus_data:
   prometheus_agent_data:

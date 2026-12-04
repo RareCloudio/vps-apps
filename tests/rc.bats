@@ -662,12 +662,15 @@ motd_for() {
   [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
 }
 
-@test "the motd names the Grafana login and the Loki push address, and its Loki login is not a generated one" {
+@test "the motd names the Grafana login and the Loki and Tempo push addresses, and their logins are not a generated one" {
   mkdir -p "$(p /root)"
   printf 'Loki push username: loki\nLoki push password: %s\n' "$(printf 'a%.0s' $(seq 48))" >"$(p /root/vps-apps-credentials.txt)"
+  printf 'Tempo push username: tempo\nTempo push password: %s\n' "$(printf 'c%.0s' $(seq 48))" >>"$(p /root/vps-apps-credentials.txt)"
   motd_for grafana
   [[ "$output" == *"  Login: admin, with the password you set when you ordered this server."* ]]
   [[ "$output" == *"  Send logs to Loki: https://app.example.com/loki/api/v1/push, with the login in /root/vps-apps-credentials.txt"* ]]
+  [[ "$output" == *"  Send traces to Tempo over OTLP: https://app.example.com/v1/traces, with the login in /root/vps-apps-credentials.txt"* ]]
+  refute_grep -qF "$(printf 'c%.0s' $(seq 48))" <<<"$output"
   refute_grep -q "does not meet" <<<"$output"
   refute_grep -qF "$(printf 'a%.0s' $(seq 48))" <<<"$output"
   printf 'Password: %s\n' "$(printf 'b%.0s' $(seq 16))" >>"$(p /root/vps-apps-credentials.txt)"

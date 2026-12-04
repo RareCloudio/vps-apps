@@ -48,8 +48,9 @@ check $wp/compose.yml $wp/compose.expose.yml
 uk=apps/uptimekuma
 check $uk/compose.yml $uk/compose.setup.yml
 check $uk/compose.yml $uk/compose.expose.yml
-# Grafana: its secret key, root URL and the Loki push hash (single-quoted bcrypt in the real .env).
-export GRAFANA_SECRET_KEY=ci GRAFANA_ROOT_URL=https://ci.example.com/ LOKI_PUSH_HASH=ci
+# Grafana: its secret key, root URL, and the Loki and Tempo push hashes (single-quoted bcrypt in the
+# real .env).
+export GRAFANA_SECRET_KEY=ci GRAFANA_ROOT_URL=https://ci.example.com/ LOKI_PUSH_HASH=ci TEMPO_PUSH_HASH=ci
 gf=apps/grafana
 check $gf/compose.yml $gf/compose.setup.yml
 check $gf/compose.yml $gf/compose.expose.yml

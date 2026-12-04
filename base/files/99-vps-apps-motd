@@ -47,8 +47,8 @@ if [ -n "$host" ]; then
   echo "  Open: https://$host"
 fi
 echo "  Status: $status"
-# Grafana keeps its Loki push login in the credentials file, so the file alone says nothing there;
-# a "Password: " line in it is the generated admin login.
+# Grafana keeps its Loki and Tempo push logins in the credentials file, so the file alone says
+# nothing there; a "Password: " line in it is the generated admin login.
 if [ "$app" = grafana ]; then
   if grep -q '^Password: ' "$R/root/vps-apps-credentials.txt" 2>/dev/null; then
     echo "  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"
@@ -57,6 +57,7 @@ if [ "$app" = grafana ]; then
   fi
   if [ -n "$host" ]; then
     echo "  Send logs to Loki: https://$host/loki/api/v1/push, with the login in /root/vps-apps-credentials.txt"
+    echo "  Send traces to Tempo over OTLP: https://$host/v1/traces, with the login in /root/vps-apps-credentials.txt"
   fi
 # Qdrant has no login, only its API key, which is always generated on the server: the server page
 # shows it after a login with the root password, and the credentials file keeps it. The key itself is
