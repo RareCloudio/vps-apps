@@ -556,9 +556,11 @@ postgresql_unit_running() {
 
 # postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its two timers,
 # enabled. The service runs as root (no User=): it reads the proxy's volume and gives the files to
-# PostgreSQL's uid. Its exit 1 (the proxy has no certificate for the name yet, as right after
-# install) counts as a success (SuccessExitStatus): nothing is wrong with the unit, the next run
-# looks again. Exit 2, an error, leaves it failed.
+# PostgreSQL's uid. Its exit 75 (EX_TEMPFAIL: the proxy has no certificate for the name yet, as
+# right after install) counts as a success (SuccessExitStatus): nothing is wrong with the unit, the
+# next run looks again. certsync.sh gives that one result its own code, so exit 1, which bash also
+# uses for a failure of the script itself (a library it cannot load, say), is never hidden. Exit 2,
+# an error, and any other code leave it failed.
 #   - vps-apps-postgresql-cert.timer, twice a day: enough for certificates of 90 days and shorter,
 #     which Caddy renews at a third of their life left. The random delay spreads the servers' runs,
 #     and Persistent runs a missed one at the next boot.
@@ -584,7 +586,7 @@ After=docker.service
 [Service]
 Type=oneshot
 ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh
-SuccessExitStatus=1
+SuccessExitStatus=75
 UMask=0077
 TimeoutStartSec=10min
 UNIT
@@ -825,7 +827,8 @@ postgresql_cert_stage_dir() {
 #      that fails postgresql_cert_source_ok or postgresql_cert_check is skipped, with the reason
 #      logged. Another name's directory, an extra domain's included, is never looked at.
 #   2. The candidate with the latest notAfter wins. Byte for byte the pair in tls/: nothing is
-#      written, and nothing reloaded unless an earlier run's reload is still pending (step 5).
+#      written, and nothing reloaded unless an earlier run's reload is still pending (step 5); only
+#      copies a cut run left in tls-stage/ (or in tls/, from an older release) are removed.
 #   3. Otherwise both files are copied to temp files in tls-stage/ (postgresql_cert_stage_dir), at
 #      most one byte more than VA_POSTGRESQL_CERT_MAX each, and the copies are checked again while
 #      they are still root's 0600 files: no larger than the limit, then postgresql_cert_check, the
@@ -894,6 +897,12 @@ postgresql_cert_sync_locked() {
     if ! postgresql_write_cert_expiry; then
       postgresql_cert_log "cannot write the certificate's expiry for the page"
       return 2
+    fi
+    # Copies a cut run left behind go here too, not only when a new pair comes: only once the
+    # staging directory is checked to be root's own 0700 directory, and only by their names.
+    if compgen -G "$(app_data_dir)/tls-stage/.new.*" >/dev/null || compgen -G "$dir/.new.*" >/dev/null; then
+      stage="$(postgresql_cert_stage_dir)" || return 2
+      rm -f -- "$stage"/.new.* "$dir"/.new.*
     fi
     return 0
   fi
@@ -1822,12 +1831,14 @@ postgresql_update_hba_locked() {
   postgresql_cert_reload || return 1
 }
 
-# app_update_host: rc update's first hook. What the host keeps for this code: the page's files
-# (postgresql_prepare_page: the password check, the page's directories and the server's name it
-# shows, which follows a renamed server), the hba rules, and the certificate's and the new
-# password's units, written and enabled only where they are missing or differ. The credentials, the
-# page's copy of the password and the role admin are never touched.
+# app_update_host: rc update's first hook. What the host keeps for this code: the data directory
+# closed to all but root (postgresql_prepare_data_dir, which also closes one an older release left
+# at 0755), the page's files (postgresql_prepare_page: the password check, the page's directories
+# and the server's name it shows, which follows a renamed server), the hba rules, and the
+# certificate's and the new password's units, written and enabled only where they are missing or
+# differ. The credentials, the page's copy of the password and the role admin are never touched.
 app_update_host() {
+  postgresql_prepare_data_dir || return 1
   postgresql_prepare_page || return 1
   postgresql_update_hba || return 1
   postgresql_install_cert_units || return 1

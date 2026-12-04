@@ -1339,6 +1339,44 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ -z "$(ls -A "$DATA/tls-stage")" ]
 }
 
+@test "certsync: copies a cut run left are removed when the pair in tls/ is already the proxy's, with nothing else written or reloaded" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  postgresql_cert_sync
+  before="$(tls_state)"
+  : >"$DATA/tls-stage/.new.old1"
+  : >"$DATA/tls/.new.old2"
+  : >"$PG/sql"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$DATA/tls-stage")" ]
+  [ "$(tls_state)" = "$before" ]
+  [ "$(reloads)" -eq 0 ]
+  # Only the staged copies' names are removed: any other file is left where it is.
+  : >"$DATA/tls-stage/other"
+  : >"$DATA/tls-stage/.new.old3"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ -e "$DATA/tls-stage/other" ]
+  [ ! -e "$DATA/tls-stage/.new.old3" ]
+}
+
+@test "certsync: with the pair unchanged, a staging path that became a link is refused and nothing behind it is removed" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  postgresql_cert_sync
+  rm -rf "$DATA/tls-stage"
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  : >"$BATS_TEST_TMPDIR/elsewhere/.new.keep"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$DATA/tls-stage"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: cannot prepare the staging directory for the certificate" "$INSTALL_LOG"
+  [ -e "$BATS_TEST_TMPDIR/elsewhere/.new.keep" ]
+  [ "$(ls -A "$DATA/tls" | tr '
+' ' ')" = 'server.crt server.key ' ]
+}
+
 @test "certsync: a staging path that is a link, or on another file system than tls/, is refused before anything is copied" {
   app_prepare
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
@@ -1544,14 +1582,28 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   # The fakes, for the script's own bash.
   export -f docker fake_caddy_docker fake_postgres_docker fake_image_id_docker chown id
   export PG CADDY NET IMAGE_PG_UID USERS ME_UID ME_GID
+  # No certificate yet: postgresql_cert_sync's 1 becomes 75 (EX_TEMPFAIL), the one exit the unit
+  # counts as a success, so a 1 from anything else in the script still fails the unit.
   run bash "$APP_DIR/certsync.sh"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 75 ]
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
   run bash "$APP_DIR/certsync.sh"
   [ "$status" -eq 0 ]
   cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
   [ "$(reloads)" -eq 1 ]
+  # An error is passed on as it is.
+  sed -i '/^PG_UID=/d' "$DATA/.env"
+  run bash "$APP_DIR/certsync.sh"
+  [ "$status" -eq 2 ]
   [ -x "$APP_DIR/certsync.sh" ] || [ "$(git -C "$ROOT_DIR" ls-files -s apps/postgresql/certsync.sh | cut -d' ' -f1)" = 100755 ]
+}
+
+@test "certsync.sh: a failure of the script itself, such as a library it cannot load, is never exit 75 and fails the unit" {
+  mkdir -p "$BATS_TEST_TMPDIR/broken/apps/postgresql"
+  cp "$APP_DIR/certsync.sh" "$BATS_TEST_TMPDIR/broken/apps/postgresql/"
+  run bash "$BATS_TEST_TMPDIR/broken/apps/postgresql/certsync.sh"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 75 ]
 }
 
 @test "the certificate units are written, the timers enabled, and needrestart has a decision for the service" {
@@ -1560,9 +1612,10 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   timer="$(p /etc/systemd/system/vps-apps-postgresql-cert.timer)"
   boot="$(p /etc/systemd/system/vps-apps-postgresql-cert-boot.timer)"
   grep -qxF 'Type=oneshot' "$svc"
-  # No certificate yet (exit 1) is not a failure of the unit: the proxy simply has none to give.
-  # An error (exit 2) still is.
-  grep -qxF 'SuccessExitStatus=1' "$svc"
+  # No certificate yet (certsync.sh's exit 75) is not a failure of the unit: the proxy simply has
+  # none to give. An error (exit 2), or any other failure of the script (exit 1 included), still is.
+  [ "$(grep -c '^SuccessExitStatus=' "$svc")" -eq 1 ]
+  grep -qxF 'SuccessExitStatus=75' "$svc"
   grep -qxF 'After=docker.service' "$svc"
   grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh' "$svc"
   grep -qxF 'UMask=0077' "$svc"
@@ -2810,6 +2863,17 @@ unit_files() {
   refute_grep -q 'ALTER ROLE' "$PG/sql"
 }
 
+@test "app_update_host closes a data directory an older release left open: root's, 0700, so no account on the host reaches tls/" {
+  ready_to_expose
+  app_expose
+  # As a release before the data directory was closed left it.
+  chmod 0755 "$DATA"
+  : >"$STUB_TMP/calls.log"
+  app_update_host
+  [ "$(stat -c %a "$DATA")" = 700 ]
+  grep -qxF "chown root:root $DATA" "$STUB_TMP/calls.log"
+}
+
 @test "app_update_host on a server that has the units, enabled, changes none of them" {
   ready_to_expose
   app_expose
@@ -2846,7 +2910,7 @@ unit_files() {
   app_update_host
   refute_grep -q '^OnBootSec=' "$timer"
   grep -qxF 'OnBootSec=2min' "$boot"
-  grep -qxF 'SuccessExitStatus=1' "$svc"
+  grep -qxF 'SuccessExitStatus=75' "$svc"
   [ "$(stat -c %a "$timer")" = 644 ]
   [ "$(stat -c %a "$boot")" = 644 ]
   # systemd is reloaded so it takes the new text, and both timers are enabled.
