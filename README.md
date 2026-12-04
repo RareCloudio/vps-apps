@@ -2,50 +2,72 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-Turn a fresh Ubuntu 24.04 server into a properly set up app server, with HTTPS and an admin account, in minutes: a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant or PostgreSQL, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant or PostgreSQL, or a self-hosted runner for GitHub Actions or GitLab CI.
+
+It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
 You get:
 
-- **A firewall that covers your containers.** Ports published by Docker stay closed until you open them with `rc port open <port>`. The firewall covers IPv6 too when the server has it.
-- **A locked-down base.** SSH password login is turned off at install when a working key is already in place (a server installed without a key keeps password login), fail2ban watches SSH, security updates install themselves, container logs are rotated, and dangling images and old build cache are pruned every week.
-- **HTTPS with no setup.** A reverse proxy gets and renews certificates for any container that carries two labels.
+- **A firewall.** Only SSH, 80 and 443 accept connections from outside, plus the port an app opens for itself (2222 for Git over SSH on Forgejo, 5432 on PostgreSQL) and any port you open with `rc port open <port>`. That holds for services on the server and for ports that containers publish alike. The firewall covers IPv6 too when the server has it.
+- **A locked-down base.** SSH password login is turned off at install only when root's `/root/.ssh/authorized_keys` holds a plain key that sshd accepts; otherwise password login is turned on, root included (see [One app per fresh server](#one-app-per-fresh-server)). A fail2ban jail watches SSH, security updates install themselves, container logs are rotated, and dangling images and old build cache are pruned every week.
+- **HTTPS with no setup.** A reverse proxy gets and renews Let's Encrypt certificates for the app, and for any container that carries two labels. It requests them with the account email abuse@rarecloud.io.
 - **A sensible machine.** Swap sized from your RAM, time sync on, kernel hardening applied.
 - **The `rc` command.** Status, logs, updates, ports and domains in one short command.
 
-One command gives you all of it, with the same result on every server.
+## Two ways to use it
 
-There are two ways to use it. [Run it](#run-it) by hand on a server you already have. Or let a hosting panel run it when it creates the server, so the person who orders a server gets the app without typing anything: see [Install at first boot](#install-at-first-boot). That second way is what this repo was built for.
+- **On your own server.** Anyone can run `install.sh` by hand, as root, on a fresh Ubuntu 24.04 server: see [Run it](#run-it).
+- **On a RareCloud server.** [RareCloud](#made-for-rarecloud) runs the same installer from a first-boot recipe in its hosting panel, so a customer who orders a server with an app gets it ready without typing anything: see [Install at first boot](#install-at-first-boot).
+
+Both ways run the same `install.sh`, from a commit of the `stable` branch. The recipe adds only what an unattended first boot needs: it fills in the server's own address, tries a failed install again every minute, and deletes the password file at the end.
+
+Already have a server with an app on it? Find your app in [the table below](#the-apps-at-a-glance) for the first login, and follow the link to its section.
+
+## One app per fresh server
+
+vps-apps is made for a new server that runs nothing else yet, and it installs one app per server. On a server that is already in use, the installer would, among other things:
+
+- close every other inbound port: only 22, 80, 443, the ports sshd listens on, the port the app opens for itself and the ports you open with `rc port open` stay reachable from outside;
+- change how SSH logs in: when root's `/root/.ssh/authorized_keys` holds a plain key that sshd accepts, password login goes off and root logs in by key only; otherwise password login is turned on, root included. On images where the key belongs to another user (such as `ubuntu`) and root's file only holds a `command=` line, password login is turned on, so put your key in root's file first;
+- take ports 80 and 443 for its proxy;
+- add a swap file, install Docker from Docker's own repository and replace Docker's daemon settings;
+- change kernel settings, such as reverse path filtering, and turn on automatic security updates, a fail2ban jail for SSH and time sync.
+
+Running `install.sh` again on a server where an app is ready installs nothing, even with another `--app`: it sees that the server is ready and stops. For a second app, use a second server.
 
 ## The apps at a glance
 
 | `--app` | What you get | First login |
 | --- | --- | --- |
-| `docker` | Docker Engine with Compose, an HTTPS proxy for your own containers, and a landing page that shows how to publish one | No app login: SSH as root |
-| `n8n` (`--mode starter`, the default) | n8n, the workflow automation tool, on Postgres | Your `--admin-email` and your password |
-| `n8n` (`--mode pro`) | n8n in queue mode with Valkey and two workers, for heavier workflows | Your `--admin-email` and your password |
-| `nextcloud` | Nextcloud files, with Calendar and Contacts, on Postgres and Valkey | `admin` and your password |
-| `forgejo` | Forgejo, a self-hosted Git service, with Git over SSH on port 2222 | `gitadmin` and your password |
-| `wordpress` | WordPress on MariaDB, with WP-CLI | `admin` and your password, at `/wp-admin/` |
-| `uptimekuma` | Uptime Kuma 2, uptime monitoring and status pages | `admin` and your password |
-| `grafana` | Grafana with Loki for logs, Prometheus for metrics and a dashboard for the server | `admin` and your password |
-| `openwebui` | Open WebUI, a chat interface for AI models from a provider or from Ollama | Your `--admin-email` and your password |
-| `qdrant` | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
-| `postgresql` | PostgreSQL 18 with pgvector, open to your apps on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
-| `ghrunner` | A GitHub Actions self-hosted runner | The server page, where you register the runner |
-| `glrunner` | GitLab Runner with the Docker executor | The server page, where you register the runner |
+| [`docker`](#docker) | Docker Engine with Compose, an HTTPS proxy for your own containers, and a landing page that shows how to publish one | No app login: SSH as root |
+| [`n8n`](#n8n) (`--mode starter`, the default) | n8n, the workflow automation tool, on Postgres | Your `--admin-email` and your password |
+| [`n8n`](#n8n) (`--mode pro`) | n8n in queue mode with Valkey and two workers, for heavier workflows | Your `--admin-email` and your password |
+| [`nextcloud`](#nextcloud) | Nextcloud files, with Calendar and Contacts, on Postgres and Valkey | `admin` and your password |
+| [`forgejo`](#forgejo) | Forgejo, a self-hosted Git service, with Git over SSH on port 2222 | `gitadmin` and your password |
+| [`wordpress`](#wordpress) | WordPress on MariaDB, with WP-CLI | `admin` and your password, at `/wp-admin/` |
+| [`uptimekuma`](#uptimekuma) | Uptime Kuma 2, uptime monitoring and status pages | `admin` and your password |
+| [`grafana`](#grafana) | Grafana with Loki for logs, Prometheus for metrics and a dashboard for the server | `admin` and your password |
+| [`openwebui`](#openwebui) | Open WebUI, a chat interface for AI models from a provider or from Ollama | Your `--admin-email` and your password |
+| [`qdrant`](#qdrant) | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
+| [`postgresql`](#postgresql) | PostgreSQL 18 with pgvector, open on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
+| [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
+| [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 
 "Your password" is the one in `--password-file`, the password chosen for the server when it installs at first boot. Your `--admin-email` is `admin@<your host>` when it is not given. When an app does not accept your password, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. The server page logs in with the server's root password. [The apps](#the-apps) has the details of each.
 
 ## Run it
 
-On any Ubuntu 24.04 server, as root. Releases are the commits of the `stable` branch. Download the one it points at now, by its full commit SHA, so the code's directory says which release the server runs:
+On a fresh Ubuntu 24.04 server, as root. Releases are the commits of the `stable` branch. Download the one it points at now, by its full commit SHA, so the code's directory says which release the server runs. `git` is on Ubuntu's server image; if yours lacks it, `apt-get install -y git` first:
 
 ```bash
 VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
-echo "$VERSION"   # 40 hex characters
-mkdir -p /opt/vps-apps && cd /opt/vps-apps
-curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz
-mv "vps-apps-$VERSION" "$VERSION"
+if [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]]; then
+  mkdir -p /opt/vps-apps && cd /opt/vps-apps &&
+    curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz &&
+    mv "vps-apps-$VERSION" "$VERSION" && echo "downloaded $VERSION"
+else
+  echo "could not read the stable commit; stop here and try again" >&2
+fi
 
 (umask 077; printf '%s' 'your-admin-password' > /root/admin-password)
 
@@ -60,7 +82,7 @@ Arguments:
 | Argument | Meaning |
 | --- | --- |
 | `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `ghrunner` or `glrunner` |
-| `--host` | A domain name for this server. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
+| `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
 | `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant and PostgreSQL have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and PostgreSQL's password are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
@@ -107,15 +129,15 @@ The recipe is a POSIX `sh` script, written for [Virtualizor](https://www.virtual
 | `{{root_pass}}` | The password chosen for the server, which becomes the content of `--password-file` |
 | `{{username}}` | The customer's email, which becomes `--admin-email` when it is a plain address |
 
-The recipe itself needs no internet and installs nothing. It writes those values to root-only files and leaves a systemd timer behind. The timer runs a bootstrap that gets the code and runs `install.sh` from it with the arguments above and the server's own public IPv4 address (on a server with a second, private network card, the public one). A failed run is tried again every minute, for up to 45 minutes or 30 attempts. When the install is ready, or when it gives up, the bootstrap destroys the password file and switches the timer off.
+The recipe itself needs no internet and installs nothing. It writes those values to root-only files and leaves a systemd timer behind. The timer runs a bootstrap that downloads the code and runs `install.sh` from it, with the arguments above and the server's own public IPv4 address (on a server with a second, private network card, the public one). A failed run is tried again every minute, for up to 45 minutes or 30 attempts. When the install is ready, or when it gives up, the bootstrap destroys the password file and switches the timer off.
 
-How the server gets the code: on its first attempt the bootstrap asks GitHub which commit the `stable` branch points at, keeps the answer in `/var/lib/vps-apps/commit`, and downloads that commit. Every later attempt on the same server installs the same commit, even if `stable` moves in the meantime, so one server never mixes two releases. The code lands in `/opt/vps-apps/<commit>`, and `/opt/vps-apps/current` points at it, so the directory name tells which release a server runs. A recipe rendered with `--version <full commit sha>` installs that commit instead and never asks GitHub about `stable`; recipes rendered that way before the `stable` branch existed keep working as they did.
+On its first attempt the bootstrap asks GitHub which commit the `stable` branch points at, and every later attempt on the same server installs that same commit, even if `stable` moves in the meantime. As with an install by hand, the code lands in `/opt/vps-apps/<commit>` and `/opt/vps-apps/current` points at it. A recipe rendered with `--version <full commit sha>` installs that commit instead.
 
 So a new release needs no change in the panel: once a commit is on `stable`, every server created after that installs it. The recipe text changes only when the recipe itself must change, which is rare (see [CONTRIBUTING.md](CONTRIBUTING.md#releases-and-the-first-boot-recipe)). Servers already installed keep the code they were installed with until [they are moved](#move-a-server-to-newer-code).
 
-The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (GitHub could not say which commit is on `stable`, or the commit could not be downloaded), `failed:args` (a value from the panel is not valid, or `install.sh` does not know the app), `failed:os` (not Ubuntu 24.04), `failed:timeout` and `failed:install` (an attempt failed before any step said why). A `failed` status can still turn into `ready` while the bootstrap retries.
+The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (GitHub could not say which commit is on `stable`, or the commit could not be downloaded), `failed:args` (a value from the panel is not valid, the server has no IPv4 address yet, or `install.sh` does not know the app), `failed:os` (not Ubuntu 24.04), `failed:timeout` and `failed:install` (an attempt failed before any step said why). A `failed` status can still turn into `ready` while the bootstrap retries. [Troubleshoot an install](#troubleshoot-an-install) says where to look when it does not.
 
-When the bootstrap is done, ready or failed for good, it writes `/var/lib/vps-apps/finished`, one line with the final status (`ready` or `failed:<reason>`). Software that runs as root can wait for that file (`/var/lib/vps-apps` is readable by root only). The bootstrap writes it through `lib/after-finish.sh` of the installed code, after the password is gone, with a timeout, and an error there changes nothing about the install. The file comes from the downloaded code, so a bootstrap that gives up before it has any code (`failed:download`, or `failed:args` for a panel value it refuses before the download) writes none: software that waits for it also needs a limit of its own, or stops waiting once `vps-apps-install.timer` is no longer active.
+When the bootstrap is done, ready or failed for good, it writes `/var/lib/vps-apps/finished`, for software on the server that waits for the install. It holds one line, `ready`, `failed:<reason>` or `unknown`, and only root can read it. A bootstrap that gives up before it has downloaded any code writes none, so such software also needs a time limit of its own, or stops waiting once `vps-apps-install.timer` is no longer active.
 
 Another provisioning system can run the same script if it fills in the three values first. That includes cloud-init user data, where the script also needs a `#!/bin/sh` first line. Only the Virtualizor path is tested here.
 
@@ -131,7 +153,7 @@ labels:
   caddy.reverse_proxy: "{{upstreams 3000}}"
 ```
 
-The landing page walks through it step by step: a folder for the app, a `compose.yml` in it with `restart: unless-stopped` so the app starts again after a reboot, then `docker compose up -d`. `rc status` lists your containers next to the server's own and marks the ones that stopped, and `rc logs <container>` follows one container's logs.
+The landing page walks through it step by step: a folder for the app, a `compose.yml` in it with `restart: unless-stopped` so the app starts again after a reboot, then `docker compose up -d`. `rc status` lists your containers next to the server's own and marks the ones that stopped, and `rc logs <container>` follows one container's logs. A port a container publishes stays closed from outside until you open it with `rc port open <port>`.
 
 ### n8n
 
@@ -150,7 +172,9 @@ Add more domains with `rc domain add <domain>`. The newest one becomes n8n's mai
 
 On a server installed before n8n ran on UTC, schedules move from America/New_York to UTC once `rc update` recreates n8n: a workflow set to run at 09:00 then runs at 09:00 UTC. A workflow with its own time zone in its settings keeps it.
 
-`rc update` keeps n8n on the major version it runs, because n8n's database migrations only go forward. When `stable` moves to a new major version, n8n moves to the newest release of its current major instead, and `rc update` says so. If that release cannot be found, n8n keeps its current image. Moving to a new major version with `rc` is not supported yet.
+`rc update` keeps n8n on the major version it runs, because n8n's database migrations only go forward. When `stable` moves to a new major version, n8n moves to the newest release of its current major instead, and `rc update` says so. If that release cannot be found, n8n keeps its current image. `rc` does not move n8n to a new major version.
+
+n8n's own database is PostgreSQL 16 (the `16-alpine` tag), and `rc update` keeps it on 16; it is part of the n8n app, separate from the [PostgreSQL app](#postgresql). The database password, n8n's encryption key and the Valkey password are generated on the server once and stay there. Back up the `vps-apps-n8n_n8n_data` and `vps-apps-n8n_postgres_data` volumes.
 
 ### nextcloud
 
@@ -172,7 +196,7 @@ The overview still shows that no default phone region is set: that is your choic
 
 Add more domains with `rc domain add <domain>`. Nextcloud trusts and serves every name, and the newest one becomes the address in the links that background jobs write (`overwrite.cli.url`).
 
-Nextcloud runs from its `34-apache` tag. `rc update` moves it to the newest 34.x release and never to another major version, because Nextcloud upgrades one major version at a time. Back up the `vps-apps-nextcloud_nextcloud_data` and `vps-apps-nextcloud_postgres_data` volumes.
+Nextcloud runs from its `34-apache` tag. `rc update` moves it to the newest 34.x release and never to another major version, because Nextcloud upgrades one major version at a time. Its own database is PostgreSQL 16 (the `16-alpine` tag), which `rc update` keeps on 16, separate from the [PostgreSQL app](#postgresql). Back up the `vps-apps-nextcloud_nextcloud_data` and `vps-apps-nextcloud_postgres_data` volumes.
 
 ### forgejo
 
@@ -217,7 +241,7 @@ Forgejo Actions is on, but Forgejo does not run the jobs itself: a workflow wait
 
 Add more domains with `rc domain add <domain>`. The newest one becomes Forgejo's main address, used in links and clone URLs, and every earlier name keeps working.
 
-Forgejo runs from its `15-rootless` tag, the long-term support release (supported until July 2027), and `rc update` keeps it on 15. Back up the `vps-apps-forgejo_forgejo_data` volume.
+Forgejo runs from its `15-rootless` tag, the long-term support release, which Forgejo's release schedule supports until July 2027, and `rc update` keeps it on 15. Back up the `vps-apps-forgejo_forgejo_data` volume.
 
 ### wordpress
 
@@ -373,7 +397,7 @@ Qdrant, the vector database, with its REST API and its web dashboard at `https:/
 
 The key is on the [server page](#the-server-page) at `https://<your host>/_server/`, behind a login with the server's root password: it shows the REST address, the key with a copy button, short examples for curl, Python (`qdrant-client`) and JavaScript (`@qdrant/js-client-rest`) that read the key from the `QDRANT_API_KEY` environment variable, and a link to the dashboard. Opening `https://<your host>/` in a browser takes you there (a browser says it is opening a page; one too old to say so gets Qdrant's answer, and `/_server/` works all the same); an API client asking `/` for Qdrant's version gets Qdrant's answer as before, whatever its `Accept` header, and every other path is Qdrant's own. The key is also in `/root/vps-apps-credentials.txt`, which only root can read, for SSH (`cat /root/vps-apps-credentials.txt`).
 
-The server page and Qdrant's dashboard share one address, `https://<your host>`, so the browser treats them as one site. The page keeps other sites from opening it in a window they control or loading it, but a script running on that address could still open the login page or draw a fake one there, for example through a flaw in the dashboard, which shows data stored in Qdrant. So type the root password only on a page you opened yourself at `https://<your host>/_server/`, never on one a link or the dashboard opened for you. A separate address for the page is planned.
+The server page and Qdrant's dashboard share one address, `https://<your host>`, so the browser treats them as one site. The page keeps other sites from opening it in a window they control or loading it, but a script running on that address could still open the login page or draw a fake one there, for example through a flaw in the dashboard, which shows data stored in Qdrant. So type the root password only on a page you opened yourself at `https://<your host>/_server/`, never on one a link or the dashboard opened for you.
 
 **Make a new API key** on the page replaces the key: the server writes a new one into Qdrant's settings, the credentials file and the page, restarts Qdrant and proves that the new key opens it and the old one no longer does; if Qdrant does not take the new key, it keeps the old one and the page says so. Every app that uses the old key, and every access token made with it, stops working until you give it the new one.
 
@@ -403,6 +427,8 @@ Apps on the same server connect like any other client, to the server's name over
 `admin` can make an account for each of your apps, a read-only one for reports, for example: they log in over TLS with their password, as `admin` does. In a database `admin` creates, enable pgvector over SSH with `rc psql -d <database> -c 'CREATE EXTENSION vector'`; `vector` is not a trusted extension, so `admin` cannot enable it itself.
 
 **Make a new password** on the page replaces the password of `admin`: the server makes a new one, puts it in force, and proves that it opens `app` over TLS and that the old one no longer does; if it cannot prove that, `admin` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. If you change the password of `admin` yourself (`ALTER ROLE` or psql's `\password`), the server leaves it as it is: the page and the credentials file keep showing the old one, and after the next reboot the page says that it no longer opens the database. Make a new password on the page to get back to one the page shows.
+
+The installer opens port 5432 in the firewall to every address, over IPv4 and IPv6, so anyone on the internet can reach PostgreSQL's TLS handshake and try a password. When no client outside the server needs it, close the port with `rc port close 5432`; `rc port open 5432` opens it again, and `rc update` leaves your choice as it is. The firewall opens a port to everyone or to no one: it cannot let in only some addresses.
 
 The connection rules, `/opt/vps-apps-data/postgresql/hba/pg_hba.conf`, belong to the app, and `rc update` writes them again, so a change made there does not last. They let every account but `postgres` log in over TLS with its password, from any address.
 
@@ -451,9 +477,9 @@ Qdrant, PostgreSQL and the runner apps serve a page of their own, for what the a
 
 - **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
 - **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
-- **IPv6 visitors.** The limit counts each visitor's own address, which the page gets from the proxy. The proxy's network carries IPv4 only for now, so a visitor who reaches the server over IPv6 arrives through Docker's relay with one address shared by every IPv6 visitor: they all count as one, and five wrong passwords over IPv6 lock out everyone who comes over IPv6 (IPv4 visitors are not affected). The fix, a proxy network with IPv6, so that an IPv6 visitor counts by its own /64, is the next change to the base layer.
+- **IPv6 visitors.** The limit counts each visitor's own address, which the page gets from the proxy. The proxy's network carries IPv4 only, so every visitor who reaches the server over IPv6 counts as one address, and five wrong passwords over IPv6 lock out everyone who comes over IPv6 (IPv4 visitors are not affected). See [IPv6 visitors share one address](#ipv6-visitors-share-one-address) for the way around it.
 - **The session.** A login gives a session cookie (HttpOnly, Secure, SameSite=Strict). It ends after 30 minutes without a click, after 12 hours in all, at **Log out**, when the page restarts, and within 5 minutes once root's password changes or `vps-apps-auth` restarts. Every form carries a value that ties it to your session.
-- **What checks the password.** The page itself never sees a password hash and never has root rights: it runs as an unprivileged user in a container with a read-only file system and no capabilities, and asks `vps-apps-auth`, a small service on the server, whether the password is root's. That service reads root's hash from `/etc/shadow` for every check, runs as its own user with read access to `/etc/shadow` only, has no network at all, and answers on a socket only the page and root can reach. Its code is a root-owned copy in `/usr/local/lib/vps-apps-auth`, which the install and `rc update` refresh. It logs the time, the client address and the result, never a password.
+- **What checks the password.** The page itself never sees a password hash and never has root rights: it runs as an unprivileged user in a container with a read-only file system and no capabilities, and asks `vps-apps-auth`, a small service on the server, whether the password is root's. That service runs as its own user, which may read the password hashes in `/etc/shadow` and has no other special rights, has no network, and answers on a socket that only the page and root can reach. Its code is a copy that root owns. It logs the time, the client address and the result, never a password.
 
 ## The `rc` command
 
@@ -464,7 +490,7 @@ rc update                       refresh each image to its tag's newest digest an
 rc restart                      restart the app's containers and wait until the app answers
 rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc psql [args]                  PostgreSQL only: run psql on the server as the superuser, postgres
-rc port open <port>[/tcp|/udp]  open a port (SSH, 80 and 443 are always open)
+rc port open <port>[/tcp|/udp]  open a port to every address (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
@@ -476,11 +502,11 @@ On the Docker server, extra domains go on your own containers with the labels ab
 
 ## How it works
 
-The installer runs a fixed list of steps: network (an IPv6 gateway outside the server's own prefix gets the on-link flag it needs, at install and at every boot, so IPv6 works), packages, swap, kernel settings, Docker, firewall, proxy, SSH, login message, then the app. Each finished step leaves a marker, so a second run picks up where the first one stopped.
+The installer runs a fixed list of steps: network, packages, swap, kernel settings, Docker, firewall, proxy, SSH, login message, then the app. Each finished step leaves a marker, so a second run picks up where the first one stopped. The network step makes IPv6 work, at install and at every boot, on servers whose IPv6 gateway lies outside the server's own prefix, as some hosting panels set it up.
 
-A package upgrade never restarts the installer. needrestart, which restarts services after a library upgrade, leaves the installer, the runner registrations, Qdrant's new API key, PostgreSQL's new password, its check at boot and its certificate sync, and the weekly Docker prune alone (`/etc/needrestart/conf.d/vps-apps.conf`), and the installer's own apt runs leave the service restarts they call for to the next apt run outside the installer that installs or upgrades a package, for example unattended-upgrades on a day it installs an update. Until then, a service that uses a library the install upgraded keeps the old copy.
+A package upgrade never restarts the installer, even one that unattended-upgrades or another process runs during the install, and it never restarts the few vps-apps services that must not be cut short either (`/etc/needrestart/conf.d/vps-apps.conf`). Services that use a library the install upgraded are restarted at the next package upgrade, for example when the automatic security updates next install one.
 
-Images are pinned by digest at install. `rc update` looks each image's tag up again and moves to the digest it points to now, so the proxy stays on its pinned release tag and Postgres on version 16, while n8n follows its `stable` tag within its major version. On n8n, the database password, the encryption key and the Valkey password are generated on the server, once, and stay there. On an n8n server installed by an earlier release, `rc update` also adds the settings that release did not have to the `.env`, and keeps every value already there. App data and the proxy's certificates live in Docker named volumes, so back those up.
+Images are pinned by digest at install. `rc update` looks up the tag of each image, the app's and the proxy's, and moves to the digest that tag points to now. The proxy, Caddy, runs from a fixed release tag, so it changes only when that release's image is rebuilt; the Docker socket proxy beside it follows its `latest` tag. Each app's section says which tag the app follows and how far `rc update` moves it. App data and the proxy's certificates live in Docker named volumes, so back those up.
 
 ### IPv6 visitors share one address
 
@@ -492,12 +518,15 @@ A server keeps the code it was installed with. To move it to the release on `sta
 
 ```bash
 VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
-echo "$VERSION"   # 40 hex characters
-cd /opt/vps-apps
-curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz
-mv "vps-apps-$VERSION" "$VERSION"
-ln -sfn "/opt/vps-apps/$VERSION" /opt/vps-apps/current
-rc update
+if [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]]; then
+  cd /opt/vps-apps &&
+    curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz &&
+    mv "vps-apps-$VERSION" "$VERSION" &&
+    ln -sfn "/opt/vps-apps/$VERSION" /opt/vps-apps/current &&
+    rc update
+else
+  echo "could not read the stable commit; nothing changed, try again" >&2
+fi
 ```
 
 Run `rc update` in the same session, right after the link: it adds the settings the newer code needs to the app's `.env` (a pro n8n server needs them before `rc status` or `rc logs` work again), then updates the images. This moves `rc` and the app to the new code; the installer's base steps do not run again.
@@ -506,7 +535,7 @@ On a Forgejo server installed by an earlier release, once `rc update` has run, y
 
 ## Made for RareCloud
 
-RareCloud sells these servers ready-made: you order one and it installs itself, with your HTTPS link ready. [Have a look](https://rarecloud.io/one-click-apps/?utm_source=github&utm_medium=readme&utm_campaign=vps-apps).
+RareCloud sells these servers ready-made: you order one with an app, the first-boot recipe runs this installer from the `stable` branch, and the server is ready with your HTTPS link. [Have a look](https://rarecloud.io/one-click-apps/?utm_source=github&utm_medium=readme&utm_campaign=vps-apps).
 
 ## Contributing
 

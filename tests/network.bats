@@ -487,7 +487,7 @@ PY
     grep -qxF -- "$line" "$f"
   done
   refute_grep -q '^RemainAfterExit=yes' "$f"
-  # The node-side hook's unit does the same job in the same guests: never both on the file at once.
+  # A unit the provider's host may install does the same job: never both on the file at once.
   # The ordering is in [Unit], and does nothing when that unit is absent.
   [ "$(sed -n '/^\[Unit\]$/,/^\[/p' "$f" | grep -cxF 'After=rarecloud-ipv6-onlink.service')" -eq 1 ]
 }

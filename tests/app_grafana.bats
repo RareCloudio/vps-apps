@@ -558,7 +558,7 @@ env_get() {
   refute_grep -qE 'BRUTE_FORCE' "$APP_DIR"/compose*.yml
 }
 
-@test "the memory limits keep the stack inside the 2 GB plan" {
+@test "the memory limits keep the stack inside a 2 GB server" {
   total=0
   for m in $(sed -n 's/^    mem_limit: \([0-9]*\)m$/\1/p' "$APP_DIR/compose.yml"); do
     total=$((total + m))

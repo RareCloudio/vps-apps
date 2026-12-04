@@ -120,7 +120,7 @@ glr_hold_major() {
 }
 
 # glr_concurrent: how many jobs run at once: one for every 2 GB of memory, at most one per CPU, at
-# least one. On the 2 GB minimum plan that is one, so a job has the memory to itself.
+# least one. On a 2 GB server that is one, so a job has the memory to itself.
 glr_concurrent() {
   local kib cpus n
   kib="$(awk '$1 == "MemTotal:" { print $2; exit }' "$(p /proc/meminfo)" 2>/dev/null)"

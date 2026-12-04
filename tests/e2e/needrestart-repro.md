@@ -14,8 +14,10 @@ The new run waited for the dpkg lock, which the apt run that called needrestart 
 moved until the 600 second lock wait or the bootstrap's time budget ran out.
 
 The fix: `/etc/needrestart/conf.d/vps-apps.conf` (from `base/files/needrestart-vps-apps.conf`) tells
-needrestart never to restart the installer, the runner registration units and the weekly prune. The
-recipe writes it before it starts the installer, and `install.sh` and `rc update` write it again.
+needrestart never to restart the installer and the other units that must not be cut short (the runner
+registrations, Qdrant's new API key, PostgreSQL's certificate sync, new password and boot check, and
+the weekly prune). The recipe writes it before it starts the installer, and `install.sh` and
+`rc update` write it again.
 
 ## Run
 

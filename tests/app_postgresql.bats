@@ -816,7 +816,7 @@ setting_named() {
 }
 
 @test "memory settings round down to whole MB" {
-  # A plan sold as 2 GB reports a little less than 2 GiB.
+  # A server sold as 2 GB reports a little less than 2 GiB.
   mem_total 2014352
   app_prepare
   grep -qxF 'PG_SHARED_BUFFERS=491MB' "$DATA/.env"

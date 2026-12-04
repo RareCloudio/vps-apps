@@ -15,7 +15,7 @@ details to yourself until a fix is out.
 
 A useful report says:
 
-- the commit you tested (`readlink /opt/vps-apps/current` on the server shows it; on a hand install, `git rev-parse HEAD` in your clone);
+- the commit you tested (`readlink /opt/vps-apps/current` on the server shows it, or `git rev-parse HEAD` in a clone);
 - the app, and the mode for n8n;
 - the steps that reproduce it, and what an attacker gets;
 - a proof of concept, if you have one.
@@ -32,7 +32,7 @@ The code in this repository:
 - each app's setup (`apps/`): how it creates the admin account, keeps sign-up closed, stores its
   secrets and is put on the internet, its compose files, and the server page (`apps/_page-common/`:
   its login, the root password check and its limit on wrong passwords, and the pages of the runner
-  apps and Qdrant);
+  apps, Qdrant and PostgreSQL);
 - the first-boot recipe (`recipe/`, `bin/render-recipe`) and the bootstrap it installs;
 - this repository's CI (`.github/workflows/`), since its code runs as root on servers.
 
@@ -45,8 +45,8 @@ files).
 ## What is not
 
 The apps and tools we install are their own projects: n8n, Nextcloud, Forgejo, WordPress, Uptime
-Kuma, Grafana, Loki, Prometheus, Open WebUI, Qdrant, the GitHub Actions runner, GitLab Runner,
-Docker, Caddy, Ubuntu and the rest. Please report their vulnerabilities to them.
+Kuma, Grafana, Loki, Prometheus, Open WebUI, Qdrant, PostgreSQL and pgvector, the GitHub Actions
+runner, GitLab Runner, Docker, Caddy, Ubuntu and the rest. Please report their vulnerabilities to them.
 
 If an upstream problem can only be reached because of how we set the app up, for example a setting
 we turn on or a port we open, that part is ours. Tell us.

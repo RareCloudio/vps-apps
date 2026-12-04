@@ -65,7 +65,7 @@ and `rc` load `apps/<slug>/app.sh` only for a slug on their allowlist.
 | `app.sh` | The hooks below. It is sourced by `install.sh` and by `rc`, never executed. Start it with a comment that explains the order that keeps the app safe, as the existing apps do |
 | `compose.yml` | The stack with `name: vps-apps-<slug>`. Each image is `${<NAME>_IMAGE:-repo:tag}`. No caddy labels, and nothing published except on `127.0.0.1` (as Grafana does for its Prometheus). Data lives in named volumes |
 | `compose.setup.yml` | Used until the app is exposed: publishes the app's port on `127.0.0.1` only, so `app_create_admin` can reach it and nobody else can. An app with nothing to set up first can skip it (the runner apps do) |
-| `compose.expose.yml` | Used once the app is exposed: joins the external `web` network and carries the two caddy labels (below). No public port, unless `app_expose` opens it in the firewall (as Forgejo does with 2222) |
+| `compose.expose.yml` | Used once the app is exposed: joins the external `web` network and carries the two caddy labels (below). No public port, unless `app_expose` opens it in the firewall (as Forgejo does with 2222 and PostgreSQL with 5432) |
 | `env.tmpl` | The app's `.env`, with `@KEY@` placeholders that `app_prepare` fills in: the image pairs, generated secrets and `VA_SITE_ADDRS="@VA_SITE_ADDRS@"` |
 | anything else | Config files the app mounts. `app_prepare` copies them under `/opt/vps-apps-data/<slug>/` and compose mounts them read-only (see `apps/grafana/`) |
 
@@ -88,11 +88,12 @@ The contract is described at the top of `apps/docker/app.sh` and in `rc_load_app
 | `app_create_admin <pwfile>` | step `app_create_admin` | Creates the first account from the password file, over loopback. Where the app allows it, it then logs in with that password, so a retry after the account was made passes only when the password opens it |
 | `app_expose` | step `app_expose` | Refuses unless the app is safe to put on the internet, then writes the marker `exposed`, calls `set_site_mode app` and starts the stack with `compose.expose.yml`. When that start fails, it takes the stack down, removes the marker and calls `set_site_mode failed` |
 | `app_ready_check` | `install.sh`, after the steps | Returns 0 when the app answers healthy over HTTPS on its own name: `curl --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/..."` |
+| `app_restart_check` | `rc restart`, optional | One try of a readiness check that needs no password file, since `rc` has none; `rc restart` repeats it until its wait ends. Define it when `app_ready_check` logs in with the install password, or would fail once the customer changed a password (`postgresql`). Without it, `rc restart` waits for `app_ready_check` (for the runner apps, for their page to answer) |
 | `app_compose_files` | `rc`, and every hook through `compose_run` | Prints the compose files in use, one absolute path per line: the expose file only once the marker exists |
 | `app_domain_added <domain>` | `rc domain add` | Applies `/etc/vps-apps/domains` to `VA_SITE_ADDRS` (and to any URL setting the app has), then recreates the app |
 | `app_domain_check <domain>` | `rc domain add`, optional | Returns 1 with a message when the app takes no extra domain (`docker`, `wordpress`) |
-| `app_fill_env <env>` | `rc update`, optional | Adds to the `.env` what a newer release of the app needs, keeping every value (`n8n`) |
-| `app_update_env <env> <out>` | `rc update`, optional | Writes what the `.env` becomes, for an app whose tag alone cannot keep it on one major version (`n8n`, `grafana`, `glrunner`). Without it, `rc update` re-resolves every image from its tag |
+| `app_fill_env <env>` | `rc update`, optional | Adds to the `.env` what a newer release of the app needs, keeping every value (`n8n`, `forgejo`, `wordpress`, `qdrant`) |
+| `app_update_env <env> <out>` | `rc update`, optional | Writes what the `.env` becomes, for an app whose tag alone cannot keep it on one major version or one release line (`n8n`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `glrunner`). Without it, `rc update` re-resolves every image from its tag |
 | `app_update_host` | `rc update`, optional, first | Brings what the app keeps on the host (users, systemd units) up to what this code needs, on a server installed by an earlier release (the server page's apps). A failure stops `rc update` before anything else changes |
 | `app_update_check` | `rc update`, optional, last | Proves, once everything is up, that the app is still safe to face the internet (the server page's login). On a failure it leaves the app closed (the page stopped), and `rc update` fails |
 | `app_status` | `rc status`, optional, last | Prints the app's own lines after its containers, for what the customer must see on the server (`postgresql`: when its TLS certificate expires, with a warning under 14 days). Its failure does not fail `rc status` |
@@ -122,14 +123,14 @@ display name (usage text, README prose). They are:
 | `tests/recipe.bats` | The two strings and the loop in "render-recipe names every app", and a `renders_and_installs <slug>` test |
 | `tests/rc.bats` | A `loads_app <slug>` test, a `motd_for <slug>` test for your login hint, and the loop in "the motd points to the credentials file before any login hint" |
 | `tests/e2e/vps-smoke.sh` | The `--app` allowlist, the usage text, the default checks, `app_health_path` and `app_health_ok`, and a check of the app's own (step 7), with its place in `ORDER`, `name_of` and `func_of`. A new check number also needs the `--checks` number filter and its message ("takes numbers from 1 to N"). When the app's main compose service is not named after the slug, map it in the domain check (check 7), as `uptime-kuma` is; when the app refuses extra domains (an `app_domain_check` that says no, as `docker` and `wordpress` do), give it a refusal branch in `check_7_domain` like theirs |
-| `base/files/needrestart-vps-apps.conf`, `tests/needrestart.bats` | Only when the app installs a systemd unit of its own (as the runners and Qdrant do): give it a decision in the test's `UNITS` table, and exclude it in the conf file when a restart would hurt (it runs apt, or uses a one-time request). The inventory test fails until every `vps-apps-*.service` has a decision |
+| `base/files/needrestart-vps-apps.conf`, `tests/needrestart.bats` | Only when the app installs a systemd unit of its own (as the runners, Qdrant and PostgreSQL do): give it a decision in the test's `UNITS` table, and exclude it in the conf file when a restart would hurt (it runs apt, or uses a one-time request). The inventory test fails until every `vps-apps-*.service` has a decision |
 | `tests/e2e/README.md` | The usage line, the checks table, the health pages, the default checks and a line to run the app |
-| `README.md` | The first paragraph, the `--app` and `--password-file` rows, and the app's own section (step 5) |
+| `README.md` | The first paragraph, the apps table at the top (with a link to the app's section), the `--app` and `--password-file` rows, and the app's own section (step 5) |
 
 ### The server page, for an app with no web login of its own
 
 Some apps have nothing to log in to on the web, or a secret the customer must see without a shell:
-Qdrant's API key, the runner's registration. Do not add a login of your own, and never basic auth with
+Qdrant's API key, PostgreSQL's password, the runner's registration. Do not add a login of your own, and never basic auth with
 the order password. Use the shared server page in `apps/_page-common/`:
 
 - `pagelib.py` gives a page its login form, sessions and CSRF. Subclass `pagelib.Handler`, set `title`
@@ -153,7 +154,7 @@ the order password. Use the shared server page in `apps/_page-common/`:
 - `app_expose` first checks that the password check answers (`page_auth_ready`), then refuses unless
   `page_login_enforced_inside` passes, and `app_ready_check` and
   `app_update_check` prove the login over HTTPS (`page_login_enforced_https`). Give the app's smoke
-  check the login through the form with `--root-password-file`, as checks 19, 20 and 22 do.
+  check the login through the form with `--root-password-file`, as checks 19, 20, 22 and 23 do.
 
 ### 5. Write the README section
 
@@ -203,7 +204,7 @@ details. In short:
 - The host name is `<ip-with-dashes>.sslip.io`, which shares one Let's Encrypt limit with everyone
   else, so keep the runs few.
 - Give your app a check of its own, the next free number, that logs in as the admin through the
-  proxy and proves that sign-up is closed (checks 14 to 20 show how). Then run the defaults:
+  proxy and proves that sign-up is closed (checks 14 to 23 show how). Then run the defaults:
 
 ```bash
 tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> --app <slug> \
@@ -229,11 +230,14 @@ These are what the existing apps do, and what review checks first.
    before exposing (`grafana_signup_closed`, the Forgejo and WordPress checks in the smoke test).
 3. **HTTPS through the proxy labels.** The app joins the `web` network and carries the `caddy`
    labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
-   terminates TLS itself.
+   terminates TLS itself on the web. The one exception is a protocol the proxy does not carry: PostgreSQL
+   serves TLS itself on 5432, with the certificate Caddy obtained for the server's name, copied to
+   it by a timer (`apps/postgresql/`).
 4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
-   `rc port open`. Databases and other internal services publish nothing, or only on `127.0.0.1`. An app that really needs
-   a public port opens it in `app_expose` through the firewall's own apply, as Forgejo does with
-   2222 (`forgejo_open_ssh_port`), and its README section says so.
+   `rc port open`. A database or other service that an app uses internally publishes nothing, or only
+   on `127.0.0.1`. An app that really needs a public port opens it in `app_expose` through the
+   firewall's own apply, as Forgejo does with 2222 (`forgejo_open_ssh_port`) and PostgreSQL with
+   5432 (`postgresql_open_port`), and its README section says so.
 5. **No secret in the repo or in a log.** Secrets are generated on the server in `app_prepare`
    (`openssl rand`) and kept in the 0600 `.env`. The admin password is read from the password file
    and reaches the app on stdin, from a 0600 file or in the environment of one `docker compose
@@ -324,7 +328,10 @@ hands over change only additively:
 - `install.sh` keeps its exit codes: 0 done, 1 retry, 2 bad arguments, 3 the wrong OS.
 - `VERSION` is `stable` or a 40 character commit, and both keep working.
 - The bootstrap runs `lib/after-finish.sh` from the installed code, when it exists, after the
-  password is shredded. Keep that file quick, local and safe to run twice.
+  password is shredded, with a timeout, and ignores its exit status. It writes
+  `/var/lib/vps-apps/finished` (`ready`, `failed:<reason>` or `unknown`), which software on the server
+  may wait for, so keep that file's name and format. Keep the script quick, local and safe to run
+  twice.
 - `tests/fixtures/` holds the exact text of a recipe that went into the panel (the docker one: the
   others differ only in `APP` and `MODE`), and `tests/recipe_contract.bats` runs its bootstrap
   against the current `install.sh`. A fixture stays while recipes rendered
