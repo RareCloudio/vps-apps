@@ -48,11 +48,11 @@ network:
       dhcp4: false
       dhcp6: false
       addresses:
-        - 85.121.55.177/24
+        - 198.51.100.177/24
         - 2a06:a880:0005:32c0:0000:0000:0000:0001/64
       routes:
         - to: 0.0.0.0/0
-          via: 85.121.55.1
+          via: 198.51.100.1
         - to: ::/0
           via: 2a06:a880:5::1
       nameservers:
@@ -184,12 +184,12 @@ network:
   ethernets:
     eth0:
       addresses:
-        - 85.121.55.177/24
+        - 198.51.100.177/24
       routes:
         - to: default
           via: 10.0.0.1
         - to: 0.0.0.0/0
-          via: 85.121.55.1
+          via: 198.51.100.1
 YAML
   keep_copies "$VIRT"
   network_step

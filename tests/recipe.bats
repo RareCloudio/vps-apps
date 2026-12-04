@@ -61,7 +61,7 @@ install_recipe() {
 
 @test "VA_IP is the address on the default route's interface" {
   install_recipe
-  grep -q '^VA_IP=85.121.120.207$' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  grep -q '^VA_IP=192.0.2.207$' "$VPS_APPS_ROOT/etc/vps-apps/env"
 }
 
 # ip_fixture <route default> <addr lines> <route get>: what `ip` answers, as on a real server.
@@ -342,7 +342,7 @@ refs_body() {
   install_recipe
   run bootstrap
   [ "$status" -eq 0 ]
-  grep -q -- "--app docker --host h1.example.com --ip 85.121.120.207 --password-file $VPS_APPS_ROOT$pw_file\$" "$STUB_TMP/install.log"
+  grep -q -- "--app docker --host h1.example.com --ip 192.0.2.207 --password-file $VPS_APPS_ROOT$pw_file\$" "$STUB_TMP/install.log"
   grep -q "codeload.github.com/RareCloudio/vps-apps/tar.gz/$SHA" "$STUB_TMP/curl.log"
   [ ! -e "$VPS_APPS_ROOT$pw_file" ]
   grep -qx 'disable --now vps-apps-install.timer' "$STUB_TMP/systemctl.log"
@@ -630,7 +630,7 @@ APP=n8n' run_recipe 'Secret9A' --app docker
   sed -i 's/^VA_IP=.*/VA_IP=/' "$VPS_APPS_ROOT/etc/vps-apps/env"
   run bootstrap
   [ "$status" -eq 0 ]
-  grep -q -- "--ip 85.121.120.207 " "$STUB_TMP/install.log"
+  grep -q -- "--ip 192.0.2.207 " "$STUB_TMP/install.log"
 }
 
 @test "no IP at all is a retryable attempt and does not end the budget" {
@@ -790,7 +790,7 @@ APP=n8n' run_recipe 'Secret9A' --app docker
   printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$VPS_APPS_ROOT/etc/os-release"
   # The real install.sh as the bootstrap runs it, with the IP the bootstrap detected in memory. The
   # first step is stubbed to fail, so nothing else runs.
-  run bash -c '. "$1"; load_code() { base_network() { return 1; }; }; main --app docker --host h1.example.com --ip 85.121.120.207 --password-file "$2"' \
+  run bash -c '. "$1"; load_code() { base_network() { return 1; }; }; main --app docker --host h1.example.com --ip 192.0.2.207 --password-file "$2"' \
     _ "$BATS_TEST_DIRNAME/../install.sh" "$VPS_APPS_ROOT$pw_file"
   [ "$status" -eq 1 ]
   cmp "$VPS_APPS_ROOT/etc/vps-apps/env" "$BATS_TEST_TMPDIR/env.before"
@@ -799,7 +799,7 @@ APP=n8n' run_recipe 'Secret9A' --app docker
   [[ "$output" == *"Host:   https://h1.example.com"* ]]
   run bootstrap
   [ "$status" -eq 0 ]
-  grep -q -- "--ip 85.121.120.207 " "$STUB_TMP/install.log"
+  grep -q -- "--ip 192.0.2.207 " "$STUB_TMP/install.log"
 }
 
 @test "a final failure asks install.sh to show the failed page; a retryable one does not" {

@@ -11,9 +11,9 @@ answer() {
   if [ -f "$STUB_TMP/$1" ]; then cat "$STUB_TMP/$1"; else printf '%s\n' "$2"; fi
 }
 case "$*" in
-  "-4 route show default") answer ip_route_default "default via 85.121.120.1 dev eth0 proto static" ;;
+  "-4 route show default") answer ip_route_default "default via 192.0.2.1 dev eth0 proto static" ;;
   "-4 -o addr show scope global")
-    answer ip_addr '2: eth0    inet 85.121.120.207/24 brd 85.121.120.255 scope global eth0\       valid_lft forever preferred_lft forever'
+    answer ip_addr '2: eth0    inet 192.0.2.207/24 brd 192.0.2.255 scope global eth0\       valid_lft forever preferred_lft forever'
     ;;
   "-6 route show default") [ -e "$STUB_TMP/ip6_none" ] || echo "default via fe80::1 dev eth0 proto ra metric 1024 pref medium" ;;
   "-6 route replace "*)
@@ -22,5 +22,5 @@ case "$*" in
       exit 2
     fi
     ;;
-  *) answer ip_route_get "1.1.1.1 via 85.121.120.1 dev eth0 src 85.121.120.207 uid 0" ;;
+  *) answer ip_route_get "1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.207 uid 0" ;;
 esac
