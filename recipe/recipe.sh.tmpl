@@ -296,6 +296,10 @@ fi
 # stable_commit: the commit the stable branch points at, asked of GitHub once and kept in
 # COMMIT_FILE (0644, replaced by a rename). A kept value that is not 40 hex is asked again. A
 # failed or odd answer is a download failure, retried like one.
+# The question goes to git's ref advertisement (what git clone reads first), not to the GitHub API:
+# the API allows 60 unauthenticated requests an hour per address, and an exact ref name is
+# matched. Each ref is a line "<4 hex length><40 hex commit> <ref>". The first ref line carries the
+# capabilities after a NUL (tr ends the line there) and follows the "0000" flush without a newline.
 commit_re='^[0-9a-f]{40}$'
 stable_commit() {
   local kept="" answer tmp
@@ -304,8 +308,10 @@ stable_commit() {
     COMMIT="$kept"
     return 0
   fi
-  if ! answer="$(curl -fsSL --retry 2 --max-time 30 -H 'Accept: application/vnd.github.sha' \
-    https://api.github.com/repos/RareCloudio/vps-apps/commits/stable)" ||
+  if ! answer="$(curl -fsSL --retry 2 --max-time 30 \
+    'https://github.com/RareCloudio/vps-apps.git/info/refs?service=git-upload-pack' |
+    tr '\000' '\n' |
+    sed -n 's/^\(0000\)\{0,1\}[0-9a-f]\{4\}\([0-9a-f]\{40\}\) refs\/heads\/stable$/\2/p')" ||
     ! [[ "$answer" =~ $commit_re ]]; then
     echo "vps-apps-bootstrap: could not look up the stable commit" >&2
     return 1

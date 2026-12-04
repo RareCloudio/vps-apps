@@ -41,7 +41,7 @@ There are two ways to use it. [Run it](#run-it) by hand on a server you already 
 On any Ubuntu 24.04 server, as root. Releases are the commits of the `stable` branch. Download the one it points at now, by its full commit SHA, so the code's directory says which release the server runs:
 
 ```bash
-VERSION="$(curl -fsSL -H 'Accept: application/vnd.github.sha' https://api.github.com/repos/RareCloudio/vps-apps/commits/stable)"
+VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
 echo "$VERSION"   # 40 hex characters
 mkdir -p /opt/vps-apps && cd /opt/vps-apps
 curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz
@@ -491,7 +491,7 @@ The proxy's Docker network is IPv4 only. Docker passes a connection that arrives
 A server keeps the code it was installed with. To move it to the release on `stable` now, as root:
 
 ```bash
-VERSION="$(curl -fsSL -H 'Accept: application/vnd.github.sha' https://api.github.com/repos/RareCloudio/vps-apps/commits/stable)"
+VERSION="$(git ls-remote https://github.com/RareCloudio/vps-apps refs/heads/stable | cut -f1)"
 echo "$VERSION"   # 40 hex characters
 cd /opt/vps-apps
 curl -fsSL "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/$VERSION" | tar -xz

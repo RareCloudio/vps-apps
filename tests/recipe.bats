@@ -187,18 +187,63 @@ run_stable_recipe() {
   refute_grep -qE '[0-9a-f]{40}' "$BATS_TEST_TMPDIR/a.sh"
 }
 
+REFS_URL='https://github.com/RareCloudio/vps-apps.git/info/refs?service=git-upload-pack'
+
+# refs_body <lines...>: an advertisement in GitHub's format with these ref lines ("<sha> <ref>"); the
+# first one carries the capabilities after a NUL, as the first ref line of a real one does.
+refs_body() {
+  local line first=1 caps='multi_ack thin-pack side-band ofs-delta agent=git/github-0000'
+  {
+    printf '001e# service=git-upload-pack\n0000'
+    for line in "$@"; do
+      if [ "$first" = 1 ]; then
+        printf '%04x%s\0%s\n' $((${#line} + ${#caps} + 6)) "$line" "$caps"
+        first=0
+      else
+        printf '%04x%s\n' $((${#line} + 5)) "$line"
+      fi
+    done
+    printf '0000'
+  } >"$STUB_TMP/refs_body"
+}
+
 @test "stable: the bootstrap resolves the branch once, keeps the commit and installs that commit" {
   run_stable_recipe --app docker
   grep -qx 'VERSION=stable' "$VPS_APPS_ROOT/etc/vps-apps/env"
   run bootstrap
   [ "$status" -eq 0 ]
-  grep -q 'https://api.github.com/repos/RareCloudio/vps-apps/commits/stable' "$STUB_TMP/curl.log"
-  grep -q 'Accept: application/vnd.github.sha' "$STUB_TMP/curl.log"
+  grep -qF "$REFS_URL" "$STUB_TMP/curl.log"
+  refute_grep -q 'api.github.com' "$STUB_TMP/curl.log"
   grep -q "codeload.github.com/RareCloudio/vps-apps/tar.gz/$STABLE\$" "$STUB_TMP/curl.log"
   [ "$(cat "$VPS_APPS_ROOT$STATE/commit")" = "$STABLE" ]
   [ "$(stat -c %a "$VPS_APPS_ROOT$STATE/commit")" = 644 ]
   [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$STABLE" ]
   grep -q -- "--app docker --host h1.example.com " "$STUB_TMP/install.log"
+}
+
+@test "stable: the branch is found as the first ref line too, with the capabilities after it" {
+  run_stable_recipe --app docker
+  refs_body "$STABLE refs/heads/stable" "1111111111111111111111111111111111111111 refs/heads/main"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/commit")" = "$STABLE" ]
+  grep -q "tar.gz/$STABLE\$" "$STUB_TMP/curl.log"
+}
+
+@test "stable: only refs/heads/stable counts, never a branch or tag that starts with stable" {
+  run_stable_recipe --app docker
+  refs_body "1111111111111111111111111111111111111111 HEAD" \
+    "2222222222222222222222222222222222222222 refs/heads/stable-old" \
+    "3333333333333333333333333333333333333333 refs/heads/stable/next" \
+    "4444444444444444444444444444444444444444 refs/tags/stable" \
+    "5555555555555555555555555555555555555555 refs/heads/unstable" \
+    "6666666666666666666666666666666666666666 refs/remotes/origin/stable"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = "failed:download" ]
+  [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
+  refute_grep -q 'codeload' "$STUB_TMP/curl.log"
+  [ -f "$VPS_APPS_ROOT$pw_file" ]
 }
 
 @test "stable: a later attempt reuses the commit of the first, even when the branch moved" {
@@ -212,15 +257,15 @@ run_stable_recipe() {
   printf '%s' 1111111111111111111111111111111111111111 >"$STUB_TMP/stable_sha"
   run bootstrap
   [ "$status" -eq 0 ]
-  [ "$(grep -c 'api.github.com' "$STUB_TMP/curl.log")" -eq 1 ]
+  [ "$(grep -cF "$REFS_URL" "$STUB_TMP/curl.log")" -eq 1 ]
   [ "$(grep -c "tar.gz/$STABLE\$" "$STUB_TMP/curl.log")" -eq 2 ]
   refute_grep -q 'tar.gz/1111111111111111111111111111111111111111' "$STUB_TMP/curl.log"
   [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$STABLE" ]
 }
 
-@test "stable: a failed lookup is a retryable download failure and stores nothing" {
+@test "stable: a failed lookup (network) is a retryable download failure and stores nothing" {
   run_stable_recipe --app docker
-  echo 22 >"$STUB_TMP/curl_api_rc"
+  echo 22 >"$STUB_TMP/curl_refs_rc"
   run bootstrap
   [ "$status" -eq 0 ]
   [ "$(status_now)" = "failed:download" ]
@@ -231,13 +276,29 @@ run_stable_recipe() {
   refute_grep -q 'disable' "$STUB_TMP/systemctl.log"
 }
 
-@test "stable: an answer that is not a 40 character commit is a retryable download failure" {
+@test "stable: an answer without a 40 character commit for the branch is a retryable download failure" {
   local bad
-  for bad in 'main' '<html>rate limited</html>' "${STABLE}0" "$(printf '%s\n%s' "$STABLE" "$STABLE")" ''; do
+  for bad in 'main' "${STABLE}0" "${STABLE:1}" 'FEDCBA9876543210FEDCBA9876543210FEDCBA98' ''; do
     rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/curl.log"
     mkdir -p "$VPS_APPS_ROOT"
     run_stable_recipe --app docker
     printf '%s' "$bad" >"$STUB_TMP/stable_sha"
+    run bootstrap
+    [ "$status" -eq 0 ]
+    [ "$(status_now)" = "failed:download" ]
+    [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
+    refute_grep -q 'codeload' "$STUB_TMP/curl.log"
+  done
+}
+
+@test "stable: an HTML page or garbage instead of the advertisement is a retryable download failure" {
+  local bad
+  for bad in '<html><body>rate limited</body></html>' "$STABLE" "$STABLE refs/heads/stable" \
+    "$(printf '0000%s refs/heads/stable\n0000%s refs/heads/stable' "$STABLE" "$STABLE")" ''; do
+    rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/curl.log"
+    mkdir -p "$VPS_APPS_ROOT"
+    run_stable_recipe --app docker
+    printf '%s' "$bad" >"$STUB_TMP/refs_body"
     run bootstrap
     [ "$status" -eq 0 ]
     [ "$(status_now)" = "failed:download" ]
@@ -258,7 +319,7 @@ run_stable_recipe() {
 
 @test "stable: the lookup failing until the budget ends is final as failed:download" {
   run_stable_recipe --app docker
-  echo 22 >"$STUB_TMP/curl_api_rc"
+  echo 22 >"$STUB_TMP/curl_refs_rc"
   echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
   date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
   run bootstrap
@@ -272,6 +333,7 @@ run_stable_recipe() {
   install_recipe
   run bootstrap
   [ "$status" -eq 0 ]
+  refute_grep -q 'info/refs' "$STUB_TMP/curl.log"
   refute_grep -q 'api.github.com' "$STUB_TMP/curl.log"
   [ ! -e "$VPS_APPS_ROOT$STATE/commit" ]
 }
