@@ -22,7 +22,7 @@ tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
 - `--password-file` holds the root password. One trailing newline is removed, as the recipe removes the one
   its heredoc adds, so a file saved by an editor works; any other byte is sent as it is (write it with
   `printf %s` to be sure).
-  The brief's password is `PW=$'Ab1$"\x60\x27\\ x'`. The script substitutes it into the recipe exactly as
+  A good test password is `PW=$'Ab1$"\x60\x27\\ x'`. The script substitutes it into the recipe exactly as
   Virtualizor does and never prints it. The rendered recipe is written only to a private temp dir that is
   removed on exit, and the script refuses to run on a VPS where `/etc/vps-apps` already exists. The login
   checks send it in a curl config on stdin (`curl -K -`), have curl read it from a file in that temp dir,
@@ -45,19 +45,18 @@ tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
 The reachability probes of check 5 normally run from the machine that runs the script. If that machine
 has no IPv6, the IPv6 half is skipped and the PASS line says `(IPv6 NOT TESTED ...)` in capitals.
 
-`--probe-host <ipv4>` names a second server we own, reachable with the same `--ssh-key`, with its own
+`--probe-host <ipv4>` names a second server you own, reachable with the same `--ssh-key`, with its own
 global IPv6 address. The probes then run from it over ssh, to the target's IPv4 and to its global
 IPv6 address. With `--probe-host`, IPv6 is required: check 5 FAILs if either server lacks it. If the probe
 host stops answering over ssh, the probe FAILs instead of reading it as "closed".
 
-Check 5 proves IPv6 for the boot the install ran in only. A restart from the Virtualizor panel writes
-`/etc/netplan/99-virt-eth0.yaml` again before the VM boots, without the on-link flag, and the installer's
-boot unit `vps-apps-ipv6-onlink.service` puts it back (or the node hook's `rarecloud-ipv6-onlink.service`,
-which runs first once it ships). The script does not test that yet: after a run, restart the VPS from the
-panel, then check by hand that the file has `on-link: true` again, `ping -6 -c1 2606:4700:4700::1111`
-answers, the journal of either unit shows the fix
-(`journalctl -b -u vps-apps-ipv6-onlink -u rarecloud-ipv6-onlink`), and `systemd-analyze` reports a boot
-of seconds, not two minutes.
+Check 5 proves IPv6 for the boot the install ran in only. Some hosting panels write the server's netplan
+file again before every boot, with an IPv6 gateway outside the server's prefix and without the on-link
+flag it needs, and the installer's boot unit `vps-apps-ipv6-onlink.service` puts the flag back. The script
+does not test that: after a run on such a server, restart it from the panel, then check by hand that the
+panel's netplan file has `on-link: true` again, `ping -6 -c1 2606:4700:4700::1111` answers,
+`journalctl -b -u vps-apps-ipv6-onlink` shows the fix, and `systemd-analyze` reports a boot of seconds,
+not two minutes.
 
 ## Checks
 
@@ -176,8 +175,8 @@ the install finishes in normal time.
 
 | date | commit | app/mode | where tested | result |
 |------|--------|----------|--------------|--------|
-| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS, 2 GB (Virtualizor) | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (node template has no on-link route) |
-| 2026-11-27 | 8c764df | docker | a VPS in a second location, 2 GB, probe host in the same location | 11/11 (check 5 re-run alone after the probe host's own reboot; IPv4 and IPv6 probed, IPv6 route added by hand on both VPS because the node template lacks on-link) |
+| 2026-11-27 | 0fdfd61 | docker, n8n starter | 2 x VPS, 2 GB (Virtualizor) | first live runs: docker 8/11, n8n starter 9/11; found the proxy readiness bug (fixed in efba2c7) and script defects (fixed in 463f968); IPv6 untestable (the server's IPv6 route had no on-link flag) |
+| 2026-11-27 | 8c764df | docker | a VPS in a second location, 2 GB, probe host in the same location | 11/11 (check 5 re-run alone after the probe host's own reboot; IPv4 and IPv6 probed, IPv6 route added by hand on both VPS, whose IPv6 route had no on-link flag) |
 | 2026-11-27 | 8c764df | n8n starter | a VPS in a second location, 4 GB | 11/11 |
 | 2026-11-27 | 8c764df | n8n pro | a VPS in a second location, 8 GB | 11/11 |
 | 2026-11-27 | 8c764df | docker, resume (checks 6, 3, 9) | a VPS in a second location, 2 GB | 3/3 |
@@ -200,3 +199,4 @@ the install finishes in normal time.
 | 2026-11-29 | 8ac6305 | glrunner | a VPS, 1 vCPU / 1 GB / 25 GB, with `--root-password-file` | 11/11 |
 | 2026-11-29 | 8ac6305 | qdrant | a VPS, 1 vCPU / 1 GB / 25 GB, with `--root-password-file` | 11/11. The page's responses carry the two cross-origin headers through the proxy |
 | 2026-11-29 | 6e4f216 | ghrunner, glrunner and qdrant, each installed from the previous release and moved with `rc update` | three VPS, 1 vCPU / 1 GB / 25 GB | checks 19, 20 and 22 passed after the move. On two of the three the first `rc update` stopped at a Docker Hub pull limit and changed nothing (the old login stayed in place); the second run moved them |
+| 2026-12-04 | ab62c33 | postgresql | a cloud VM with a second, private network card, with `--root-password-file` | 11/11. The recipe picked the public IPv4 address, not the private one |
