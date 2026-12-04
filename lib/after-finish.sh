@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# The step after the install finishes, run by the first-boot bootstrap (its after_finish) once the
+# install is ready or failed for good, after the root password is shredded and the installer's timer
+# is off. It gets a clean environment: PATH, VPS_APPS_ROOT (empty on a real server) and
+# VPS_APPS_FINAL_STATUS, the status the server ended with. It runs with a timeout and its exit status
+# is ignored. Keep it small, quick and local: no network, no secrets, safe to run twice.
+#
+# It writes /var/lib/vps-apps/finished (0644, replaced by a rename): one line, ready or
+# failed:<reason>, or unknown. Software installed after vps-apps can wait for this file instead of
+# polling the status page and the installer's timer.
+set -euo pipefail
+
+state="${VPS_APPS_ROOT:-}/var/lib/vps-apps"
+status="${VPS_APPS_FINAL_STATUS:-}"
+[[ "$status" =~ ^(ready|failed:[a-z0-9_-]+)$ ]] || status=unknown
+
+mkdir -p "$state"
+tmp="$(mktemp "$state/.finished.XXXXXX")"
+if ! { printf '%s\n' "$status" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$state/finished"; }; then
+  rm -f "$tmp"
+  exit 1
+fi
