@@ -1,7 +1,11 @@
 # After exposure: PostgreSQL publishes 5432 on every address, TLS only, and the server page is served
 # on the server's own name and every extra domain (VA_SITE_ADDRS in the app .env).
 #   - ssl = on with the certificate and key for the server's name: PostgreSQL does not start without
-#     them, so it never answers on the public port without TLS. TLS 1.2 is the oldest version taken.
+#     them, so it never answers on the public port without TLS. TLS 1.2 is the oldest version taken,
+#     and on TLS 1.2 only forward-secret AEAD ciphers: the TLS 1.2 list of Mozilla's "intermediate"
+#     profile without its DHE ciphers, which an ECDSA certificate cannot use and an RSA one would
+#     need a DH parameter file for. PostgreSQL's default list also lets CBC and RSA key exchange
+#     through. ssl_ciphers does not touch TLS 1.3, whose ciphers are all strong.
 #     The hba file refuses a TCP connection without TLS before a password is asked, and the superuser
 #     over the network. The firewall keeps 5432 closed until app_expose has proved all of that and
 #     opens it.
@@ -28,6 +32,8 @@ services:
       - ssl_key_file=/etc/vps-apps/tls/server.key
       - -c
       - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - ssl_ciphers=ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
       - -c
       - hba_file=/etc/vps-apps/hba/pg_hba.conf
       - -c

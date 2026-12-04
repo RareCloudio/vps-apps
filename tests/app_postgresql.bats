@@ -544,6 +544,15 @@ setting_named() {
   grep -qF -- '- "5432:5432"' "$APP_DIR/compose.expose.yml"
 }
 
+@test "after exposure TLS 1.2 takes only forward-secret AEAD ciphers, read as text" {
+  grep -qxF -- '      - ssl_ciphers=ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305' \
+    "$APP_DIR/compose.expose.yml"
+}
+
+@test "the page depends on no service: starting it alone never starts or recreates PostgreSQL" {
+  refute_grep -q 'depends_on' "$APP_DIR/compose.yml" "$APP_DIR/compose.setup.yml" "$APP_DIR/compose.expose.yml"
+}
+
 @test "after exposure PostgreSQL publishes 5432 on every address with ssl on" {
   need_real_docker
   config_env
@@ -555,6 +564,7 @@ setting_named() {
   setting "$cfg" ssl_cert_file=/etc/vps-apps/tls/server.crt
   setting "$cfg" ssl_key_file=/etc/vps-apps/tls/server.key
   setting "$cfg" ssl_min_protocol_version=TLSv1.2
+  setting "$cfg" ssl_ciphers=ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
   setting "$cfg" listen_addresses=*
   setting "$cfg" hba_file=/etc/vps-apps/hba/pg_hba.conf
   setting "$cfg" authentication_timeout=10s
@@ -818,6 +828,14 @@ setting_named() {
   run app_prepare
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/.env" ]
+}
+
+@test "the data directory is root's, 0700: no account on the host reaches tls/, one with the image's postgres uid included" {
+  mkdir -p "$DATA"
+  chmod 0755 "$DATA"
+  app_prepare
+  [ "$(stat -c %a "$DATA")" = 700 ]
+  grep -qxF "chown root:root $DATA" "$STUB_TMP/calls.log"
 }
 
 @test "the TLS dir exists, owned by the image's postgres uid, 0700, empty" {
@@ -1096,7 +1114,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ -z "$output" ]
 }
 
-@test "certsync: a certificate for the host is installed by rename inside tls/, key first, then PostgreSQL is reloaded" {
+@test "certsync: a certificate for the host is staged in a root-only directory, renamed into tls/, key first, then PostgreSQL is reloaded" {
   app_prepare
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
   src="$(caddy_crt acme-v02.api.letsencrypt.org-directory)"
@@ -1108,11 +1126,16 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   cmp "${src%.crt}.key" "$DATA/tls/server.key"
   [ "$(stat -c %a "$DATA/tls/server.key")" = 600 ]
   [ "$(stat -c %a "$DATA/tls/server.crt")" = 644 ]
-  # Only the pair is left: no temp file.
+  # Only the pair is left: no temp file, in tls/ or where the copies were staged.
   [ "$(ls -A "$DATA/tls" | tr '\n' ' ')" = 'server.crt server.key ' ]
-  # Each file is a temp file inside tls/ that gets PG_UID and its mode, then the rename; the key is
-  # renamed before the certificate.
-  mapfile -t mvs < <(grep "^mv -f $DATA/tls/\.new\.[A-Za-z0-9]* $DATA/tls/server\.\(key\|crt\)$" "$STUB_TMP/calls.log")
+  [ -z "$(ls -A "$DATA/tls-stage")" ]
+  # The copies are staged beside tls/, in a directory only root can enter, never inside tls/, which
+  # belongs to PostgreSQL's uid: a process with that uid cannot touch a copy before it is renamed.
+  [ "$(stat -c %a "$DATA/tls-stage")" = 700 ]
+  grep -qxF "chown root:root $DATA/tls-stage" "$STUB_TMP/calls.log"
+  # Each file is a staged copy that gets PG_UID and its mode, then the rename into tls/ (never into
+  # a directory that took the file's name); the key is renamed before the certificate.
+  mapfile -t mvs < <(grep "^mv -fT $DATA/tls-stage/\.new\.[A-Za-z0-9]* $DATA/tls/server\.\(key\|crt\)$" "$STUB_TMP/calls.log")
   [ "${#mvs[@]}" -eq 2 ]
   [[ "${mvs[0]}" == *" $DATA/tls/server.key" ]]
   [[ "${mvs[1]}" == *" $DATA/tls/server.crt" ]]
@@ -1289,7 +1312,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   eval "real_$(declare -f postgresql_cert_check)"
   postgresql_cert_check() {
     case "$1" in
-      "$DATA/tls/"*) echo "it is not for pg.example.com"; return 1 ;;
+      "$DATA/tls-stage/"*) echo "it is not for pg.example.com"; return 1 ;;
     esac
     real_postgresql_cert_check "$@"
   }
@@ -1298,7 +1321,84 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   [ "$status" -eq 2 ]
   grep -qF "postgresql: the certificate changed while it was copied (it is not for pg.example.com): the next run takes it" "$INSTALL_LOG"
   # Nothing was handed to PostgreSQL's uid, and no copy is left.
-  refute_grep -q '^chown ' "$STUB_TMP/calls.log"
+  refute_grep -q '^chown [0-9]' "$STUB_TMP/calls.log"
+  [ -z "$(ls -A "$DATA/tls")" ]
+  [ -z "$(ls -A "$DATA/tls-stage")" ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+}
+
+@test "certsync: copies a cut run left, in tls/ by an older release or in the staging directory, are removed" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  mkdir -p "$DATA/tls-stage"
+  : >"$DATA/tls/.new.old1"
+  : >"$DATA/tls-stage/.new.old2"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ "$(ls -A "$DATA/tls" | tr '\n' ' ')" = 'server.crt server.key ' ]
+  [ -z "$(ls -A "$DATA/tls-stage")" ]
+}
+
+@test "certsync: copies a cut run left are removed when the pair in tls/ is already the proxy's, with nothing else written or reloaded" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  postgresql_cert_sync
+  before="$(tls_state)"
+  : >"$DATA/tls-stage/.new.old1"
+  : >"$DATA/tls/.new.old2"
+  : >"$PG/sql"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$DATA/tls-stage")" ]
+  [ "$(tls_state)" = "$before" ]
+  [ "$(reloads)" -eq 0 ]
+  # Only the staged copies' names are removed: any other file is left where it is.
+  : >"$DATA/tls-stage/other"
+  : >"$DATA/tls-stage/.new.old3"
+  run postgresql_cert_sync
+  [ "$status" -eq 0 ]
+  [ -e "$DATA/tls-stage/other" ]
+  [ ! -e "$DATA/tls-stage/.new.old3" ]
+}
+
+@test "certsync: with the pair unchanged, a staging path that became a link is refused and nothing behind it is removed" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  postgresql_cert_sync
+  rm -rf "$DATA/tls-stage"
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  : >"$BATS_TEST_TMPDIR/elsewhere/.new.keep"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$DATA/tls-stage"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: cannot prepare the staging directory for the certificate" "$INSTALL_LOG"
+  [ -e "$BATS_TEST_TMPDIR/elsewhere/.new.keep" ]
+  [ "$(ls -A "$DATA/tls" | tr '
+' ' ')" = 'server.crt server.key ' ]
+}
+
+@test "certsync: a staging path that is a link, or on another file system than tls/, is refused before anything is copied" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$DATA/tls-stage"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: cannot prepare the staging directory for the certificate" "$INSTALL_LOG"
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ]
+  [ -z "$(ls -A "$DATA/tls")" ]
+  rm -f "$DATA/tls-stage"
+  # A rename across file systems would be a copy, not one atomic step.
+  stat() {
+    if [ "${1:-} ${2:-}" = "-c %d" ] && [ "${*: -1}" = "$DATA/tls-stage" ]; then
+      echo 4242
+      return 0
+    fi
+    command stat "$@"
+  }
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  grep -qF "postgresql: the staging directory is not on the TLS directory's file system" "$INSTALL_LOG"
   [ -z "$(ls -A "$DATA/tls")" ]
   [ ! -e "$DATA/cert-reload-pending" ]
 }
@@ -1320,7 +1420,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   run postgresql_cert_sync
   [ "$status" -eq 2 ]
   grep -qF "postgresql: the certificate changed while it was copied" "$INSTALL_LOG"
-  refute_grep -q '^chown ' "$STUB_TMP/calls.log"
+  refute_grep -q '^chown [0-9]' "$STUB_TMP/calls.log"
   [ -z "$(ls -A "$DATA/tls")" ]
 }
 
@@ -1367,6 +1467,41 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   run postgresql_cert_sync
   [ "$status" -eq 0 ]
   [ "$(reloads)" -eq 1 ]
+}
+
+@test "certsync: a pending reload is done even when the proxy's storage has no usable certificate any more" {
+  app_prepare
+  caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
+  : >"$PG/ps_fail"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  [ -e "$DATA/cert-reload-pending" ]
+  rm -f "$PG/ps_fail"
+  # The proxy's storage loses the pair before the next run: the pair in tls/ is still the one
+  # PostgreSQL must load.
+  rm -rf "$CADDY/caddy/certificates"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  [ "$(reloads)" -eq 1 ]
+  [ ! -e "$DATA/cert-reload-pending" ]
+  # A reload that fails there is an error, and stays pending.
+  : >"$DATA/cert-reload-pending"
+  : >"$PG/ps_fail"
+  run postgresql_cert_sync
+  [ "$status" -eq 2 ]
+  [ -e "$DATA/cert-reload-pending" ]
+}
+
+@test "certsync: an issuer directory that is a link out of Caddy's storage is refused" {
+  app_prepare
+  le=acme-v02.api.letsencrypt.org-directory
+  caddy_pair "$le" pg.example.com 90
+  mv "$CADDY/caddy/certificates/$le" "$BATS_TEST_TMPDIR/outside-issuer"
+  ln -s "$BATS_TEST_TMPDIR/outside-issuer" "$CADDY/caddy/certificates/$le"
+  run postgresql_cert_sync
+  [ "$status" -eq 1 ]
+  grep -qF "postgresql: skipped the certificate in $le: a file is missing, outside the proxy's storage or not a regular file" "$INSTALL_LOG"
+  [ -z "$(ls -A "$DATA/tls")" ]
 }
 
 @test "certsync: when the container's state cannot be read, it is exit 2 and the reload stays pending" {
@@ -1447,21 +1582,40 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   # The fakes, for the script's own bash.
   export -f docker fake_caddy_docker fake_postgres_docker fake_image_id_docker chown id
   export PG CADDY NET IMAGE_PG_UID USERS ME_UID ME_GID
+  # No certificate yet: postgresql_cert_sync's 1 becomes 75 (EX_TEMPFAIL), the one exit the unit
+  # counts as a success, so a 1 from anything else in the script still fails the unit.
   run bash "$APP_DIR/certsync.sh"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 75 ]
   caddy_pair acme-v02.api.letsencrypt.org-directory pg.example.com 60
   run bash "$APP_DIR/certsync.sh"
   [ "$status" -eq 0 ]
   cmp "$(caddy_crt acme-v02.api.letsencrypt.org-directory)" "$DATA/tls/server.crt"
   [ "$(reloads)" -eq 1 ]
+  # An error is passed on as it is.
+  sed -i '/^PG_UID=/d' "$DATA/.env"
+  run bash "$APP_DIR/certsync.sh"
+  [ "$status" -eq 2 ]
   [ -x "$APP_DIR/certsync.sh" ] || [ "$(git -C "$ROOT_DIR" ls-files -s apps/postgresql/certsync.sh | cut -d' ' -f1)" = 100755 ]
 }
 
-@test "the certificate units are written, the timer enabled, and needrestart has a decision for the service" {
+@test "certsync.sh: a failure of the script itself, such as a library it cannot load, is never exit 75 and fails the unit" {
+  mkdir -p "$BATS_TEST_TMPDIR/broken/apps/postgresql"
+  cp "$APP_DIR/certsync.sh" "$BATS_TEST_TMPDIR/broken/apps/postgresql/"
+  run bash "$BATS_TEST_TMPDIR/broken/apps/postgresql/certsync.sh"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 75 ]
+}
+
+@test "the certificate units are written, the timers enabled, and needrestart has a decision for the service" {
   app_prepare
   svc="$(p /etc/systemd/system/vps-apps-postgresql-cert.service)"
   timer="$(p /etc/systemd/system/vps-apps-postgresql-cert.timer)"
+  boot="$(p /etc/systemd/system/vps-apps-postgresql-cert-boot.timer)"
   grep -qxF 'Type=oneshot' "$svc"
+  # No certificate yet (certsync.sh's exit 75) is not a failure of the unit: the proxy simply has
+  # none to give. An error (exit 2), or any other failure of the script (exit 1 included), still is.
+  [ "$(grep -c '^SuccessExitStatus=' "$svc")" -eq 1 ]
+  grep -qxF 'SuccessExitStatus=75' "$svc"
   grep -qxF 'After=docker.service' "$svc"
   grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh' "$svc"
   grep -qxF 'UMask=0077' "$svc"
@@ -1471,14 +1625,22 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   grep -qxF 'OnCalendar=*-*-* 00/12:00:00' "$timer"
   grep -qxF 'RandomizedDelaySec=1h' "$timer"
   grep -qxF 'Persistent=true' "$timer"
-  # A run soon after every boot, so a pair a cut run left unmatched is put right within minutes.
-  grep -qxF 'OnBootSec=2min' "$timer"
+  # The random delay applies to every trigger of a timer, so the run after boot is not here.
+  refute_grep -q '^OnBootSec=' "$timer"
   grep -qxF 'Unit=vps-apps-postgresql-cert.service' "$timer"
   grep -qxF 'WantedBy=timers.target' "$timer"
+  # A run two minutes after every boot, with no random delay, so a pair a cut run left unmatched is
+  # put right within minutes: a timer of its own, for the same service.
+  grep -qxF 'OnBootSec=2min' "$boot"
+  grep -qxF 'Unit=vps-apps-postgresql-cert.service' "$boot"
+  grep -qxF 'WantedBy=timers.target' "$boot"
+  refute_grep -qE '^(RandomizedDelaySec|OnCalendar|Persistent|OnUnitActiveSec|OnActiveSec)=' "$boot"
   [ "$(stat -c %a "$svc")" = 644 ]
   [ "$(stat -c %a "$timer")" = 644 ]
+  [ "$(stat -c %a "$boot")" = 644 ]
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert-boot.timer' "$STUB_TMP/systemctl.log"
   refute_grep -qF 'enable vps-apps-postgresql-cert.service' "$STUB_TMP/systemctl.log"
   # needrestart never restarts the sync after a package upgrade (tests/needrestart.bats has the
   # inventory).
@@ -2668,10 +2830,10 @@ update_server() {
   refute_grep -qE '^(pull|image inspect|run) ' "$STUB_TMP/docker.log"
 }
 
-# unit_files: the five units with their inode, mtime and mode, to tell a write.
+# unit_files: the six units with their inode, mtime and mode, to tell a write.
 unit_files() {
   local u
-  for u in cert.service cert.timer newpass.path newpass.service recover.service; do
+  for u in cert.service cert.timer cert-boot.timer newpass.path newpass.service recover.service; do
     stat -c '%n %i %Y %a' "$(p "/etc/systemd/system/vps-apps-postgresql-$u")" || return 1
   done
 }
@@ -2679,7 +2841,7 @@ unit_files() {
 @test "app_update_host on a server without the units writes and enables them, and leaves the password and the role alone" {
   ready_to_expose
   app_expose
-  for u in cert.service cert.timer newpass.path newpass.service recover.service; do
+  for u in cert.service cert.timer cert-boot.timer newpass.path newpass.service recover.service; do
     rm -f "$(p "/etc/systemd/system/vps-apps-postgresql-$u")"
   done
   printf 'old.example.com\n' >"$DATA/page-status/host"
@@ -2691,6 +2853,7 @@ unit_files() {
   unit_files >/dev/null
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert-boot.timer' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
   # The page's files follow the server's name.
@@ -2698,6 +2861,17 @@ unit_files() {
   cmp "$CRED" "$BATS_TEST_TMPDIR/cred.before"
   cmp "$DATA/page-key/password" "$BATS_TEST_TMPDIR/copy.before"
   refute_grep -q 'ALTER ROLE' "$PG/sql"
+}
+
+@test "app_update_host closes a data directory an older release left open: root's, 0700, so no account on the host reaches tls/" {
+  ready_to_expose
+  app_expose
+  # As a release before the data directory was closed left it.
+  chmod 0755 "$DATA"
+  : >"$STUB_TMP/calls.log"
+  app_update_host
+  [ "$(stat -c %a "$DATA")" = 700 ]
+  grep -qxF "chown root:root $DATA" "$STUB_TMP/calls.log"
 }
 
 @test "app_update_host on a server that has the units, enabled, changes none of them" {
@@ -2720,23 +2894,29 @@ unit_files() {
   [ "$(reloads)" -eq 0 ]
 }
 
-@test "app_update_host replaces a timer written by an older release, reloads systemd and keeps the timer enabled" {
+@test "app_update_host replaces the units an older release wrote, reloads systemd and keeps the timers enabled" {
   ready_to_expose
   app_expose
+  svc="$(p /etc/systemd/system/vps-apps-postgresql-cert.service)"
   timer="$(p /etc/systemd/system/vps-apps-postgresql-cert.timer)"
-  # The timer as the first release wrote it: no run after boot.
-  sed -i '/^OnBootSec=/d' "$timer"
-  refute_grep -q '^OnBootSec=' "$timer"
-  svc_before="$(stat -c '%i %Y' "$(p /etc/systemd/system/vps-apps-postgresql-cert.service)")"
+  boot="$(p /etc/systemd/system/vps-apps-postgresql-cert-boot.timer)"
+  # The units as the first release wrote them: the run after boot on the calendar timer, under its
+  # random delay; no boot timer; a run without a certificate yet counted as a failure.
+  sed -i 's/^Persistent=true$/OnBootSec=2min\nPersistent=true/' "$timer"
+  sed -i '/^SuccessExitStatus=/d' "$svc"
+  rm -f "$boot"
   : >"$STUB_TMP/systemctl.log"
   sleep 1
   app_update_host
-  grep -qxF 'OnBootSec=2min' "$timer"
+  refute_grep -q '^OnBootSec=' "$timer"
+  grep -qxF 'OnBootSec=2min' "$boot"
+  grep -qxF 'SuccessExitStatus=75' "$svc"
   [ "$(stat -c %a "$timer")" = 644 ]
-  # Only the timer changed; systemd is reloaded so it takes the new text, and the timer stays enabled.
-  [ "$(stat -c '%i %Y' "$(p /etc/systemd/system/vps-apps-postgresql-cert.service)")" = "$svc_before" ]
+  [ "$(stat -c %a "$boot")" = 644 ]
+  # systemd is reloaded so it takes the new text, and both timers are enabled.
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-postgresql-cert-boot.timer' "$STUB_TMP/systemctl.log"
 }
 
 @test "app_update_host enables a unit that is there but not enabled, and reloads systemd when it still needs it" {
@@ -2754,6 +2934,19 @@ unit_files() {
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable vps-apps-postgresql-recover.service' "$STUB_TMP/systemctl.log"
+}
+
+@test "app_update_host enables the boot timer when it is there but not enabled" {
+  ready_to_expose
+  app_expose
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    [ "$*" != "is-enabled --quiet vps-apps-postgresql-cert-boot.timer" ] || return 1
+    return 0
+  }
+  : >"$STUB_TMP/systemctl.log"
+  app_update_host
+  grep -qxF 'enable --now vps-apps-postgresql-cert-boot.timer' "$STUB_TMP/systemctl.log"
 }
 
 @test "app_update_host writes the hba rules again and has a running PostgreSQL reload them, once" {
@@ -2891,7 +3084,8 @@ TLS_ERRORS=(
   systemctl() {
     printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
     case "$*" in
-      "is-active --quiet vps-apps-postgresql-cert.timer" | "is-active --quiet vps-apps-postgresql-newpass.path") return 3 ;;
+      "is-active --quiet vps-apps-postgresql-cert.timer" | "is-active --quiet vps-apps-postgresql-cert-boot.timer" | \
+        "is-active --quiet vps-apps-postgresql-newpass.path") return 3 ;;
     esac
     return 0
   }
@@ -2903,6 +3097,7 @@ TLS_ERRORS=(
   grep -qxF 'start vps-apps-postgresql-newpass.path' "$STUB_TMP/systemctl.log"
   grep -qxF 'reset-failed vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
   grep -qxF 'start vps-apps-postgresql-cert.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start vps-apps-postgresql-cert-boot.timer' "$STUB_TMP/systemctl.log"
   refute_grep -qE '^enable .*vps-apps-postgresql' "$STUB_TMP/systemctl.log"
   # A start that fails stops rc update.
   eval "inactive_$(declare -f systemctl)"
