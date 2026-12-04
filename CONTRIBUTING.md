@@ -308,7 +308,7 @@ docker build -f tests/Dockerfile -t vps-apps-test . && docker run --rm vps-apps-
 4. To take a release back, revert the change on `main`, smoke-test the revert, and move `stable`
    forward to it the same way. `stable` never moves backwards.
 
-Only maintainers move `stable`; the branch is protected against force pushes and deletion.
+The release branch is protected: only maintainers update it, no force pushes, no deletion.
 
 ### The recipe is a long-lived contract
 
@@ -325,6 +325,10 @@ hands over change only additively:
 - `VERSION` is `stable` or a 40 character commit, and both keep working.
 - The bootstrap runs `lib/after-finish.sh` from the installed code, when it exists, after the
   password is shredded. Keep that file quick, local and safe to run twice.
+- `tests/fixtures/` holds the exact text of a recipe that went into the panel (the docker one: the
+  others differ only in `APP` and `MODE`), and `tests/recipe_contract.bats` runs its bootstrap
+  against the current `install.sh`. A fixture stays while recipes rendered
+  from it are in the panel; a change that breaks it needs a new recipe render and a panel update.
 
 Put anything that can live in the downloaded code there, not in the recipe: the recipe only holds
 what must exist before the code is downloaded. Change the recipe only when that is really needed,

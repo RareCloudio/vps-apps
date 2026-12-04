@@ -9,7 +9,8 @@
 # else an advertisement in GitHub's format whose refs/heads/stable is $STUB_TMP/stable_sha (a fixed
 # commit without it), or exits with the code in $STUB_TMP/curl_refs_rc. A tarball download exits
 # with the code in $STUB_TMP/curl_tar_rc when that file exists. With $STUB_TMP/after_finish_hook,
-# the tarball holds that file as lib/after-finish.sh.
+# the tarball holds that file as lib/after-finish.sh. When $STUB_TMP/tar_src is a directory, the
+# tarball holds a copy of it instead of the fake install.sh (a real code tree, for contract tests).
 set -eu
 printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
 if [ -f "$STUB_TMP/curl_rc" ]; then
@@ -54,6 +55,10 @@ if [ -z "$out" ]; then
   exit 0
 fi
 if [ -f "$STUB_TMP/curl_tar_rc" ]; then exit "$(cat "$STUB_TMP/curl_tar_rc")"; fi
+if [ -d "$STUB_TMP/tar_src" ]; then
+  tar -C "$STUB_TMP" --transform 's,^tar_src,vps-apps-x,' -czf "$out" tar_src
+  exit 0
+fi
 work="$(mktemp -d)"
 mkdir "$work/vps-apps-x"
 cat >"$work/vps-apps-x/install.sh" <<SH
