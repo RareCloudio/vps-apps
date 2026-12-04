@@ -96,7 +96,11 @@ COMMIT_FILE="$STATE/commit"
 MAX_ATTEMPTS=30
 MAX_SECONDS=2700
 TIMER=vps-apps-install.timer
-AFTER_FINISH_TIMEOUT="${VPS_APPS_AFTER_FINISH_TIMEOUT:-60}"
+# Seconds the after-finish step may take: a positive whole number, else 60.
+AFTER_FINISH_TIMEOUT=60
+if [[ "${VPS_APPS_AFTER_FINISH_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
+  AFTER_FINISH_TIMEOUT="$VPS_APPS_AFTER_FINISH_TIMEOUT"
+fi
 
 current_status() { cat "$STATUS_FILE" 2>/dev/null || true; }
 

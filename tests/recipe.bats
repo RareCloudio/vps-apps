@@ -1038,3 +1038,39 @@ af_log() { cat "$VPS_APPS_ROOT/af.log"; }
   [ "$(status_now)" = "failed:download" ]
   [ ! -e "$VPS_APPS_ROOT$pw_file" ]
 }
+
+# log_timeout: a timeout first on PATH that logs its arguments and runs the real one.
+log_timeout() {
+  local real
+  real="$(command -v timeout)"
+  mkdir -p "$BATS_TEST_TMPDIR/tbin"
+  cat >"$BATS_TEST_TMPDIR/tbin/timeout" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$BATS_TEST_TMPDIR/timeout.log"
+exec "$real" "\$@"
+SH
+  chmod +x "$BATS_TEST_TMPDIR/tbin/timeout"
+  PATH="$BATS_TEST_TMPDIR/tbin:$PATH"
+}
+
+@test "the hook timeout takes only a positive whole number of seconds, else 60" {
+  local v
+  log_timeout
+  for v in 0 -1 abc 5s 07 ' 7' '7 ' 1e3 '7;id' ''; do
+    rm -rf "$VPS_APPS_ROOT" "$BATS_TEST_TMPDIR/timeout.log" "$STUB_TMP/systemctl.log"
+    mkdir -p "$VPS_APPS_ROOT"
+    with_hook 'exit 0'
+    install_recipe
+    echo 2 >"$STUB_TMP/install_rc"
+    VPS_APPS_AFTER_FINISH_TIMEOUT="$v" run bootstrap
+    [ "$status" -eq 2 ]
+    grep -qx 'status=failed:args' "$VPS_APPS_ROOT/af.log"
+    grep -q -- '^--kill-after=5 60 bash ' "$BATS_TEST_TMPDIR/timeout.log"
+  done
+  rm -rf "$VPS_APPS_ROOT" "$BATS_TEST_TMPDIR/timeout.log"
+  mkdir -p "$VPS_APPS_ROOT"
+  install_recipe
+  VPS_APPS_AFTER_FINISH_TIMEOUT=7 run bootstrap
+  [ "$status" -eq 2 ]
+  grep -q -- '^--kill-after=5 7 bash ' "$BATS_TEST_TMPDIR/timeout.log"
+}
