@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# certsync.sh: run as root by vps-apps-postgresql-cert.service (from its timer, twice a day) to give
-# PostgreSQL the certificate the proxy holds for the server's name (apps/postgresql/app.sh,
-# postgresql_cert_sync). PostgreSQL must be the app installed here (/etc/vps-apps/app.env). Exits 0
-# when tls/ holds the proxy's current certificate (installed now, or there already), 1 when the
-# proxy has no usable certificate for the name yet, 2 on an error.
+# certsync.sh: run as root by vps-apps-postgresql-cert.service (from its two timers, twice a day
+# and after boot) to give PostgreSQL the certificate the proxy holds for the server's name
+# (apps/postgresql/app.sh, postgresql_cert_sync). PostgreSQL must be the app installed here
+# (/etc/vps-apps/app.env). Exits 0 when tls/ holds the proxy's current certificate (installed now,
+# or there already), 1 when the proxy has no usable certificate for the name yet (the unit counts
+# that as a success: SuccessExitStatus=1), 2 on an error.
 set -euo pipefail
 
 VA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

@@ -32,9 +32,11 @@
 #     (root 0600, the source of truth) and in the page's copy, page-key/password (root:vps-apps-page
 #     0640 in a root:vps-apps-page 0750 directory). Nowhere else: no compose file, .env, environment
 #     or command line.
+#   - the directory itself is root's, 0700: only root on the host goes in (postgresql_prepare_data_dir).
 #   - tls/: where the certificate and key for the server's name go, owned by the image's postgres
 #     uid (PG_UID in the .env, read from the image once) with mode 0700: PostgreSQL refuses a key it
 #     cannot read as its own user, and the directory is mounted, so a pair replaced by rename is seen.
+#   - tls-stage/: root's, 0700, where certsync stages the copies before it renames them into tls/.
 #   - .env (0600), made once: the pinned images, the page's user, PG_UID, the site names and the
 #     memory settings from the RAM at install.
 
@@ -294,6 +296,19 @@ postgresql_write_env() {
   printf '%s' "$out" | write_atomic "$data/.env" 0600
 }
 
+# postgresql_prepare_data_dir: the data directory, root's, 0700. Only root on the host goes in: the
+# containers get their files through bind mounts, which dockerd (root) sets up. tls/ inside it
+# belongs to the image's postgres uid, and that uid may be a system account's on the host; with the
+# data directory closed, no process of that account can read the key or change the pair.
+postgresql_prepare_data_dir() {
+  local data
+  data="$(app_data_dir)"
+  if ! { mkdir -p "$data" && chown root:root "$data" && chmod 0700 "$data"; }; then
+    log "postgresql: cannot make the data directory"
+    return 1
+  fi
+}
+
 # postgresql_prepare_tls: tls/, owned by PG_UID from the .env, mode 0700. Its content (the pair
 # certsync installs) is kept.
 postgresql_prepare_tls() {
@@ -325,7 +340,7 @@ postgresql_prepare_credentials() {
 # the memory settings stay on a re-run), the TLS directory, the certificate's timer and the
 # new-password units. No container is started and no port published.
 app_prepare() {
-  mkdir -p "$(app_data_dir)" || return 1
+  postgresql_prepare_data_dir || return 1
   postgresql_write_hba || return 1
   postgresql_write_superuser_password || return 1
   postgresql_prepare_page || return 1
@@ -481,7 +496,7 @@ app_create_admin() {
 # on that name, so Caddy gets it and renews it). Caddy keeps it in the proxy's data volume as
 # caddy/certificates/<issuer>/<host>/<host>.crt (the chain, the server's own certificate first) and
 # <host>.key, with one issuer directory per ACME CA it has used. postgresql_cert_sync, run as root
-# by certsync.sh from vps-apps-postgresql-cert.timer twice a day and by app_expose once, copies the
+# by certsync.sh from its timers (twice a day and after boot) and by app_expose once, copies the
 # pair for VA_HOST into tls/ when it differs from the one there, then asks PostgreSQL to reload:
 # open connections keep their session, new ones get the new certificate. A reload that finds a bad
 # pair keeps the old one (PostgreSQL logs "SSL configuration was not reloaded").
@@ -539,17 +554,23 @@ postgresql_unit_running() {
   systemctl start "$1"
 }
 
-# postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its timer, enabled.
-# The service runs as root (no User=): it reads the proxy's volume and gives the files to
-# PostgreSQL's uid. Twice a day is enough for certificates of 90 days and shorter, which Caddy
-# renews at a third of their life left; the random delay spreads the servers' runs, and Persistent
-# runs a missed one at the next boot. OnBootSec runs it within minutes of every boot as well, so a
-# pair left unmatched by a run cut between its two renames is put right soon after the server comes
-# back, not at the next calendar run (systemd also runs it at once when the timer starts more than
-# two minutes after boot, as at install). Each file is written only when it differs, and systemd is
-# reloaded and the timer enabled only when a file was written, systemd still has an older copy, or
-# the timer is not enabled, so on a server that has them (rc update) nothing changes. A timer that
-# is enabled but not active (stopped) is started again.
+# postgresql_install_cert_units: the oneshot service that runs certsync.sh, and its two timers,
+# enabled. The service runs as root (no User=): it reads the proxy's volume and gives the files to
+# PostgreSQL's uid. Its exit 1 (the proxy has no certificate for the name yet, as right after
+# install) counts as a success (SuccessExitStatus): nothing is wrong with the unit, the next run
+# looks again. Exit 2, an error, leaves it failed.
+#   - vps-apps-postgresql-cert.timer, twice a day: enough for certificates of 90 days and shorter,
+#     which Caddy renews at a third of their life left. The random delay spreads the servers' runs,
+#     and Persistent runs a missed one at the next boot.
+#   - vps-apps-postgresql-cert-boot.timer, two minutes after every boot, without a random delay:
+#     systemd applies RandomizedDelaySec to every trigger of a timer, so the boot run has a timer of
+#     its own. A pair left unmatched by a run cut between its two renames is put right soon after
+#     the server comes back, not up to an hour later. systemd also runs it at once when the timer
+#     first starts more than two minutes after boot, as at install, which is harmless.
+# Each file is written only when it differs, and systemd is reloaded and the timers enabled only
+# when a file was written, systemd still has an older copy, or a timer is not enabled, so on a
+# server that has them (rc update) nothing changes. A timer that is enabled but not active
+# (stopped) is started again.
 postgresql_install_cert_units() {
   local unit_dir
   unit_dir="$(p /etc/systemd/system)"
@@ -563,6 +584,7 @@ After=docker.service
 [Service]
 Type=oneshot
 ExecStart=/bin/bash /opt/vps-apps/current/apps/postgresql/certsync.sh
+SuccessExitStatus=1
 UMask=0077
 TimeoutStartSec=10min
 UNIT
@@ -572,7 +594,6 @@ Description=vps-apps: check the proxy's certificate for PostgreSQL twice a day
 
 [Timer]
 OnCalendar=*-*-* 00/12:00:00
-OnBootSec=2min
 RandomizedDelaySec=1h
 Persistent=true
 Unit=vps-apps-postgresql-cert.service
@@ -580,12 +601,30 @@ Unit=vps-apps-postgresql-cert.service
 [Install]
 WantedBy=timers.target
 UNIT
-  if ! { postgresql_units_settled vps-apps-postgresql-cert.service vps-apps-postgresql-cert.timer &&
-    systemctl is-enabled --quiet vps-apps-postgresql-cert.timer 2>/dev/null; }; then
+  postgresql_put_unit "$unit_dir/vps-apps-postgresql-cert-boot.timer" <<'UNIT' || return 1
+[Unit]
+Description=vps-apps: check the proxy's certificate for PostgreSQL after boot
+
+[Timer]
+OnBootSec=2min
+Unit=vps-apps-postgresql-cert.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+  local timer
+  if ! { postgresql_units_settled vps-apps-postgresql-cert.service vps-apps-postgresql-cert.timer \
+    vps-apps-postgresql-cert-boot.timer &&
+    systemctl is-enabled --quiet vps-apps-postgresql-cert.timer 2>/dev/null &&
+    systemctl is-enabled --quiet vps-apps-postgresql-cert-boot.timer 2>/dev/null; }; then
     systemctl daemon-reload || return 1
-    systemctl enable --now vps-apps-postgresql-cert.timer || return 1
+    for timer in vps-apps-postgresql-cert.timer vps-apps-postgresql-cert-boot.timer; do
+      systemctl enable --now "$timer" || return 1
+    done
   fi
-  postgresql_unit_running vps-apps-postgresql-cert.timer
+  for timer in vps-apps-postgresql-cert.timer vps-apps-postgresql-cert-boot.timer; do
+    postgresql_unit_running "$timer" || return 1
+  done
 }
 
 # postgresql_cert_log <message>: to the install log and to stderr (the unit's journal).
@@ -762,27 +801,50 @@ postgresql_cert_reload() {
   fi
 }
 
+# postgresql_cert_stage_dir: tls-stage/ in the data directory, root's, 0700, made when missing;
+# prints its path. Fails, logged, when it is not a directory of its own (a link, say) or not on the
+# file system of tls/: a rename into tls/ must be one atomic step, never a copy.
+postgresql_cert_stage_dir() {
+  local stage tls
+  stage="$(app_data_dir)/tls-stage"
+  tls="$(postgresql_tls_dir)"
+  if ! { { [ -d "$stage" ] && [ ! -L "$stage" ]; } || { [ ! -e "$stage" ] && [ ! -L "$stage" ] && mkdir "$stage"; }; } ||
+    ! { chown root:root "$stage" && chmod 0700 "$stage"; }; then
+    postgresql_cert_log "cannot prepare the staging directory for the certificate"
+    return 1
+  fi
+  if [ "$(stat -c %d -- "$stage")" != "$(stat -c %d -- "$tls")" ]; then
+    postgresql_cert_log "the staging directory is not on the TLS directory's file system"
+    return 1
+  fi
+  printf '%s\n' "$stage"
+}
+
 # postgresql_cert_sync_locked: postgresql_cert_sync's work, under its lock.
 #   1. Every <issuer>/<VA_HOST>/<VA_HOST>.crt in Caddy's storage with its .key is a candidate; one
 #      that fails postgresql_cert_source_ok or postgresql_cert_check is skipped, with the reason
 #      logged. Another name's directory, an extra domain's included, is never looked at.
 #   2. The candidate with the latest notAfter wins. Byte for byte the pair in tls/: nothing is
 #      written, and nothing reloaded unless an earlier run's reload is still pending (step 5).
-#   3. Otherwise both files are copied to temp files inside tls/, at most one byte more than
-#      VA_POSTGRESQL_CERT_MAX each, and the copies are checked again while they are still root's
-#      0600 files: no larger than the limit, then postgresql_cert_check, the CA verification
-#      included. The source checks of step 1 and the copy are apart in time (Caddy may renew in
-#      between, and the proxy's container writes the storage), so the copies, which are what gets
-#      installed, decide. Only then do they get PG_UID and their mode (key 0600, which PostgreSQL
-#      requires of a key its own user owns; certificate 0644), before anything is renamed.
-#   4. The key is renamed over server.key first, then the certificate over server.crt: a
+#   3. Otherwise both files are copied to temp files in tls-stage/ (postgresql_cert_stage_dir), at
+#      most one byte more than VA_POSTGRESQL_CERT_MAX each, and the copies are checked again while
+#      they are still root's 0600 files: no larger than the limit, then postgresql_cert_check, the
+#      CA verification included. The source checks of step 1 and the copy are apart in time (Caddy
+#      may renew in between, and the proxy's container writes the storage), so the copies, which are
+#      what gets installed, decide. Only then do they get PG_UID and their mode (key 0600, which
+#      PostgreSQL requires of a key its own user owns; certificate 0644), before anything is
+#      renamed. tls-stage/ is root's and 0700, so no process with PostgreSQL's uid, which owns tls/,
+#      can swap a copy for a link between its checks, its chown and its rename.
+#   4. The key is renamed over server.key first, then the certificate over server.crt (mv -T: a
+#      directory that took either name makes the rename fail, never moves the file into it): a
 #      server.crt in place means its key is in place too, and a run cut between the two leaves a
 #      pair that differs from the proxy's, which the next run replaces.
+#   With no candidate in step 1 the result is 1, after a reload an earlier run left pending.
 #   5. The reload (postgresql_cert_reload). It is marked pending in the data directory before the
 #      first rename and cleared only once it is done, so a run that misses it leaves it to the next
 #      one, which finds the pair unchanged and reloads all the same. Then the expiry for the page.
 postgresql_cert_sync_locked() {
-  local dir pg_uid certs f key issuer out ok best="" best_end=-1 kt ct day
+  local dir stage pg_uid certs f key issuer out ok best="" best_end=-1 kt ct day
   if ! valid_hostname "${VA_HOST:-}"; then
     postgresql_cert_log "no valid server name to look the certificate up for"
     return 2
@@ -816,6 +878,11 @@ postgresql_cert_sync_locked() {
   done
   if [ -z "$best" ]; then
     postgresql_cert_log "no certificate for $VA_HOST in the proxy's storage yet"
+    # A reload an earlier run left pending is for the pair in tls/, which is still what PostgreSQL
+    # must load.
+    if [ -e "$(postgresql_cert_reload_marker)" ]; then
+      postgresql_cert_reload || return 2
+    fi
     return 1
   fi
   key="${best%.crt}.key"
@@ -830,14 +897,16 @@ postgresql_cert_sync_locked() {
     fi
     return 0
   fi
-  # Temp files a cut run left behind.
-  rm -f -- "$dir"/.new.*
+  stage="$(postgresql_cert_stage_dir)" || return 2
+  # Copies a cut run left behind: in the staging directory, or inside tls/ where an older release
+  # staged them (rm removes a link, never what it points to).
+  rm -f -- "$stage"/.new.* "$dir"/.new.*
   kt="" ct=""
-  if ! { kt="$(mktemp "$dir/.new.XXXXXX")" && ct="$(mktemp "$dir/.new.XXXXXX")" &&
+  if ! { kt="$(mktemp "$stage/.new.XXXXXX")" && ct="$(mktemp "$stage/.new.XXXXXX")" &&
     head -c "$((VA_POSTGRESQL_CERT_MAX + 1))" -- "$key" >"$kt" &&
     head -c "$((VA_POSTGRESQL_CERT_MAX + 1))" -- "$best" >"$ct"; }; then
     rm -f -- "$kt" "$ct"
-    postgresql_cert_log "cannot copy the certificate into the TLS directory"
+    postgresql_cert_log "cannot copy the certificate into the staging directory"
     return 2
   fi
   # The copies are what gets installed, so they are what is checked, while they are still root's.
@@ -864,12 +933,12 @@ postgresql_cert_sync_locked() {
     postgresql_cert_log "cannot mark the reload as pending"
     return 2
   fi
-  if ! mv -f "$kt" "$dir/server.key"; then
+  if ! mv -fT "$kt" "$dir/server.key"; then
     rm -f -- "$kt" "$ct"
     postgresql_cert_log "cannot put the new key in place"
     return 2
   fi
-  if ! mv -f "$ct" "$dir/server.crt"; then
+  if ! mv -fT "$ct" "$dir/server.crt"; then
     rm -f -- "$ct"
     postgresql_cert_log "cannot put the new certificate in place, after its key: the next run puts the pair right"
     return 2
