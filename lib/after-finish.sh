@@ -8,6 +8,8 @@
 # It writes /var/lib/vps-apps/finished (0644, replaced by a rename): one line, ready or
 # failed:<reason>, or unknown. Software that runs as root can wait for this file instead of polling
 # the status page and the installer's timer (the directory is 0700, so only root reads it).
+# A bootstrap that gives up before it has any code (failed:download, or failed:args before the
+# download) never runs this file, so a waiter also needs a limit of its own or a look at the timer.
 set -euo pipefail
 
 state="${VPS_APPS_ROOT:-}/var/lib/vps-apps"

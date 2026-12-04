@@ -221,6 +221,15 @@ refs_body() {
   grep -q -- "--app docker --host h1.example.com " "$STUB_TMP/install.log"
 }
 
+@test "stable: both downloads refuse anything but HTTPS, redirects included" {
+  run_stable_recipe --app docker
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(grep -cF "$REFS_URL" "$STUB_TMP/curl.log")" -eq 1 ]
+  [ "$(grep -c 'codeload.github.com' "$STUB_TMP/curl.log")" -eq 1 ]
+  [ "$(grep -c -- '--proto =https ' "$STUB_TMP/curl.log")" -eq 2 ]
+}
+
 @test "stable: the branch is found as the first ref line too, with the capabilities after it" {
   run_stable_recipe --app docker
   refs_body "$STABLE refs/heads/stable" "1111111111111111111111111111111111111111 refs/heads/main"

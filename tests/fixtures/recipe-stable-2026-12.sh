@@ -312,7 +312,7 @@ stable_commit() {
     COMMIT="$kept"
     return 0
   fi
-  if ! answer="$(curl -fsSL --retry 2 --max-time 30 \
+  if ! answer="$(curl --proto =https -fsSL --retry 2 --max-time 30 \
     'https://github.com/RareCloudio/vps-apps.git/info/refs?service=git-upload-pack' |
     tr '\000' '\n' |
     sed -n 's/^\(0000\)\{0,1\}[0-9a-f]\{4\}\([0-9a-f]\{40\}\) refs\/heads\/stable$/\2/p')" ||
@@ -340,7 +340,7 @@ if [ ! -x "$CODE/install.sh" ]; then
   mkdir -p "$R/opt/vps-apps"
   work="$(mktemp -d "$R/opt/vps-apps/.dl.XXXXXX")"
   mkdir "$work/src"
-  if ! curl -fsSL --retry 2 --max-time 120 -o "$work/src.tar.gz" \
+  if ! curl --proto =https -fsSL --retry 2 --max-time 120 -o "$work/src.tar.gz" \
     "https://codeload.github.com/RareCloudio/vps-apps/tar.gz/${COMMIT}" ||
     ! tar -xzf "$work/src.tar.gz" -C "$work/src" --strip-components=1; then
     rm -rf "$work"

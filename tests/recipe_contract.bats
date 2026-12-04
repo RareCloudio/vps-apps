@@ -42,7 +42,9 @@ app_expose() {
 }
 SH
   } >"$code/base/00-stubs.sh"
+  mkdir -p "$code/apps/n8n"
   : >"$code/apps/docker/app.sh"
+  : >"$code/apps/n8n/app.sh"
   mkdir -p "$VPS_APPS_ROOT/etc"
   printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$VPS_APPS_ROOT/etc/os-release"
 }
@@ -97,6 +99,27 @@ status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
   [ "$status" -eq 3 ]
   [ "$(status_now)" = failed:os ]
   [ ! -e "$VPS_APPS_ROOT/etc/vps-apps/password" ]
+  # The final failure calls the real install.sh --site-failed: it must accept the flag.
+  refute_grep -q 'could not switch the page to failed' <<<"$output"
+}
+
+@test "recipe-stable-2026-12: an n8n recipe hands its MODE to install.sh as --mode" {
+  run_fixture recipe-stable-2026-12.sh
+  sed -i -e 's/^APP=.*/APP=n8n/' -e 's/^MODE=.*/MODE=pro/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = ready ]
+  grep -qx 'APP=n8n' "$VPS_APPS_ROOT/etc/vps-apps/app.env"
+  grep -qx 'MODE=pro' "$VPS_APPS_ROOT/etc/vps-apps/app.env"
+}
+
+@test "recipe-stable-2026-12: a MODE install.sh refuses is final as failed:args" {
+  run_fixture recipe-stable-2026-12.sh
+  sed -i 's/^MODE=.*/MODE=pro/' "$VPS_APPS_ROOT/etc/vps-apps/env"
+  run bootstrap
+  [ "$status" -eq 2 ]
+  [ "$(status_now)" = failed:args ]
+  [ ! -e "$BATS_TEST_TMPDIR/steps.log" ]
 }
 
 @test "recipe-stable-2026-12: a failed step is retried, then installs on a later attempt" {
