@@ -72,7 +72,7 @@ def split_key(text):
     """(key, value) when the text is "key:" or "key: value" (value "" for the first), else None.
 
     As in YAML, only a colon followed by a blank or the end of the line ends a key, so an IPv6
-    address such as 2a06:a880::1/64 is a plain value.
+    address such as 2001:db8::1/64 is a plain value.
     """
     if text[:1] in ("{", "["):
         return None
