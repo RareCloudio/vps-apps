@@ -26,7 +26,7 @@ setup() {
   # The registry serves every tag the stub is asked for, except those that contain this text: by
   # default 13.3 is the newest Grafana 13 release line.
   printf '%s' 'grafana/grafana:13.4' >"$STUB_TMP/inspect_fail_match"
-  # And 3.1.1 is the newest Tempo 3 release: no next patch, no next minor.
+  # And 3.1.1 is the newest Tempo 3.1 patch, and no 3.2 exists either.
   tempo_newest_is 3.1.1
   # The fake Grafana's state: G/pw (the admin password it holds, "admin" after its first start),
   # G/events (every call, in order). Failure injection through files in G.
@@ -297,7 +297,7 @@ env_get() {
   grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$DATA/.env"
   grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$DATA/.env"
   grep -qxF 'TEMPO_INGESTION_RATE_BYTES=250000' "$DATA/.env"
-  grep -qxF "GRAFANA_PROVISIONING_SUM=$(cat "$APP_DIR/provisioning/datasources.yaml" "$APP_DIR/provisioning/dashboards.yaml" | sha256sum | cut -d' ' -f1)" "$DATA/.env"
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$(sha256sum <"$APP_DIR/provisioning/datasources.yaml" | cut -d' ' -f1)" "$DATA/.env"
   grep -qxF "GRAFANA_ROOT_URL=https://g.example.com/" "$DATA/.env"
   grep -qxF 'VA_SITE_ADDRS="g.example.com"' "$DATA/.env"
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
@@ -351,17 +351,17 @@ env_get() {
   refute_grep -qE "$GRAFANA_REPO:(14|12)" "$STUB_TMP/docker.log"
 }
 
-@test "at install Tempo takes the newest 3.y.z release the registry has, never Tempo 4 or a release candidate" {
-  # 3.1.2, 3.1.3 and 3.2.0 exist; 3.1.4, 3.2.1 and 3.3.0 do not.
-  printf '%s\n' "$TEMPO_REPO:3.1.4" "$TEMPO_REPO:3.2.1" "$TEMPO_REPO:3.3.0" >"$STUB_TMP/inspect_fail_match_tempo"
+@test "at install Tempo takes the newest patch of the 3.1 line, never 3.2, Tempo 4 or a release candidate" {
+  # 3.1.2, 3.1.3 and 3.2.0 exist; 3.1.4 does not.
+  printf '%s\n' "$TEMPO_REPO:3.1.4" >"$STUB_TMP/inspect_fail_match_tempo"
   app_prepare
-  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.0" "$DATA/.env"
-  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.2.0")" "$DATA/.env"
-  for ref in 3.1.1 3.1.2 3.1.3 3.1.4 3.2.0 3.2.1 3.3.0; do
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.3" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.3")" "$DATA/.env"
+  for ref in 3.1.1 3.1.2 3.1.3 3.1.4; do
     grep -qxF "buildx imagetools inspect $TEMPO_REPO:$ref --format {{json .Manifest}}" "$STUB_TMP/docker.log"
   done
-  # 3.1.4 failed, so the lookup went to 3.2.0, never to 3.1.5, Tempo 4 or a release candidate.
-  refute_grep -qE "$TEMPO_REPO:(4\.|3\.1\.5|.*-rc)" "$STUB_TMP/docker.log"
+  # 3.1.4 failed, so the lookup stopped: never 3.2.0, though it exists, nor Tempo 4 or a candidate.
+  refute_grep -qE "$TEMPO_REPO:(3\.[02-9]|4\.|.*-rc)" "$STUB_TMP/docker.log"
 }
 
 @test "the Tempo release lookup is bounded when the registry answers every tag" {
@@ -671,14 +671,30 @@ env_get() {
   refute_grep -qE 'BRUTE_FORCE' "$APP_DIR"/compose*.yml
 }
 
-@test "the memory limits keep the stack inside a 2 GB server" {
+@test "the memory limits add up to about 2 GB, so a 4 GB server keeps half for the rest" {
   total=0
   for m in $(sed -n 's/^    mem_limit: \([0-9]*\)m$/\1/p' "$APP_DIR/compose.yml"); do
     total=$((total + m))
   done
   [ "$(grep -c '^    mem_limit: ' "$APP_DIR/compose.yml")" -eq 6 ]
-  # 1712 MB before Tempo, plus its 128 MB.
-  [ "$total" -le 1840 ]
+  # 1712 MB before Tempo, plus its 384 MB. The rest of a 4 GB server is for the system, Docker, the
+  # proxy and the page cache (README).
+  [ "$total" -le 2096 ]
+}
+
+@test "Tempo has 384 MB with Go's memory limit at 80% of it, and writes 20 MB row groups, not 100 MB" {
+  svc="$(sed -n '/^  tempo:$/,/^  [a-z]/p' "$APP_DIR/compose.yml")"
+  [ "$(grep -c '^    mem_limit: ' <<<"$svc")" -eq 1 ]
+  grep -qxF '    mem_limit: 384m' <<<"$svc"
+  grep -qxF '      GOMEMLIMIT: 307MiB' <<<"$svc"
+  [ $((384 * 80 / 100)) -eq 307 ]
+  # The key in storage.trace.block, where Tempo 3.1 reads it (one key under storage: trace).
+  st="$(sed -n '/^storage:$/,/^[^ ]/p' "$APP_DIR/tempo.yaml")"
+  [ "$(grep -cE '^  [a-z]' <<<"$st")" -eq 1 ]
+  grep -qxF '  trace:' <<<"$st"
+  grep -qxF '    block:' <<<"$st"
+  grep -qxF '      parquet_row_group_size_bytes: 20000000' <<<"$st"
+  [ "$(grep -cE '^ *parquet_row_group_size_bytes:' "$APP_DIR/tempo.yaml")" -eq 1 ]
 }
 
 # --- the config files ---------------------------------------------------------------------------
@@ -731,9 +747,10 @@ env_get() {
   for f in loki/loki.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml; do
     printf 'kept' >"$c/$f"
   done
-  app_update_host
+  # The hooks in the order rc update calls them, the pull between the last two.
   app_fill_env "$DATA/.env"
   app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  app_update_config
   refute_grep -q '^LOKI_INGESTION_RATE_MB=' "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   for f in loki/loki.yaml prometheus/prometheus.yml prometheus/prometheus-agent.yml; do
     [ "$(cat "$c/$f")" = kept ]
@@ -744,14 +761,17 @@ env_get() {
   [ "$(sed -n '/^grafana_write_trace_configs()/,/^}/p' "$APP_DIR/app.sh" | grep -c 'write_atomic')" -eq 2 ]
 }
 
-@test "Tempo keeps 15 days of traces on the filesystem, in single binary mode, and reports nothing to Grafana Labs" {
+@test "Tempo keeps 7 days of traces on the filesystem, in single binary mode, and reports nothing to Grafana Labs" {
   t="$APP_DIR/tempo.yaml"
   grep -qxF '    backend: local' "$t"
   grep -qxF '      path: /var/tempo/wal' "$t"
   grep -qxF '      path: /var/tempo/blocks' "$t"
-  # Both copies of the retention: the scheduler's and the worker's.
-  [ "$(grep -cxF '        block_retention: 360h' "$t")" -eq 1 ]
-  [ "$(grep -cxF '    block_retention: 360h' "$t")" -eq 1 ]
+  # Both copies of the retention: the scheduler's and the worker's, and no other.
+  [ "$(grep -cxF '        block_retention: 168h' "$t")" -eq 1 ]
+  [ "$(sed -n '/^backend_scheduler:$/,/^[^ ]/p' "$t" | grep -cxF '        block_retention: 168h')" -eq 1 ]
+  [ "$(grep -cxF '    block_retention: 168h' "$t")" -eq 1 ]
+  [ "$(sed -n '/^backend_worker:$/,/^[^ ]/p' "$t" | grep -cxF '    block_retention: 168h')" -eq 1 ]
+  [ "$(grep -cE '^ *block_retention:' "$t")" -eq 2 ]
   grep -qxF '  reporting_enabled: false' "$t"
   grep -qxF '  http_listen_port: 3200' "$t"
   # No metrics-generator and no MCP server.
@@ -760,6 +780,7 @@ env_get() {
 }
 
 @test "Tempo's ingestion limit keeps a sender from filling a small disk: 0.25 MB a second, an 8 MB burst" {
+  need_real_docker
   ov="$(sed -n '/^overrides:$/,/^[^ ]/p' "$APP_DIR/tempo.yaml")"
   # shellcheck disable=SC2016 # Tempo's own ${VAR:-default}, expanded by Tempo
   grep -qxF '      rate_limit_bytes: ${TEMPO_INGESTION_RATE_BYTES:-250000}' <<<"$ov"
@@ -767,7 +788,8 @@ env_get() {
   app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
   [ "$(jq -r '.services.tempo.environment.TEMPO_INGESTION_RATE_BYTES' <<<"$cfg")" = 250000 ]
-  [ "$(jq -r '.services.tempo.mem_limit' <<<"$cfg")" = 134217728 ]
+  [ "$(jq -r '.services.tempo.mem_limit' <<<"$cfg")" = 402653184 ]
+  [ "$(jq -r '.services.tempo.environment.GOMEMLIMIT' <<<"$cfg")" = 307MiB ]
 }
 
 @test "Prometheus keeps 15 days and at most 4 GB, scrapes itself, and the agent sends node-exporter's metrics to it" {
@@ -1197,19 +1219,62 @@ env_get() {
   [ "$status" -ne 0 ]
 }
 
-@test "rc update moves Tempo to the newest 3.y.z release and says so, never to Tempo 4" {
+@test "rc update moves Tempo to the newest patch of its release line and says so, never to another line" {
   app_prepare
-  # 3.1.1 was the last 3.1 release; 3.2.0 to 3.2.3 came after it.
-  printf '%s\n' "$TEMPO_REPO:3.1.2" "$TEMPO_REPO:3.2.4" "$TEMPO_REPO:3.3.0" >"$STUB_TMP/inspect_fail_match_tempo"
+  # 3.1.2 and 3.1.3 came after 3.1.1, and so did 3.2.0 and Tempo 4; 3.1.4 does not exist.
+  printf '%s\n' "$TEMPO_REPO:3.1.4" >"$STUB_TMP/inspect_fail_match_tempo"
   : >"$STUB_TMP/docker.log"
   run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   [ "$status" -eq 0 ]
   out="$BATS_TEST_TMPDIR/out"
-  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.3" "$out"
-  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.2.3")" "$out"
-  [[ "$output" == *"Tempo moves to 3.2.3, the newest release of Tempo 3"* ]]
-  refute_grep -qE "$TEMPO_REPO:4\." "$STUB_TMP/docker.log"
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.3" "$out"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.3")" "$out"
+  [[ "$output" == *"rc update: Tempo moves to 3.1.3, the newest patch of Tempo 3.1"* ]]
+  refute_grep -qE "$TEMPO_REPO:(3\.[02-9]|4\.|.*-rc)" "$STUB_TMP/docker.log"
   grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$DATA/.env"
+  # On the newest patch already: it stays, its digest resolved again, and nothing is said.
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.3#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$status" -eq 0 ]
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.3" "$BATS_TEST_TMPDIR/out2"
+  [[ "$output" != *"Tempo moves"* ]]
+}
+
+@test "rc update moves a server on an older Tempo line to the line this code names, and keeps a newer line or major on its own patches" {
+  app_prepare
+  # A .env on 3.0.4, from code that named 3.0: to the newest patch of this code's 3.1 line.
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:3.0.4#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.1.1" "$BATS_TEST_TMPDIR/out"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$BATS_TEST_TMPDIR/out"
+  [[ "$output" == *"rc update: Tempo moves to 3.1.1, on the Tempo 3.1 release line this code's settings are written for"* ]]
+  # A newer line, set by hand: its own newest patch, never back to 3.1.
+  printf '%s\n' "$TEMPO_REPO:3.2.2" >"$STUB_TMP/inspect_fail_match_tempo"
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.0#" "$DATA/.env"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$status" -eq 0 ]
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:3.2.1" "$BATS_TEST_TMPDIR/out2"
+  [[ "$output" == *"rc update: Tempo moves to 3.2.1, the newest patch of Tempo 3.2"* ]]
+  refute_grep -qE "$TEMPO_REPO:3\.1\." "$STUB_TMP/docker.log"
+  # Another major, set by hand: its own patches only, here none.
+  printf '%s\n' "$TEMPO_REPO:4.0.1" >"$STUB_TMP/inspect_fail_match_tempo"
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:4.0.0#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out3"
+  [ "$status" -eq 0 ]
+  grep -qxF "TEMPO_IMAGE_REF=$TEMPO_REPO:4.0.0" "$BATS_TEST_TMPDIR/out3"
+  [[ "$output" != *"Tempo moves"* ]]
+}
+
+@test "rc update fails when a server on an older Tempo line cannot resolve the release this code names" {
+  app_prepare
+  sed -i "s#^TEMPO_IMAGE_REF=.*#TEMPO_IMAGE_REF=$TEMPO_REPO:3.0.4#" "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
+  printf '%s\n' "$TEMPO_REPO:3.1.1" >"$STUB_TMP/inspect_fail_match_tempo"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -ne 0 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env"
 }
 
 @test "rc update keeps a Tempo tag set by hand that is not a release as it resolved it" {
@@ -1222,26 +1287,63 @@ env_get() {
   [[ "$output" != *"Tempo moves"* ]]
 }
 
-@test "the provisioning checksum reaches Grafana's environment, and rc update sets it to what this code holds" {
+@test "the provisioning checksum is the data sources file's alone, the one provisioning file rc update writes" {
   app_prepare
   sum="$(grafana_provisioning_sum)"
-  [[ "$sum" =~ ^[0-9a-f]{64}$ ]]
+  [ "$sum" = "$(sha256sum <"$APP_DIR/provisioning/datasources.yaml" | cut -d' ' -f1)" ]
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$sum" "$DATA/.env"
+  # The dashboard providers, which only app_prepare writes, do not move it; the data sources do.
+  cp -r "$APP_DIR" "$BATS_TEST_TMPDIR/app"
+  printf '# changed\n' >>"$BATS_TEST_TMPDIR/app/provisioning/dashboards.yaml"
+  [ "$(VA_APP_DIR="$BATS_TEST_TMPDIR/app" grafana_provisioning_sum)" = "$sum" ]
+  printf '# changed\n' >>"$BATS_TEST_TMPDIR/app/provisioning/datasources.yaml"
+  [ "$(VA_APP_DIR="$BATS_TEST_TMPDIR/app" grafana_provisioning_sum)" != "$sum" ]
+}
+
+@test "the provisioning checksum reaches Grafana's environment, so a new one recreates Grafana" {
+  need_real_docker
+  app_prepare
   cfg="$(merged_config compose.yml compose.expose.yml)"
-  [ "$(jq -r '.services.grafana.environment.VA_PROVISIONING_SUM' <<<"$cfg")" = "$sum" ]
-  # An older value is replaced, a missing line is added: either way compose sees a new environment.
+  [ "$(jq -r '.services.grafana.environment.VA_PROVISIONING_SUM' <<<"$cfg")" = "$(grafana_provisioning_sum)" ]
+}
+
+@test "app_update_env leaves the checksum alone; app_update_config writes the files, then sets it in its line's place" {
+  app_prepare
+  sum="$(grafana_provisioning_sum)"
   sed -i 's/^GRAFANA_PROVISIONING_SUM=.*/GRAFANA_PROVISIONING_SUM=old/' "$DATA/.env"
   app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
-  [ "$(grep -c '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out")" -eq 1 ]
-  grep -qxF "GRAFANA_PROVISIONING_SUM=$sum" "$BATS_TEST_TMPDIR/out"
+  grep -qxF 'GRAFANA_PROVISIONING_SUM=old' "$BATS_TEST_TMPDIR/out"
+  printf 'old data sources\n' >"$DATA/config/grafana/datasources/vps-apps.yaml"
+  rm -f "$DATA/config/tempo/tempo.yaml"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  app_update_config
+  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
+  cmp "$DATA/config/grafana/datasources/vps-apps.yaml" "$APP_DIR/provisioning/datasources.yaml"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # Every other line byte for byte, in order.
+  diff <(sed "s/^GRAFANA_PROVISIONING_SUM=old$/GRAFANA_PROVISIONING_SUM=$sum/" "$BATS_TEST_TMPDIR/before") "$DATA/.env"
+  # A .env without the line gets it at the end, and a second run changes nothing.
   sed -i '/^GRAFANA_PROVISIONING_SUM=/d' "$DATA/.env"
-  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
-  [ "$(grep -c '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out2")" -eq 1 ]
-  grep -qxF "GRAFANA_PROVISIONING_SUM=$sum" "$BATS_TEST_TMPDIR/out2"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before2"
+  app_update_config
+  [ "$(tail -n 1 "$DATA/.env")" = "GRAFANA_PROVISIONING_SUM=$sum" ]
+  [ "$(head -n -1 "$DATA/.env")" = "$(cat "$BATS_TEST_TMPDIR/before2")" ]
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
+  app_update_config
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/after"
+}
+
+@test "app_update_config fails, and writes no .env, when the .env cannot be read" {
+  app_prepare
+  rm "$DATA/.env"
+  run app_update_config
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/.env" ]
 }
 
 # old_server: a server installed by the release before Tempo: its .env without the Tempo lines and
 # the provisioning checksum, a credentials file with the Loki login and a generated admin login,
-# and no tempo.yaml.
+# no tempo.yaml, and the data sources without Tempo.
 old_server() {
   app_prepare
   sed -i '/^TEMPO_/d; /^GRAFANA_PROVISIONING_SUM=/d' "$DATA/.env"
@@ -1254,12 +1356,12 @@ old_server() {
   : >"$STUB_TMP/docker.log"
 }
 
-@test "rc update on a server installed before Tempo: Tempo's config, its credential, its image and the data source" {
+@test "rc update on a server installed before Tempo: its credential and image before the pull, its config and data source after" {
   old_server
   cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
-  app_update_host
-  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
-  cmp "$DATA/config/grafana/datasources/vps-apps.yaml" "$APP_DIR/provisioning/datasources.yaml"
+  # Grafana has no hook that runs before the images resolve and writes a file (app_update_host).
+  run declare -F app_update_host
+  [ "$status" -ne 0 ]
   app_fill_env "$DATA/.env"
   [ "$(stat -c %a "$DATA/.env")" = 600 ]
   # Every line the server had is kept, in order; the new ones follow.
@@ -1276,10 +1378,22 @@ old_server() {
   grep -qxF "Password: $ADMIN_PW" "$CRED"
   grep -qxF 'Tempo push URL: https://g.example.com/v1/traces' "$CRED"
   refute_grep -qF "$pw" "$DATA/.env" "$STUB_TMP/docker.log"
-  # rc update then resolves the Tempo image from its tag and sets the checksum.
+  # rc update then resolves the Tempo image from its tag; the files wait for the pull, so a pull
+  # that fails leaves Grafana without a data source for a Tempo that is not there yet.
   app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$BATS_TEST_TMPDIR/out"
-  grep -qxF "GRAFANA_PROVISIONING_SUM=$(grafana_provisioning_sum)" "$BATS_TEST_TMPDIR/out"
+  refute_grep -q '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out"
+  [ ! -e "$DATA/config/tempo/tempo.yaml" ]
+  [ "$(cat "$DATA/config/grafana/datasources/vps-apps.yaml")" = "old data sources" ]
+  # rc update writes the resolved .env and pulls; then tempo.yaml, the data source and the checksum
+  # that makes compose recreate Grafana.
+  apply_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  app_update_config
+  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
+  cmp "$DATA/config/grafana/datasources/vps-apps.yaml" "$APP_DIR/provisioning/datasources.yaml"
+  grep -qxF "GRAFANA_PROVISIONING_SUM=$(grafana_provisioning_sum)" "$DATA/.env"
+  grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
 }
 
 @test "app_fill_env on a server that has Tempo changes nothing and hashes nothing" {

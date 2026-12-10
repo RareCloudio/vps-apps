@@ -26,10 +26,12 @@
 # the same way, over OTLP on https://<host>/v1/traces, with a credential of its own. Neither query
 # API is ever public; Grafana reads Loki, Tempo and Prometheus on the stack's internal network.
 #
-# A server installed before Tempo gets it from rc update: app_update_host copies the config files
-# (tempo.yaml, the Tempo data source), app_fill_env makes the Tempo credential and adds it to the
-# .env and the credentials file, and the changed GRAFANA_PROVISIONING_SUM makes compose recreate
-# Grafana, which reads its data sources only when it starts.
+# A server installed before Tempo gets it from rc update: app_fill_env makes the Tempo credential
+# and adds it to the .env and the credentials file; once the images are pulled, app_update_config
+# writes tempo.yaml and the data sources and sets GRAFANA_PROVISIONING_SUM to their checksum, which
+# makes compose recreate Grafana, since Grafana reads its data sources only when it starts. Nothing
+# is written before the pull, so a pull that fails leaves no data source that names a Tempo the
+# server does not run yet.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Grafana OSS has no tag per major version: 13.3 follows the newest 13.3.x patch. 13 is the current
@@ -42,9 +44,11 @@ VA_GRAFANA_IMAGE_REF="grafana/grafana:13.3"
 VA_GRAFANA_LOKI_IMAGE_REF="grafana/loki:3"
 VA_GRAFANA_PROMETHEUS_IMAGE_REF="prom/prometheus:v3"
 VA_GRAFANA_NODE_EXPORTER_IMAGE_REF="prom/node-exporter:v1"
-# Tempo publishes only X.Y.Z tags: no tag follows a major or minor version. This is the lowest
-# release this code takes; app_prepare and rc update move to the newest 3.y.z the registry has
-# (grafana_tempo_newest), and never to Tempo 4.
+# Tempo publishes only X.Y.Z tags: no tag follows a major or minor version. tempo.yaml comes with
+# this code, Tempo refuses to start on a key it does not know, and its keys change between release
+# lines (3.0 brought backend_scheduler and backend_worker). So Tempo stays on the release line this
+# code names, 3.1: app_prepare and rc update take its newest patch (grafana_tempo_newest), and a
+# newer line comes only with newer code, which brings the tempo.yaml written for it.
 VA_GRAFANA_TEMPO_IMAGE_REF="grafana/tempo:3.1.1"
 VA_GRAFANA_ADMIN="admin"
 VA_GRAFANA_URL="http://127.0.0.1:3000"
@@ -141,12 +145,11 @@ grafana_newest_minor() {
   printf '%s %s\n' "$ref" "$image"
 }
 
-# grafana_tempo_newest <repo:X.Y.Z> [<image>]: print "<repo:X.Y'.Z'> <image>", the newest X.y.z
-# release the registry has, at or above X.Y.Z, and its digest-pinned image. Tempo publishes its
-# releases one after the other, so the lookup takes the next patch while there is one, then the next
-# minor's .0, and stops when neither resolves, after VA_GRAFANA_TEMPO_PROBES (20) steps at most. The
-# major X never changes. Release candidates (an -rc suffix) are never probed. The image of X.Y.Z is
-# resolved unless given; fails only when it cannot be.
+# grafana_tempo_newest <repo:X.Y.Z> [<image>]: print "<repo:X.Y.Z'> <image>", the newest patch
+# release of the X.Y line the registry has, at or above X.Y.Z, and its digest-pinned image. Tempo
+# publishes its patches one after the other, so the lookup takes the next patch while there is one,
+# after VA_GRAFANA_TEMPO_PROBES (20) at most. It never probes another minor or major, nor a release
+# candidate (an -rc suffix). The image of X.Y.Z is resolved unless given; fails only when it cannot be.
 grafana_tempo_newest() {
   local ref="$1" image="${2:-}" repo major minor patch next found i
   [[ "$ref" =~ ^(.+):([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
@@ -156,23 +159,17 @@ grafana_tempo_newest() {
   fi
   for ((i = 0; i < ${VA_GRAFANA_TEMPO_PROBES:-20}; i++)); do
     next="$repo:$major.$minor.$((patch + 1))"
-    if found="$(grafana_probe_digest "$next")"; then
-      ref="$next" image="$found" patch=$((patch + 1))
-      continue
-    fi
-    next="$repo:$major.$((minor + 1)).0"
     found="$(grafana_probe_digest "$next")" || break
-    ref="$next" image="$found" minor=$((minor + 1)) patch=0
+    ref="$next" image="$found" patch=$((patch + 1))
   done
   printf '%s %s\n' "$ref" "$image"
 }
 
-# grafana_provisioning_sum: the checksum of the files Grafana reads only at its start (its data
-# sources and dashboard providers), as this code holds them. compose.yml puts it in Grafana's
-# environment, so a change recreates Grafana.
+# grafana_provisioning_sum: the checksum of Grafana's data sources file as this code holds it, the
+# one provisioning file rc update writes (app_update_config). compose.yml puts it in Grafana's
+# environment, so a new data sources file recreates Grafana, which reads it only when it starts.
 grafana_provisioning_sum() {
-  cat "$VA_APP_DIR/provisioning/datasources.yaml" "$VA_APP_DIR/provisioning/dashboards.yaml" |
-    sha256sum | cut -d' ' -f1
+  sha256sum <"$VA_APP_DIR/provisioning/datasources.yaml" | cut -d' ' -f1
 }
 
 # grafana_cred_file: the credentials file, shared with the other apps' generated logins.
@@ -332,8 +329,8 @@ grafana_wait_for_api() {
   done
 }
 
-# grafana_wait_ready <url> <name>: wait, bounded, until <url> answers 2xx: Loki's /ready and
-# Prometheus's /-/ready, both on the host's loopback.
+# grafana_wait_ready <url> <name>: wait, bounded, until <url> answers 2xx: Loki's and Tempo's
+# /ready and Prometheus's /-/ready, all on the host's loopback.
 grafana_wait_ready() {
   local deadline
   deadline=$((SECONDS + ${VA_GRAFANA_WAIT:-300}))
@@ -616,19 +613,10 @@ grafana_env_set() {
   printf '%s' "$out" >"$1"
 }
 
-# grafana_env_put <file> <key> <value>: like grafana_env_set, and the line added at the end when
-# the file has none.
-grafana_env_put() {
-  if grep -q "^$2=" "$1"; then
-    grafana_env_set "$1" "$2" "$3"
-  else
-    printf '%s=%s\n' "$2" "$3" >>"$1"
-  fi
-}
-
 # grafana_write_trace_configs: tempo.yaml and Grafana's data sources, as this code holds them. Only
 # these two: rc update never rewrites loki.yaml or the Prometheus files, so it never changes what an
-# existing server's Loki or Prometheus accepts.
+# existing server's Loki or Prometheus accepts. tempo.yaml belongs to this code: a change made to the
+# copy on the server is replaced at the next rc update (README).
 grafana_write_trace_configs() {
   local c
   c="$(app_data_dir)/config"
@@ -637,10 +625,27 @@ grafana_write_trace_configs() {
     write_atomic "$c/grafana/datasources/vps-apps.yaml" 0644 <"$VA_APP_DIR/provisioning/datasources.yaml"
 }
 
-# app_update_host: rc update's first hook. A server installed by an earlier release gets tempo.yaml
-# and the Tempo data source before compose starts Tempo (grafana_write_trace_configs).
-app_update_host() {
-  grafana_write_trace_configs
+# app_update_config: rc update's hook once the new images are pulled, before compose starts them:
+# tempo.yaml and the data sources (grafana_write_trace_configs), then GRAFANA_PROVISIONING_SUM in the
+# .env set to the checksum of the data sources just written, in place (added at the end when
+# missing), the .env replaced atomically at 0600. Compose then recreates Grafana exactly when its
+# data sources changed. Written after the pull, so after a pull that failed, Grafana, restarted for
+# any reason, still has no data source for a Tempo that does not run yet. The checksum moves only
+# with the file: a Grafana recreated between a failed pull and the next rc update (rc domain add)
+# keeps the old checksum with the old file, so that rc update still recreates it with the new one.
+app_update_config() {
+  local env sum out
+  env="$(app_data_dir)/.env"
+  grafana_write_trace_configs || return 1
+  sum="$(grafana_provisioning_sum)" || return 1
+  [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || return 1
+  # The new content is read whole first, so a .env that cannot be read is never replaced by nothing.
+  out="$(awk -v s="$sum" '
+    /^GRAFANA_PROVISIONING_SUM=/ { if (!done) print "GRAFANA_PROVISIONING_SUM=" s; done = 1; next }
+    { print }
+    END { if (!done) print "GRAFANA_PROVISIONING_SUM=" s }
+  ' "$env")" || return 1
+  printf '%s\n' "$out" | write_atomic "$env" 0600
 }
 
 # app_fill_env <env-file>: rc update's hook for a server installed before Tempo. When the .env has
@@ -671,13 +676,16 @@ app_fill_env() {
 
 # app_update_env <env-file> <out-file>: rc update's hook. Writes to <out-file> what the app .env
 # becomes: every image re-resolved from its tag (lib/images.sh), then Grafana moved to the newest
-# release line of its major the registry has (grafana_newest_minor) and Tempo to the newest release
-# of its major (grafana_tempo_newest), never to another major, and GRAFANA_PROVISIONING_SUM set to
-# what this code holds. A tag that is not a release line or a release (set by hand) stays as it
-# resolved. <env-file> itself is not written. Fails when an image cannot be resolved; a failed
-# lookup of a newer release keeps the one there.
+# release line of its major the registry has (grafana_newest_minor), never to another major, and
+# Tempo to the newest patch of its release line (grafana_tempo_newest), never to another line on its
+# own: the tempo.yaml rc update writes is the one this code holds, written for its line. A server on
+# an older line of the same major than this code's (code moved to a new line) moves to this code's
+# line; one on a newer line (set by hand) stays on it. A tag that is not a release line or a release
+# (set by hand) stays as it resolved. <env-file> itself is not written. Fails when an image cannot
+# be resolved, this code's Tempo release included when the server moves to its line; a newer patch
+# or Grafana line that does not resolve keeps the one there.
 app_update_env() {
-  local ref image found new major
+  local ref image found new major line code_line
   resolve_env_images "$1" "$2" || return 1
   ref="$(sed -n 's/^GRAFANA_IMAGE_REF=//p' "$2" | tail -n 1)"
   image="$(sed -n 's/^GRAFANA_IMAGE=//p' "$2" | tail -n 1)"
@@ -692,14 +700,23 @@ app_update_env() {
   fi
   ref="$(sed -n 's/^TEMPO_IMAGE_REF=//p' "$2" | tail -n 1)"
   image="$(sed -n 's/^TEMPO_IMAGE=//p' "$2" | tail -n 1)"
-  if [[ "$ref" =~ ^.+:[0-9]+\.[0-9]+\.[0-9]+$ ]] && found="$(grafana_tempo_newest "$ref" "$image")"; then
-    new="${found%% *}"
-    if [ "$new" != "$ref" ]; then
-      grafana_env_set "$2" TEMPO_IMAGE_REF "$new" || return 1
-      grafana_env_set "$2" TEMPO_IMAGE "${found#* }" || return 1
-      major="${ref##*:}"
-      echo "rc update: Tempo moves to ${new##*:}, the newest release of Tempo ${major%%.*}"
+  [[ "$ref" =~ ^(.+):([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || return 0
+  line="${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+  [[ "$VA_GRAFANA_TEMPO_IMAGE_REF" =~ ^(.+):([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || return 1
+  code_line="${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+  if [ "${line%%.*}" = "${code_line%%.*}" ] && [ "${line#*.}" -lt "${code_line#*.}" ]; then
+    ref="$VA_GRAFANA_TEMPO_IMAGE_REF" image=""
+  fi
+  found="$(grafana_tempo_newest "$ref" "$image")" || return 1
+  new="${found%% *}"
+  if [ "$new" != "$(sed -n 's/^TEMPO_IMAGE_REF=//p' "$2" | tail -n 1)" ]; then
+    grafana_env_set "$2" TEMPO_IMAGE_REF "$new" || return 1
+    grafana_env_set "$2" TEMPO_IMAGE "${found#* }" || return 1
+    new="${new##*:}"
+    if [ "${new%.*}" = "$line" ]; then
+      echo "rc update: Tempo moves to $new, the newest patch of Tempo $line"
+    else
+      echo "rc update: Tempo moves to $new, on the Tempo ${new%.*} release line this code's settings are written for"
     fi
   fi
-  grafana_env_put "$2" GRAFANA_PROVISIONING_SUM "$(grafana_provisioning_sum)"
 }
