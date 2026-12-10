@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test stub: logs argv. "buildx imagetools inspect <ref>" answers a manifest whose digest is
-# derived from the ref (it fails when STUB_TMP/inspect_fail exists, or when the ref contains the
-# text in STUB_TMP/inspect_fail_match); "network inspect" fails when
+# derived from the ref (it fails when STUB_TMP/inspect_fail exists, or when the ref contains a line
+# of a STUB_TMP/inspect_fail_match* file); "network inspect" fails when
 # STUB_TMP/no_web_network exists.
 # Images by digest: STUB_TMP/registry_versions has one "<64 hex> <version label>" line per image the
 # registry serves, STUB_TMP/local_images one "<64 hex>" line per image on the server. "image inspect
@@ -9,9 +9,14 @@
 # "pull [-q] <repo@sha256:hex>" puts an image the registry serves on the server and fails otherwise.
 # "buildx imagetools inspect <repo@sha256:hex> --format <...Labels...>" answers the labels of an image
 # the registry serves, as JSON, without putting it on the server; it fails for any other image, or
-# when STUB_TMP/labels_fail exists.
+# when STUB_TMP/labels_fail exists. "compose ... pull" fails when STUB_TMP/compose_pull_fail exists.
 printf '%s\n' "$*" >>"${STUB_TMP:?}/docker.log"
 case "$1 $2 $3" in
+  "compose "*)
+    if [ "${*: -1}" = pull ] && [ -e "$STUB_TMP/compose_pull_fail" ]; then
+      exit 1
+    fi
+    ;;
   "buildx imagetools inspect")
     [ -e "$STUB_TMP/inspect_fail" ] && exit 1
     if [[ "${6:-}" == *Labels* ]]; then
@@ -21,7 +26,13 @@ case "$1 $2 $3" in
       printf '{"org.opencontainers.image.title":"n8n","org.opencontainers.image.version":"%s"}\n' "$v"
       exit 0
     fi
-    [ -f "$STUB_TMP/inspect_fail_match" ] && case "$4" in *"$(cat "$STUB_TMP/inspect_fail_match")"*) exit 1 ;; esac
+    # Each STUB_TMP/inspect_fail_match* file holds one text per line; a ref that contains any fails.
+    for f in "$STUB_TMP"/inspect_fail_match*; do
+      [ -f "$f" ] || continue
+      while IFS= read -r m || [ -n "$m" ]; do
+        [ -z "$m" ] || case "$4" in *"$m"*) exit 1 ;; esac
+      done <"$f"
+    done
     sum="$(printf '%s' "$4" | sha256sum | cut -d' ' -f1)"
     printf '{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:%s","size":1}\n' "$sum"
     ;;

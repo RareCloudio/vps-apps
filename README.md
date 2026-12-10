@@ -46,7 +46,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`forgejo`](#forgejo) | Forgejo, a self-hosted Git service, with Git over SSH on port 2222 | `gitadmin` and your password |
 | [`wordpress`](#wordpress) | WordPress on MariaDB, with WP-CLI | `admin` and your password, at `/wp-admin/` |
 | [`uptimekuma`](#uptimekuma) | Uptime Kuma 2, uptime monitoring and status pages | `admin` and your password |
-| [`grafana`](#grafana) | Grafana with Loki for logs, Prometheus for metrics and a dashboard for the server | `admin` and your password |
+| [`grafana`](#grafana) | Grafana with Loki for logs, Tempo for traces, Prometheus for metrics and a dashboard for the server | `admin` and your password |
 | [`openwebui`](#openwebui) | Open WebUI, a chat interface for AI models from a provider or from Ollama | Your `--admin-email` and your password |
 | [`qdrant`](#qdrant) | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
 | [`postgresql`](#postgresql) | PostgreSQL 18 with pgvector, open on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
@@ -287,11 +287,11 @@ The first **Browser Engine** monitor starts a whole browser, Chromium, which tak
 
 ### grafana
 
-Grafana with Loki for logs and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+Grafana with Loki for logs, Tempo for traces and Prometheus for metrics, plus node-exporter, so the server shows its own CPU, memory, disk and network from the start. The admin account (login `admin`, with your password) gets its password before Grafana is reachable from the internet, so Grafana's default password never works there. Nobody can sign up, and nothing shows without a login. If your password is shorter than 4 characters, is `admin` or is not printable ASCII, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
 After 5 wrong passwords in 5 minutes, Grafana refuses logins for that user name, and from the address they came from, for up to 5 minutes. So someone who keeps trying `admin` can keep you signed out for up to 5 minutes at a time, and visitors who come over IPv6 all count as one address (see [IPv6 visitors share one address](#ipv6-visitors-share-one-address)). Grafana has no two-factor login of its own, so that limit and your password are what protect the admin account: keep the password long and used nowhere else.
 
-Grafana comes with its Prometheus and Loki data sources and a dashboard for this server, which is also its home page.
+Grafana comes with its Prometheus, Loki and Tempo data sources and a dashboard for this server, which is also its home page. The memory limits of its containers add up to about 2.1 GB, so give it a server with at least 4 GB of memory.
 
 Loki starts empty: until you send it logs, **Explore** shows "No logs volume available". Send logs from your other servers to `https://<your host>/loki/api/v1/push`, with the user `loki` and the password generated on the server, both in `/root/vps-apps-credentials.txt`. With [Grafana Alloy](https://grafana.com/docs/alloy/latest/set-up/install/linux/), on each Debian or Ubuntu server you want logs from, as root:
 
@@ -360,11 +360,61 @@ usermod -aG adm,systemd-journal,docker alloy
 systemctl enable alloy && systemctl restart alloy
 ```
 
-That push address is the only part of Loki on the internet. Loki's query API and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers, and a sender stuck in a loop takes days rather than hours to fill the disk. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`; keep an eye on the disk on Grafana's home dashboard. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
+That push address is the only part of Loki on the internet. Loki's query API, Tempo's and Prometheus answer only inside the server, where Grafana reads them. Loki keeps logs for 15 days and has no limit by size, so the disk it uses grows with how much you send. It takes up to 0.25 MB of logs a second, about 21 GB of log text a day, which it stores compressed; a client that sends faster is refused (HTTP 429). Alloy then sends the same logs again, waiting longer each time, and after 10 tries it drops them, so a server that keeps sending faster than the limit loses log lines. A server's journal and container logs are usually well under 1 GB a day, so that fits many servers. To take more, set `LOKI_INGESTION_RATE_MB` (in MB a second) in `/opt/vps-apps-data/grafana/.env` and run `rc update`, after reading how Loki and Tempo share the disk, below. A server installed by an earlier release keeps its limit of 4 MB a second, and the setting does not change it there. Prometheus keeps metrics for 15 days and at most 4 GB.
 
-Add more domains with `rc domain add <domain>`. Grafana and the push address answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
+Tempo takes traces over OTLP, the OpenTelemetry protocol, at `https://<your host>/v1/traces`, with the user `tempo` and a password generated on the server, both in `/root/vps-apps-credentials.txt`. Every OpenTelemetry SDK, the OpenTelemetry Collector and Grafana Alloy can send there, over HTTPS (OTLP over gRPC is not offered). Traces show in Grafana under **Explore** with the **Tempo** data source, and a span links to its logs in Loki: the lines that hold its trace ID, from the container named like the span's service.
 
-Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prometheus from `v3` and node-exporter from `v1`. `rc update` moves each to the newest release of the major version it runs, and never to another major version, because their database migrations only go forward. Back up the `vps-apps-grafana_grafana_data`, `vps-apps-grafana_loki_data` and `vps-apps-grafana_prometheus_data` volumes.
+For an app instrumented with an OpenTelemetry SDK, set these in the app's environment. Make the `Authorization` value on the Grafana server, as root, where the command reads the password from the credentials file, so it never reaches your shell history (and the server's `base64` takes `-w0`, which macOS's does not): `sed -n 's/^Tempo push password: //p' /root/vps-apps-credentials.txt | tr -d '\n' | sed 's/^/tempo:/' | base64 -w0`. The `%20` is a space, as the variable's format wants it; the server takes traces only, so the last two lines keep the SDK from sending metrics and logs there:
+
+```bash
+OTEL_SERVICE_NAME=checkout
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://<your host>/v1/traces
+OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Basic%20<the base64 value>
+OTEL_METRICS_EXPORTER=none
+OTEL_LOGS_EXPORTER=none
+```
+
+To send the traces of several apps on another server through one Alloy, point their SDKs at `http://127.0.0.1:4318` with no password, and add this to the Alloy config above, with `TEMPO_PUSH_PASSWORD=<the Tempo push password>` in `/etc/default/alloy` next to the Loki one:
+
+```alloy
+otelcol.receiver.otlp "local" {
+  http {
+    endpoint = "127.0.0.1:4318"
+  }
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlphttp.rarecloud.input]
+  }
+}
+
+otelcol.auth.basic "rarecloud" {
+  username = "tempo"
+  password = sys.env("TEMPO_PUSH_PASSWORD")
+}
+
+otelcol.exporter.otlphttp "rarecloud" {
+  client {
+    endpoint = "https://<your host>"
+    auth     = otelcol.auth.basic.rarecloud.handler
+  }
+}
+```
+
+An app that runs in a Docker container on that server cannot reach the host's `127.0.0.1`, and a vps-apps server's firewall does not let containers reach the host's other addresses either (such as the Docker bridge's `172.17.0.1`): run the app with host networking (`network_mode: host`), so that its `127.0.0.1` is the host's.
+
+Tempo keeps traces for 7 days and, like Loki, has no limit by size. It takes up to 250000 bytes of spans a second, about 200 spans of 1.2 KB, after a burst of 8 MB; a client that sends faster is refused (HTTP 429) and sends again later. A single request larger than the 8 MB burst is refused every time, however long the client waits: an SDK sends at most 512 spans in one request by default, and Alloy's batch block above at most `send_batch_max_size` spans (3000 by default in current Alloy), which you can set lower for large spans. To take more, set `TEMPO_INGESTION_RATE_BYTES` in `/opt/vps-apps-data/grafana/.env` and run `rc update`, after reading how Loki and Tempo share the disk, below. Tempo's own settings file, `/opt/vps-apps-data/grafana/config/tempo/tempo.yaml`, belongs to the installer: `rc update` writes it again, so a change you make there does not last. A server installed before Tempo gets it, its credential and the data source from `rc update`, which adds the Tempo login to `/root/vps-apps-credentials.txt` and keeps the Loki and admin logins there.
+
+Loki and Tempo keep what they take on the server's own disk, the one Grafana's database, Prometheus and the system use too. Neither has a limit by size: what each keeps is bounded by its rate and how long it keeps it. Loki takes up to 0.25 MB a second, about 21 GB a day, and keeps 15 days; Tempo takes up to 250000 bytes a second, also about 21 GB a day, and keeps 7 days. Both store it compressed, but a sender stuck in a loop at both limits sends over 40 GB a day, far more than a 40 GB disk holds over 7 or 15 days. On a 40 GB server, where the system, the images and Prometheus's 4 GB leave about 30 GB, it fills the disk before anything expires: within a day when what it sends hardly compresses, in about a week when it compresses ten to one. A full disk stops Grafana's database and Prometheus too. Keep an eye on the disk on Grafana's home dashboard, and lower `LOKI_INGESTION_RATE_MB` or `TEMPO_INGESTION_RATE_BYTES` in `/opt/vps-apps-data/grafana/.env` (then run `rc update`) if your senders come near the limits.
+
+Add more domains with `rc domain add <domain>`. Grafana and the two push addresses answer on every name, and the newest one becomes Grafana's main address, used in the links it writes.
+
+Grafana runs from the newest release of Grafana 13, Loki from its `3` tag, Prometheus from `v3` and node-exporter from `v1`. `rc update` moves each to the newest release of the major version it runs, and never to another major version, because their database migrations only go forward. Tempo runs from the newest patch of Tempo 3.1, and `rc update` takes only Tempo 3.1's patches: Tempo's settings file comes with the installer's code, Tempo refuses to start on a setting it does not know, and its settings change between release lines. Tempo moves to a newer release line only with newer code that names it, when the server [moves to newer code](#move-a-server-to-newer-code). Back up the `vps-apps-grafana_grafana_data`, `vps-apps-grafana_loki_data`, `vps-apps-grafana_tempo_data` and `vps-apps-grafana_prometheus_data` volumes.
 
 ### openwebui
 

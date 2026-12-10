@@ -1,0 +1,69 @@
+# Tempo in single binary mode (-target=all) on the local filesystem, from Tempo's own single binary
+# example (example/docker-compose/single-binary/tempo.yaml in grafana/tempo 3.1.1), without its
+# metrics-generator and MCP server, and with retention and ingestion limits for a small server.
+# app.sh copies this file to /opt/vps-apps-data/grafana/config/tempo/ and compose.yml mounts that
+# directory read-only. The file belongs to this code: rc update writes it again, so a change made to
+# the copy on the server does not last. Tempo refuses to start on a key it does not know, so a typo
+# fails the start, and so app.sh keeps Tempo on the release line this file is written for (3.1).
+#
+# Tempo runs without authentication (one tenant). Only its OTLP over HTTP traces path is reachable
+# from the internet, through Caddy with basic auth (compose.expose.yml); Grafana reads Tempo's query
+# API on the internal network. OTLP over gRPC is not configured, so nothing listens on 4317.
+server:
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          # 0.0.0.0 inside the container, so Caddy reaches it on the web network. Nothing publishes
+          # 4318 on the host.
+          endpoint: "0.0.0.0:4318"
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+    # A search reads Parquet row groups into memory, and a block's writer buffers a row group until
+    # it reaches this size (tempodb/encoding/vparquet5/create.go in 3.1.1). Tempo's default, 100 MB,
+    # is over a quarter of the container's 384 MB; 20 MB leaves room for a search over days of
+    # traces. Smaller row groups only make block footers larger (parquet_row_group_size_bytes in
+    # docs/sources/tempo/configuration/_index.md and tempodb/encoding/common/config.go in 3.1.1;
+    # the live store and the block builder take this block section too, cmd/tempo/app/modules.go).
+    block:
+      parquet_row_group_size_bytes: 20000000
+
+# Traces are deleted after 7 days. Logs (loki.yaml) and metrics (prometheus.yml) are kept 15, but
+# Tempo and Loki fill the same disk (README), and traces are mostly read within hours of a request.
+# In single binary mode the backend scheduler plans the retention jobs and the backend worker runs
+# them, and each has its own copy of the setting (docs/sources/tempo/configuration/manifest.md in
+# 3.1.1), so both are set.
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 168h
+backend_worker:
+  compaction:
+    block_retention: 168h
+
+# Retention bounds traces by age only; like Loki, Tempo has no size-based retention. The ingestion
+# rate is what bounds the disk. It comes from TEMPO_INGESTION_RATE_BYTES in the app .env (Tempo runs
+# with -config.expand-env): 250000 bytes a second, about 200 spans of 1.2 KB, at most about 21 GB of
+# spans a day before compression. A push over the limit gets HTTP 429, which OTLP exporters retry
+# after a while. Tempo's own default is 30 MB/s. The burst stays at 8 MB, as Loki's, above what an
+# OpenTelemetry Collector or Alloy batch usually holds; a single push larger than the burst is
+# refused every time, whatever the rate (README).
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: ${TEMPO_INGESTION_RATE_BYTES:-250000}
+      burst_size_bytes: 8000000
+
+# Tempo reports anonymous usage statistics to Grafana Labs by default.
+usage_report:
+  reporting_enabled: false
