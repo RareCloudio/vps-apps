@@ -15,6 +15,10 @@
 #      An app with an app_update_check hook proves, once everything is up, that the app is still safe
 #      (the server page's login, for the apps that serve one); a failure makes rc update fail, and the
 #      hook itself leaves the app closed.
+#   4. An app with an app_update_config hook writes the config files its containers read when they
+#      start, once the new images are pulled and before the containers start again (Grafana's data
+#      sources). A pull that fails (a Docker Hub limit) stops rc update before them, so no file ever
+#      names a container that is not there yet; a failure of the hook stops it before any restart.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
 rc_update() {
@@ -55,6 +59,10 @@ rc_update() {
   rm -rf "$tmp"
 
   rc_compose pull
+  if declare -F app_update_config >/dev/null && ! app_update_config; then
+    echo "rc update: could not write the new config files of $VA_APP; the new images are pulled and nothing was restarted, run rc update again" >&2
+    exit 1
+  fi
   rc_compose up -d
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" pull
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" up -d

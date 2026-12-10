@@ -59,6 +59,7 @@ rc_load_env() {
 #   app_fill_env <env>       optional: add what a newer release needs to the app .env (rc.d/update.sh)
 #   app_update_env <env> <out>  optional: write what rc update makes of the app .env (rc.d/update.sh)
 #   app_update_host          optional: bring the app's host side up to date first (rc.d/update.sh)
+#   app_update_config        optional: write the app's config files once the new images are pulled
 #   app_update_check         optional: prove the app safe once updated, else leave it closed
 #   app_status               optional: print the app's own lines at the end of rc status (rc.d/status.sh)
 rc_load_app() {

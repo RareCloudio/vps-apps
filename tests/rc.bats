@@ -320,6 +320,38 @@ APP
   grep -qE '^check after: compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/order.log"
 }
 
+@test "rc update runs app_update_config once the images are pulled and before they start, never after a failed pull" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_config() { echo "config after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/config_fail" ]; }
+APP
+  # A pull that fails (a Docker Hub limit) stops rc update before the hook and before any start.
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -ne 0 ]
+  [ ! -e "$STUB_TMP/order.log" ]
+  refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/compose_pull_fail"
+  # A hook that fails stops rc update before any start, and says what is left.
+  : >"$STUB_TMP/config_fail"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not write the new config files of n8n; the new images are pulled and nothing was restarted, run rc update again"* ]]
+  [[ "$output" != *updated ]]
+  refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/config_fail" "$STUB_TMP/order.log"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  # The app's pull was the last docker call when the hook ran; its start came next.
+  [ "$(wc -l <"$STUB_TMP/order.log")" -eq 1 ]
+  grep -qE '^config after: compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/order.log"
+  [ "$(grep -A1 -E '^compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE ' up -d$')" -eq 1 ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
   real_n8n_app
   printf '%s\n' "N8N_IMAGE=docker.n8n.io/n8nio/n8n@$ZEROS" N8N_IMAGE_REF=docker.n8n.io/n8nio/n8n:latest \

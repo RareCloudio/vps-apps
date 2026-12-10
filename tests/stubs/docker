@@ -9,9 +9,14 @@
 # "pull [-q] <repo@sha256:hex>" puts an image the registry serves on the server and fails otherwise.
 # "buildx imagetools inspect <repo@sha256:hex> --format <...Labels...>" answers the labels of an image
 # the registry serves, as JSON, without putting it on the server; it fails for any other image, or
-# when STUB_TMP/labels_fail exists.
+# when STUB_TMP/labels_fail exists. "compose ... pull" fails when STUB_TMP/compose_pull_fail exists.
 printf '%s\n' "$*" >>"${STUB_TMP:?}/docker.log"
 case "$1 $2 $3" in
+  "compose "*)
+    if [ "${*: -1}" = pull ] && [ -e "$STUB_TMP/compose_pull_fail" ]; then
+      exit 1
+    fi
+    ;;
   "buildx imagetools inspect")
     [ -e "$STUB_TMP/inspect_fail" ] && exit 1
     if [[ "${6:-}" == *Labels* ]]; then
