@@ -1378,12 +1378,14 @@ old_server() {
   grep -qxF "Password: $ADMIN_PW" "$CRED"
   grep -qxF 'Tempo push URL: https://g.example.com/v1/traces' "$CRED"
   refute_grep -qF "$pw" "$DATA/.env" "$STUB_TMP/docker.log"
-  # rc update then resolves the Tempo image from its tag; the files wait for the pull, so a pull
-  # that fails leaves Grafana without a data source for a Tempo that is not there yet.
+  # tempo.yaml is there before the pull, since nothing reads it yet: a compose up -d after a pull
+  # that fails (rc domain add) starts Tempo with its settings, not on an empty directory.
+  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
+  # rc update then resolves the Tempo image from its tag; the data source waits for the pull, so a
+  # pull that fails leaves Grafana without a data source for a Tempo that is not there yet.
   app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$BATS_TEST_TMPDIR/out"
   refute_grep -q '^GRAFANA_PROVISIONING_SUM=' "$BATS_TEST_TMPDIR/out"
-  [ ! -e "$DATA/config/tempo/tempo.yaml" ]
   [ "$(cat "$DATA/config/grafana/datasources/vps-apps.yaml")" = "old data sources" ]
   # rc update writes the resolved .env and pulls; then tempo.yaml, the data source and the checksum
   # that makes compose recreate Grafana.
@@ -1394,6 +1396,25 @@ old_server() {
   grep -qxF "GRAFANA_PROVISIONING_SUM=$(grafana_provisioning_sum)" "$DATA/.env"
   grep -qxF "TEMPO_IMAGE=$TEMPO_REPO@sha256:$(digest_of "$TEMPO_REPO:3.1.1")" "$DATA/.env"
   [ "$(stat -c %a "$DATA/.env")" = 600 ]
+}
+
+@test "rc update makes Tempo's config directory readable under any umask, and replaces an existing tempo.yaml only after the pull" {
+  old_server
+  # A hardened root shell: without a set mode, the directories would be 0700.
+  (umask 077 && app_fill_env "$DATA/.env")
+  [ "$(stat -c %a "$DATA/config/tempo")" = 755 ]
+  [ "$(stat -c %a "$DATA/config/tempo/tempo.yaml")" = 644 ]
+  rm -rf "$DATA/config/grafana/datasources"
+  (umask 077 && app_update_config)
+  [ "$(stat -c %a "$DATA/config/tempo")" = 755 ]
+  [ "$(stat -c %a "$DATA/config/grafana/datasources")" = 755 ]
+  [ "$(stat -c %a "$DATA/config/grafana/datasources/vps-apps.yaml")" = 644 ]
+  # On a server that has Tempo, its tempo.yaml is left alone before the pull, then replaced after.
+  printf 'running\n' >"$DATA/config/tempo/tempo.yaml"
+  app_fill_env "$DATA/.env"
+  [ "$(cat "$DATA/config/tempo/tempo.yaml")" = running ]
+  app_update_config
+  cmp "$DATA/config/tempo/tempo.yaml" "$APP_DIR/tempo.yaml"
 }
 
 @test "app_fill_env on a server that has Tempo changes nothing and hashes nothing" {

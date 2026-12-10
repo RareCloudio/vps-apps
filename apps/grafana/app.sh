@@ -620,7 +620,8 @@ grafana_env_set() {
 grafana_write_trace_configs() {
   local c
   c="$(app_data_dir)/config"
-  mkdir -p "$c/tempo" "$c/grafana/datasources" &&
+  # A set mode, not the umask of the shell rc update runs in: Tempo's and Grafana's own users read these.
+  install -d -m 0755 "$c/tempo" "$c/grafana/datasources" &&
     write_atomic "$c/tempo/tempo.yaml" 0644 <"$VA_APP_DIR/tempo.yaml" &&
     write_atomic "$c/grafana/datasources/vps-apps.yaml" 0644 <"$VA_APP_DIR/provisioning/datasources.yaml"
 }
@@ -648,6 +649,17 @@ app_update_config() {
   printf '%s\n' "$out" | write_atomic "$env" 0600
 }
 
+# grafana_seed_tempo_config: tempo.yaml, only on a server that has none yet (one installed before
+# Tempo), before the pull. A compose up -d between a failed pull and the next rc update (rc domain
+# add) then starts Tempo with its settings rather than on an empty directory. No Tempo runs on such
+# a server yet, so nothing reads the file early; an existing tempo.yaml waits for app_update_config.
+grafana_seed_tempo_config() {
+  local c
+  c="$(app_data_dir)/config/tempo"
+  [ ! -e "$c/tempo.yaml" ] || return 0
+  install -d -m 0755 "$c" && write_atomic "$c/tempo.yaml" 0644 <"$VA_APP_DIR/tempo.yaml"
+}
+
 # app_fill_env <env-file>: rc update's hook for a server installed before Tempo. When the .env has
 # no Tempo credential, it makes one as app_prepare does (the password already in the credentials
 # file, else a new one; its hash from the running proxy), writes the credentials file first, keeping
@@ -656,6 +668,7 @@ app_update_config() {
 # key already there is never changed.
 app_fill_env() {
   local add="" pw hash
+  grafana_seed_tempo_config || return 1
   if ! grep -q '^TEMPO_PUSH_HASH=' "$1"; then
     pw="$(grafana_push_password 'Tempo push password: ')" || return 1
     hash="$(printf '%s\n' "$pw" | grafana_hash_password)" || return 1
