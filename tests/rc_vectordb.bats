@@ -304,6 +304,18 @@ jwt() {
   nothing_changed
 }
 
+@test "a plain key in three dotted parts is not taken for a token unless its first part is a JWT header" {
+  for plain in 'abc.def.ghi' "$(b64url '{"typ":"JWT"}').$(b64url '{"access":"r"}').c2ln" \
+    "$(b64url 'not json').$(b64url '{"access":"r"}').c2ln" "$(b64url '["alg"]').$(b64url '{"access":"r"}').c2ln"; do
+    rm -f "$STUB_TMP/curl.args"
+    printf '%s\n' "$plain" >"$BATS_TEST_TMPDIR/plain"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/plain"
+    [ "$status" -eq 0 ]
+    grep -qxF 'https://qdrant.example.net:443/collections' "$STUB_TMP/curl.args"
+    grep -qxF "OPENWEBUI_QDRANT_API_KEY=$plain" "$ENV_FILE"
+  done
+}
+
 @test "a plain API key, as the qdrant app makes them, is taken as before" {
   hex="$(printf 'a1%.0s' {1..32})"
   printf '%s\n' "$hex" >"$BATS_TEST_TMPDIR/hex"

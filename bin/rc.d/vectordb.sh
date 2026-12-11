@@ -161,20 +161,28 @@ vectordb_qdrant() {
   vectordb_apply "$env_file" qdrant "$uri" "$key"
 }
 
-# vectordb_manage_access <key>: succeeds for a plain API key, and for an access token (a JWT: three
-# base64url parts separated by dots) whose payload gives manage access, "access": "m", or no access
-# claim, which Qdrant reads as manage
-# (https://qdrant.tech/documentation/security/#granular-access-api-keys). A read-only token, a token
-# limited to some collections (an array) or a payload that cannot be read fails: Open WebUI creates
-# its own collections, which only manage access allows. The signature is the Qdrant's to check, in
-# the probe. The payload goes through a pipe, never a command line.
+# vectordb_b64url_json <part> <jq filter>: succeeds when the base64url part (padding put back)
+# decodes to JSON for which the filter is true. The part goes through a pipe, never a command line.
+vectordb_b64url_json() {
+  local part
+  part="$(tr '_-' '/+' <<<"$1")"
+  while [ $((${#part} % 4)) -ne 0 ]; do part+="="; done
+  base64 -d <<<"$part" 2>/dev/null | jq -e "$2" >/dev/null 2>&1
+}
+
+# vectordb_manage_access <key>: succeeds for a plain API key, and for an access token whose payload
+# gives manage access, "access": "m", or no access claim, which Qdrant reads as manage
+# (https://qdrant.tech/documentation/security/#granular-access-api-keys). A key is an access token
+# (a JWT) when it is three base64url parts separated by dots and the first decodes to a JSON object
+# with an alg; any other key, abc.def.ghi included, is a plain key, for the probe to try. A read-only
+# token, a token limited to some collections (an array) or a payload that cannot be read fails: Open
+# WebUI creates its own collections, which only manage access allows. The signature is the
+# Qdrant's to check, in the probe.
 vectordb_manage_access() {
-  local payload
-  [[ "$1" =~ ^[A-Za-z0-9_-]*\.([A-Za-z0-9_-]*)\.[A-Za-z0-9_-]*$ ]] || return 0
-  payload="$(tr '_-' '/+' <<<"${BASH_REMATCH[1]}")"
-  while [ $((${#payload} % 4)) -ne 0 ]; do payload+="="; done
-  base64 -d <<<"$payload" 2>/dev/null |
-    jq -e 'type == "object" and ((has("access") | not) or .access == "m")' >/dev/null 2>&1
+  [[ "$1" =~ ^([A-Za-z0-9_-]*)\.([A-Za-z0-9_-]*)\.[A-Za-z0-9_-]*$ ]] || return 0
+  local header="${BASH_REMATCH[1]}" payload="${BASH_REMATCH[2]}"
+  vectordb_b64url_json "$header" 'type == "object" and has("alg")' || return 0
+  vectordb_b64url_json "$payload" 'type == "object" and ((has("access") | not) or .access == "m")'
 }
 
 # vectordb_lock: hold the lock of rc vectordb, a 0600 file beside the .env, until rc exits, or refuse
