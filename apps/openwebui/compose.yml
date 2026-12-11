@@ -62,6 +62,32 @@ services:
       SCARF_NO_ANALYTICS: "true"
       DO_NOT_TRACK: "true"
       ANONYMIZED_TELEMETRY: "false"
+      # Where Open WebUI keeps the vectors of uploaded documents and knowledge: its built-in ChromaDB
+      # in the data volume, unless rc vectordb (bin/rc.d/vectordb.sh) names a Qdrant in the .env. These
+      # are plain environment settings, read on every start and never copied into the database
+      # (config.py, VECTOR_DB, QDRANT_URI and QDRANT_API_KEY, in 0.13.5 and 0.14.0), so rc vectordb
+      # recreates Open WebUI to apply them. With chroma the empty Qdrant values are never read: only
+      # the Qdrant client reads them, and it is loaded only for qdrant (retrieval/vector/factory.py).
+      VECTOR_DB: ${OPENWEBUI_VECTOR_DB:-chroma}
+      # The Qdrant address always carries its port: Open WebUI hands it to qdrant-client as a URL
+      # (retrieval/vector/dbs/qdrant_multitenancy.py), and qdrant-client 1.20.0, the release Open
+      # WebUI pins (backend/requirements.txt), takes port 6333 for a URL without one
+      # (qdrant_client/qdrant_remote.py). rc vectordb stores :443 unless the customer gives a port.
+      QDRANT_URI: ${OPENWEBUI_QDRANT_URI:-}
+      QDRANT_API_KEY: ${OPENWEBUI_QDRANT_API_KEY:-}
+      # REST only: a Qdrant behind a proxy on 443, as the qdrant app is, serves no gRPC.
+      QDRANT_PREFER_GRPC: "false"
+      # One collection per kind of data (open-webui_knowledge, open-webui_files and so on), the points
+      # of each knowledge base, file or memory marked with its own name (qdrant_multitenancy.py,
+      # _get_collection_and_tenant_id). That is the default in 0.13.5 and 0.14.0 (config.py,
+      # ENABLE_QDRANT_MULTITENANCY_MODE, and retrieval/vector/factory.py), set here so a new default
+      # cannot move Open WebUI to other collections and leave the stored vectors behind.
+      ENABLE_QDRANT_MULTITENANCY_MODE: "true"
+      # The start of those collection names, for the same reason: open-webui is the default in 0.13.5
+      # and 0.14.0 (config.py, QDRANT_COLLECTION_PREFIX). Reset in Admin Panel > Settings > Documents
+      # deletes every collection on the Qdrant whose name starts with it (qdrant_multitenancy.py,
+      # reset), so a Qdrant is never shared between two Open WebUI servers.
+      QDRANT_COLLECTION_PREFIX: open-webui
     volumes:
       # The data path of the official image: the database, uploads and the model cache
       # (https://docs.openwebui.com/getting-started/quick-start/).
