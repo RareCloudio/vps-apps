@@ -37,7 +37,8 @@ setup() {
   # STUB_TMP/ready_from_up has run; with STUB_TMP/signal_on_wait, the first health check sends rc
   # the signal it names and fails. Any other address is the Qdrant probe (which sends rc the signal
   # in STUB_TMP/signal_on_probe first, when there is one): the
-  # header file named by -H @<file> is copied to STUB_TMP/probe_header, and the answer is the HTTP
+  # header file named by -H @<file> is copied to STUB_TMP/probe_header (its mode and its directory's
+  # in STUB_TMP/probe_modes), and the answer is the HTTP
   # code in STUB_TMP/qdrant_code (200) with the body in STUB_TMP/qdrant_body (a collection list), or
   # a connection error with STUB_TMP/qdrant_down.
   cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
@@ -57,7 +58,12 @@ out="" url="" prev=""
 for a in "$@"; do
   case "$prev" in
     -o) out="$a" ;;
-    -H) [[ "$a" != @* ]] || cat "${a#@}" >>"$STUB_TMP/probe_header" ;;
+    -H)
+      if [[ "$a" == @* ]]; then
+        cat "${a#@}" >>"$STUB_TMP/probe_header"
+        printf '%s %s' "$(stat -c %a "${a#@}")" "$(stat -c %a "$(dirname "${a#@}")")" >>"$STUB_TMP/probe_modes"
+      fi
+      ;;
   esac
   case "$a" in https://*) url="$a" ;; esac
   prev="$a"
@@ -147,6 +153,8 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   grep -qxF -- '--proto' "$STUB_TMP/curl.args"
   grep -qxF '=https' "$STUB_TMP/curl.args"
   [ "$(cat "$STUB_TMP/probe_header")" = "api-key: $KEY" ]
+  # Only root reads the header file and its work directory.
+  [ "$(cat "$STUB_TMP/probe_modes")" = "600 700" ]
   # The .env: the three lines, every other line byte for byte, still 0600.
   grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$ENV_FILE"
   grep -qxF 'OPENWEBUI_QDRANT_URI=https://qdrant.example.net:443' "$ENV_FILE"
@@ -189,7 +197,10 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   refute_grep -qF "$KEY" "$STUB_TMP/curl.args"
   refute_grep -qF "$KEY" "$STUB_TMP/docker.args"
   [[ "$output" != *"$KEY"* ]]
-  refute_grep -rqF "$KEY" "$(p /var/log)" 2>/dev/null
+  # The log directory exists, so the search below can find something.
+  mkdir -p "$(p /var/log)"
+  [ -d "$(p /var/log)" ]
+  refute_grep -rqF "$KEY" "$(p /var/log)"
   # Also when the key is refused.
   printf 401 >"$STUB_TMP/qdrant_code"
   run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
@@ -286,6 +297,26 @@ jwt() {
   grep -qxF "OPENWEBUI_QDRANT_API_KEY=$hex" "$ENV_FILE"
 }
 
+@test "a key of 4096 characters is taken, and one longer is refused before any call" {
+  printf '%s\n' "$(printf 'a%.0s' {1..4097})" >"$BATS_TEST_TMPDIR/long"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/long"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"up to 4096 characters"* ]]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+  printf '%s\n' "$(printf 'a%.0s' {1..4096})" >"$BATS_TEST_TMPDIR/long"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/long"
+  [ "$status" -eq 0 ]
+  [ "$(sed -n 's/^OPENWEBUI_QDRANT_API_KEY=//p' "$ENV_FILE" | tr -d '\n' | wc -c)" -eq 4096 ]
+}
+
+@test "a key piped without a trailing newline is read whole" {
+  printf '%s' "$KEY" >"$BATS_TEST_TMPDIR/nonl"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/nonl"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_QDRANT_API_KEY=$KEY" "$ENV_FILE"
+}
+
 @test "a key piped from a file with a Windows line ending is read without the carriage return" {
   printf '%s\r\n' "$KEY" >"$BATS_TEST_TMPDIR/crlf"
   run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/crlf"
@@ -325,6 +356,29 @@ jwt() {
     [[ "$output" == *"nothing changed"* ]]
   done
   nothing_changed
+}
+
+@test "a 200 answer in JSON that is not Qdrant's collection list changes nothing" {
+  for body in '{"status":"ok"}' '{"status":"ok","result":{}}' '{"status":"ok","result":{"collections":{}}}'     '{"status":"error","result":{"collections":[]}}' '[]'; do
+    printf '%s' "$body" >"$STUB_TMP/qdrant_body"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not answer as Qdrant does (HTTP 200 from /collections)"* ]]
+  done
+  nothing_changed
+}
+
+@test "rc vectordb refuses when the .env of Open WebUI is missing, and makes none" {
+  rm -f "$ENV_FILE"
+  for args in "" "chroma" "qdrant $URL_OK"; do
+    # shellcheck disable=SC2086 # the words are the arguments
+    run "$RC" vectordb $args <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$ENV_FILE is missing"* ]]
+  done
+  [ ! -e "$ENV_FILE" ]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  [ ! -e "$STUB_TMP/docker.log" ]
 }
 
 @test "a recreate that fails puts the previous .env back, brings Open WebUI up with it and fails" {
