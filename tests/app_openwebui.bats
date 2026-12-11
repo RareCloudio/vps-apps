@@ -843,3 +843,68 @@ exec(sys.argv.pop(1))' "$size" "$OWUI_DB_COPY_PY" "$d" 0.13
   run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
   [ "$status" -ne 0 ]
 }
+
+# with_qdrant: the three lines rc vectordb writes, appended to the .env app_prepare made.
+VDB_LINES='OPENWEBUI_VECTOR_DB=qdrant
+OPENWEBUI_QDRANT_URI=https://qdrant.example.net:443
+OPENWEBUI_QDRANT_API_KEY=k3y.Abc_9-0'
+with_qdrant() {
+  printf '%s\n' "$VDB_LINES" >>"$DATA/.env"
+}
+
+@test "the vector database: the built-in one unless the .env names a Qdrant, over REST, its collections pinned" {
+  local f="$APP_DIR/compose.yml"
+  grep -qF 'VECTOR_DB: ${OPENWEBUI_VECTOR_DB:-chroma}' "$f"
+  grep -qF 'QDRANT_URI: ${OPENWEBUI_QDRANT_URI:-}' "$f"
+  grep -qF 'QDRANT_API_KEY: ${OPENWEBUI_QDRANT_API_KEY:-}' "$f"
+  grep -qE '^\s+QDRANT_PREFER_GRPC: "false"$' "$f"
+  grep -qE '^\s+ENABLE_QDRANT_MULTITENANCY_MODE: "true"$' "$f"
+  # A new install writes none of them: it runs as before, on the built-in database.
+  refute_grep -qE 'VECTOR_DB|QDRANT' "$APP_DIR/env.tmpl"
+}
+
+@test "compose renders the built-in vector database by default, and the Qdrant the .env names" {
+  need_real_docker
+  app_prepare
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
+  [ "$(jq -r .VECTOR_DB <<<"$env")" = chroma ]
+  [ "$(jq -r .QDRANT_URI <<<"$env")" = "" ]
+  [ "$(jq -r .QDRANT_API_KEY <<<"$env")" = "" ]
+  [ "$(jq -r .QDRANT_PREFER_GRPC <<<"$env")" = false ]
+  [ "$(jq -r .ENABLE_QDRANT_MULTITENANCY_MODE <<<"$env")" = true ]
+  with_qdrant
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
+  [ "$(jq -r .VECTOR_DB <<<"$env")" = qdrant ]
+  [ "$(jq -r .QDRANT_URI <<<"$env")" = https://qdrant.example.net:443 ]
+  [ "$(jq -r .QDRANT_API_KEY <<<"$env")" = k3y.Abc_9-0 ]
+}
+
+@test "app_domain_added keeps the vector database lines" {
+  app_prepare
+  with_qdrant
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'chat.example.org\n' >"$(p /etc/vps-apps/domains)"
+  : >"$DATA/exposed"
+  app_domain_added chat.example.org
+  [ "$(grep -E '^OPENWEBUI_(VECTOR_DB|QDRANT_)' "$DATA/.env")" = "$VDB_LINES" ]
+}
+
+@test "rc update keeps the vector database lines, on the same release line and on a move to the next" {
+  app_prepare
+  with_qdrant
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
+  [ "$status" -eq 0 ]
+  [ "$(grep -E '^OPENWEBUI_(VECTOR_DB|QDRANT_)' "$BATS_TEST_TMPDIR/out")" = "$VDB_LINES" ]
+  fake_db_copy
+  printf '%s' 'open-webui:0.15' >"$STUB_TMP/inspect_fail_match"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.14" "$BATS_TEST_TMPDIR/out2"
+  [ "$(grep -E '^OPENWEBUI_(VECTOR_DB|QDRANT_)' "$BATS_TEST_TMPDIR/out2")" = "$VDB_LINES" ]
+  # rc update writes the file it resolved as it is (apply_env_images).
+  apply_env_images "$DATA/.env" "$BATS_TEST_TMPDIR/out2"
+  [ "$(grep -E '^OPENWEBUI_(VECTOR_DB|QDRANT_)' "$DATA/.env")" = "$VDB_LINES" ]
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+}

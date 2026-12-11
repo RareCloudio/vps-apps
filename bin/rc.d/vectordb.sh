@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# rc vectordb [qdrant <url> | chroma]. Sourced by bin/rc.
+
+# The wait for Open WebUI after its recreation is rc restart's (rc_restart_check).
+# shellcheck source=/dev/null
+. "$RC_ROOT/bin/rc.d/restart.sh"
+
+# rc_vectordb [qdrant <url> | chroma]: where Open WebUI keeps the vectors of uploaded documents and
+# knowledge. Alone, it says which database is in use (never the key). "qdrant <url>" moves Open WebUI
+# to a Qdrant, typically a qdrant app on another server, reached at https://<host> over REST:
+#   1. The address must be https:// and a host name with an optional port, nothing else (no path,
+#      query or user name); without a port it is stored with :443, because the Qdrant client Open
+#      WebUI uses takes 6333 for an address without one (apps/openwebui/compose.yml).
+#   2. The API key (or an access token with write access, since Open WebUI makes its own
+#      collections) is read from stdin, with a hidden prompt in a terminal, never from the command
+#      line. It is in no command line (curl reads it from a 0600 header file, curl -H @file), no
+#      output and no log line.
+#   3. Before anything changes, the collection list must answer 200 with that key, as Qdrant answers
+#      it; otherwise rc vectordb says why (cannot connect, key refused, not Qdrant) and stops.
+#   4. Then the .env gets OPENWEBUI_VECTOR_DB, OPENWEBUI_QDRANT_URI and OPENWEBUI_QDRANT_API_KEY, every
+#      other line kept as it is and the file kept 0600, and only the openwebui service is recreated
+#      (docker compose up -d), since Open WebUI reads these settings when it starts. Open WebUI makes
+#      its vector database client as it starts (retrieval/vector/factory.py), so a setting it cannot
+#      use shows as an Open WebUI that does not answer.
+#   5. When the recreation fails, or Open WebUI does not answer within RC_VECTORDB_WAIT seconds (300),
+#      the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails.
+# "chroma" moves it back to its built-in database: the two Qdrant lines go, the same steps 4 and 5.
+# Vectors are not copied either way: documents added before must be indexed again, which the closing
+# note says. Only on an Open WebUI server, not while the install still runs and not before the app
+# serves on its domain.
+rc_vectordb() {
+  local action="${1:-}" file status="" env_file uri
+  case "$action:$#" in
+    :0 | chroma:1 | qdrant:2) ;;
+    *) rc_usage ;;
+  esac
+  if ! [[ "${RC_VECTORDB_WAIT:-300}" =~ ^[0-9]+$ ]]; then
+    echo "rc vectordb: RC_VECTORDB_WAIT must be a number of seconds" >&2
+    exit 2
+  fi
+  rc_load_env
+  if [ "$VA_APP" != openwebui ]; then
+    echo "rc vectordb: it sets where Open WebUI keeps its document vectors, and this server runs $VA_APP" >&2
+    exit 2
+  fi
+  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  [ ! -r "$file" ] || status="$(cat "$file")"
+  if [ "$status" = installing ]; then
+    echo "rc vectordb: the install is still running; use rc vectordb once rc status says ready" >&2
+    exit 1
+  fi
+  rc_require_serving
+  rc_load_app
+  env_file="$(p /opt/vps-apps-data/openwebui/.env)"
+  if [ ! -f "$env_file" ]; then
+    echo "rc vectordb: $env_file is missing" >&2
+    exit 1
+  fi
+  case "$action" in
+    "") vectordb_show "$env_file" ;;
+    chroma) vectordb_apply "$env_file" chroma ;;
+    qdrant)
+      if ! uri="$(vectordb_uri "$2")"; then
+        echo "rc vectordb: the Qdrant address must be https://<host name>, with an optional :<port> and nothing after it (no path, query or user name), for example https://qdrant.example.com" >&2
+        exit 2
+      fi
+      vectordb_qdrant "$env_file" "$uri"
+      ;;
+  esac
+}
+
+# vectordb_value <env-file> <key>: the value of the key's last line, empty without one.
+vectordb_value() {
+  sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+# vectordb_show <env-file>: which database Open WebUI keeps its vectors in, with the Qdrant address,
+# never the key.
+vectordb_show() {
+  if [ "$(vectordb_value "$1" OPENWEBUI_VECTOR_DB)" = qdrant ]; then
+    echo "Open WebUI keeps document vectors in Qdrant at $(vectordb_value "$1" OPENWEBUI_QDRANT_URI)"
+  else
+    echo "Open WebUI keeps document vectors in its built-in database, ChromaDB"
+  fi
+}
+
+# vectordb_uri <url>: the address as rc vectordb stores it, https://<host>:<port>, with :443 when no
+# port is given; fails unless the address is https:// and a valid host name with an optional port
+# from 1 to 65535, with at most a trailing slash after it.
+vectordb_uri() {
+  local url="${1,,}" host port
+  url="${url%/}"
+  [[ "$url" =~ ^https://([a-z0-9.-]+)(:([0-9]+))?$ ]] || return 1
+  host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[3]:-443}"
+  valid_hostname "$host" || return 1
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -le 65535 ] || return 1
+  printf 'https://%s:%s' "$host" "$port"
+}
+
+# vectordb_qdrant <env-file> <uri>: read the key, prove it on the Qdrant, then apply (steps 2 to 5).
+vectordb_qdrant() {
+  local env_file="$1" uri="$2" key="" work code
+  if [ -t 0 ]; then
+    IFS= read -rs -p "Qdrant API key: " key || true
+    echo >&2
+  else
+    IFS= read -r key || true
+  fi
+  key="${key%$'\r'}"
+  if [ -z "$key" ]; then
+    echo "rc vectordb: no API key was given; type it when asked, or pipe it in: rc vectordb qdrant <url> < key-file" >&2
+    exit 2
+  fi
+  # A Qdrant API key or access token is letters, digits and these few signs; anything else could
+  # change meaning in the .env, which docker compose reads, so it is refused rather than stored.
+  if ! [[ "$key" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || [ "${#key}" -gt 4096 ]; then
+    echo "rc vectordb: the API key can only hold letters, digits and . _ ~ + / = - (as a Qdrant key or access token does), up to 4096 characters" >&2
+    exit 2
+  fi
+
+  vectordb_workdir
+  work="$VECTORDB_WORK"
+  (
+    umask 077
+    printf 'api-key: %s\n' "$key" >"$work/header"
+  )
+  code="$(curl -sS --proto =https --max-time 15 -o "$work/body" -w '%{http_code}' -H "@$work/header" \
+    "$uri/collections" 2>"$work/err")" || code=000
+  case "$code" in
+    000)
+      echo "rc vectordb: cannot connect to $uri: $(head -n 1 "$work/err" | head -c 300); nothing changed" >&2
+      exit 1
+      ;;
+    401 | 403)
+      echo "rc vectordb: the Qdrant at $uri refused the API key (HTTP $code); nothing changed" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$code" != 200 ] || ! jq -e '.status == "ok" and (.result.collections | type == "array")' "$work/body" >/dev/null 2>&1; then
+    echo "rc vectordb: $uri does not answer as Qdrant does (HTTP $code for its collection list); check the address; nothing changed" >&2
+    exit 1
+  fi
+  vectordb_apply "$env_file" qdrant "$uri" "$key"
+}
+
+# vectordb_workdir: a 0700 work directory beside the .env, in VECTORDB_WORK, made once and removed
+# when rc exits; one a killed run left is removed first. Never called in $(...): the variable and the
+# trap must be the main shell's.
+vectordb_workdir() {
+  local data
+  data="$(p /opt/vps-apps-data/openwebui)"
+  if [ -z "${VECTORDB_WORK:-}" ]; then
+    rm -rf "$data"/.vectordb.*
+    VECTORDB_WORK="$(mktemp -d "$data/.vectordb.XXXXXX")"
+    chmod 700 "$VECTORDB_WORK"
+    trap 'rm -rf "$VECTORDB_WORK"' EXIT
+  fi
+}
+
+# vectordb_env <env-file> <db> [<uri> <key>]: print the .env with OPENWEBUI_VECTOR_DB set to <db>,
+# and OPENWEBUI_QDRANT_URI and OPENWEBUI_QDRANT_API_KEY set to <uri> and <key> for qdrant, or left
+# out for chroma. A key's first line is replaced where it stands and any later one dropped, a key
+# without a line is added at the end, and every other line is printed as it is.
+vectordb_env() {
+  local line key k seen=" "
+  local -A want=([OPENWEBUI_VECTOR_DB]="$2")
+  if [ "$2" = qdrant ]; then
+    want[OPENWEBUI_QDRANT_URI]="$3"
+    want[OPENWEBUI_QDRANT_API_KEY]="$4"
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    key="${line%%=*}"
+    case "$key" in
+      OPENWEBUI_VECTOR_DB | OPENWEBUI_QDRANT_URI | OPENWEBUI_QDRANT_API_KEY)
+        if [ -n "${want[$key]+x}" ] && [[ "$seen" != *" $key "* ]]; then
+          printf '%s=%s\n' "$key" "${want[$key]}"
+          seen+="$key "
+        fi
+        ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <"$1"
+  for k in OPENWEBUI_VECTOR_DB OPENWEBUI_QDRANT_URI OPENWEBUI_QDRANT_API_KEY; do
+    if [ -n "${want[$k]+x}" ] && [[ "$seen" != *" $k "* ]]; then
+      printf '%s=%s\n' "$k" "${want[$k]}"
+    fi
+  done
+}
+
+# vectordb_up <env-file>: recreate Open WebUI with the .env as it is now and wait, bounded, until it
+# answers on its own name (rc_restart_check, as rc restart waits).
+vectordb_up() {
+  local deadline
+  compose_run "$1" up -d openwebui || return 1
+  deadline=$((SECONDS + ${RC_VECTORDB_WAIT:-300}))
+  # In a subshell, as rc restart runs it: a check may exit or set options.
+  until (rc_restart_check) >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep "${RC_VECTORDB_INTERVAL:-5}"
+  done
+}
+
+# vectordb_apply <env-file> <db> [<uri> <key>]: write the setting (vectordb_env), recreate Open
+# WebUI and wait for it; on a failure, put the previous .env back, bring Open WebUI up with it and
+# exit 1.
+vectordb_apply() {
+  local env_file="$1" work
+  vectordb_workdir
+  work="$VECTORDB_WORK"
+  cp "$env_file" "$work/env.before"
+  chmod 600 "$work/env.before"
+  vectordb_env "$@" | write_atomic "$env_file" 0600
+  echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST"
+  if ! vectordb_up "$env_file"; then
+    echo "rc vectordb: Open WebUI does not answer with the new setting; putting the previous setting back" >&2
+    write_atomic "$env_file" 0600 <"$work/env.before"
+    if vectordb_up "$env_file"; then
+      echo "rc vectordb: Open WebUI runs again with the previous setting, nothing changed (rc logs shows what went wrong)" >&2
+    else
+      echo "rc vectordb: Open WebUI does not answer with the previous setting either (rc logs shows why)" >&2
+    fi
+    exit 1
+  fi
+  vectordb_show "$env_file"
+  echo "Vectors are not moved: index the documents added before again with Reindex in Admin Panel > Settings > Documents, or upload them again"
+}

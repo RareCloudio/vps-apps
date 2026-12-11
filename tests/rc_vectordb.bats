@@ -1,0 +1,340 @@
+#!/usr/bin/env bats
+load test_helper
+
+# rc vectordb on an Open WebUI server: the real app code is installed (a link to apps/openwebui), with
+# stand-ins first on PATH for curl (the Qdrant probe and Open WebUI's HTTPS health) and docker.
+
+KEY='k3y.Abc_9-0~+/='
+URL_OK='https://qdrant.example.net'
+
+setup() {
+  # shellcheck source=../lib/common.sh
+  . "$BATS_TEST_DIRNAME/../lib/common.sh"
+  RC="$BATS_TEST_DIRNAME/../bin/rc"
+  ETC="$(p /etc/vps-apps)"
+  STATE="$(p /var/lib/vps-apps)"
+  APPS="$(p /opt/vps-apps/current/apps)"
+  DATA="$(p /opt/vps-apps-data/openwebui)"
+  ENV_FILE="$DATA/.env"
+  mkdir -p "$ETC" "$STATE/public/.well-known" "$APPS" "$DATA" "$BATS_TEST_TMPDIR/bin"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/openwebui" "$APPS/openwebui"
+  printf 'APP=openwebui\nMODE=\nVA_HOST=w.example.com\nVA_IP=203.0.113.7\nADMIN_EMAIL=owner@example.org\n' >"$ETC/app.env"
+  printf '%s' ready >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' app >"$STATE/site-mode"
+  : >"$DATA/exposed"
+  printf '%s\n' 'OPENWEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:0000' \
+    'OPENWEBUI_IMAGE_REF=ghcr.io/open-webui/open-webui:0.13' \
+    'OPENWEBUI_SECRET_KEY=s3cr3t' \
+    'OPENWEBUI_CORS_ORIGINS="https://w.example.com"' \
+    'VA_SITE_ADDRS="w.example.com"' >"$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  cp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  printf '%s\n' "$KEY" >"$BATS_TEST_TMPDIR/key"
+  export RC_VECTORDB_WAIT=2 RC_VECTORDB_INTERVAL=0
+
+  # curl: every argument on a line of its own in curl.args. Open WebUI's health over HTTPS answers
+  # {"status":true}, or fails with STUB_TMP/not_ready. Any other address is the Qdrant probe: the
+  # header file named by -H @<file> is copied to STUB_TMP/probe_header, and the answer is the HTTP
+  # code in STUB_TMP/qdrant_code (200) with the body in STUB_TMP/qdrant_body (a collection list), or
+  # a connection error with STUB_TMP/qdrant_down.
+  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/curl.args"
+out="" url="" prev=""
+for a in "$@"; do
+  case "$prev" in
+    -o) out="$a" ;;
+    -H) [[ "$a" != @* ]] || cat "${a#@}" >>"$STUB_TMP/probe_header" ;;
+  esac
+  case "$a" in https://*) url="$a" ;; esac
+  prev="$a"
+done
+if [ "$url" = https://w.example.com/health ]; then
+  [ ! -e "$STUB_TMP/not_ready" ] || exit 22
+  printf '{"status":true}'
+  exit 0
+fi
+if [ -e "$STUB_TMP/qdrant_down" ]; then
+  echo "curl: (7) Failed to connect to qdrant.example.net port 443 after 3 ms: Could not connect to server" >&2
+  printf 000
+  exit 7
+fi
+body='{"result":{"collections":[]},"status":"ok","time":0.000004}'
+[ ! -f "$STUB_TMP/qdrant_body" ] || body="$(cat "$STUB_TMP/qdrant_body")"
+if [ -n "$out" ]; then printf '%s' "$body" >"$out"; else printf '%s' "$body"; fi
+printf '%s' "$(cat "$STUB_TMP/qdrant_code" 2>/dev/null || echo 200)"
+STUB
+  # docker: every argument on a line of its own in docker.args, each call in docker.log, and the
+  # .env as it was at each "up" in env.at-up.<n>. "up" fails while STUB_TMP/up_fail holds a number
+  # above 0 (one less per call).
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+if [[ " $* " == *" up -d "* ]]; then
+  n=$(($(ls "$STUB_TMP"/env.at-up.* 2>/dev/null | wc -l) + 1))
+  env_file=""
+  prev=""
+  for a in "$@"; do
+    [ "$prev" != --env-file ] || env_file="$a"
+    prev="$a"
+  done
+  cp "$env_file" "$STUB_TMP/env.at-up.$n"
+  f="$STUB_TMP/up_fail"
+  if [ -f "$f" ] && [ "$(cat "$f")" -gt 0 ]; then
+    echo $(($(cat "$f") - 1)) >"$f"
+    exit 1
+  fi
+fi
+exit 0
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl" "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+# others_kept: every line of the .env but the three vector database lines is the one it was, in the
+# same order, byte for byte.
+others_kept() {
+  diff <(grep -vE '^OPENWEBUI_(VECTOR_DB|QDRANT_URI|QDRANT_API_KEY)=' "$BATS_TEST_TMPDIR/env.before") \
+    <(grep -vE '^OPENWEBUI_(VECTOR_DB|QDRANT_URI|QDRANT_API_KEY)=' "$ENV_FILE")
+}
+
+# nothing_changed: the .env is the one from before, still 0600, and Open WebUI was not touched.
+nothing_changed() {
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expose\.yml --env-file .*/opt/vps-apps-data/openwebui/\.env up -d openwebui$'
+
+@test "rc vectordb qdrant proves the key on the Qdrant first, then stores the three settings and recreates Open WebUI" {
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  # The probe: the collection list over HTTPS only, with the key in a header file, never on the line.
+  grep -qxF 'https://qdrant.example.net:443/collections' "$STUB_TMP/curl.args"
+  grep -qxF -- '--proto' "$STUB_TMP/curl.args"
+  grep -qxF '=https' "$STUB_TMP/curl.args"
+  [ "$(cat "$STUB_TMP/probe_header")" = "api-key: $KEY" ]
+  # The .env: the three lines, every other line byte for byte, still 0600.
+  grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$ENV_FILE"
+  grep -qxF 'OPENWEBUI_QDRANT_URI=https://qdrant.example.net:443' "$ENV_FILE"
+  grep -qxF "OPENWEBUI_QDRANT_API_KEY=$KEY" "$ENV_FILE"
+  others_kept
+  [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+  # Only Open WebUI is recreated, with the compose files in use and the new .env, then waited for.
+  [ "$(wc -l <"$STUB_TMP/docker.log")" -eq 1 ]
+  grep -qE "$UP_LINE_RE" "$STUB_TMP/docker.log"
+  grep -qxF "OPENWEBUI_VECTOR_DB=qdrant" "$STUB_TMP/env.at-up.1"
+  grep -qxF 'https://w.example.com/health' "$STUB_TMP/curl.args"
+  [[ "$output" == *"Qdrant at https://qdrant.example.net:443"* ]]
+  [[ "$output" == *"Admin Panel > Settings > Documents"* ]]
+  [[ "$output" == *"Reindex"* ]]
+  [[ "$output" == *"upload them again"* ]]
+  # The work files are gone.
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "rc vectordb qdrant stores the port with the address: 443 unless given, a given one kept" {
+  run "$RC" vectordb qdrant 'HTTPS://Qdrant.Example.NET/' <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  grep -qxF 'OPENWEBUI_QDRANT_URI=https://qdrant.example.net:443' "$ENV_FILE"
+  run "$RC" vectordb qdrant 'https://vectors.example.net:8443' <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  grep -qxF 'https://vectors.example.net:8443/collections' "$STUB_TMP/curl.args"
+  grep -qxF 'OPENWEBUI_QDRANT_URI=https://vectors.example.net:8443' "$ENV_FILE"
+  # A second switch replaces the lines, it adds none.
+  [ "$(grep -c '^OPENWEBUI_QDRANT_URI=' "$ENV_FILE")" -eq 1 ]
+  [ "$(grep -c '^OPENWEBUI_VECTOR_DB=' "$ENV_FILE")" -eq 1 ]
+  [ "$(grep -c '^OPENWEBUI_QDRANT_API_KEY=' "$ENV_FILE")" -eq 1 ]
+  others_kept
+}
+
+@test "the API key is in no argument of curl or docker, in no output and in no log line" {
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  refute_grep -qF "$KEY" "$STUB_TMP/curl.args"
+  refute_grep -qF "$KEY" "$STUB_TMP/docker.args"
+  [[ "$output" != *"$KEY"* ]]
+  refute_grep -rqF "$KEY" "$(p /var/log)" 2>/dev/null
+  # Also when the key is refused.
+  printf 401 >"$STUB_TMP/qdrant_code"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"$KEY"* ]]
+  refute_grep -qF "$KEY" "$STUB_TMP/curl.args"
+}
+
+@test "rc vectordb qdrant refuses an address that is not https:// and a host name with an optional port" {
+  for bad in 'http://qdrant.example.net' 'qdrant.example.net' 'https://qdrant.example.net/collections' \
+    'https://qdrant.example.net?x=1' 'https://qdrant.example.net#x' 'https://user:pw@qdrant.example.net' \
+    'https://qdrant.example.net:0' 'https://qdrant.example.net:65536' 'https://qdrant.example.net:44a' \
+    'https://nodots' 'https://-bad.example.net' 'https://a..b.net' 'https://qdrant.example.net:' \
+    'https://qdrant example.net' 'grpc://qdrant.example.net:6334' ''; do
+    run "$RC" vectordb qdrant "$bad" <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"https://"* ]]
+    # The address given is not printed back: it could hold a secret, as user:pw does.
+    [[ "$output" != *"user:pw"* ]]
+  done
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "rc vectordb qdrant refuses an empty key and a key it cannot store as it is" {
+  run "$RC" vectordb qdrant "$URL_OK" </dev/null
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"no API key"* ]]
+  for bad in 'has space' 'dollar$x' 'hash#x' 'quote"x' "quote'x" 'back\slash'; do
+    printf '%s\n' "$bad" >"$BATS_TEST_TMPDIR/bad"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/bad"
+    [ "$status" -eq 2 ]
+    [[ "$output" != *"$bad"* ]]
+  done
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "a key piped from a file with a Windows line ending is read without the carriage return" {
+  printf '%s\r\n' "$KEY" >"$BATS_TEST_TMPDIR/crlf"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/crlf"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_QDRANT_API_KEY=$KEY" "$ENV_FILE"
+}
+
+@test "a Qdrant that cannot be reached changes nothing, and says it cannot connect" {
+  : >"$STUB_TMP/qdrant_down"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"cannot connect to https://qdrant.example.net:443"* ]]
+  [[ "$output" == *"Failed to connect"* ]]
+  [[ "$output" == *"nothing changed"* ]]
+  nothing_changed
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "a key the Qdrant refuses changes nothing, and says the key was refused" {
+  for code in 401 403; do
+    printf '%s' "$code" >"$STUB_TMP/qdrant_code"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"refused the API key (HTTP $code)"* ]]
+    [[ "$output" == *"nothing changed"* ]]
+  done
+  nothing_changed
+}
+
+@test "an address that does not answer as Qdrant does changes nothing, and says so" {
+  printf '%s' '<html>hello</html>' >"$STUB_TMP/qdrant_body"
+  for code in 200 404 500 302; do
+    printf '%s' "$code" >"$STUB_TMP/qdrant_code"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"does not answer as Qdrant does (HTTP $code)"* ]]
+    [[ "$output" == *"nothing changed"* ]]
+  done
+  nothing_changed
+}
+
+@test "a recreate that fails puts the previous .env back, brings Open WebUI up with it and fails" {
+  echo 1 >"$STUB_TMP/up_fail"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+  # Two ups: the new settings, then the previous ones.
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$STUB_TMP/env.at-up.1"
+  cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
+  [[ "$output" == *"previous setting"* ]]
+  [[ "$output" != *"$KEY"* ]]
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "an Open WebUI that does not answer in time with the new settings gets the previous .env back" {
+  : >"$STUB_TMP/not_ready"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  [[ "$output" == *"does not answer"* ]]
+  [[ "$output" == *"rc logs"* ]]
+}
+
+@test "rc vectordb chroma goes back to the built-in database: the Qdrant lines go, Open WebUI is recreated" {
+  "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  rm -f "$STUB_TMP/curl.args" "$STUB_TMP/docker.log" "$STUB_TMP"/env.at-up.*
+  run "$RC" vectordb chroma
+  [ "$status" -eq 0 ]
+  grep -qxF 'OPENWEBUI_VECTOR_DB=chroma' "$ENV_FILE"
+  refute_grep -qE '^OPENWEBUI_QDRANT_(URI|API_KEY)=' "$ENV_FILE"
+  refute_grep -qF "$KEY" "$ENV_FILE"
+  others_kept
+  [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+  grep -qE "$UP_LINE_RE" "$STUB_TMP/docker.log"
+  # No Qdrant is asked anything; only Open WebUI's health is waited for.
+  refute_grep -q 'collections' "$STUB_TMP/curl.args"
+  [[ "$output" == *"built-in database"* ]]
+  [[ "$output" == *"Admin Panel > Settings > Documents"* ]]
+}
+
+@test "rc vectordb alone says which database is in use, and never prints the key" {
+  run "$RC" vectordb
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"built-in database"* ]]
+  "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  rm -f "$STUB_TMP/docker.log"
+  run "$RC" vectordb
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Qdrant at https://qdrant.example.net:443"* ]]
+  [[ "$output" != *"$KEY"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc vectordb on any other app says it is Open WebUI's and runs nothing" {
+  printf 'APP=n8n\nMODE=pro\nVA_HOST=w.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  mkdir -p "$APPS/n8n"
+  printf 'app_compose_files() { :; }\napp_domain_added() { :; }\n' >"$APPS/n8n/app.sh"
+  for args in "" "chroma" "qdrant $URL_OK"; do
+    # shellcheck disable=SC2086 # the words are the arguments
+    run "$RC" vectordb $args <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"Open WebUI"* ]]
+  done
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "rc vectordb refuses while the install is still running, and before Open WebUI serves on its domain" {
+  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  printf '%s' failed:app_expose >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed >"$STATE/site-mode"
+  run "$RC" vectordb chroma
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not serving yet"* ]]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "rc vectordb takes no other words, and RC_VECTORDB_WAIT must be a number" {
+  for args in "mysql" "qdrant" "chroma extra" "qdrant $URL_OK extra"; do
+    # shellcheck disable=SC2086 # the words are the arguments
+    run "$RC" vectordb $args <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq 2 ]
+  done
+  run env RC_VECTORDB_WAIT=soon "$RC" vectordb chroma
+  [ "$status" -eq 2 ]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "the rc usage names rc vectordb as Open WebUI's" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc vectordb +Open WebUI only' <<<"$output"
+  grep -qE '^  rc vectordb qdrant <url> +Open WebUI only' <<<"$output"
+  grep -qE '^  rc vectordb chroma +Open WebUI only' <<<"$output"
+}
