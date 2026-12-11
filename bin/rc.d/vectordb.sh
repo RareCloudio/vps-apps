@@ -227,17 +227,26 @@ vectordb_traps_rollback() {
 }
 
 # vectordb_interrupted <signal> <status>: put the previous .env back (vectordb_restore) and recreate
-# Open WebUI with it once, without waiting, then exit with <status>. Further interrupts are ignored
-# meanwhile, so the rollback itself is not cut short.
+# Open WebUI with it once, without waiting, then say so and exit with <status>. Further interrupts
+# are ignored meanwhile, and no failure ends it early: after a dropped SSH session (the HUP) every
+# write to the terminal fails, so the rollback runs first, with compose's output discarded, and the
+# messages after it may fail.
 vectordb_interrupted() {
+  local restored=0 up=1
+  set +e
   trap '' INT TERM HUP
-  echo "rc vectordb: interrupted ($1); putting the previous setting back" >&2
   if vectordb_restore "$VECTORDB_ENV_FILE"; then
-    if compose_run "$VECTORDB_ENV_FILE" up -d openwebui >&2; then
-      echo "rc vectordb: Open WebUI was started again with the previous setting; rc status shows when it answers" >&2
-    else
-      echo "rc vectordb: Open WebUI could not be started again with the previous setting (rc logs shows why)" >&2
-    fi
+    restored=1
+    compose_run "$VECTORDB_ENV_FILE" up -d openwebui >/dev/null 2>&1
+    up=$?
+  fi
+  echo "rc vectordb: interrupted ($1)" >&2 || true
+  if [ "$restored" -eq 0 ]; then
+    vectordb_say_kept "$VECTORDB_ENV_FILE"
+  elif [ "$up" -eq 0 ]; then
+    echo "rc vectordb: the previous setting is back, and Open WebUI was started again with it; rc status shows when it answers" >&2 || true
+  else
+    echo "rc vectordb: the previous setting is back, but Open WebUI could not be started again with it (rc logs shows why)" >&2 || true
   fi
   exit "$2"
 }
@@ -288,19 +297,25 @@ vectordb_up() {
 
 # vectordb_restore <env-file>: put the .env from before back. When it cannot be written, the copy is
 # moved beside the .env as .env.vectordb-before, 0600 as it is (a rename, which needs no free space),
-# out of the work directory that rc removes on exit, and the message names it; then it fails.
+# out of the work directory that rc removes on exit, its path in VECTORDB_KEPT, and it fails. It
+# prints nothing: the callers speak once the rollback is done (vectordb_say_kept).
 vectordb_restore() {
-  local env_file="$1" keep
+  local env_file="$1"
+  VECTORDB_KEPT=""
   write_atomic "$env_file" 0600 <"$VECTORDB_WORK/env.before" && return 0
-  keep="$(dirname "$env_file")/.env.vectordb-before"
-  if mv -f "$VECTORDB_WORK/env.before" "$keep"; then
-    echo "rc vectordb: the previous setting could not be put back in $env_file; a copy of the previous .env is in $keep" >&2
-  else
+  VECTORDB_KEPT="$(dirname "$env_file")/.env.vectordb-before"
+  if ! mv -f "$VECTORDB_WORK/env.before" "$VECTORDB_KEPT"; then
     # Kept where it is: rc no longer removes the work directory on exit.
     trap - EXIT
-    echo "rc vectordb: the previous setting could not be put back in $env_file; a copy of the previous .env is in $VECTORDB_WORK/env.before" >&2
+    VECTORDB_KEPT="$VECTORDB_WORK/env.before"
   fi
   return 1
+}
+
+# vectordb_say_kept <env-file>: say that the previous .env could not be put back, and where its copy
+# is (VECTORDB_KEPT); a failed write to the terminal does not end rc.
+vectordb_say_kept() {
+  echo "rc vectordb: the previous setting could not be put back in $1; a copy of the previous .env is in $VECTORDB_KEPT" >&2 || true
 }
 
 # vectordb_apply <env-file> <db> [<uri> <key>]: write the setting (vectordb_env), recreate Open
@@ -314,17 +329,24 @@ vectordb_apply() {
   chmod 600 "$work/env.before"
   vectordb_traps_rollback "$env_file"
   vectordb_env "$@" | write_atomic "$env_file" 0600
-  echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST"
+  # From here until the outcome is known, no message may end rc: on the terminal of an SSH session
+  # that has dropped every write fails, and the previous setting must still come back.
+  echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST" || true
   if ! vectordb_up "$env_file"; then
-    echo "rc vectordb: Open WebUI does not answer with the new setting; putting the previous setting back" >&2
-    vectordb_restore "$env_file" || exit 1
+    # The rollback before any message.
+    if ! vectordb_restore "$env_file"; then
+      echo "rc vectordb: Open WebUI does not answer with the new setting" >&2 || true
+      vectordb_say_kept "$env_file"
+      exit 1
+    fi
     vectordb_traps_cleanup
+    echo "rc vectordb: Open WebUI does not answer with the new setting; the previous setting is back, recreating Open WebUI with it" >&2 || true
     # The recreate removes the container that failed, and its log with it, so rc logs is offered only
     # when Open WebUI is still down.
     if vectordb_up "$env_file"; then
-      echo "rc vectordb: Open WebUI runs again with the previous setting, nothing changed" >&2
+      echo "rc vectordb: Open WebUI runs again with the previous setting, nothing changed" >&2 || true
     else
-      echo "rc vectordb: Open WebUI does not answer with the previous setting either (rc logs shows why)" >&2
+      echo "rc vectordb: Open WebUI does not answer with the previous setting either (rc logs shows why)" >&2 || true
     fi
     exit 1
   fi

@@ -44,12 +44,14 @@ setup() {
   cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 { printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/curl.args"
-# signal_rc <signal>: send it to rc vectordb itself, the outermost process above this one that runs
-# it (its subshells run it too).
+# signal_rc <signal>: send it to rc vectordb itself, the outermost process above this one whose
+# arguments are .../bin/rc vectordb after the interpreter (its subshells have the same ones; a shell
+# that only names rc further on, as bash -c does, is not it).
 signal_rc() {
-  local pid=$PPID target=""
+  local pid=$PPID target="" argv
   while [ "$pid" -gt 1 ]; do
-    if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'bin/rc vectordb'; then target="$pid"; fi
+    mapfile -d '' -t argv <"/proc/$pid/cmdline"
+    if [[ "${argv[1]:-}" == */bin/rc && "${argv[2]:-}" == vectordb ]]; then target="$pid"; fi
     pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")"
   done
   kill -s "$1" "$target"
@@ -493,6 +495,31 @@ jwt() {
     [ "$(grep -cxF 'https://w.example.com/health' "$STUB_TMP/curl.args")" -eq 1 ]
     [ -z "$(find "$DATA" -name '.vectordb.*')" ]
   done
+}
+
+# rc_stderr_full <rc args...>: rc with stdin from the key file and stderr on /dev/full, where every
+# write fails as it does on the terminal of an SSH session that has dropped; stdout is captured.
+rc_stderr_full() {
+  bash -c '"$@" <"$KEY_FILE" 2>/dev/full' _ "$RC" "$@"
+}
+
+@test "an interrupt rolls back even when stderr is gone, as after a dropped SSH session" {
+  printf '%s' HUP >"$STUB_TMP/signal_on_wait"
+  KEY_FILE="$BATS_TEST_TMPDIR/key" run rc_stderr_full vectordb qdrant "$URL_OK"
+  [ "$status" -eq 129 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "a failed recreate rolls back even when stderr is gone" {
+  echo 1 >"$STUB_TMP/up_fail"
+  KEY_FILE="$BATS_TEST_TMPDIR/key" run rc_stderr_full vectordb qdrant "$URL_OK"
+  [ "$status" -eq 1 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
 }
 
 @test "an interrupt before the .env is written only cleans up" {
