@@ -34,13 +34,25 @@ setup() {
 
   # curl: every argument on a line of its own in curl.args. Open WebUI's health over HTTPS answers
   # {"status":true}, or fails with STUB_TMP/not_ready, or until the "up" numbered in
-  # STUB_TMP/ready_from_up has run. Any other address is the Qdrant probe: the
+  # STUB_TMP/ready_from_up has run; with STUB_TMP/signal_on_wait, the first health check sends rc
+  # the signal it names and fails. Any other address is the Qdrant probe (which sends rc the signal
+  # in STUB_TMP/signal_on_probe first, when there is one): the
   # header file named by -H @<file> is copied to STUB_TMP/probe_header, and the answer is the HTTP
   # code in STUB_TMP/qdrant_code (200) with the body in STUB_TMP/qdrant_body (a collection list), or
   # a connection error with STUB_TMP/qdrant_down.
   cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 { printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/curl.args"
+# signal_rc <signal>: send it to rc vectordb itself, the outermost process above this one that runs
+# it (its subshells run it too).
+signal_rc() {
+  local pid=$PPID target=""
+  while [ "$pid" -gt 1 ]; do
+    if tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'bin/rc vectordb'; then target="$pid"; fi
+    pid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status")"
+  done
+  kill -s "$1" "$target"
+}
 out="" url="" prev=""
 for a in "$@"; do
   case "$prev" in
@@ -51,6 +63,11 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$url" = https://w.example.com/health ]; then
+  if [ -f "$STUB_TMP/signal_on_wait" ] && [ ! -e "$STUB_TMP/signalled" ]; then
+    : >"$STUB_TMP/signalled"
+    signal_rc "$(cat "$STUB_TMP/signal_on_wait")"
+    exit 22
+  fi
   [ ! -e "$STUB_TMP/not_ready" ] || exit 22
   if [ -f "$STUB_TMP/ready_from_up" ]; then
     [ "$(ls "$STUB_TMP"/env.at-up.* 2>/dev/null | wc -l)" -ge "$(cat "$STUB_TMP/ready_from_up")" ] || exit 22
@@ -58,6 +75,7 @@ if [ "$url" = https://w.example.com/health ]; then
   printf '{"status":true}'
   exit 0
 fi
+[ ! -f "$STUB_TMP/signal_on_probe" ] || signal_rc "$(cat "$STUB_TMP/signal_on_probe")"
 if [ -e "$STUB_TMP/qdrant_down" ]; then
   echo "curl: (7) Failed to connect to qdrant.example.net port 443 after 3 ms: Could not connect to server" >&2
   printf 000
@@ -400,6 +418,34 @@ jwt() {
   [ "$status" -eq 0 ]
   [ ! -e "$DATA/.vectordb.Left01" ]
   [ "$(stat -c %a "$DATA/.vectordb-lock")" = 600 ]
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "an interrupt while Open WebUI starts with the new setting puts the previous .env back and starts it with that" {
+  for sig in INT:130 TERM:143 HUP:129; do
+    cp "$BATS_TEST_TMPDIR/env.before" "$ENV_FILE"
+    rm -f "$STUB_TMP/docker.log" "$STUB_TMP"/env.at-up.* "$STUB_TMP/signalled" "$STUB_TMP/curl.args"
+    printf '%s' "${sig%%:*}" >"$STUB_TMP/signal_on_wait"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+    [ "$status" -eq "${sig#*:}" ]
+    [[ "$output" == *"interrupted"* ]]
+    [[ "$output" == *"previous setting"* ]]
+    cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+    [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+    # Two ups: the new setting, then the previous one, which is not waited for.
+    [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+    grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$STUB_TMP/env.at-up.1"
+    cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
+    [ "$(grep -cxF 'https://w.example.com/health' "$STUB_TMP/curl.args")" -eq 1 ]
+    [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+  done
+}
+
+@test "an interrupt before the .env is written only cleans up" {
+  printf '%s' TERM >"$STUB_TMP/signal_on_probe"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 143 ]
+  nothing_changed
   [ -z "$(find "$DATA" -name '.vectordb.*')" ]
 }
 

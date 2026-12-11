@@ -22,7 +22,9 @@
 #      other line kept as it is and the file kept 0600, and only the openwebui service is recreated
 #      (docker compose up -d), since Open WebUI reads these settings when it starts.
 #   5. When the recreation fails, or Open WebUI does not answer within RC_VECTORDB_WAIT seconds (300),
-#      the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails.
+#      the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails. An
+#      interrupt (Ctrl-C, TERM, HUP) meanwhile puts the previous .env back too, and recreates Open
+#      WebUI with it without waiting.
 # "chroma" moves it back to its built-in database: the two Qdrant lines go, the same steps 4 and 5.
 # Vectors are not copied either way: documents added before must be indexed again, which the closing
 # note says. Only on an Open WebUI server, not while the install still runs and not before the app
@@ -202,7 +204,42 @@ vectordb_workdir() {
     VECTORDB_WORK="$(mktemp -d "$data/.vectordb.XXXXXX")"
     chmod 700 "$VECTORDB_WORK"
     trap 'rm -rf "$VECTORDB_WORK"' EXIT
+    vectordb_traps_cleanup
   fi
+}
+
+# vectordb_traps_cleanup: an interrupt (INT, TERM, HUP) ends rc with 128 + the signal number, which
+# runs the EXIT trap that removes the work directory. For the times nothing needs putting back.
+vectordb_traps_cleanup() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+# vectordb_traps_rollback <env-file>: an interrupt puts the previous .env back instead
+# (vectordb_interrupted), for the time the .env may hold the new setting and Open WebUI was not seen
+# to answer with it.
+vectordb_traps_rollback() {
+  VECTORDB_ENV_FILE="$1"
+  trap 'vectordb_interrupted INT 130' INT
+  trap 'vectordb_interrupted TERM 143' TERM
+  trap 'vectordb_interrupted HUP 129' HUP
+}
+
+# vectordb_interrupted <signal> <status>: put the previous .env back (vectordb_restore) and recreate
+# Open WebUI with it once, without waiting, then exit with <status>. Further interrupts are ignored
+# meanwhile, so the rollback itself is not cut short.
+vectordb_interrupted() {
+  trap '' INT TERM HUP
+  echo "rc vectordb: interrupted ($1); putting the previous setting back" >&2
+  if vectordb_restore "$VECTORDB_ENV_FILE"; then
+    if compose_run "$VECTORDB_ENV_FILE" up -d openwebui >&2; then
+      echo "rc vectordb: Open WebUI was started again with the previous setting; rc status shows when it answers" >&2
+    else
+      echo "rc vectordb: Open WebUI could not be started again with the previous setting (rc logs shows why)" >&2
+    fi
+  fi
+  exit "$2"
 }
 
 # vectordb_env <env-file> <db> [<uri> <key>]: print the .env with OPENWEBUI_VECTOR_DB set to <db>,
@@ -275,11 +312,13 @@ vectordb_apply() {
   work="$VECTORDB_WORK"
   cp "$env_file" "$work/env.before"
   chmod 600 "$work/env.before"
+  vectordb_traps_rollback "$env_file"
   vectordb_env "$@" | write_atomic "$env_file" 0600
   echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST"
   if ! vectordb_up "$env_file"; then
     echo "rc vectordb: Open WebUI does not answer with the new setting; putting the previous setting back" >&2
     vectordb_restore "$env_file" || exit 1
+    vectordb_traps_cleanup
     # The recreate removes the container that failed, and its log with it, so rc logs is offered only
     # when Open WebUI is still down.
     if vectordb_up "$env_file"; then
@@ -289,6 +328,7 @@ vectordb_apply() {
     fi
     exit 1
   fi
+  vectordb_traps_cleanup
   vectordb_show "$env_file"
   echo "Vectors are not moved: index the documents added before again with Reindex in Admin Panel > Settings > Documents, or upload them again"
 }
