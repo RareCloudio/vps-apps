@@ -319,6 +319,35 @@ jwt() {
   [[ "$output" == *"rc logs"* ]]
 }
 
+@test "a second rc vectordb while one runs is refused, and touches nothing, not even a leftover work directory" {
+  mkdir -p "$DATA/.vectordb.Left01"
+  exec {lockfd}>"$DATA/.vectordb-lock"
+  flock -n "$lockfd"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"another rc vectordb is running"* ]]
+  run "$RC" vectordb chroma
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"another rc vectordb is running"* ]]
+  # Saying which database is in use changes nothing, so it needs no lock.
+  run "$RC" vectordb
+  [ "$status" -eq 0 ]
+  exec {lockfd}>&-
+  [ -d "$DATA/.vectordb.Left01" ]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "the lock file is 0600 and stays; a work directory a killed run left is removed" {
+  mkdir -p "$DATA/.vectordb.Left01"
+  : >"$DATA/.vectordb.Left01/header"
+  run "$RC" vectordb chroma
+  [ "$status" -eq 0 ]
+  [ ! -e "$DATA/.vectordb.Left01" ]
+  [ "$(stat -c %a "$DATA/.vectordb-lock")" = 600 ]
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
 @test "rc vectordb chroma goes back to the built-in database: the Qdrant lines go, Open WebUI is recreated" {
   "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
   rm -f "$STUB_TMP/curl.args" "$STUB_TMP/docker.log" "$STUB_TMP"/env.at-up.*

@@ -61,6 +61,7 @@ rc_vectordb() {
     echo "rc vectordb: $env_file is missing" >&2
     exit 1
   fi
+  [ -z "$action" ] || vectordb_lock
   case "$action" in
     "") vectordb_show "$env_file" ;;
     chroma) vectordb_apply "$env_file" chroma ;;
@@ -172,9 +173,25 @@ vectordb_manage_access() {
     jq -e 'type == "object" and ((has("access") | not) or .access == "m")' >/dev/null 2>&1
 }
 
+# vectordb_lock: hold the lock of rc vectordb, a 0600 file beside the .env, until rc exits, or refuse
+# at once when another rc vectordb holds it: two runs would write the same .env and remove each
+# other's work directory. The file stays; the lock is the open file, released when rc exits.
+vectordb_lock() {
+  local lock old
+  lock="$(p /opt/vps-apps-data/openwebui/.vectordb-lock)"
+  old="$(umask)"
+  umask 077
+  exec {VECTORDB_LOCK_FD}>>"$lock"
+  umask "$old"
+  if ! flock -n "$VECTORDB_LOCK_FD"; then
+    echo "rc vectordb: another rc vectordb is running on this server; run it again once that one has finished" >&2
+    exit 1
+  fi
+}
+
 # vectordb_workdir: a 0700 work directory beside the .env, in VECTORDB_WORK, made once and removed
-# when rc exits; one a killed run left is removed first. Never called in $(...): the variable and the
-# trap must be the main shell's.
+# when rc exits; one a killed run left is removed first, which only the holder of the lock
+# (vectordb_lock) does. Never called in $(...): the variable and the trap must be the main shell's.
 vectordb_workdir() {
   local data
   data="$(p /opt/vps-apps-data/openwebui)"
