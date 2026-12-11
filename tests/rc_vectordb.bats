@@ -33,7 +33,8 @@ setup() {
   export RC_VECTORDB_WAIT=2 RC_VECTORDB_INTERVAL=0
 
   # curl: every argument on a line of its own in curl.args. Open WebUI's health over HTTPS answers
-  # {"status":true}, or fails with STUB_TMP/not_ready. Any other address is the Qdrant probe: the
+  # {"status":true}, or fails with STUB_TMP/not_ready, or until the "up" numbered in
+  # STUB_TMP/ready_from_up has run. Any other address is the Qdrant probe: the
   # header file named by -H @<file> is copied to STUB_TMP/probe_header, and the answer is the HTTP
   # code in STUB_TMP/qdrant_code (200) with the body in STUB_TMP/qdrant_body (a collection list), or
   # a connection error with STUB_TMP/qdrant_down.
@@ -51,6 +52,9 @@ for a in "$@"; do
 done
 if [ "$url" = https://w.example.com/health ]; then
   [ ! -e "$STUB_TMP/not_ready" ] || exit 22
+  if [ -f "$STUB_TMP/ready_from_up" ]; then
+    [ "$(ls "$STUB_TMP"/env.at-up.* 2>/dev/null | wc -l)" -ge "$(cat "$STUB_TMP/ready_from_up")" ] || exit 22
+  fi
   printf '{"status":true}'
   exit 0
 fi
@@ -65,8 +69,9 @@ if [ -n "$out" ]; then printf '%s' "$body" >"$out"; else printf '%s' "$body"; fi
 printf '%s' "$(cat "$STUB_TMP/qdrant_code" 2>/dev/null || echo 200)"
 STUB
   # docker: every argument on a line of its own in docker.args, each call in docker.log, and the
-  # .env as it was at each "up" in env.at-up.<n>. "up" fails while STUB_TMP/up_fail holds a number
-  # above 0 (one less per call).
+  # .env as it was at each "up" in env.at-up.<n>, and any probe header file still beside the .env in
+  # header.at-up. "up" fails while STUB_TMP/up_fail holds a number above 0 (one less per call). With
+  # STUB_TMP/break_restore, every mktemp after the first "up" fails, so no file can be written.
   cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -80,6 +85,8 @@ if [[ " $* " == *" up -d "* ]]; then
     prev="$a"
   done
   cp "$env_file" "$STUB_TMP/env.at-up.$n"
+  find "$(dirname "$env_file")" -name header >>"$STUB_TMP/header.at-up"
+  [ ! -e "$STUB_TMP/break_restore" ] || : >"$STUB_TMP/mktemp_fail"
   f="$STUB_TMP/up_fail"
   if [ -f "$f" ] && [ "$(cat "$f")" -gt 0 ]; then
     echo $(($(cat "$f") - 1)) >"$f"
@@ -88,7 +95,13 @@ if [[ " $* " == *" up -d "* ]]; then
 fi
 exit 0
 STUB
-  chmod +x "$BATS_TEST_TMPDIR/bin/curl" "$BATS_TEST_TMPDIR/bin/docker"
+  # mktemp: the real one, until STUB_TMP/mktemp_fail exists.
+  cat >"$BATS_TEST_TMPDIR/bin/mktemp" <<'STUB'
+#!/usr/bin/env bash
+[ ! -e "$STUB_TMP/mktemp_fail" ] || exit 1
+exec /usr/bin/mktemp "$@"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl" "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/bin/mktemp"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
 }
 
@@ -126,6 +139,8 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   [ "$(wc -l <"$STUB_TMP/docker.log")" -eq 1 ]
   grep -qE "$UP_LINE_RE" "$STUB_TMP/docker.log"
   grep -qxF "OPENWEBUI_VECTOR_DB=qdrant" "$STUB_TMP/env.at-up.1"
+  # The header file with the key is gone before Open WebUI is recreated.
+  [ -f "$STUB_TMP/header.at-up" ] && [ ! -s "$STUB_TMP/header.at-up" ]
   grep -qxF 'https://w.example.com/health' "$STUB_TMP/curl.args"
   [[ "$output" == *"Qdrant at https://qdrant.example.net:443"* ]]
   [[ "$output" == *"Admin Panel > Settings > Documents"* ]]
@@ -304,19 +319,59 @@ jwt() {
   [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
   grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$STUB_TMP/env.at-up.1"
   cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
-  [[ "$output" == *"previous setting"* ]]
+  [[ "$output" == *"runs again with the previous setting"* ]]
+  # The recreate removed the failed container and its log, so rc logs is not offered.
+  [[ "$output" != *"rc logs"* ]]
   [[ "$output" != *"$KEY"* ]]
   [ -z "$(find "$DATA" -name '.vectordb.*')" ]
 }
 
-@test "an Open WebUI that does not answer in time with the new settings gets the previous .env back" {
+@test "an Open WebUI that does not answer in time with the new settings, and does with the previous ones, runs again with them" {
+  echo 2 >"$STUB_TMP/ready_from_up"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  [[ "$output" == *"does not answer with the new setting"* ]]
+  [[ "$output" == *"runs again with the previous setting"* ]]
+  [[ "$output" != *"either"* ]]
+}
+
+@test "an Open WebUI that answers with neither setting gets the previous .env back and points at rc logs" {
   : >"$STUB_TMP/not_ready"
   run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
   [ "$status" -eq 1 ]
   cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
   [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
-  [[ "$output" == *"does not answer"* ]]
-  [[ "$output" == *"rc logs"* ]]
+  [[ "$output" == *"does not answer with the previous setting either"* ]]
+  [[ "$output" == *"rc logs shows why"* ]]
+  [[ "$output" != *"runs again"* ]]
+}
+
+@test "two recreates that both fail leave the previous .env in place and say Open WebUI does not answer with it either" {
+  echo 2 >"$STUB_TMP/up_fail"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(stat -c %a "$ENV_FILE")" = 600 ]
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
+  [[ "$output" == *"does not answer with the previous setting either"* ]]
+  [[ "$output" == *"rc logs shows why"* ]]
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "a previous .env that cannot be written back is kept, 0600, beside the .env, and the message names it" {
+  echo 1 >"$STUB_TMP/up_fail"
+  : >"$STUB_TMP/break_restore"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not be put back"* ]]
+  [[ "$output" == *"$DATA/.env.vectordb-before"* ]]
+  [[ "$output" != *"$KEY"* ]]
+  cmp "$DATA/.env.vectordb-before" "$BATS_TEST_TMPDIR/env.before"
+  [ "$(stat -c %a "$DATA/.env.vectordb-before")" = 600 ]
+  # No second recreate: the .env still names the setting that did not start.
+  [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 1 ]
 }
 
 @test "a second rc vectordb while one runs is refused, and touches nothing, not even a leftover work directory" {

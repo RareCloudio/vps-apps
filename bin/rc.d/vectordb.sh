@@ -140,6 +140,8 @@ vectordb_qdrant() {
   )
   code="$(curl -sS --proto =https --max-time 15 --max-filesize 1048576 -o "$work/body" -w '%{http_code}' -H "@$work/header" \
     "$uri/collections" 2>"$work/err")" || code=000
+  # The key is not needed on disk again: the .env gets it from memory.
+  rm -f "$work/header"
   case "$code" in
     000)
       echo "rc vectordb: cannot connect to $uri: $(head -n 1 "$work/err" | head -c 300); nothing changed" >&2
@@ -247,9 +249,26 @@ vectordb_up() {
   done
 }
 
+# vectordb_restore <env-file>: put the .env from before back. When it cannot be written, the copy is
+# moved beside the .env as .env.vectordb-before, 0600 as it is (a rename, which needs no free space),
+# out of the work directory that rc removes on exit, and the message names it; then it fails.
+vectordb_restore() {
+  local env_file="$1" keep
+  write_atomic "$env_file" 0600 <"$VECTORDB_WORK/env.before" && return 0
+  keep="$(dirname "$env_file")/.env.vectordb-before"
+  if mv -f "$VECTORDB_WORK/env.before" "$keep"; then
+    echo "rc vectordb: the previous setting could not be put back in $env_file; a copy of the previous .env is in $keep" >&2
+  else
+    # Kept where it is: rc no longer removes the work directory on exit.
+    trap - EXIT
+    echo "rc vectordb: the previous setting could not be put back in $env_file; a copy of the previous .env is in $VECTORDB_WORK/env.before" >&2
+  fi
+  return 1
+}
+
 # vectordb_apply <env-file> <db> [<uri> <key>]: write the setting (vectordb_env), recreate Open
-# WebUI and wait for it; on a failure, put the previous .env back, bring Open WebUI up with it and
-# exit 1.
+# WebUI and wait for it; on a failure, put the previous .env back (vectordb_restore), bring Open
+# WebUI up with it and exit 1.
 vectordb_apply() {
   local env_file="$1" work
   vectordb_workdir
@@ -260,9 +279,11 @@ vectordb_apply() {
   echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST"
   if ! vectordb_up "$env_file"; then
     echo "rc vectordb: Open WebUI does not answer with the new setting; putting the previous setting back" >&2
-    write_atomic "$env_file" 0600 <"$work/env.before"
+    vectordb_restore "$env_file" || exit 1
+    # The recreate removes the container that failed, and its log with it, so rc logs is offered only
+    # when Open WebUI is still down.
     if vectordb_up "$env_file"; then
-      echo "rc vectordb: Open WebUI runs again with the previous setting, nothing changed (rc logs shows what went wrong)" >&2
+      echo "rc vectordb: Open WebUI runs again with the previous setting, nothing changed" >&2
     else
       echo "rc vectordb: Open WebUI does not answer with the previous setting either (rc logs shows why)" >&2
     fi
