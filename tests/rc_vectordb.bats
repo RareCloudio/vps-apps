@@ -41,9 +41,7 @@ setup() {
   # in STUB_TMP/probe_modes), and the answer is the HTTP
   # code in STUB_TMP/qdrant_code (200) with the body in STUB_TMP/qdrant_body (a collection list), or
   # a connection error with STUB_TMP/qdrant_down.
-  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
-#!/usr/bin/env bash
-{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/curl.args"
+  cat >"$BATS_TEST_TMPDIR/signal_rc.bash" <<'STUB'
 # signal_rc <signal>: send it to rc vectordb itself, the outermost process above this one whose
 # arguments are .../bin/rc vectordb after the interpreter (its subshells have the same ones; a shell
 # that only names rc further on, as bash -c does, is not it).
@@ -56,6 +54,11 @@ signal_rc() {
   done
   kill -s "$1" "$target"
 }
+STUB
+  cat >"$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/curl.args"
+. "$STUB_TMP/signal_rc.bash"
 out="" url="" prev=""
 for a in "$@"; do
   case "$prev" in
@@ -97,7 +100,8 @@ STUB
   # docker: every argument on a line of its own in docker.args, each call in docker.log, and the
   # .env as it was at each "up" in env.at-up.<n>, and any probe header file still beside the .env in
   # header.at-up. "up" fails while STUB_TMP/up_fail holds a number above 0 (one less per call). With
-  # STUB_TMP/break_restore, every mktemp after the first "up" fails, so no file can be written.
+  # STUB_TMP/break_restore, the first "up" puts a directory where rc vectordb writes the next .env
+  # (env.new in its work directory), so the previous one cannot be written back.
   cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -112,7 +116,9 @@ if [[ " $* " == *" up -d "* ]]; then
   done
   cp "$env_file" "$STUB_TMP/env.at-up.$n"
   find "$(dirname "$env_file")" -name header >>"$STUB_TMP/header.at-up"
-  [ ! -e "$STUB_TMP/break_restore" ] || : >"$STUB_TMP/mktemp_fail"
+  if [ -e "$STUB_TMP/break_restore" ]; then
+    for d in "$(dirname "$env_file")"/.vectordb.*; do mkdir -p "$d/env.new"; done
+  fi
   f="$STUB_TMP/up_fail"
   if [ -f "$f" ] && [ "$(cat "$f")" -gt 0 ]; then
     echo $(($(cat "$f") - 1)) >"$f"
@@ -121,13 +127,20 @@ if [[ " $* " == *" up -d "* ]]; then
 fi
 exit 0
 STUB
-  # mktemp: the real one, until STUB_TMP/mktemp_fail exists.
-  cat >"$BATS_TEST_TMPDIR/bin/mktemp" <<'STUB'
+  # mv: the real one, except that with STUB_TMP/signal_on_mv the first move onto the .env is cut short
+  # as an interrupt cuts it: the shell running it is killed, and rc gets the signal named.
+  cat >"$BATS_TEST_TMPDIR/bin/mv" <<'STUB'
 #!/usr/bin/env bash
-[ ! -e "$STUB_TMP/mktemp_fail" ] || exit 1
-exec /usr/bin/mktemp "$@"
+if [ -f "$STUB_TMP/signal_on_mv" ] && [[ "${*: -1}" == */openwebui/.env ]] && [ ! -e "$STUB_TMP/mv_signalled" ]; then
+  : >"$STUB_TMP/mv_signalled"
+  . "$STUB_TMP/signal_rc.bash"
+  signal_rc "$(cat "$STUB_TMP/signal_on_mv")"
+  kill -KILL "$PPID"
+  exit 1
+fi
+exec /usr/bin/mv "$@"
 STUB
-  chmod +x "$BATS_TEST_TMPDIR/bin/curl" "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/bin/mktemp"
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl" "$BATS_TEST_TMPDIR/bin/docker" "$BATS_TEST_TMPDIR/bin/mv"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
 }
 
@@ -520,6 +533,16 @@ rc_stderr_full() {
   cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
   [ "$(grep -cE "$UP_LINE_RE" "$STUB_TMP/docker.log")" -eq 2 ]
   cmp "$STUB_TMP/env.at-up.2" "$BATS_TEST_TMPDIR/env.before"
+}
+
+@test "an interrupt while the new .env is written leaves no copy of it, with the key, beside the .env" {
+  printf '%s' TERM >"$STUB_TMP/signal_on_mv"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -ne 0 ]
+  [ -e "$STUB_TMP/mv_signalled" ]
+  cmp "$ENV_FILE" "$BATS_TEST_TMPDIR/env.before"
+  [ -z "$(find "$DATA" -mindepth 1 -maxdepth 1 ! -name .env ! -name .vectordb-lock ! -name exposed)" ]
+  refute_grep -rqF "$KEY" "$DATA"
 }
 
 @test "an interrupt before the .env is written only cleans up" {

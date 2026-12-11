@@ -295,6 +295,15 @@ vectordb_up() {
   done
 }
 
+# vectordb_write <env-file>: store stdin as the .env, 0600, through env.new in the work directory and a
+# rename onto the .env: the same directory, so a reader never sees a partial file, as with
+# write_atomic. The partial file an interrupt leaves is in the work directory, which rc removes on
+# exit, so no copy of the key stays beside the .env.
+vectordb_write() {
+  local new="$VECTORDB_WORK/env.new"
+  (umask 077 && cat >"$new") && chmod 600 "$new" && mv -f "$new" "$1"
+}
+
 # vectordb_restore <env-file>: put the .env from before back. When it cannot be written, the copy is
 # moved beside the .env as .env.vectordb-before, 0600 as it is (a rename, which needs no free space),
 # out of the work directory that rc removes on exit, its path in VECTORDB_KEPT, and it fails. It
@@ -302,7 +311,7 @@ vectordb_up() {
 vectordb_restore() {
   local env_file="$1"
   VECTORDB_KEPT=""
-  write_atomic "$env_file" 0600 <"$VECTORDB_WORK/env.before" && return 0
+  vectordb_write "$env_file" <"$VECTORDB_WORK/env.before" && return 0
   VECTORDB_KEPT="$(dirname "$env_file")/.env.vectordb-before"
   if ! mv -f "$VECTORDB_WORK/env.before" "$VECTORDB_KEPT"; then
     # Kept where it is: rc no longer removes the work directory on exit.
@@ -328,7 +337,7 @@ vectordb_apply() {
   cp "$env_file" "$work/env.before"
   chmod 600 "$work/env.before"
   vectordb_traps_rollback "$env_file"
-  vectordb_env "$@" | write_atomic "$env_file" 0600
+  vectordb_env "$@" | vectordb_write "$env_file"
   # From here until the outcome is known, no message may end rc: on the terminal of an SSH session
   # that has dropped every write fails, and the previous setting must still come back.
   echo "recreating Open WebUI, waiting until it answers on https://$VA_HOST" || true
