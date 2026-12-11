@@ -11,17 +11,16 @@
 #   1. The address must be https:// and a host name with an optional port, nothing else (no path,
 #      query or user name); without a port it is stored with :443, because the Qdrant client Open
 #      WebUI uses takes 6333 for an address without one (apps/openwebui/compose.yml).
-#   2. The API key (or an access token with write access, since Open WebUI makes its own
+#   2. The API key (or an access token with manage access, since Open WebUI makes its own
 #      collections) is read from stdin, with a hidden prompt in a terminal, never from the command
 #      line. It is in no command line (curl reads it from a 0600 header file, curl -H @file), no
-#      output and no log line.
+#      output and no log line; it is kept in the 0600 .env, and Docker hands it to Open WebUI in its
+#      container environment, as it does the session secret.
 #   3. Before anything changes, the collection list must answer 200 with that key, as Qdrant answers
 #      it; otherwise rc vectordb says why (cannot connect, key refused, not Qdrant) and stops.
 #   4. Then the .env gets OPENWEBUI_VECTOR_DB, OPENWEBUI_QDRANT_URI and OPENWEBUI_QDRANT_API_KEY, every
 #      other line kept as it is and the file kept 0600, and only the openwebui service is recreated
-#      (docker compose up -d), since Open WebUI reads these settings when it starts. Open WebUI makes
-#      its vector database client as it starts (retrieval/vector/factory.py), so a setting it cannot
-#      use shows as an Open WebUI that does not answer.
+#      (docker compose up -d), since Open WebUI reads these settings when it starts.
 #   5. When the recreation fails, or Open WebUI does not answer within RC_VECTORDB_WAIT seconds (300),
 #      the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails.
 # "chroma" moves it back to its built-in database: the two Qdrant lines go, the same steps 4 and 5.
@@ -137,7 +136,7 @@ vectordb_qdrant() {
       ;;
   esac
   if [ "$code" != 200 ] || ! jq -e '.status == "ok" and (.result.collections | type == "array")' "$work/body" >/dev/null 2>&1; then
-    echo "rc vectordb: $uri does not answer as Qdrant does (HTTP $code for its collection list); check the address; nothing changed" >&2
+    echo "rc vectordb: $uri does not answer as Qdrant does (HTTP $code from /collections); check the address; nothing changed" >&2
     exit 1
   fi
   vectordb_apply "$env_file" qdrant "$uri" "$key"

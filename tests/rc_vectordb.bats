@@ -230,7 +230,7 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
     printf '%s' "$code" >"$STUB_TMP/qdrant_code"
     run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"does not answer as Qdrant does (HTTP $code)"* ]]
+    [[ "$output" == *"does not answer as Qdrant does (HTTP $code from /collections)"* ]]
     [[ "$output" == *"nothing changed"* ]]
   done
   nothing_changed
