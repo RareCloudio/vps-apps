@@ -126,6 +126,10 @@ vectordb_qdrant() {
     echo "rc vectordb: the API key can only hold letters, digits and . _ ~ + / = - (as a Qdrant key or access token does), up to 4096 characters" >&2
     exit 2
   fi
+  if ! vectordb_manage_access "$key"; then
+    echo "rc vectordb: this access token does not have manage access (or cannot be read); Open WebUI creates its own collections, so give it the Qdrant's API key or an access token with manage access; nothing changed" >&2
+    exit 2
+  fi
 
   vectordb_workdir
   work="$VECTORDB_WORK"
@@ -150,6 +154,22 @@ vectordb_qdrant() {
     exit 1
   fi
   vectordb_apply "$env_file" qdrant "$uri" "$key"
+}
+
+# vectordb_manage_access <key>: succeeds for a plain API key, and for an access token (a JWT: three
+# base64url parts separated by dots) whose payload gives manage access, "access": "m", or no access
+# claim, which Qdrant reads as manage
+# (https://qdrant.tech/documentation/security/#granular-access-api-keys). A read-only token, a token
+# limited to some collections (an array) or a payload that cannot be read fails: Open WebUI creates
+# its own collections, which only manage access allows. The signature is the Qdrant's to check, in
+# the probe. The payload goes through a pipe, never a command line.
+vectordb_manage_access() {
+  local payload
+  [[ "$1" =~ ^[A-Za-z0-9_-]*\.([A-Za-z0-9_-]*)\.[A-Za-z0-9_-]*$ ]] || return 0
+  payload="$(tr '_-' '/+' <<<"${BASH_REMATCH[1]}")"
+  while [ $((${#payload} % 4)) -ne 0 ]; do payload+="="; done
+  base64 -d <<<"$payload" 2>/dev/null |
+    jq -e 'type == "object" and ((has("access") | not) or .access == "m")' >/dev/null 2>&1
 }
 
 # vectordb_workdir: a 0700 work directory beside the .env, in VECTORDB_WORK, made once and removed

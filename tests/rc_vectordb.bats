@@ -195,6 +195,64 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   nothing_changed
 }
 
+# b64url <text>: the text in base64url without padding, as a JWT carries each part.
+b64url() {
+  printf '%s' "$1" | base64 -w0 | tr '+/' '-_' | tr -d '='
+}
+
+# jwt <payload>: an access token shaped as Qdrant makes them, with that payload (the signature is
+# not checked here; the Qdrant probe is the stub).
+jwt() {
+  printf '%s.%s.%s' "$(b64url '{"alg":"HS256","typ":"JWT"}')" "$(b64url "$1")" 'c2lnbmF0dXJlX2J5dGVz'
+}
+
+@test "an access token with manage access is taken, and one without an access claim, which Qdrant reads as manage" {
+  for payload in '{"access":"m"}' '{"exp":4102444800}' '{"access":"m","exp":4102444800}'; do
+    token="$(jwt "$payload")"
+    printf '%s\n' "$token" >"$BATS_TEST_TMPDIR/token"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/token"
+    [ "$status" -eq 0 ]
+    grep -qxF "OPENWEBUI_QDRANT_API_KEY=$token" "$ENV_FILE"
+  done
+}
+
+@test "a read-only or collection-limited access token is refused before any call, and changes nothing" {
+  for payload in '{"access":"r"}' '{"access":[{"collection":"open-webui_files","access":"rw"}]}' \
+    '{"access":[]}' '{"access":"rw"}' '{"access":null}' '["m"]'; do
+    token="$(jwt "$payload")"
+    printf '%s\n' "$token" >"$BATS_TEST_TMPDIR/token"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/token"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"manage access"* ]]
+    [[ "$output" == *"creates its own collections"* ]]
+    [[ "$output" == *"nothing changed"* ]]
+    [[ "$output" != *"$token"* ]]
+  done
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "a key shaped as an access token whose payload cannot be read is refused, and changes nothing" {
+  for token in "$(b64url '{"alg":"HS256"}').$(b64url 'not json').c2ln" "$(b64url '{"alg":"HS256"}').x.c2ln" \
+    "$(b64url '{"alg":"HS256"}')..c2ln"; do
+    printf '%s\n' "$token" >"$BATS_TEST_TMPDIR/token"
+    run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/token"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"manage access"* ]]
+    [[ "$output" == *"nothing changed"* ]]
+  done
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "a plain API key, as the qdrant app makes them, is taken as before" {
+  hex="$(printf 'a1%.0s' {1..32})"
+  printf '%s\n' "$hex" >"$BATS_TEST_TMPDIR/hex"
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/hex"
+  [ "$status" -eq 0 ]
+  grep -qxF "OPENWEBUI_QDRANT_API_KEY=$hex" "$ENV_FILE"
+}
+
 @test "a key piped from a file with a Windows line ending is read without the carriage return" {
   printf '%s\r\n' "$KEY" >"$BATS_TEST_TMPDIR/crlf"
   run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/crlf"
