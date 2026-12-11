@@ -319,7 +319,7 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   nothing_changed
 }
 
-@test "rc vectordb takes no other words, and RC_VECTORDB_WAIT must be a number" {
+@test "rc vectordb takes no other words, and RC_VECTORDB_WAIT and RC_VECTORDB_INTERVAL must be numbers" {
   for args in "mysql" "qdrant" "chroma extra" "qdrant $URL_OK extra"; do
     # shellcheck disable=SC2086 # the words are the arguments
     run "$RC" vectordb $args <"$BATS_TEST_TMPDIR/key"
@@ -327,8 +327,54 @@ UP_LINE_RE='^compose -f .*/openwebui/compose\.yml -f .*/openwebui/compose\.expos
   done
   run env RC_VECTORDB_WAIT=soon "$RC" vectordb chroma
   [ "$status" -eq 2 ]
+  [[ "$output" == *"RC_VECTORDB_WAIT"* ]]
+  run env RC_VECTORDB_INTERVAL=soon "$RC" vectordb chroma
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"RC_VECTORDB_INTERVAL"* ]]
   [ ! -e "$STUB_TMP/curl.args" ]
   nothing_changed
+}
+
+@test "a wait with a leading zero is read in base 10, not as octal" {
+  run env RC_VECTORDB_WAIT=08 RC_VECTORDB_INTERVAL=00 "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  grep -qxF 'OPENWEBUI_VECTOR_DB=qdrant' "$ENV_FILE"
+}
+
+@test "a VECTORDB_WORK inherited from the caller is not used: the work directory is made and removed as always" {
+  mkdir -p "$BATS_TEST_TMPDIR/inherited"
+  run env VECTORDB_WORK="$BATS_TEST_TMPDIR/inherited" "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/inherited")" ]
+  [ -z "$(find "$DATA" -name '.vectordb.*')" ]
+}
+
+@test "the probe takes at most 1 MiB from the Qdrant" {
+  run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  grep -qxF -- '--max-filesize' "$STUB_TMP/curl.args"
+  grep -qxF '1048576' "$STUB_TMP/curl.args"
+}
+
+# has_locale <name>: the test machine can run in that locale.
+has_locale() {
+  locale -a 2>/dev/null | grep -qixF "$1"
+}
+
+@test "the key check is ASCII-only in a UTF-8 locale: a key with an accented letter is refused" {
+  has_locale en_US.utf8 || skip "no en_US.UTF-8 locale on this machine"
+  printf 'k\303\251y\n' >"$BATS_TEST_TMPDIR/accent"
+  run env LC_ALL=en_US.UTF-8 "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/accent"
+  [ "$status" -eq 2 ]
+  [ ! -e "$STUB_TMP/curl.args" ]
+  nothing_changed
+}
+
+@test "an address in capitals is lowercased as ASCII in a Turkish locale, where I is not i" {
+  has_locale tr_TR.utf8 || skip "no tr_TR.UTF-8 locale on this machine"
+  run env LC_ALL=tr_TR.UTF-8 "$RC" vectordb qdrant 'https://QDRANT.INFRA.EXAMPLE.NET' <"$BATS_TEST_TMPDIR/key"
+  [ "$status" -eq 0 ]
+  grep -qxF 'OPENWEBUI_QDRANT_URI=https://qdrant.infra.example.net:443' "$ENV_FILE"
 }
 
 @test "the rc usage names rc vectordb as Open WebUI's" {

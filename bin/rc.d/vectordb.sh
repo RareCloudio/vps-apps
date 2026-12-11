@@ -29,12 +29,18 @@
 # serves on its domain.
 rc_vectordb() {
   local action="${1:-}" file status="" env_file uri
+  # Set by vectordb_workdir only: a value from the caller's environment must not stand in for it.
+  VECTORDB_WORK=
   case "$action:$#" in
     :0 | chroma:1 | qdrant:2) ;;
     *) rc_usage ;;
   esac
   if ! [[ "${RC_VECTORDB_WAIT:-300}" =~ ^[0-9]+$ ]]; then
     echo "rc vectordb: RC_VECTORDB_WAIT must be a number of seconds" >&2
+    exit 2
+  fi
+  if ! [[ "${RC_VECTORDB_INTERVAL:-5}" =~ ^[0-9]+$ ]]; then
+    echo "rc vectordb: RC_VECTORDB_INTERVAL must be a number of seconds" >&2
     exit 2
   fi
   rc_load_env
@@ -85,8 +91,10 @@ vectordb_show() {
 
 # vectordb_uri <url>: the address as rc vectordb stores it, https://<host>:<port>, with :443 when no
 # port is given; fails unless the address is https:// and a valid host name with an optional port
-# from 1 to 65535, with at most a trailing slash after it.
+# from 1 to 65535, with at most a trailing slash after it. In the C locale, so that lowercasing and
+# the letter ranges are ASCII whatever the caller's locale (in Turkish, I lowercases to a dotless i).
 vectordb_uri() {
+  local LC_ALL=C
   local url="${1,,}" host port
   url="${url%/}"
   [[ "$url" =~ ^https://([a-z0-9.-]+)(:([0-9]+))?$ ]] || return 1
@@ -98,6 +106,8 @@ vectordb_uri() {
 
 # vectordb_qdrant <env-file> <uri>: read the key, prove it on the Qdrant, then apply (steps 2 to 5).
 vectordb_qdrant() {
+  # The C locale: the key's letter ranges are ASCII only (in en_US.UTF-8 they take accented letters).
+  local LC_ALL=C
   local env_file="$1" uri="$2" key="" work code
   if [ -t 0 ]; then
     IFS= read -rs -p "Qdrant API key: " key || true
@@ -123,7 +133,7 @@ vectordb_qdrant() {
     umask 077
     printf 'api-key: %s\n' "$key" >"$work/header"
   )
-  code="$(curl -sS --proto =https --max-time 15 -o "$work/body" -w '%{http_code}' -H "@$work/header" \
+  code="$(curl -sS --proto =https --max-time 15 --max-filesize 1048576 -o "$work/body" -w '%{http_code}' -H "@$work/header" \
     "$uri/collections" 2>"$work/err")" || code=000
   case "$code" in
     000)
@@ -191,11 +201,12 @@ vectordb_env() {
 vectordb_up() {
   local deadline
   compose_run "$1" up -d openwebui || return 1
-  deadline=$((SECONDS + ${RC_VECTORDB_WAIT:-300}))
+  # In base 10: a wait written 08 is eight seconds, not an octal number (rc_vectordb checked digits).
+  deadline=$((SECONDS + 10#${RC_VECTORDB_WAIT:-300}))
   # In a subshell, as rc restart runs it: a check may exit or set options.
   until (rc_restart_check) >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || return 1
-    sleep "${RC_VECTORDB_INTERVAL:-5}"
+    sleep "$((10#${RC_VECTORDB_INTERVAL:-5}))"
   done
 }
 
