@@ -130,7 +130,7 @@ vectordb_qdrant() {
     exit 2
   fi
   if ! vectordb_manage_access "$key"; then
-    echo "rc vectordb: this access token does not have manage access (or cannot be read); Open WebUI creates its own collections, so give it the Qdrant's API key or an access token with manage access; nothing changed" >&2
+    echo "rc vectordb: this access token does not have manage access (or cannot be read); Open WebUI creates its own collections, so give it an access token with manage access, or the Qdrant's API key; nothing changed" >&2
     exit 2
   fi
 
@@ -140,8 +140,8 @@ vectordb_qdrant() {
     umask 077
     printf 'api-key: %s\n' "$key" >"$work/header"
   )
-  code="$(curl -sS --proto =https --max-time 15 --max-filesize 1048576 -o "$work/body" -w '%{http_code}' -H "@$work/header" \
-    "$uri/collections" 2>"$work/err")" || code=000
+  code="$(curl -sS --proto =https --max-time 15 --max-filesize 1048576 -o "$work/body" -w '%{http_code}' \
+    -H "@$work/header" "$uri/collections" 2>"$work/err")" || code=000
   # The key is not needed on disk again: the .env gets it from memory.
   rm -f "$work/header"
   case "$code" in
