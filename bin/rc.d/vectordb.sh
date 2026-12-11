@@ -21,8 +21,9 @@
 #   4. Then the .env gets OPENWEBUI_VECTOR_DB, OPENWEBUI_QDRANT_URI and OPENWEBUI_QDRANT_API_KEY, every
 #      other line kept as it is and the file kept 0600, and only the openwebui service is recreated
 #      (docker compose up -d), since Open WebUI reads these settings when it starts.
-#   5. When the recreation fails, or Open WebUI does not answer within RC_VECTORDB_WAIT seconds (300),
-#      the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails. An
+#   5. When the recreation fails, or Open WebUI does not answer within RC_VECTORDB_WAIT seconds (600: on a
+#      2 vCPU server just after a reboot Open WebUI took 4 min 20 s to start once, so 300 was too
+#      close), the previous .env is put back and Open WebUI brought up with it, and rc vectordb fails. An
 #      interrupt (Ctrl-C, TERM, HUP) meanwhile puts the previous .env back too, and recreates Open
 #      WebUI with it without waiting.
 # "chroma" moves it back to its built-in database: the two Qdrant lines go, the same steps 4 and 5.
@@ -37,7 +38,7 @@ rc_vectordb() {
     :0 | chroma:1 | qdrant:2) ;;
     *) rc_usage ;;
   esac
-  if ! [[ "${RC_VECTORDB_WAIT:-300}" =~ ^[0-9]+$ ]]; then
+  if ! [[ "${RC_VECTORDB_WAIT:-600}" =~ ^[0-9]+$ ]]; then
     echo "rc vectordb: RC_VECTORDB_WAIT must be a number of seconds" >&2
     exit 2
   fi
@@ -295,7 +296,7 @@ vectordb_up() {
   local deadline
   compose_run "$1" up -d openwebui || return 1
   # In base 10: a wait written 08 is eight seconds, not an octal number (rc_vectordb checked digits).
-  deadline=$((SECONDS + 10#${RC_VECTORDB_WAIT:-300}))
+  deadline=$((SECONDS + 10#${RC_VECTORDB_WAIT:-600}))
   # In a subshell, as rc restart runs it: a check may exit or set options.
   until (rc_restart_check) >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || return 1
