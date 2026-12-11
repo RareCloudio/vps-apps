@@ -859,6 +859,7 @@ with_qdrant() {
   grep -qF 'QDRANT_API_KEY: ${OPENWEBUI_QDRANT_API_KEY:-}' "$f"
   grep -qE '^\s+QDRANT_PREFER_GRPC: "false"$' "$f"
   grep -qE '^\s+ENABLE_QDRANT_MULTITENANCY_MODE: "true"$' "$f"
+  grep -qE '^\s+QDRANT_COLLECTION_PREFIX: open-webui$' "$f"
   # A new install writes none of them: it runs as before, on the built-in database.
   refute_grep -qE 'VECTOR_DB|QDRANT' "$APP_DIR/env.tmpl"
 }
@@ -873,12 +874,14 @@ with_qdrant() {
   [ "$(jq -r .QDRANT_API_KEY <<<"$env")" = "" ]
   [ "$(jq -r .QDRANT_PREFER_GRPC <<<"$env")" = false ]
   [ "$(jq -r .ENABLE_QDRANT_MULTITENANCY_MODE <<<"$env")" = true ]
+  [ "$(jq -r .QDRANT_COLLECTION_PREFIX <<<"$env")" = open-webui ]
   with_qdrant
   cfg="$(merged_config compose.yml compose.expose.yml)"
   env="$(jq -c '.services.openwebui.environment' <<<"$cfg")"
   [ "$(jq -r .VECTOR_DB <<<"$env")" = qdrant ]
   [ "$(jq -r .QDRANT_URI <<<"$env")" = https://qdrant.example.net:443 ]
   [ "$(jq -r .QDRANT_API_KEY <<<"$env")" = k3y.Abc_9-0 ]
+  [ "$(jq -r .QDRANT_COLLECTION_PREFIX <<<"$env")" = open-webui ]
 }
 
 @test "app_domain_added keeps the vector database lines" {

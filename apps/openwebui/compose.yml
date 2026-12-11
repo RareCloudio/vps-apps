@@ -83,6 +83,11 @@ services:
       # ENABLE_QDRANT_MULTITENANCY_MODE, and retrieval/vector/factory.py), set here so a new default
       # cannot move Open WebUI to other collections and leave the stored vectors behind.
       ENABLE_QDRANT_MULTITENANCY_MODE: "true"
+      # The start of those collection names, for the same reason: open-webui is the default in 0.13.5
+      # and 0.14.0 (config.py, QDRANT_COLLECTION_PREFIX). Reset in Admin Panel > Settings > Documents
+      # deletes every collection on the Qdrant whose name starts with it (qdrant_multitenancy.py,
+      # reset), so a Qdrant is never shared between two Open WebUI servers.
+      QDRANT_COLLECTION_PREFIX: open-webui
     volumes:
       # The data path of the official image: the database, uploads and the model cache
       # (https://docs.openwebui.com/getting-started/quick-start/).
