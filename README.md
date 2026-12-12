@@ -441,6 +441,18 @@ Add more domains with `rc domain add <domain>`. Open WebUI answers on every name
 
 Open WebUI runs from the newest release line of Open WebUI 0 at install, for example `0.13`, which follows its newest patch release. `rc update` moves it to the newest release line of the same major version, and never to another major version, because its database migrations only go forward. Before it moves to another release line (not for a patch inside the line), `rc update` copies the database, consistently while Open WebUI runs, into the same volume as `vps-apps-backups/webui-<old line>.db` (on the server, `/var/lib/docker/volumes/vps-apps-openwebui_openwebui_data/_data/vps-apps-backups/`), keeping only the latest copy; when there is not enough free space for it or the copy fails, nothing changes. Open WebUI must be running for that move: if an earlier `rc update` did not finish, the next one applies the same release line again and keeps the copy it made, and if Open WebUI is stopped, `rc update` asks you to start it first. That copy together with the old image is the way back, and `rc update` prints both: stop Open WebUI, put the copy back as `webui.db` (and remove `webui.db-wal` and `webui.db-shm`), set the old `OPENWEBUI_IMAGE_REF` and `OPENWEBUI_IMAGE` in `/opt/vps-apps-data/openwebui/.env`, and start it. The copy covers the database only: users, chats and settings. Uploaded files and the knowledge index stay in the volume as the newer release left them, so after going back you may need to index your knowledge files again. For a full way back, take a snapshot of the server or back up the whole volume before `rc update`. Back up the `vps-apps-openwebui_openwebui_data` volume: it holds the database, the uploaded files and your connection keys.
 
+#### Store documents in Qdrant
+
+Open WebUI keeps the vectors of the files you upload and of your knowledge bases in its built-in database, in its volume. To keep them in a Qdrant instead, for example a server running our [qdrant](#qdrant) app, give `rc vectordb` the Qdrant's address and its API key, here from a file:
+
+```bash
+rc vectordb qdrant https://<qdrant host> < key-file
+```
+
+Without a file, `rc vectordb qdrant https://<qdrant host>` asks for the key and does not show what you type. The key never goes on the command line. `rc vectordb` first checks that the Qdrant answers with that key, and changes nothing when it cannot connect, the key is refused or the address is not a Qdrant. Then it saves the address and the key in `/opt/vps-apps-data/openwebui/.env`, which only root can read, starts Open WebUI again with them and waits until it answers; if Open WebUI does not start with them, the previous setting is put back. Give it an access token with manage access, made on the **Access Tokens** page of the Qdrant dashboard, rather than the API key itself: the API key also signs every token, so replacing it stops every other app and token that uses that Qdrant. Open WebUI creates its own collections, named `open-webui_...`, so `rc vectordb` refuses a read-only token or one limited to some collections. Use one Qdrant per Open WebUI server, and never share it with another: **Reset** in **Admin Panel** > **Settings** > **Documents** deletes every collection on that Qdrant whose name starts with `open-webui`. The address is reached over HTTPS on port 443 unless you add another port to it, and gRPC is not used.
+
+`rc vectordb` alone says which database is in use, and `rc vectordb chroma` goes back to the built-in one. Vectors are not copied either way: index the documents you added before again with **Reindex** in **Admin Panel** > **Settings** > **Documents**, or upload them again.
+
 ### qdrant
 
 Qdrant, the vector database, with its REST API and its web dashboard at `https://<your host>/dashboard`. Qdrant has no user accounts: its API key opens everything, and the key is in force before Qdrant is reachable from the internet. The key is always generated on the server, 64 random hex characters. The password you set when you ordered the server is never the key: an API key ends up in client configs and signs access tokens, and the server's root password must not travel with it. Send the key in the `api-key` header, or paste it when the dashboard asks for it.
@@ -540,6 +552,9 @@ rc update                       refresh each image to its tag's newest digest an
 rc restart                      restart the app's containers and wait until the app answers
 rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc psql [args]                  PostgreSQL only: run psql on the server as the superuser, postgres
+rc vectordb                     Open WebUI only: say where document vectors are kept
+rc vectordb qdrant <url>        Open WebUI only: keep them in a Qdrant (its API key on stdin)
+rc vectordb chroma              Open WebUI only: keep them in its built-in database again
 rc port open <port>[/tcp|/udp]  open a port to every address (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
