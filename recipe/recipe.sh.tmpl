@@ -113,16 +113,18 @@ current_status() {
   fi
 }
 
-# write_status <value>: atomic replace, same shape as lib/steps.sh set_status.
+# write_status <value>: atomic replace, same shape as lib/steps.sh set_status. Called under || true,
+# where errexit does not apply, so every step is checked: a failed write leaves the status as it was.
 write_status() {
   local tmp f
-  mkdir -p "$STATUS_DIR"
+  mkdir -p "$STATUS_DIR" || return 1
   for f in "$STATUS_FILE" "$STATUS_FILE_OLD"; do
     [ "$f" = "$STATUS_FILE" ] || [ -f "$f" ] || continue
-    tmp="$(mktemp "$STATE/.status.XXXXXX")"
-    printf '%s' "$1" >"$tmp"
-    chmod 0644 "$tmp"
-    mv -f "$tmp" "$f"
+    tmp="$(mktemp "$STATE/.status.XXXXXX")" || return 1
+    if ! { printf '%s' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f"; }; then
+      rm -f "$tmp"
+      return 1
+    fi
   done
 }
 

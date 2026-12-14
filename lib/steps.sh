@@ -27,10 +27,10 @@ set_status() {
   local state dir tmp f
   state="$(p /var/lib/vps-apps)"
   dir="$state/public/.well-known"
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   for f in "$(status_path)" "$(status_path_old)"; do
     [ "$f" = "$(status_path)" ] || [ -f "$f" ] || continue
-    tmp="$(mktemp "$state/.status.XXXXXX")"
+    tmp="$(mktemp "$state/.status.XXXXXX")" || return 1
     if ! { printf '%s' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f"; }; then
       rm -f "$tmp"
       return 1

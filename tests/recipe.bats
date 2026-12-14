@@ -794,6 +794,28 @@ OLD_STATUS=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
   [ "$(status_now)" = failed:install ]
 }
 
+# The bootstrap calls write_status under `|| true`, where errexit does not apply: a write that fails
+# (a full disk) must leave the status as it was, never replace it with a file half written.
+@test "a status write that fails leaves the status as it was, and no temp file" {
+  install_recipe
+  mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known" "$BATS_TEST_TMPDIR/bin"
+  printf 'failed:download' >"$VPS_APPS_ROOT$STATUS"
+  chmod 0644 "$VPS_APPS_ROOT$STATUS"
+  # chmod fails on the status temp file, as the next step after a short write would.
+  cat >"$BATS_TEST_TMPDIR/bin/chmod" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *.status.*) exit 1 ;; esac
+exec /bin/chmod "$@"
+SH
+  chmod 0755 "$BATS_TEST_TMPDIR/bin/chmod"
+  echo 1 >"$STUB_TMP/install_rc"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = failed:download ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATUS")" = 644 ]
+  [ -z "$(find "$VPS_APPS_ROOT$STATE" -name '.status.*')" ]
+}
+
 @test "ready is never overwritten, even by a bad env" {
   install_recipe
   mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"
