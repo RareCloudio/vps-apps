@@ -45,15 +45,19 @@ set_status() {
 # status_migrate: moves the status from its old file to the current one, once nothing can write the
 # old file again and the proxy's config serves the current one. Returns 0 when no old file is left,
 # 1 when it stays for now, which is always safe: readers take the old file while it exists.
-#   - The installer's timer is not there, or is disabled (or masked) and not active. The bootstrap of
-#     an older recipe, which writes the old file, then made its last write: it turns the timer off
-#     after its last write and before its after_finish, which calls this.
+#   - The installer's timer is not there, or is disabled (or masked) and inactive (or failed). The
+#     bootstrap of an older recipe, which writes the old file, then made its last write: it turns the
+#     timer off after its last write and before its after_finish, which calls this. Any other answer
+#     (activating, or none when systemd cannot be asked) keeps the old file.
 #   - The proxy's Caddyfile serves /.well-known/app-status (this code rendered it), or there is none.
 #     rc update renders it again and waits until the proxy serves it (proxy_wait_status) first.
 #   - The bootstrap left on the server reads the current name (status_migrate_bootstrap).
-# A rename moves the old file over the current one, so a reader always finds the latest value.
+# The current file gets the old one's value first, so a move cut short after the bootstrap's rewrite
+# still leaves that bootstrap reading the latest value (a server from before the rename has no
+# current file at all). Then a rename moves the old file over the current one, so a reader always
+# finds the latest value.
 status_migrate() {
-  local old caddyfile
+  local old caddyfile state tmp
   old="$(status_path_old)"
   [ -f "$old" ] || return 0
   if [ -e "$(p /etc/systemd/system/vps-apps-install.timer)" ]; then
@@ -61,10 +65,19 @@ status_migrate() {
       disabled | masked) ;;
       *) return 1 ;;
     esac
-    ! systemctl is-active --quiet vps-apps-install.timer 2>/dev/null || return 1
+    case "$(systemctl is-active vps-apps-install.timer 2>/dev/null || true)" in
+      inactive | failed) ;;
+      *) return 1 ;;
+    esac
   fi
   caddyfile="$(p /etc/vps-apps/caddy/Caddyfile)"
   [ ! -e "$caddyfile" ] || grep -qF '/.well-known/app-status' "$caddyfile" || return 1
+  state="$(p /var/lib/vps-apps)"
+  tmp="$(mktemp "$state/.status.XXXXXX")" || return 1
+  if ! { cat "$old" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$(status_path)"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
   status_migrate_bootstrap || return 1
   chmod 0644 "$old" && mv -f "$old" "$(status_path)" || return 1
   log "status: moved $old to $(status_path)"

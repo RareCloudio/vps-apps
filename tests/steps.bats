@@ -138,7 +138,8 @@ migrate_ready() {
 }
 
 # A timer that is disabled or masked can no longer start the bootstrap; one that is not running
-# (inactive, or failed) is not starting it now. is-active --quiet says the latter, as systemd means it.
+# (is-active says inactive, or failed) is not starting it now. Any other answer (activating,
+# deactivating, none at all when systemd cannot be asked) keeps the old file.
 @test "status_migrate moves it once the timer is disabled or masked, and not running" {
   local state
   for state in disabled/inactive masked/inactive disabled/failed masked/failed; do
@@ -148,13 +149,13 @@ migrate_ready() {
     [ "$status" -eq 0 ]
     [ ! -e "$(status_path_old)" ]
     [ "$(cat "$(status_path)")" = failed:timeout ]
-    grep -qxF 'is-active --quiet vps-apps-install.timer' "$STUB_TMP/systemctl.log"
+    grep -qxF 'is-active vps-apps-install.timer' "$STUB_TMP/systemctl.log"
   done
 }
 
 @test "status_migrate keeps the old file while the bootstrap can still write it" {
   local state
-  for state in enabled/active enabled/inactive disabled/active disabled/reloading /inactive; do
+  for state in enabled/active enabled/inactive disabled/active disabled/reloading disabled/activating     disabled/deactivating /inactive disabled/; do
     migrate_ready "$state"
     run status_migrate
     [ "$status" -eq 1 ]
@@ -315,4 +316,34 @@ old_bootstrap() {
   [ "$status" -eq 0 ]
   [ "$(stat -c %a "$(status_path)")" = 644 ]
   [ "$(cat "$(status_path)")" = failed:timeout ]
+}
+
+# An rc update cut short between the bootstrap's rewrite and the move (a full disk, a kill) must not
+# leave the rewritten bootstrap reading a current file that a server from before the rename never had.
+@test "status_migrate fills the current file before it rewrites the bootstrap, so a move cut short keeps ready" {
+  local real_mv
+  old_bootstrap
+  mkdir -p "$(p /var/lib/vps-apps/public/.well-known)"
+  printf '%s' ready >"$(status_path_old)"
+  chmod 0644 "$(status_path_old)"
+  real_mv="$(command -v mv)"
+  mkdir -p "$BATS_TEST_TMPDIR/failmv"
+  cat >"$BATS_TEST_TMPDIR/failmv/mv" <<SH
+#!/usr/bin/env bash
+case "\${*: -2:1}" in */rarecloud-app-status) exit 1 ;; esac
+exec "$real_mv" "\$@"
+SH
+  chmod 0755 "$BATS_TEST_TMPDIR/failmv/mv"
+  PATH="$BATS_TEST_TMPDIR/failmv:$PATH" run status_migrate
+  [ "$status" -eq 1 ]
+  grep -qxF 'STATUS_FILE="$STATUS_DIR/app-status"' "$(p /usr/local/sbin/vps-apps-bootstrap)"
+  [ "$(cat "$(status_path_old)")" = ready ]
+  [ "$(cat "$(status_path)")" = ready ]
+  [ "$(stat -c %a "$(status_path)")" = 644 ]
+  [ -z "$(find "$(p /var/lib/vps-apps)" -name '.status.*')" ]
+  # The rewritten bootstrap, started by hand, reads ready and only finishes.
+  run bash "$(p /usr/local/sbin/vps-apps-bootstrap)"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$(status_path)")" = ready ]
+  [ "$(cat "$(status_path_old)")" = ready ]
 }

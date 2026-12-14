@@ -13,13 +13,6 @@ case "$*" in
     printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
     printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
     ;;
-  # is-active --quiet exits 0 only when $STUB_TMP/systemctl_is-active says active, reloading or
-  # refreshing (systemd's rule), and 3 otherwise; without that file it exits 0.
-  "is-active --quiet "*)
-    if [ -f "$STUB_TMP/systemctl_is-active" ]; then
-      case "$(cat "$STUB_TMP/systemctl_is-active")" in active | reloading | refreshing) ;; *) exit 3 ;; esac
-    fi
-    ;;
   # is-enabled and is-active print $STUB_TMP/systemctl_<verb> when that file exists.
   "is-enabled "* | "is-active "*) [ ! -f "$STUB_TMP/systemctl_$1" ] || cat "$STUB_TMP/systemctl_$1" ;;
 esac
