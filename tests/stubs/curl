@@ -45,7 +45,7 @@ case "$*" in
     exit 0
     ;;
 esac
-out=""
+out="" url="${!#}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -53,6 +53,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$out" ]; then
+  # With $STUB_TMP/curl_proxy, the proxy on port 80 answers its status path from the Caddyfile on
+  # disk: the status (the old file first, as its try_files) once the Caddyfile serves that path, else
+  # an empty page, as one rendered by an older release does.
+  if [ -f "$STUB_TMP/curl_proxy" ] && [ "$url" = http://127.0.0.1/.well-known/app-status ]; then
+    well="$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known"
+    if grep -qF '/.well-known/app-status' "$VPS_APPS_ROOT/etc/vps-apps/caddy/Caddyfile" 2>/dev/null; then
+      cat "$well/rarecloud-app-status" 2>/dev/null || cat "$well/app-status" 2>/dev/null || true
+    fi
+    exit 0
+  fi
   [ ! -f "$STUB_TMP/curl_body" ] || cat "$STUB_TMP/curl_body"
   exit 0
 fi

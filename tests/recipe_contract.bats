@@ -21,9 +21,12 @@ setup() {
   # app replaced by functions that only log what they were given.
   mkdir -p "$code/base" "$code/apps/docker"
   cp -r "$repo/install.sh" "$repo/lib" "$code/"
-  cp -r "$repo/base/files" "$code/base/"
+  cp -r "$repo/base/files" "$repo/base/proxy" "$code/base/"
+  # The real proxy step's code, under a name install.sh does not load (it loads base/NN-*.sh), for
+  # the stubs below to render the real Caddyfile.
+  cp "$repo/base/60-proxy.sh" "$code/base/real-proxy.sh"
   {
-    for fn in base_network base_packages base_swap base_sysctl base_docker base_firewall base_proxy \
+    for fn in base_network base_packages base_swap base_sysctl base_docker base_firewall \
       base_ssh base_motd app_prepare app_up_setup app_ready_check; do
       printf '%s() { stub_step %s "$@"; }\n' "$fn" "$fn"
     done
@@ -36,6 +39,17 @@ stub_step() {
   [ "\$(cat "$BATS_TEST_TMPDIR/hang_step" 2>/dev/null)" != "\$1" ] || sleep 60
   [ "\$(cat "$BATS_TEST_TMPDIR/fail_step" 2>/dev/null)" != "\$1" ]
 }
+VA_STUB_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+# real_site_mode <mode>: with $BATS_TEST_TMPDIR/real_caddy, the real set_site_mode writes the proxy's
+# Caddyfile, as base_proxy and app_expose do on a server.
+real_site_mode() {
+  [ -f "$BATS_TEST_TMPDIR/real_caddy" ] || return 0
+  ( . "\$VA_STUB_DIR/real-proxy.sh" && set_site_mode "\$1" )
+}
+base_proxy() {
+  stub_step base_proxy || return 1
+  real_site_mode installing
+}
 # app_create_admin gets the password file: the stub logs what it holds.
 app_create_admin() {
   stub_step app_create_admin "pw=\$(cat "\$1")"
@@ -43,6 +57,7 @@ app_create_admin() {
 # The real app_expose leaves the site in app mode; wait_until_ready checks it.
 app_expose() {
   stub_step app_expose || return 1
+  real_site_mode app || return 1
   printf app >"\$(p /var/lib/vps-apps/site-mode)"
 }
 SH
@@ -218,4 +233,18 @@ assert_moved() {
   [ ! -s "$BATS_TEST_TMPDIR/steps.log" ]
   assert_moved ready
   [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = ready ]
+}
+
+# The other tests have no Caddyfile, which status_migrate takes as nothing to wait for. Here the proxy
+# step and app_expose write the real one, which serves the current name, so the move runs on the
+# path a real server takes.
+@test "recipe-stable-2026-12: with the proxy's real Caddyfile, a good install ends ready under the current name" {
+  : >"$BATS_TEST_TMPDIR/real_caddy"
+  run_fixture recipe-stable-2026-12.sh
+  run bootstrap
+  [ "$status" -eq 0 ]
+  grep -qF '@status path /.well-known/rarecloud-app-status /.well-known/app-status' "$VPS_APPS_ROOT/etc/vps-apps/caddy/Caddyfile"
+  [ "$(cat "$VPS_APPS_ROOT$STATE/site-mode")" = app ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = ready ]
+  assert_moved ready
 }

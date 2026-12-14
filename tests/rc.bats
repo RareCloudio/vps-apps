@@ -168,12 +168,13 @@ older_server() {
   : >"$(p /etc/systemd/system/vps-apps-install.timer)"
   printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
   printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  # The proxy answers http://127.0.0.1/.well-known/app-status from the Caddyfile on disk
+  # (tests/stubs/curl): with the status once the Caddyfile serves that path, else with an empty page.
+  : >"$STUB_TMP/curl_proxy"
 }
 
 @test "rc update on a server from an older release writes the new login message and Caddyfile, then moves the status to its new name" {
   older_server
-  # The proxy, with the Caddyfile rendered again, answers the new path with the status.
-  printf 'ready' >"$STUB_TMP/curl_body"
   run "$RC" update
   [ "$status" -eq 0 ]
   [ "${lines[${#lines[@]} - 1]}" = updated ]
@@ -197,6 +198,7 @@ older_server() {
 @test "rc update keeps the old status name while the proxy does not serve the new path yet, and says so" {
   older_server
   # An older Caddyfile still loaded: the new path answers with an empty page.
+  rm "$STUB_TMP/curl_proxy"
   printf '' >"$STUB_TMP/curl_body"
   VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 run "$RC" update
   [ "$status" -eq 0 ]
@@ -210,7 +212,6 @@ older_server() {
 
 @test "rc update keeps the old status name while the installer's timer can still run the old bootstrap" {
   older_server
-  printf 'ready' >"$STUB_TMP/curl_body"
   printf 'enabled\n' >"$STUB_TMP/systemctl_is-enabled"
   run "$RC" update
   [ "$status" -eq 0 ]
@@ -220,7 +221,6 @@ older_server() {
 
 @test "rc update keeps the old status name when the login message cannot be written" {
   older_server
-  printf 'ready' >"$STUB_TMP/curl_body"
   [ "$(id -u)" -ne 0 ] || skip "root writes into a read-only directory"
   chmod 0555 "$(p /etc/update-motd.d)"
   run "$RC" update
@@ -236,7 +236,6 @@ older_server() {
 # be checked, or a failed write passes as done and rc update waits for a proxy that never changes.
 @test "rc update says so when the proxy's Caddyfile cannot be written, and does not wait for the proxy" {
   older_server
-  printf 'ready' >"$STUB_TMP/curl_body"
   [ "$(id -u)" -ne 0 ] || skip "root writes into a read-only directory"
   chmod 0555 "$ETC/caddy"
   run "$RC" update
@@ -252,7 +251,6 @@ older_server() {
 # A customer turns the login message off with chmod -x (update-motd runs only executable files).
 @test "rc update writes the new login message with the mode the old one had" {
   older_server
-  printf 'ready' >"$STUB_TMP/curl_body"
   chmod 0644 "$(p /etc/update-motd.d/99-vps-apps)"
   run "$RC" update
   [ "$status" -eq 0 ]
@@ -263,7 +261,6 @@ older_server() {
 
 @test "rc update leaves a login message the customer removed removed" {
   older_server
-  printf 'ready' >"$STUB_TMP/curl_body"
   rm "$(p /etc/update-motd.d/99-vps-apps)"
   run "$RC" update
   [ "$status" -eq 0 ]
