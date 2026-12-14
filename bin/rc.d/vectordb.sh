@@ -31,7 +31,7 @@
 # note says. Only on an Open WebUI server, not while the install still runs and not before the app
 # serves on its domain.
 rc_vectordb() {
-  local action="${1:-}" file status="" env_file uri
+  local action="${1:-}" status="" env_file uri
   # Set by vectordb_workdir only: a value from the caller's environment must not stand in for it.
   VECTORDB_WORK=
   case "$action:$#" in
@@ -51,8 +51,7 @@ rc_vectordb() {
     echo "rc vectordb: it sets where Open WebUI keeps its document vectors, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(status_file)"
-  [ ! -r "$file" ] || status="$(cat "$file")"
+  status="$(status_read)"
   if [ "$status" = installing ]; then
     echo "rc vectordb: the install is still running; use rc vectordb once rc status says ready" >&2
     exit 1

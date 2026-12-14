@@ -337,7 +337,8 @@ hands over change only additively:
   got that name write `rarecloud-app-status` in the same directory, and code from before it does
   too. While that old file exists it holds the latest value, because every writer writes it last:
   `set_status` (and the bootstrap) write it after the current file, and only while it exists. So
-  every reader takes the old file first (`status_file` in `lib/steps.sh`, the login message, the
+  every reader takes the old file first, by trying to read it and then the current one, with no look
+  first (`status_read` in `lib/steps.sh`, the login message, the bootstrap's `current_status`, the
   proxy's `try_files`), and `status_migrate` renames it over the current one once nothing can write
   it again (the after-finish step, and `rc update`). Before that, it points the old bootstrap left on
   the server at the current name (the one line that names the file), so a start of its service by

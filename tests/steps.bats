@@ -89,9 +89,9 @@ current_status() { cat "$(p /var/lib/vps-apps/public/.well-known/app-status)"; }
   old="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
   set_status installing
   [ ! -e "$old" ]
-  [ "$(status_file)" = "$new" ]
+  [ "$(status_read)" = installing ]
   printf '%s' failed:download >"$old"
-  [ "$(status_file)" = "$old" ]
+  [ "$(status_read)" = failed:download ]
   # The old file is written after the current one: a reader of the old file never sees a value the
   # current one does not have yet.
   mv() { printf '%s\n' "${*: -1}" >>"$BATS_TEST_TMPDIR/mv.log"; command mv "$@"; }
@@ -124,7 +124,7 @@ migrate_ready() {
   [ ! -e "$(status_path_old)" ]
   [ "$(cat "$(status_path)")" = failed:timeout ]
   [ "$(stat -c %a "$(status_path)")" = 644 ]
-  [ "$(status_file)" = "$(status_path)" ]
+  [ "$(status_read)" = failed:timeout ]
   grep -qF 'status: moved' "$(p /var/log/vps-apps-install.log)"
 }
 
@@ -144,7 +144,7 @@ migrate_ready() {
     [ "$status" -eq 1 ]
     [ "$(cat "$(status_path_old)")" = failed:timeout ]
     [ "$(cat "$(status_path)")" = installing ]
-    [ "$(status_file)" = "$(status_path_old)" ]
+    [ "$(status_read)" = failed:timeout ]
   done
 }
 
@@ -263,4 +263,23 @@ old_bootstrap() {
   [ "$status" -eq 1 ]
   cmp "$BATS_TEST_TMPDIR/before" "$f"
   [ "$(cat "$(status_path_old)")" = failed:timeout ]
+}
+
+@test "status_read takes the old file while it exists, else the current one, else says nothing" {
+  run status_read
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  set_status ready
+  [ "$(status_read)" = ready ]
+  printf '%s' failed:timeout >"$(status_path_old)"
+  [ "$(status_read)" = failed:timeout ]
+}
+
+@test "status_read finds the value when the old file moves between its look and its read" {
+  set_status installing
+  printf '%s' ready >"$(status_path_old)"
+  race_bin "$BATS_TEST_TMPDIR/race" cat
+  PATH="$BATS_TEST_TMPDIR/race:$PATH" run status_read
+  [ "$output" = ready ]
+  [ ! -e "$(status_path_old)" ]
 }

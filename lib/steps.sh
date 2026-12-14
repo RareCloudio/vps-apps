@@ -7,14 +7,17 @@
 # before it (that text stays in hosting panels for months), write status_path_old instead. While
 # that old file exists it holds the latest value, because every writer writes it last: the old
 # bootstrap writes only it, and set_status (and the current bootstrap) write it after the current
-# file. So every reader takes the old file while it exists (status_file, the login message, the
+# file. So every reader takes the old file while it exists (status_read, the login message, the
 # proxy's try_files), and status_migrate removes it once nothing can write it again.
 status_path() { p /var/lib/vps-apps/public/.well-known/app-status; }
 status_path_old() { p /var/lib/vps-apps/public/.well-known/rarecloud-app-status; }
 
-# status_file: the file that holds the status now.
-status_file() {
-  if [ -f "$(status_path_old)" ]; then status_path_old; else status_path; fi
+# status_read: the status now, or nothing when there is none yet. It tries to read the old file and
+# then the current one, with no look first: status_migrate renames the old file over the current one
+# at any moment, so a look that found the old file could be followed by a read that does not, while
+# a read that misses the old file finds the value already in the current one.
+status_read() {
+  cat "$(status_path_old)" 2>/dev/null || cat "$(status_path)" 2>/dev/null || true
 }
 
 # set_status installing|ready|failed:<step>

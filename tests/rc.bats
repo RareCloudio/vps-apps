@@ -1418,3 +1418,28 @@ APP
   [ "$status" -eq 0 ]
   [[ "$output" == *"a note from the app"* ]]
 }
+
+# status_migrate renames the old status file over the current one at any moment: a reader that
+# looked for the old file first and then read it would find nothing and say unknown.
+@test "the motd and rc status find the status when it moves to its current name as they read it" {
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
+  printf '%s' ready >"$STATE/public/.well-known/rarecloud-app-status"
+  race_bin "$BATS_TEST_TMPDIR/race" head
+  PATH="$BATS_TEST_TMPDIR/race:$PATH" run "$MOTD_SRC"
+  [[ "$output" == *"Status: ready"* ]]
+  [ ! -e "$STATE/public/.well-known/rarecloud-app-status" ]
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
+  printf '%s' ready >"$STATE/public/.well-known/rarecloud-app-status"
+  race_bin "$BATS_TEST_TMPDIR/race" cat
+  PATH="$BATS_TEST_TMPDIR/race:$PATH" run "$RC" status
+  [ "${lines[0]}" = "Status: ready" ]
+}
+
+@test "every reader of the install status reads it in one go through status_read" {
+  local f root="$BATS_TEST_DIRNAME/.."
+  for f in install.sh bin/rc.d/status.sh bin/rc.d/occ.sh bin/rc.d/psql.sh bin/rc.d/restart.sh \
+    bin/rc.d/vectordb.sh base/60-proxy.sh; do
+    grep -qw 'status_read' "$root/$f"
+  done
+  refute_grep -rnw 'status_file' "$root/install.sh" "$root/bin" "$root/lib" "$root/base"
+}

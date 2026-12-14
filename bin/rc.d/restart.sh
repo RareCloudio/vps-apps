@@ -8,15 +8,14 @@
 # away first; restart stops them all at once. Refused while the install still runs, and before the app serves on its domain.
 # RC_RESTART_WAIT is the wait in seconds (default 300, digits only).
 rc_restart() {
-  local file status="" wait="${RC_RESTART_WAIT:-300}" deadline
+  local status="" wait="${RC_RESTART_WAIT:-300}" deadline
   [ "$#" -eq 0 ] || rc_usage
   if ! [[ "$wait" =~ ^[0-9]+$ ]]; then
     echo "rc restart: RC_RESTART_WAIT must be a number of seconds" >&2
     exit 2
   fi
   rc_load_app
-  file="$(status_file)"
-  [ ! -r "$file" ] || status="$(cat "$file")"
+  status="$(status_read)"
   if [ "$status" = installing ]; then
     echo "rc restart: the install is still running; restart once rc status says ready" >&2
     exit 1

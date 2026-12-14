@@ -816,6 +816,21 @@ SH
   [ -z "$(find "$VPS_APPS_ROOT$STATE" -name '.status.*')" ]
 }
 
+# status_migrate (after_finish, rc update) renames the old status file over the current one at any
+# moment: a look for the old file first and then a read of it would miss ready.
+@test "the bootstrap finds ready when the status moves to its current name as it reads it" {
+  install_recipe
+  mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"
+  printf 'installing' >"$VPS_APPS_ROOT$STATUS"
+  printf 'ready' >"$VPS_APPS_ROOT$OLD_STATUS"
+  race_bin "$BATS_TEST_TMPDIR/race" cat
+  PATH="$BATS_TEST_TMPDIR/race:$PATH" run bootstrap
+  [ "$status" -eq 0 ]
+  [ ! -e "$STUB_TMP/install.log" ]
+  [ ! -e "$VPS_APPS_ROOT$OLD_STATUS" ]
+  [ "$(status_now)" = ready ]
+}
+
 @test "ready is never overwritten, even by a bad env" {
   install_recipe
   mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"

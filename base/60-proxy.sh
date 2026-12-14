@@ -94,7 +94,7 @@ proxy_wait_serving() {
 # apart. Needs lib/steps.sh.
 proxy_wait_status() {
   local n=0 tries="${VA_PROXY_TRIES:-30}" want got
-  want="$(cat "$(status_file)" 2>/dev/null)" || return 1
+  want="$(status_read)"
   [ -n "$want" ] || return 1
   until got="$(curl -fsS --max-time 5 http://127.0.0.1/.well-known/app-status)" && [ "$got" = "$want" ]; do
     n=$((n + 1))

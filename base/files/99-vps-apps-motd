@@ -29,15 +29,11 @@ if [ "${#email}" -gt 254 ] || ! [[ "$email" =~ $email_re ]]; then
   email=""
 fi
 
-status=""
-# The status file's old name holds the latest value while it exists (status_file in lib/steps.sh).
-status_file="$R/var/lib/vps-apps/public/.well-known/app-status"
-if [ -f "$R/var/lib/vps-apps/public/.well-known/rarecloud-app-status" ]; then
-  status_file="$R/var/lib/vps-apps/public/.well-known/rarecloud-app-status"
-fi
-if [ -r "$status_file" ]; then
-  status="$(head -c 64 "$status_file" 2>/dev/null || true)"
-fi
+# The status file's old name holds the latest value while it exists, and it can be renamed over the
+# current one at any moment: read the old one, else the current one, with no look first (status_read
+# in lib/steps.sh).
+well="$R/var/lib/vps-apps/public/.well-known"
+status="$({ head -c 64 "$well/rarecloud-app-status" || head -c 64 "$well/app-status"; } 2>/dev/null || true)"
 case "$status" in
   installing | ready) ;;
   failed:[a-z0-9_-]*) [[ "$status" =~ ^failed:[a-z0-9_-]+$ ]] || status="" ;;
