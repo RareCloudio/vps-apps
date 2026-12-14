@@ -46,6 +46,7 @@ set_status() {
 #     last write and before its after_finish, which calls this.
 #   - The proxy's Caddyfile serves /.well-known/app-status (this code rendered it), or there is none.
 #     rc update renders it again and waits until the proxy serves it (proxy_wait_status) first.
+#   - The bootstrap left on the server reads the current name (status_migrate_bootstrap).
 # A rename moves the old file over the current one, so a reader always finds the latest value.
 status_migrate() {
   local old caddyfile
@@ -57,8 +58,35 @@ status_migrate() {
   fi
   caddyfile="$(p /etc/vps-apps/caddy/Caddyfile)"
   [ ! -e "$caddyfile" ] || grep -qF '/.well-known/app-status' "$caddyfile" || return 1
+  status_migrate_bootstrap || return 1
   mv -f "$old" "$(status_path)" || return 1
   log "status: moved $old to $(status_path)"
+}
+
+# status_migrate_bootstrap: 0 when the bootstrap on the server reads the status file's current name,
+# or there is none (a server installed by hand). The bootstrap of a recipe rendered before that name
+# stays on disk with its timer off, and its service can still be started by hand; it reads and writes
+# only the old name, so after the move it would not see ready and would write failed:<reason> over a
+# healthy server. Its one line that names the file is pointed at the current name, by a rename: a
+# bootstrap that is running right now (this runs from its after_finish) keeps reading the file it
+# opened. A bootstrap with neither line is not one this code knows, so it is left alone, and 1 keeps
+# the old file.
+# shellcheck disable=SC2016 # the lines are matched as text, with their $ signs
+status_migrate_bootstrap() {
+  local f tmp old_line='STATUS_FILE="$STATUS_DIR/rarecloud-app-status"' new_line='STATUS_FILE="$STATUS_DIR/app-status"'
+  f="$(p /usr/local/sbin/vps-apps-bootstrap)"
+  [ -e "$f" ] || return 0
+  if ! grep -qxF "$old_line" "$f"; then
+    grep -qxF "$new_line" "$f"
+    return
+  fi
+  tmp="$(mktemp "$(dirname "$f")/.vps-apps-bootstrap.XXXXXX")" || return 1
+  if ! { awk -v o="$old_line" -v n="$new_line" '$0 == o { print n; next } { print }' "$f" >"$tmp" &&
+    grep -qxF "$new_line" "$tmp" && chmod 0755 "$tmp" && mv -f "$tmp" "$f"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  log "status: $f reads $(status_path) now"
 }
 
 # run_step <name> <function>

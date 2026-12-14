@@ -339,7 +339,9 @@ hands over change only additively:
   `set_status` (and the bootstrap) write it after the current file, and only while it exists. So
   every reader takes the old file first (`status_file` in `lib/steps.sh`, the login message, the
   proxy's `try_files`), and `status_migrate` renames it over the current one once nothing can write
-  it again (the after-finish step, and `rc update`). The proxy serves the status at both
+  it again (the after-finish step, and `rc update`). Before that, it points the old bootstrap left on
+  the server at the current name (the one line that names the file), so a start of its service by
+  hand still finds `ready`. The proxy serves the status at both
   `/.well-known/app-status` and `/.well-known/rarecloud-app-status`, which hosting platforms poll:
   keep both paths.
 - `tests/fixtures/` holds the exact text of a recipe that went into the panel (the docker one: the

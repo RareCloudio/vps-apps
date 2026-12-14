@@ -201,3 +201,21 @@ assert_moved() {
   [ ! -s "$BATS_TEST_TMPDIR/steps.log" ]
   [ "$(status_now)" = ready ]
 }
+
+# After the move, the old recipe's bootstrap is still on disk: its timer is off, but its service can
+# be started by hand. It reads and writes only the file name it was written with, so the move points
+# it at the current name first. On a ready server it must still see ready and only finish, never
+# write failed:args (no password file is left) over a healthy server.
+@test "recipe-stable-2026-12: after the move, the old bootstrap run again still sees ready and changes nothing" {
+  run_fixture recipe-stable-2026-12.sh
+  run bootstrap
+  [ "$status" -eq 0 ]
+  assert_moved ready
+  [ "$(stat -c %a "$VPS_APPS_ROOT/usr/local/sbin/vps-apps-bootstrap")" = 755 ]
+  : >"$BATS_TEST_TMPDIR/steps.log"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ ! -s "$BATS_TEST_TMPDIR/steps.log" ]
+  assert_moved ready
+  [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = ready ]
+}

@@ -206,3 +206,61 @@ migrate_ready() {
   printf 'new' | write_atomic "$BATS_TEST_TMPDIR/d/f" 0644
   [ "$(cat "$BATS_TEST_TMPDIR/d/f")" = new ]
 }
+
+# old_bootstrap: the bootstrap of the recipe in tests/fixtures, as that recipe left it on the server.
+old_bootstrap() {
+  mkdir -p "$(p /usr/local/sbin)"
+  sed -n "/^cat >.*vps-apps-bootstrap\" <<'VPS_APPS_BOOTSTRAP_END_7f3a'\$/,/^VPS_APPS_BOOTSTRAP_END_7f3a\$/p" \
+    "$BATS_TEST_DIRNAME/fixtures/recipe-stable-2026-12.sh" | sed '1d;$d' >"$(p /usr/local/sbin/vps-apps-bootstrap)"
+  chmod 0755 "$(p /usr/local/sbin/vps-apps-bootstrap)"
+}
+
+# The old bootstrap reads only the old name: once the file moves, it must read the current one, or a
+# start by hand on a ready server writes failed:<reason> over it.
+@test "status_migrate points the old bootstrap at the current name, by a rename, and changes only that line" {
+  local f inode
+  migrate_ready none
+  old_bootstrap
+  f="$(p /usr/local/sbin/vps-apps-bootstrap)"
+  cp "$f" "$BATS_TEST_TMPDIR/before"
+  inode="$(stat -c %i "$f")"
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ ! -e "$(status_path_old)" ]
+  [ "$(stat -c %i "$f")" != "$inode" ]
+  [ "$(stat -c %a "$f")" = 755 ]
+  run diff "$BATS_TEST_TMPDIR/before" "$f"
+  [ "$status" -eq 1 ]
+  [ "${#lines[@]}" -eq 4 ]
+  [ "${lines[1]}" = '< STATUS_FILE="$STATUS_DIR/rarecloud-app-status"' ]
+  [ "${lines[3]}" = '> STATUS_FILE="$STATUS_DIR/app-status"' ]
+  [ -z "$(find "$(p /usr/local/sbin)" -name '.vps-apps-bootstrap.*')" ]
+}
+
+@test "status_migrate leaves a current bootstrap as it is, and moves the file" {
+  local f
+  migrate_ready none
+  mkdir -p "$(p /usr/local/sbin)"
+  f="$(p /usr/local/sbin/vps-apps-bootstrap)"
+  "$BATS_TEST_DIRNAME/../bin/render-recipe" --app docker |
+    sed -n "/^cat >.*vps-apps-bootstrap\" <<'VPS_APPS_BOOTSTRAP_END_7f3a'\$/,/^VPS_APPS_BOOTSTRAP_END_7f3a\$/p" |
+    sed '1d;$d' >"$f"
+  cp "$f" "$BATS_TEST_TMPDIR/before"
+  run status_migrate
+  [ "$status" -eq 0 ]
+  cmp "$BATS_TEST_TMPDIR/before" "$f"
+  [ ! -e "$(status_path_old)" ]
+}
+
+@test "status_migrate keeps the old file when the bootstrap names neither status file as it expects" {
+  local f
+  migrate_ready none
+  old_bootstrap
+  f="$(p /usr/local/sbin/vps-apps-bootstrap)"
+  sed -i 's|^STATUS_FILE=.*|STATUS_FILE="$STATE/public/.well-known/rarecloud-app-status"|' "$f"
+  cp "$f" "$BATS_TEST_TMPDIR/before"
+  run status_migrate
+  [ "$status" -eq 1 ]
+  cmp "$BATS_TEST_TMPDIR/before" "$f"
+  [ "$(cat "$(status_path_old)")" = failed:timeout ]
+}
