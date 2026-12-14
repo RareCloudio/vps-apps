@@ -249,6 +249,18 @@ older_server() {
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+# A customer turns the login message off with chmod -x (update-motd runs only executable files).
+@test "rc update writes the new login message with the mode the old one had" {
+  older_server
+  printf 'ready' >"$STUB_TMP/curl_body"
+  chmod 0644 "$(p /etc/update-motd.d/99-vps-apps)"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  cmp "$MOTD_SRC" "$(p /etc/update-motd.d/99-vps-apps)"
+  [ "$(stat -c %a "$(p /etc/update-motd.d/99-vps-apps)")" = 644 ]
+  [ ! -e "$STATE/public/.well-known/rarecloud-app-status" ]
+}
+
 @test "rc update leaves a login message the customer removed removed" {
   older_server
   printf 'ready' >"$STUB_TMP/curl_body"

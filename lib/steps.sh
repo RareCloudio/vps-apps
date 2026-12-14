@@ -45,7 +45,7 @@ set_status() {
 # status_migrate: moves the status from its old file to the current one, once nothing can write the
 # old file again and the proxy's config serves the current one. Returns 0 when no old file is left,
 # 1 when it stays for now, which is always safe: readers take the old file while it exists.
-#   - The installer's timer is not there, or is disabled and inactive. The bootstrap of an older
+#   - The installer's timer is not there, or is disabled (or masked) and not active. The bootstrap of an older
 #     recipe, which writes the old file, then made its last write: it turns the timer off after its
 #     last write and before its after_finish, which calls this.
 #   - The proxy's Caddyfile serves /.well-known/app-status (this code rendered it), or there is none.
@@ -57,8 +57,11 @@ status_migrate() {
   old="$(status_path_old)"
   [ -f "$old" ] || return 0
   if [ -e "$(p /etc/systemd/system/vps-apps-install.timer)" ]; then
-    [ "$(systemctl is-enabled vps-apps-install.timer 2>/dev/null || true)" = disabled ] || return 1
-    [ "$(systemctl is-active vps-apps-install.timer 2>/dev/null || true)" = inactive ] || return 1
+    case "$(systemctl is-enabled vps-apps-install.timer 2>/dev/null || true)" in
+      disabled | masked) ;;
+      *) return 1 ;;
+    esac
+    ! systemctl is-active --quiet vps-apps-install.timer 2>/dev/null || return 1
   fi
   caddyfile="$(p /etc/vps-apps/caddy/Caddyfile)"
   [ ! -e "$caddyfile" ] || grep -qF '/.well-known/app-status' "$caddyfile" || return 1

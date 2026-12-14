@@ -77,16 +77,18 @@ rc_update() {
 }
 
 # rc_update_base: on a server moved to newer code, the base steps do not run again, so this writes
-# what they left that this code changes: the login message (unless it was removed) and the proxy's
+# what they left that this code changes: the login message (unless it was removed, and executable only
+# when it was, so one the customer turned off with chmod -x stays off) and the proxy's
 # base Caddyfile, rendered again in app mode (rc update runs only in app mode). Then a status file
 # under its old name (lib/steps.sh) moves to the current one, once the proxy serves that name and
 # nothing can write the old one; the old login message reads only the old name, so the move needs
 # the new message in place. A failure is reported and does not stop the update: the old name keeps
 # working for every reader until the next rc update.
 rc_update_base() {
-  local motd ok=1
+  local motd mode=0644 ok=1
   motd="$(p /etc/update-motd.d/99-vps-apps)"
-  if [ -e "$motd" ] && ! base_motd; then
+  [ ! -x "$motd" ] || mode=0755
+  if [ -e "$motd" ] && ! base_motd "$mode"; then
     echo "rc update: could not write $motd" >&2
     ok=0
   fi

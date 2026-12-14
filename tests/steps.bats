@@ -137,9 +137,24 @@ migrate_ready() {
   [ "$(cat "$(status_path)")" = failed:timeout ]
 }
 
+# A timer that is disabled or masked can no longer start the bootstrap; one that is not running
+# (inactive, or failed) is not starting it now. is-active --quiet says the latter, as systemd means it.
+@test "status_migrate moves it once the timer is disabled or masked, and not running" {
+  local state
+  for state in disabled/inactive masked/inactive disabled/failed masked/failed; do
+    rm -f "$(status_path)" "$STUB_TMP/systemctl.log"
+    migrate_ready "$state"
+    run status_migrate
+    [ "$status" -eq 0 ]
+    [ ! -e "$(status_path_old)" ]
+    [ "$(cat "$(status_path)")" = failed:timeout ]
+    grep -qxF 'is-active --quiet vps-apps-install.timer' "$STUB_TMP/systemctl.log"
+  done
+}
+
 @test "status_migrate keeps the old file while the bootstrap can still write it" {
   local state
-  for state in enabled/active enabled/inactive disabled/active disabled/activating /inactive disabled/; do
+  for state in enabled/active enabled/inactive disabled/active disabled/reloading /inactive; do
     migrate_ready "$state"
     run status_migrate
     [ "$status" -eq 1 ]
