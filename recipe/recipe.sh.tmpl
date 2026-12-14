@@ -153,14 +153,26 @@ after_finish() {
   ) || echo "vps-apps-bootstrap: $hook failed, ignored" >&2
 }
 
+# sync_status: when the old status file holds a value, the current one gets it too. Code from before
+# the current name (a pinned VERSION, or a release taken back) writes only the old file, and this
+# script wrote installing to the current one at the start of the attempt.
+sync_status() {
+  local v
+  v="$(cat "$STATUS_FILE_OLD" 2>/dev/null)" || return 0
+  [ -n "$v" ] || return 0
+  [ "$(cat "$STATUS_FILE" 2>/dev/null || true)" != "$v" ] || return 0
+  write_status "$v"
+}
+
 # finish: the timer is switched off and the password (and install.sh's copy of it) is destroyed,
-# then the optional after-finish step runs.
+# then both status names agree and the optional after-finish step runs.
 finish() {
   local f
   for f in "$PW_FILE" "$PW_COPY"; do
     if [ -e "$f" ]; then shred -u "$f" 2>/dev/null || rm -f "$f"; fi
   done
   systemctl disable --now "$TIMER" || true
+  sync_status || true
   after_finish || true
 }
 

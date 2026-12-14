@@ -766,6 +766,20 @@ OLD_STATUS=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
   run bootstrap
   [ "$status" -eq 0 ]
   [ "$(cat "$VPS_APPS_ROOT$OLD_STATUS")" = failed:docker ]
+  # The bootstrap wrote installing to the current name; that code never does, so finish copies the
+  # final value there too, and both names agree.
+  [ "$(status_now)" = failed:docker ]
+  # And a good install: ready under both names.
+  rm -rf "$VPS_APPS_ROOT"
+  mkdir -p "$VPS_APPS_ROOT"
+  install_recipe
+  printf 'ready' >"$STUB_TMP/install_status"
+  rm -f "$STUB_TMP/install_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$OLD_STATUS")" = ready ]
+  [ "$(status_now)" = ready ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATUS")" = 644 ]
 }
 
 @test "with ready under the old name, the bootstrap only finishes" {
