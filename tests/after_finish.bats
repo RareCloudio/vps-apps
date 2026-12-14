@@ -61,6 +61,7 @@ old_status() {
   mkdir -p "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known" "$VPS_APPS_ROOT/etc/systemd/system"
   printf '%s' installing >"$VPS_APPS_ROOT$NEW"
   printf '%s' "$1" >"$VPS_APPS_ROOT$OLD"
+  chmod 0644 "$VPS_APPS_ROOT$NEW" "$VPS_APPS_ROOT$OLD"
   : >"$VPS_APPS_ROOT/etc/systemd/system/vps-apps-install.timer"
   printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
   printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"

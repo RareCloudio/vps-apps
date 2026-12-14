@@ -159,6 +159,8 @@ older_server() {
   printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
   rm -f "$well/app-status"
   printf '%s' ready >"$well/rarecloud-app-status"
+  chmod 0644 "$well/rarecloud-app-status"
+  chmod 0755 "$STATE/public" "$well"
   mkdir -p "$(p /etc/update-motd.d)" "$ETC/caddy" "$(p /etc/systemd/system)"
   printf '#!/bin/sh\necho "RareCloud app server"\n' >"$(p /etc/update-motd.d/99-vps-apps)"
   chmod 0755 "$(p /etc/update-motd.d/99-vps-apps)"

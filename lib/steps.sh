@@ -25,12 +25,13 @@ status_read() {
 # reader (or a container mounting the directory) never sees a partial value.
 # The temp file lives in the state dir (same filesystem, not served) and is
 # removed if any step before the rename fails. The old file is written too,
-# last, but only while it exists.
+# last, but only while it exists. The directories are 0755 whatever the umask
+# (the bootstrap's is 077): the proxy serves them.
 set_status() {
   local state dir tmp f
   state="$(p /var/lib/vps-apps)"
   dir="$state/public/.well-known"
-  mkdir -p "$dir" || return 1
+  mkdir -p "$dir" && chmod 0755 "$state/public" "$dir" || return 1
   for f in "$(status_path)" "$(status_path_old)"; do
     [ "$f" = "$(status_path)" ] || [ -f "$f" ] || continue
     tmp="$(mktemp "$state/.status.XXXXXX")" || return 1
@@ -62,7 +63,7 @@ status_migrate() {
   caddyfile="$(p /etc/vps-apps/caddy/Caddyfile)"
   [ ! -e "$caddyfile" ] || grep -qF '/.well-known/app-status' "$caddyfile" || return 1
   status_migrate_bootstrap || return 1
-  mv -f "$old" "$(status_path)" || return 1
+  chmod 0644 "$old" && mv -f "$old" "$(status_path)" || return 1
   log "status: moved $old to $(status_path)"
 }
 

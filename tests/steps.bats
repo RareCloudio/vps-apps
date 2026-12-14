@@ -109,6 +109,7 @@ current_status() { cat "$(p /var/lib/vps-apps/public/.well-known/app-status)"; }
 migrate_ready() {
   set_status installing
   printf '%s' failed:timeout >"$(status_path_old)"
+  chmod 0644 "$(status_path_old)"
   if [ "$1" != none ]; then
     mkdir -p "$(p /etc/systemd/system)"
     : >"$(p /etc/systemd/system/vps-apps-install.timer)"
@@ -282,4 +283,21 @@ old_bootstrap() {
   PATH="$BATS_TEST_TMPDIR/race:$PATH" run status_read
   [ "$output" = ready ]
   [ ! -e "$(status_path_old)" ]
+}
+
+# The bootstrap runs under umask 077, and the proxy serves the directory to its container.
+@test "set_status leaves the status directories 0755 and the file 0644 under any umask" {
+  (umask 077 && set_status installing)
+  [ "$(stat -c %a "$(p /var/lib/vps-apps/public)")" = 755 ]
+  [ "$(stat -c %a "$(p /var/lib/vps-apps/public/.well-known)")" = 755 ]
+  [ "$(stat -c %a "$(status_path)")" = 644 ]
+}
+
+@test "status_migrate leaves the moved file 0644, whatever mode the old one had" {
+  migrate_ready none
+  chmod 0600 "$(status_path_old)"
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %a "$(status_path)")" = 644 ]
+  [ "$(cat "$(status_path)")" = failed:timeout ]
 }

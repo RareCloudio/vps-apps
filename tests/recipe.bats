@@ -845,6 +845,19 @@ SH
   [ "$(status_now)" = ready ]
 }
 
+# The bootstrap runs under umask 077 until it starts install.sh: a first download that fails must not
+# leave the status directories closed to everyone but root.
+@test "a first failed download leaves the status directories 0755 and the file 0644" {
+  install_recipe
+  echo 7 >"$STUB_TMP/curl_tar_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = failed:download ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATE/public")" = 755 ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATE/public/.well-known")" = 755 ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$STATUS")" = 644 ]
+}
+
 @test "ready is never overwritten, even by a bad env" {
   install_recipe
   mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"

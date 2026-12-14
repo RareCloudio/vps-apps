@@ -111,9 +111,10 @@ current_status() { cat "$STATUS_FILE_OLD" 2>/dev/null || cat "$STATUS_FILE" 2>/d
 
 # write_status <value>: atomic replace, same shape as lib/steps.sh set_status. Called under || true,
 # where errexit does not apply, so every step is checked: a failed write leaves the status as it was.
+# The directories are 0755 whatever the umask (077 here until install.sh starts): the proxy serves them.
 write_status() {
   local tmp f
-  mkdir -p "$STATUS_DIR" || return 1
+  mkdir -p "$STATUS_DIR" && chmod 0755 "$STATE/public" "$STATUS_DIR" || return 1
   for f in "$STATUS_FILE" "$STATUS_FILE_OLD"; do
     [ "$f" = "$STATUS_FILE" ] || [ -f "$f" ] || continue
     tmp="$(mktemp "$STATE/.status.XXXXXX")" || return 1
