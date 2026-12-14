@@ -45,9 +45,9 @@ set_status() {
 # status_migrate: moves the status from its old file to the current one, once nothing can write the
 # old file again and the proxy's config serves the current one. Returns 0 when no old file is left,
 # 1 when it stays for now, which is always safe: readers take the old file while it exists.
-#   - The installer's timer is not there, or is disabled (or masked) and not active. The bootstrap of an older
-#     recipe, which writes the old file, then made its last write: it turns the timer off after its
-#     last write and before its after_finish, which calls this.
+#   - The installer's timer is not there, or is disabled (or masked) and not active. The bootstrap of
+#     an older recipe, which writes the old file, then made its last write: it turns the timer off
+#     after its last write and before its after_finish, which calls this.
 #   - The proxy's Caddyfile serves /.well-known/app-status (this code rendered it), or there is none.
 #     rc update renders it again and waits until the proxy serves it (proxy_wait_status) first.
 #   - The bootstrap left on the server reads the current name (status_migrate_bootstrap).
@@ -80,7 +80,9 @@ status_migrate() {
 # the old file.
 # shellcheck disable=SC2016 # the lines are matched as text, with their $ signs
 status_migrate_bootstrap() {
-  local f tmp old_line='STATUS_FILE="$STATUS_DIR/rarecloud-app-status"' new_line='STATUS_FILE="$STATUS_DIR/app-status"'
+  local f tmp old_line new_line
+  old_line='STATUS_FILE="$STATUS_DIR/rarecloud-app-status"'
+  new_line='STATUS_FILE="$STATUS_DIR/app-status"'
   f="$(p /usr/local/sbin/vps-apps-bootstrap)"
   [ -e "$f" ] || return 0
   if ! grep -qxF "$old_line" "$f"; then
