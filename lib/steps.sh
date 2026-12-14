@@ -1,21 +1,64 @@
 #!/usr/bin/env bash
 # Step runner and status file. Sourced after lib/common.sh, never executed.
 
+# The install status, one value (installing, ready or failed:<step>) that the proxy serves on port 80,
+# at /.well-known/app-status and at /.well-known/rarecloud-app-status, the path hosting platforms poll.
+# Its file is status_path. Releases before it, and the bootstrap of a first-boot recipe rendered
+# before it (that text stays in hosting panels for months), write status_path_old instead. While
+# that old file exists it holds the latest value, because every writer writes it last: the old
+# bootstrap writes only it, and set_status (and the current bootstrap) write it after the current
+# file. So every reader takes the old file while it exists (status_file, the login message, the
+# proxy's try_files), and status_migrate removes it once nothing can write it again.
+status_path() { p /var/lib/vps-apps/public/.well-known/app-status; }
+status_path_old() { p /var/lib/vps-apps/public/.well-known/rarecloud-app-status; }
+
+# status_file: the file that holds the status now.
+status_file() {
+  if [ -f "$(status_path_old)" ]; then status_path_old; else status_path; fi
+}
+
 # set_status installing|ready|failed:<step>
 # The status file has no trailing newline and is replaced by rename, so a
 # reader (or a container mounting the directory) never sees a partial value.
 # The temp file lives in the state dir (same filesystem, not served) and is
-# removed if any step before the rename fails.
+# removed if any step before the rename fails. The old file is written too,
+# last, but only while it exists.
 set_status() {
-  local state dir tmp
+  local state dir tmp f
   state="$(p /var/lib/vps-apps)"
   dir="$state/public/.well-known"
   mkdir -p "$dir"
-  tmp="$(mktemp "$state/.status.XXXXXX")"
-  if ! { printf '%s' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$dir/rarecloud-app-status"; }; then
-    rm -f "$tmp"
-    return 1
+  for f in "$(status_path)" "$(status_path_old)"; do
+    [ "$f" = "$(status_path)" ] || [ -f "$f" ] || continue
+    tmp="$(mktemp "$state/.status.XXXXXX")"
+    if ! { printf '%s' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f"; }; then
+      rm -f "$tmp"
+      return 1
+    fi
+  done
+}
+
+# status_migrate: moves the status from its old file to the current one, once nothing can write the
+# old file again and the proxy's config serves the current one. Returns 0 when no old file is left,
+# 1 when it stays for now, which is always safe: readers take the old file while it exists.
+#   - The installer's timer is not there, or is disabled and inactive. The bootstrap of an older
+#     recipe, which writes the old file, then made its last write: it turns the timer off after its
+#     last write and before its after_finish, which calls this.
+#   - The proxy's Caddyfile serves /.well-known/app-status (this code rendered it), or there is none.
+#     rc update renders it again and waits until the proxy serves it (proxy_wait_status) first.
+# A rename moves the old file over the current one, so a reader always finds the latest value.
+status_migrate() {
+  local old caddyfile
+  old="$(status_path_old)"
+  [ -f "$old" ] || return 0
+  if [ -e "$(p /etc/systemd/system/vps-apps-install.timer)" ]; then
+    [ "$(systemctl is-enabled vps-apps-install.timer 2>/dev/null || true)" = disabled ] || return 1
+    [ "$(systemctl is-active vps-apps-install.timer 2>/dev/null || true)" = inactive ] || return 1
   fi
+  caddyfile="$(p /etc/vps-apps/caddy/Caddyfile)"
+  [ ! -e "$caddyfile" ] || grep -qF '/.well-known/app-status' "$caddyfile" || return 1
+  mv -f "$old" "$(status_path)" || return 1
+  log "status: moved $old to $(status_path)"
 }
 
 # run_step <name> <function>

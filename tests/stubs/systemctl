@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
-# Test stub: logs argv, one call per line (also into the shared calls.log).
-printf '%s\n' "$*" >>"${STUB_TMP:?}/systemctl.log"
+# Test stub: logs argv, one call per line (also into the shared calls.log), and exits 0.
+# A caller with a clean environment (the bootstrap's after-finish step) has no STUB_TMP: the test
+# root is then $STUB_TMP/root (test_helper.bash), so the state directory is found from it.
+STUB_TMP="${STUB_TMP:-$(dirname "${VPS_APPS_ROOT:?}")}"
+printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
 printf 'systemctl %s\n' "$*" >>"$STUB_TMP/calls.log"
+case "$*" in
+  # The installer's timer turned off: is-enabled and is-active say so from then on, unless the test
+  # makes the call fail with the code in $STUB_TMP/systemctl_disable_rc.
+  "disable --now vps-apps-install.timer")
+    if [ -f "$STUB_TMP/systemctl_disable_rc" ]; then exit "$(cat "$STUB_TMP/systemctl_disable_rc")"; fi
+    printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
+    printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+    ;;
+  # is-enabled and is-active print $STUB_TMP/systemctl_<verb> when that file exists.
+  "is-enabled "* | "is-active "*) [ ! -f "$STUB_TMP/systemctl_$1" ] || cat "$STUB_TMP/systemctl_$1" ;;
+esac

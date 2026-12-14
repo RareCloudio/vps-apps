@@ -3,7 +3,7 @@ load test_helper
 
 SHA=0123456789abcdef0123456789abcdef01234567
 STATE=/var/lib/vps-apps
-STATUS=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
+STATUS=/var/lib/vps-apps/public/.well-known/app-status
 
 setup() {
   shopt -u patsub_replacement 2>/dev/null || true
@@ -738,6 +738,60 @@ APP=n8n' run_recipe 'Secret9A' --app docker
   run bootstrap
   [ "$status" -eq 0 ]
   [ "$(status_now)" = "failed:docker" ]
+}
+
+OLD_STATUS=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
+
+@test "the bootstrap writes the status under its current name only, and never creates the old one" {
+  install_recipe
+  echo 1 >"$STUB_TMP/install_rc"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = failed:install ]
+  [ "$(ls -A "$VPS_APPS_ROOT$STATE/public/.well-known")" = app-status ]
+  refute_grep -q 'rarecloud-app-status' <(grep -v '^ *#' "$VPS_APPS_ROOT/usr/local/sbin/vps-apps-bootstrap" | grep -v 'STATUS_FILE_OLD=')
+}
+
+# Code from a release before the status file got its current name (a recipe that pins such a commit,
+# or a release taken back) writes the old name. The bootstrap then reads it and writes it too.
+@test "with an install.sh that writes the old name, the bootstrap keeps its failed:<step> and its ready" {
+  install_recipe
+  printf '%s' rarecloud-app-status >"$STUB_TMP/install_status_name"
+  printf 'failed:docker' >"$STUB_TMP/install_status"
+  echo 1 >"$STUB_TMP/install_rc"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$OLD_STATUS")" = failed:docker ]
+}
+
+@test "with ready under the old name, the bootstrap only finishes" {
+  install_recipe
+  mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"
+  printf 'ready' >"$VPS_APPS_ROOT$OLD_STATUS"
+  printf 'installing' >"$VPS_APPS_ROOT$STATUS"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ ! -e "$STUB_TMP/curl.log" ]
+  [ ! -e "$STUB_TMP/install.log" ]
+  [ "$(cat "$VPS_APPS_ROOT$OLD_STATUS")" = ready ]
+  grep -qx 'disable --now vps-apps-install.timer' "$STUB_TMP/systemctl.log"
+}
+
+@test "with an old status file, the bootstrap's own failure goes to both names" {
+  install_recipe
+  mkdir -p "$VPS_APPS_ROOT$STATE/public/.well-known"
+  printf 'installing' >"$VPS_APPS_ROOT$OLD_STATUS"
+  echo 1 >"$STUB_TMP/install_rc"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$OLD_STATUS")" = failed:install ]
+  [ "$(status_now)" = failed:install ]
 }
 
 @test "ready is never overwritten, even by a bad env" {

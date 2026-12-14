@@ -15,7 +15,7 @@ setup() {
   mkdir -p "$ETC" "$STATE/public/.well-known" "$APPDIR" "$DATA" "$PROXY"
   printf 'APP=n8n\nMODE=pro\nVERSION=%s\nVA_IP=203.0.113.7\nVA_HOST=app.example.com\n' \
     0123456789abcdef0123456789abcdef01234567 >"$ETC/env"
-  printf '%s' ready >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' ready >"$STATE/public/.well-known/app-status"
   printf '%s' app >"$STATE/site-mode"
   # A stub app: the hooks Tasks 8 and 9 provide.
   cat >"$APPDIR/app.sh" <<'APP'
@@ -149,6 +149,95 @@ APP
   [ "$status" -eq 0 ]
   [[ "$output" == *"rc update: could not write $(p /etc/needrestart/conf.d/vps-apps.conf)"* ]]
   [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+# older_server: what an earlier release left on the host: the old login message, a Caddyfile that
+# serves the status only at its old path, from the file's old name, and the bootstrap's timer, off.
+older_server() {
+  local well="$STATE/public/.well-known"
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  rm -f "$well/app-status"
+  printf '%s' ready >"$well/rarecloud-app-status"
+  mkdir -p "$(p /etc/update-motd.d)" "$ETC/caddy" "$(p /etc/systemd/system)"
+  printf '#!/bin/sh\necho "RareCloud app server"\n' >"$(p /etc/update-motd.d/99-vps-apps)"
+  chmod 0755 "$(p /etc/update-motd.d/99-vps-apps)"
+  printf '{\n\temail abuse@rarecloud.io\n}\n:80 {\n\thandle /.well-known/rarecloud-app-status {\n\t\troot * /srv/public\n\t\tfile_server\n\t}\n}\n' >"$ETC/caddy/Caddyfile"
+  : >"$(p /etc/systemd/system/vps-apps-install.timer)"
+  printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+}
+
+@test "rc update on a server from an older release writes the new login message and Caddyfile, then moves the status to its new name" {
+  older_server
+  # The proxy, with the Caddyfile rendered again, answers the new path with the status.
+  printf 'ready' >"$STUB_TMP/curl_body"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+  cmp "$MOTD_SRC" "$(p /etc/update-motd.d/99-vps-apps)"
+  [ "$(stat -c %a "$(p /etc/update-motd.d/99-vps-apps)")" = 755 ]
+  grep -qF '@status path /.well-known/rarecloud-app-status /.well-known/app-status' "$ETC/caddy/Caddyfile"
+  [ "$(cat "$STATE/site-mode")" = app ]
+  grep -qxF -- '-fsS --max-time 5 http://127.0.0.1/.well-known/app-status' "$STUB_TMP/curl.log"
+  [ ! -e "$STATE/public/.well-known/rarecloud-app-status" ]
+  [ "$(cat "$STATE/public/.well-known/app-status")" = ready ]
+  run "$(p /etc/update-motd.d/99-vps-apps)"
+  [[ "$output" == *"Status: ready"* ]]
+  # A second rc update has nothing left to move and asks the proxy nothing.
+  : >"$STUB_TMP/curl.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ ! -s "$STUB_TMP/curl.log" ]
+  [ "$(cat "$STATE/public/.well-known/app-status")" = ready ]
+}
+
+@test "rc update keeps the old status name while the proxy does not serve the new path yet, and says so" {
+  older_server
+  # An older Caddyfile still loaded: the new path answers with an empty page.
+  printf '' >"$STUB_TMP/curl_body"
+  VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+  [[ "$output" == *"rc update: the status file keeps its old name for now"* ]]
+  [ "$(cat "$STATE/public/.well-known/rarecloud-app-status")" = ready ]
+  # The new login message reads the old name while it exists.
+  run "$(p /etc/update-motd.d/99-vps-apps)"
+  [[ "$output" == *"Status: ready"* ]]
+}
+
+@test "rc update keeps the old status name while the installer's timer can still run the old bootstrap" {
+  older_server
+  printf 'ready' >"$STUB_TMP/curl_body"
+  printf 'enabled\n' >"$STUB_TMP/systemctl_is-enabled"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update: the status file keeps its old name for now"* ]]
+  [ "$(cat "$STATE/public/.well-known/rarecloud-app-status")" = ready ]
+}
+
+@test "rc update keeps the old status name when the login message cannot be written" {
+  older_server
+  printf 'ready' >"$STUB_TMP/curl_body"
+  [ "$(id -u)" -ne 0 ] || skip "root writes into a read-only directory"
+  chmod 0555 "$(p /etc/update-motd.d)"
+  run "$RC" update
+  chmod 0755 "$(p /etc/update-motd.d)"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update: could not write $(p /etc/update-motd.d/99-vps-apps)"* ]]
+  [[ "$output" == *"rc update: the status file keeps its old name for now"* ]]
+  [ "$(cat "$STATE/public/.well-known/rarecloud-app-status")" = ready ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+@test "rc update leaves a login message the customer removed removed" {
+  older_server
+  printf 'ready' >"$STUB_TMP/curl_body"
+  rm "$(p /etc/update-motd.d/99-vps-apps)"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ ! -e "$(p /etc/update-motd.d/99-vps-apps)" ]
+  [ ! -e "$STATE/public/.well-known/rarecloud-app-status" ]
 }
 
 @test "rc update that cannot resolve a digest changes nothing and pulls nothing" {
@@ -454,10 +543,10 @@ APP
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {
-  rm "$STATE/public/.well-known/rarecloud-app-status"
+  rm "$STATE/public/.well-known/app-status"
   run "$MOTD_SRC"
   [[ "$output" == *"Status: unknown"* ]]
-  printf '%s' $'ready\e[31m$(id)' >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' $'ready\e[31m$(id)' >"$STATE/public/.well-known/app-status"
   run "$MOTD_SRC"
   [[ "$output" == *"Status: unknown"* ]]
   refute_grep -q $'\e' <<<"$output"
@@ -472,6 +561,22 @@ APP
     refute_grep -qi 'rare' <<<"$output"
   done
   refute_grep -qi 'rarecloud' <(grep -v 'rarecloud-app-status' "$MOTD_SRC")
+}
+
+# An older recipe's bootstrap writes the status under its old name, which then holds the latest
+# value (lib/steps.sh).
+@test "the motd and rc status read the old status file while it exists" {
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
+  printf '%s' failed:timeout >"$STATE/public/.well-known/rarecloud-app-status"
+  run "$MOTD_SRC"
+  [[ "$output" == *"Status: failed:timeout"* ]]
+  run "$RC" status
+  [ "${lines[0]}" = "Status: failed:timeout" ]
+  rm "$STATE/public/.well-known/rarecloud-app-status"
+  run "$MOTD_SRC"
+  [[ "$output" == *"Status: installing"* ]]
+  run "$RC" status
+  [ "${lines[0]}" = "Status: installing" ]
 }
 
 @test "valid_hostname enforces labels, 63 characters per label and 253 in total" {
@@ -526,7 +631,7 @@ APP
 }
 
 @test "rc status during the install prints the status and exits 0 without compose" {
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   rm -f "$DATA/.env"
   run "$RC" status
   [ "$status" -eq 0 ]
@@ -536,7 +641,7 @@ APP
 
 @test "rc status without docker installed yet still exits 0" {
   : >"$DATA/.env"
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   # A PATH with the basic tools only: the runner may have a real docker in /usr/bin.
   mkdir -p "$BATS_TEST_TMPDIR/nobin"
   for t in bash env dirname readlink cat id sed grep mktemp date mkdir basename rm; do
@@ -970,7 +1075,7 @@ APP
 
 @test "rc restart refuses while the install is still running, and touches nothing" {
   ready_hook
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   printf '%s' installing >"$STATE/site-mode"
   run "$RC" restart
   [ "$status" -eq 1 ]
@@ -980,7 +1085,7 @@ APP
 
 @test "rc restart refuses before the app serves on its domain" {
   ready_hook
-  printf '%s' failed:app_expose >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed:app_expose >"$STATE/public/.well-known/app-status"
   printf '%s' failed >"$STATE/site-mode"
   run "$RC" restart
   [ "$status" -eq 1 ]
@@ -990,7 +1095,7 @@ APP
 
 @test "rc restart after a failed ready check of the install still restarts" {
   ready_hook
-  printf '%s' failed:ready-check >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed:ready-check >"$STATE/public/.well-known/app-status"
   run "$RC" restart
   [ "$status" -eq 0 ]
   grep -q ' start$' "$STUB_TMP/docker.log"
@@ -1133,7 +1238,7 @@ WANT
 
 @test "rc occ refuses while the install is still running" {
   nextcloud_server
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   run "$RC" occ status
   [ "$status" -eq 1 ]
   [[ "$output" == *"the install is still running"* ]]
@@ -1203,7 +1308,7 @@ WANT
 
 @test "rc psql refuses while the install is still running" {
   postgresql_server
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   run "$RC" psql
   [ "$status" -eq 1 ]
   [[ "$output" == *"the install is still running"* ]]

@@ -9,7 +9,7 @@ setup() {
   printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$VPS_APPS_ROOT/etc/os-release"
   CALLS="$BATS_TEST_TMPDIR/calls"
   : >"$CALLS"
-  STATUS_FILE="$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/rarecloud-app-status"
+  STATUS_FILE="$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/app-status"
   DRIVER="$BATS_TEST_TMPDIR/driver.sh"
   # The driver sources install.sh, replaces load_code with stubs that log their name, and runs main.
   # EXTRA is extra shell code that runs after the stubs (to make one of them fail, for example).

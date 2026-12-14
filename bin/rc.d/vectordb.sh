@@ -51,7 +51,7 @@ rc_vectordb() {
     echo "rc vectordb: it sets where Open WebUI keeps its document vectors, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  file="$(status_file)"
   [ ! -r "$file" ] || status="$(cat "$file")"
   if [ "$status" = installing ]; then
     echo "rc vectordb: the install is still running; use rc vectordb once rc status says ready" >&2

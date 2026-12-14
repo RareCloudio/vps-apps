@@ -30,7 +30,11 @@ if [ "${#email}" -gt 254 ] || ! [[ "$email" =~ $email_re ]]; then
 fi
 
 status=""
-status_file="$R/var/lib/vps-apps/public/.well-known/rarecloud-app-status"
+# The status file's old name holds the latest value while it exists (status_file in lib/steps.sh).
+status_file="$R/var/lib/vps-apps/public/.well-known/app-status"
+if [ -f "$R/var/lib/vps-apps/public/.well-known/rarecloud-app-status" ]; then
+  status_file="$R/var/lib/vps-apps/public/.well-known/rarecloud-app-status"
+fi
 if [ -r "$status_file" ]; then
   status="$(head -c 64 "$status_file" 2>/dev/null || true)"
 fi

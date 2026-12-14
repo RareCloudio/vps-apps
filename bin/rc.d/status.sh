@@ -8,7 +8,7 @@ rc_status() {
   local file status=""
   [ "$#" -eq 0 ] || rc_usage
   rc_load_env
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  file="$(status_file)"
   [ ! -r "$file" ] || status="$(cat "$file")"
   echo "Status: ${status:-unknown}"
   echo "Host:   https://$VA_HOST"

@@ -8,7 +8,10 @@
 load test_helper
 
 STATE=/var/lib/vps-apps
+# The bootstrap of these recipes writes the status file under its old name; today's code writes the
+# current name, and the old one too while it exists (lib/steps.sh).
 STATUS=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
+NEW_STATUS=/var/lib/vps-apps/public/.well-known/app-status
 STABLE=fedcba9876543210fedcba9876543210fedcba98
 
 setup() {
@@ -25,10 +28,12 @@ setup() {
       printf '%s() { stub_step %s "$@"; }\n' "$fn" "$fn"
     done
     cat <<SH
-# stub_step <name> [args...]: logs the call and fails when $BATS_TEST_TMPDIR/fail_step names it.
+# stub_step <name> [args...]: logs the call and fails when $BATS_TEST_TMPDIR/fail_step names it. It
+# hangs when $BATS_TEST_TMPDIR/hang_step names it.
 stub_step() {
   printf '%s host=%s ip=%s email=%s args=%s\n' "\$1" "\$VA_HOST" "\$VA_IP" "\$VA_ADMIN_EMAIL" "\${*:2}" \
     >>"$BATS_TEST_TMPDIR/steps.log"
+  [ "\$(cat "$BATS_TEST_TMPDIR/hang_step" 2>/dev/null)" != "\$1" ] || sleep 60
   [ "\$(cat "$BATS_TEST_TMPDIR/fail_step" 2>/dev/null)" != "\$1" ]
 }
 # app_create_admin gets the password file: the stub logs what it holds.
@@ -62,7 +67,17 @@ run_fixture() {
 }
 
 bootstrap() { VA_READY_INTERVAL=0 bash "$VPS_APPS_ROOT/usr/local/sbin/vps-apps-bootstrap"; }
-status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
+# status_now: what the proxy serves at both status paths (its try_files), so what the platform and the
+# customer see: the old file while it exists, else the current one.
+status_now() {
+  if [ -f "$VPS_APPS_ROOT$STATUS" ]; then cat "$VPS_APPS_ROOT$STATUS"; else cat "$VPS_APPS_ROOT$NEW_STATUS"; fi
+}
+
+# assert_moved <status>: the status sits under its current name only, with <status>.
+assert_moved() {
+  [ ! -e "$VPS_APPS_ROOT$STATUS" ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW_STATUS")" = "$1" ]
+}
 
 @test "recipe-stable-2026-12: a good install ends ready with the arguments the recipe hands over" {
   run_fixture recipe-stable-2026-12.sh Owner@Example.com
@@ -78,6 +93,7 @@ status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
   [ ! -e "$VPS_APPS_ROOT/etc/vps-apps/password" ]
   grep -qx 'disable --now vps-apps-install.timer' "$STUB_TMP/systemctl.log"
   [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = ready ]
+  assert_moved ready
 }
 
 @test "recipe-stable-2026-12: exit 2 from install.sh (an app it does not know) is final as failed:args" {
@@ -90,6 +106,7 @@ status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
   [ ! -e "$VPS_APPS_ROOT/etc/vps-apps/password" ]
   grep -qx 'disable --now vps-apps-install.timer' "$STUB_TMP/systemctl.log"
   [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = failed:args ]
+  assert_moved failed:args
 }
 
 @test "recipe-stable-2026-12: exit 3 from install.sh (not Ubuntu 24.04) is final as failed:os" {
@@ -128,6 +145,9 @@ status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
   run bootstrap
   [ "$status" -eq 0 ]
   [ "$(status_now)" = failed:docker ]
+  # Today's install.sh wrote its failure to both names, and the old one stays while the timer runs.
+  [ "$(cat "$VPS_APPS_ROOT$STATUS")" = failed:docker ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW_STATUS")" = failed:docker ]
   [ -f "$VPS_APPS_ROOT/etc/vps-apps/password" ]
   refute_grep -q 'disable' "$STUB_TMP/systemctl.log"
   [ ! -e "$VPS_APPS_ROOT$STATE/finished" ]
@@ -138,4 +158,46 @@ status_now() { cat "$VPS_APPS_ROOT$STATUS"; }
   [ "$(grep -c '^base_network ' "$BATS_TEST_TMPDIR/steps.log")" -eq 1 ]
   [ "$(grep -c '^base_docker ' "$BATS_TEST_TMPDIR/steps.log")" -eq 2 ]
   [ ! -e "$VPS_APPS_ROOT/etc/vps-apps/password" ]
+  assert_moved ready
+}
+
+@test "recipe-stable-2026-12: the last failed attempt keeps install.sh's failed:<step>, then the status moves" {
+  run_fixture recipe-stable-2026-12.sh
+  echo base_docker >"$BATS_TEST_TMPDIR/fail_step"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  date +%s >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = failed:docker ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = failed:docker ]
+  assert_moved failed:docker
+}
+
+# The bootstrap writes failed:timeout to the old name only, after install.sh was killed: the proxy
+# serves it from there, and the after-finish step of today's code moves it to the current name.
+@test "recipe-stable-2026-12: a hung install ends as failed:timeout under both names in turn" {
+  run_fixture recipe-stable-2026-12.sh
+  echo base_docker >"$BATS_TEST_TMPDIR/hang_step"
+  echo 29 >"$VPS_APPS_ROOT$STATE/attempts"
+  echo $(($(date +%s) - 2697)) >"$VPS_APPS_ROOT$STATE/first-attempt"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(status_now)" = failed:timeout ]
+  [ "$(cat "$VPS_APPS_ROOT$STATE/finished")" = failed:timeout ]
+  assert_moved failed:timeout
+}
+
+@test "recipe-stable-2026-12: when the timer cannot be turned off, the old name stays and keeps the latest value" {
+  run_fixture recipe-stable-2026-12.sh
+  echo 1 >"$STUB_TMP/systemctl_disable_rc"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$STATUS")" = ready ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW_STATUS")" = ready ]
+  # A later run of the old bootstrap reads ready from the old name and only finishes again.
+  : >"$BATS_TEST_TMPDIR/steps.log"
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ ! -s "$BATS_TEST_TMPDIR/steps.log" ]
+  [ "$(status_now)" = ready ]
 }

@@ -15,7 +15,7 @@ rc_restart() {
     exit 2
   fi
   rc_load_app
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  file="$(status_file)"
   [ ! -r "$file" ] || status="$(cat "$file")"
   if [ "$status" = installing ]; then
     echo "rc restart: the install is still running; restart once rc status says ready" >&2

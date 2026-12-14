@@ -333,6 +333,15 @@ hands over change only additively:
   `/var/lib/vps-apps/finished` (`ready`, `failed:<reason>` or `unknown`), which software on the server
   may wait for, so keep that file's name and format. Keep the script quick, local and safe to run
   twice.
+- The status file is `/var/lib/vps-apps/public/.well-known/app-status`. Recipes rendered before it
+  got that name write `rarecloud-app-status` in the same directory, and code from before it does
+  too. While that old file exists it holds the latest value, because every writer writes it last:
+  `set_status` (and the bootstrap) write it after the current file, and only while it exists. So
+  every reader takes the old file first (`status_file` in `lib/steps.sh`, the login message, the
+  proxy's `try_files`), and `status_migrate` renames it over the current one once nothing can write
+  it again (the after-finish step, and `rc update`). The proxy serves the status at both
+  `/.well-known/app-status` and `/.well-known/rarecloud-app-status`, which hosting platforms poll:
+  keep both paths.
 - `tests/fixtures/` holds the exact text of a recipe that went into the panel (the docker one: the
   others differ only in `APP` and `MODE`), and `tests/recipe_contract.bats` runs its bootstrap
   against the current `install.sh`. A fixture stays while recipes rendered

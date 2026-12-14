@@ -86,7 +86,10 @@ STATE="$R/var/lib/vps-apps"
 # install.sh's own copy of the password; it removes it when it exits, unless it was killed.
 PW_COPY="$STATE/.admin-password"
 STATUS_DIR="$STATE/public/.well-known"
-STATUS_FILE="$STATUS_DIR/rarecloud-app-status"
+STATUS_FILE="$STATUS_DIR/app-status"
+# The status file's old name, which a release before this recipe writes. While it exists it holds the
+# latest value, so it is read and written too (written last), as lib/steps.sh does.
+STATUS_FILE_OLD="$STATUS_DIR/rarecloud-app-status"
 FIRST="$STATE/first-attempt"
 ATTEMPTS="$STATE/attempts"
 LAST_FAILURE="$STATE/last-failure"
@@ -102,16 +105,25 @@ if [[ "${VPS_APPS_AFTER_FINISH_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
   AFTER_FINISH_TIMEOUT="$VPS_APPS_AFTER_FINISH_TIMEOUT"
 fi
 
-current_status() { cat "$STATUS_FILE" 2>/dev/null || true; }
+current_status() {
+  if [ -f "$STATUS_FILE_OLD" ]; then
+    cat "$STATUS_FILE_OLD" 2>/dev/null || true
+  else
+    cat "$STATUS_FILE" 2>/dev/null || true
+  fi
+}
 
 # write_status <value>: atomic replace, same shape as lib/steps.sh set_status.
 write_status() {
-  local tmp
+  local tmp f
   mkdir -p "$STATUS_DIR"
-  tmp="$(mktemp "$STATE/.status.XXXXXX")"
-  printf '%s' "$1" >"$tmp"
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$STATUS_FILE"
+  for f in "$STATUS_FILE" "$STATUS_FILE_OLD"; do
+    [ "$f" = "$STATUS_FILE" ] || [ -f "$f" ] || continue
+    tmp="$(mktemp "$STATE/.status.XXXXXX")"
+    printf '%s' "$1" >"$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$f"
+  done
 }
 
 # Reserved bootstrap reasons: download, args, os, timeout, install. They are owned by this

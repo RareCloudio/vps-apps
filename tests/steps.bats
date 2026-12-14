@@ -15,7 +15,7 @@ count() { grep -c "^$1\$" "$COUNTER" || true; }
 mark() { echo "$1" >>"$COUNTER"; }
 boom() { return 1; }
 
-current_status() { cat "$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"; }
+current_status() { cat "$(p /var/lib/vps-apps/public/.well-known/app-status)"; }
 
 @test "run_step runs once and skips on re-run" {
   run_step one bump
@@ -77,11 +77,103 @@ current_status() { cat "$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-s
   set_status installing
   set_status ready
   [ -z "$(find "$(p /var/lib/vps-apps)" -name '.status.*')" ]
-  [ "$(ls -A "$(p /var/lib/vps-apps/public/.well-known)")" = "rarecloud-app-status" ]
+  [ "$(ls -A "$(p /var/lib/vps-apps/public/.well-known)")" = "app-status" ]
+}
+
+# The bootstrap of a recipe rendered before the status got its current name (still in hosting
+# panels) and an older release write the old name. While it exists it must hold the latest value:
+# the old bootstrap reads only it to decide whether to keep ready or install.sh's failed:<step>.
+@test "set_status writes the old name too, last and with the same value, only while it exists" {
+  local new old
+  new="$(p /var/lib/vps-apps/public/.well-known/app-status)"
+  old="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  set_status installing
+  [ ! -e "$old" ]
+  [ "$(status_file)" = "$new" ]
+  printf '%s' failed:download >"$old"
+  [ "$(status_file)" = "$old" ]
+  # The old file is written after the current one: a reader of the old file never sees a value the
+  # current one does not have yet.
+  mv() { printf '%s\n' "${*: -1}" >>"$BATS_TEST_TMPDIR/mv.log"; command mv "$@"; }
+  set_status failed:docker
+  unset -f mv
+  [ "$(cat "$BATS_TEST_TMPDIR/mv.log")" = "$(printf '%s\n%s' "$new" "$old")" ]
+  [ "$(cat "$new")" = failed:docker ]
+  [ "$(cat "$old")" = failed:docker ]
+  [ "$(stat -c %a "$old")" = 644 ]
+  [ -z "$(find "$(p /var/lib/vps-apps)" -name '.status.*')" ]
+}
+
+# migrate_ready <timer state>: a server whose old-name status file holds failed:timeout, whose
+# current file says installing, and whose installer timer is in <timer state> ("none": no timer).
+migrate_ready() {
+  set_status installing
+  printf '%s' failed:timeout >"$(status_path_old)"
+  if [ "$1" != none ]; then
+    mkdir -p "$(p /etc/systemd/system)"
+    : >"$(p /etc/systemd/system/vps-apps-install.timer)"
+    printf '%s\n' "${1%/*}" >"$STUB_TMP/systemctl_is-enabled"
+    printf '%s\n' "${1#*/}" >"$STUB_TMP/systemctl_is-active"
+  fi
+}
+
+@test "status_migrate moves the old file over the current one once the installer's timer is off" {
+  migrate_ready disabled/inactive
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ ! -e "$(status_path_old)" ]
+  [ "$(cat "$(status_path)")" = failed:timeout ]
+  [ "$(stat -c %a "$(status_path)")" = 644 ]
+  [ "$(status_file)" = "$(status_path)" ]
+  grep -qF 'status: moved' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "status_migrate moves it on a server with no installer timer (installed by hand)" {
+  migrate_ready none
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ ! -e "$(status_path_old)" ]
+  [ "$(cat "$(status_path)")" = failed:timeout ]
+}
+
+@test "status_migrate keeps the old file while the bootstrap can still write it" {
+  local state
+  for state in enabled/active enabled/inactive disabled/active disabled/activating /inactive disabled/; do
+    migrate_ready "$state"
+    run status_migrate
+    [ "$status" -eq 1 ]
+    [ "$(cat "$(status_path_old)")" = failed:timeout ]
+    [ "$(cat "$(status_path)")" = installing ]
+    [ "$(status_file)" = "$(status_path_old)" ]
+  done
+}
+
+@test "status_migrate keeps the old file while the proxy's Caddyfile serves only the old path" {
+  migrate_ready none
+  mkdir -p "$(p /etc/vps-apps/caddy)"
+  printf ':80 {\n\thandle /.well-known/rarecloud-app-status {\n\t\tfile_server\n\t}\n}\n' >"$(p /etc/vps-apps/caddy/Caddyfile)"
+  run status_migrate
+  [ "$status" -eq 1 ]
+  [ "$(cat "$(status_path_old)")" = failed:timeout ]
+  # shellcheck source=../base/60-proxy.sh
+  . "$BATS_TEST_DIRNAME/../base/60-proxy.sh"
+  set_site_mode app
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ ! -e "$(status_path_old)" ]
+  [ "$(cat "$(status_path)")" = failed:timeout ]
+}
+
+@test "status_migrate does nothing without an old file" {
+  set_status ready
+  run status_migrate
+  [ "$status" -eq 0 ]
+  [ "$(cat "$(status_path)")" = ready ]
+  [ ! -e "$(status_path_old)" ]
 }
 
 @test "the status has no trailing newline and is replaced by rename" {
-  f="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  f="$(p /var/lib/vps-apps/public/.well-known/app-status)"
   set_status installing
   inode1="$(stat -c %i "$f")"
   set_status ready

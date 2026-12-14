@@ -15,7 +15,7 @@ rc_occ() {
     echo "rc occ: occ is Nextcloud's command line, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  file="$(status_file)"
   [ ! -r "$file" ] || status="$(cat "$file")"
   if [ "$status" = installing ]; then
     echo "rc occ: the install is still running; use occ once rc status says ready" >&2

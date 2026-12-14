@@ -10,7 +10,12 @@
 # the status page and the installer's timer (the directory is 0700, so only root reads it).
 # A bootstrap that gives up before it has any code (failed:download, or failed:args before the
 # download) never runs this file, so a waiter also needs a limit of its own or a look at the timer.
+#
+# Then, on a server whose bootstrap came from a recipe rendered before the status file got its
+# current name, the status moves to that name (status_migrate in lib/steps.sh), now that the
+# bootstrap made its last write. When it cannot yet, the old name keeps working and rc update moves it.
 set -euo pipefail
+lib="$(dirname "${BASH_SOURCE[0]}")"
 
 state="${VPS_APPS_ROOT:-}/var/lib/vps-apps"
 status="${VPS_APPS_FINAL_STATUS:-}"
@@ -22,3 +27,9 @@ if ! { printf '%s\n' "$status" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$st
   rm -f "$tmp"
   exit 1
 fi
+
+# shellcheck source=lib/common.sh
+. "$lib/common.sh"
+# shellcheck source=lib/steps.sh
+. "$lib/steps.sh"
+status_migrate || true

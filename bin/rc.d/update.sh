@@ -21,6 +21,8 @@
 #      names a container that is not there yet; a failure of the hook stops it before any restart.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
+# Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
+
 rc_update() {
   local proxy app_env tmp resolve_app=resolve_env_images
   [ "$#" -eq 0 ] || rc_usage
@@ -66,9 +68,34 @@ rc_update() {
   rc_compose up -d
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" pull
   docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" up -d
+  rc_update_base
   if declare -F app_update_check >/dev/null && ! app_update_check; then
     echo "rc update: $VA_APP did not pass its check after the update and was left closed; see $(p /var/log/vps-apps-install.log)" >&2
     exit 1
   fi
   echo "updated"
+}
+
+# rc_update_base: on a server moved to newer code, the base steps do not run again, so this writes
+# what they left that this code changes: the login message (unless it was removed) and the proxy's
+# base Caddyfile, rendered again in app mode (rc update runs only in app mode). Then a status file
+# under its old name (lib/steps.sh) moves to the current one, once the proxy serves that name and
+# nothing can write the old one; the old login message reads only the old name, so the move needs
+# the new message in place. A failure is reported and does not stop the update: the old name keeps
+# working for every reader until the next rc update.
+rc_update_base() {
+  local motd ok=1
+  motd="$(p /etc/update-motd.d/99-vps-apps)"
+  if [ -e "$motd" ] && ! base_motd; then
+    echo "rc update: could not write $motd" >&2
+    ok=0
+  fi
+  if ! set_site_mode app; then
+    echo "rc update: could not write the proxy's Caddyfile in $(p /etc/vps-apps/caddy)" >&2
+    ok=0
+  fi
+  [ -f "$(status_path_old)" ] || return 0
+  if [ "$ok" -eq 0 ] || ! proxy_wait_status || ! status_migrate; then
+    echo "rc update: the status file keeps its old name for now; it is served as before, and the next rc update moves it" >&2
+  fi
 }

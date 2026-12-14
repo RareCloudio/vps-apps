@@ -15,7 +15,7 @@ rc_psql() {
     echo "rc psql: psql here is PostgreSQL's command line, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
+  file="$(status_file)"
   [ ! -r "$file" ] || status="$(cat "$file")"
   if [ "$status" = installing ]; then
     echo "rc psql: the install is still running; use psql once rc status says ready" >&2
