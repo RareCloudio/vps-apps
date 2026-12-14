@@ -42,7 +42,7 @@ esac
 [ -n "$status" ] || status="unknown"
 
 echo
-echo "RareCloud app server"
+echo "App server"
 if [ -n "$host" ]; then
   echo "  Open: https://$host"
 fi

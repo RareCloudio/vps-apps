@@ -463,6 +463,17 @@ APP
   refute_grep -q $'\e' <<<"$output"
 }
 
+# Servers are sold under other names than the installer's: the login message names no brand.
+@test "the motd opens with a plain heading and names no brand, for every app" {
+  local app
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql ghrunner glrunner; do
+    motd_for "$app"
+    [ "${lines[0]}" = "App server" ]
+    refute_grep -qi 'rare' <<<"$output"
+  done
+  refute_grep -qi 'rarecloud' <(grep -v 'rarecloud-app-status' "$MOTD_SRC")
+}
+
 @test "valid_hostname enforces labels, 63 characters per label and 253 in total" {
   valid_hostname app.example.com
   valid_hostname a-b.c1.example.com
