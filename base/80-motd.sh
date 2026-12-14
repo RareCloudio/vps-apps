@@ -8,6 +8,6 @@ VA_MOTD_SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/files/99-vps-apps-mot
 base_motd() {
   local dir
   dir="$(p /etc/update-motd.d)"
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   write_atomic "$dir/99-vps-apps" 0755 <"$VA_MOTD_SRC"
 }

@@ -230,6 +230,23 @@ older_server() {
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+# rc update calls set_site_mode in a condition, where errexit does not apply: every write in it must
+# be checked, or a failed write passes as done and rc update waits for a proxy that never changes.
+@test "rc update says so when the proxy's Caddyfile cannot be written, and does not wait for the proxy" {
+  older_server
+  printf 'ready' >"$STUB_TMP/curl_body"
+  [ "$(id -u)" -ne 0 ] || skip "root writes into a read-only directory"
+  chmod 0555 "$ETC/caddy"
+  run "$RC" update
+  chmod 0755 "$ETC/caddy"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update: could not write the proxy's Caddyfile in $ETC/caddy"* ]]
+  [[ "$output" == *"rc update: the status file keeps its old name for now"* ]]
+  refute_grep -qF '/.well-known/app-status' "$STUB_TMP/curl.log"
+  [ "$(cat "$STATE/public/.well-known/rarecloud-app-status")" = ready ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
 @test "rc update leaves a login message the customer removed removed" {
   older_server
   printf 'ready' >"$STUB_TMP/curl_body"

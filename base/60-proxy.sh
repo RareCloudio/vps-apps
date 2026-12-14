@@ -42,8 +42,9 @@ set_site_mode() {
     return 1
   fi
 
+  # Each write is checked: rc update calls this in a condition, where errexit does not apply.
   dir="$(p /etc/vps-apps/caddy)"
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   {
     while IFS= read -r line || [ -n "$line" ]; do
       if [ "$line" = "@SITES@" ]; then
@@ -52,10 +53,10 @@ set_site_mode() {
         printf '%s\n' "${line//@MODE@/$mode}"
       fi
     done <"$tmpl"
-  } | write_atomic "$dir/Caddyfile" 0644
+  } | write_atomic "$dir/Caddyfile" 0644 || return 1
 
-  mkdir -p "$(p /var/lib/vps-apps)"
-  printf '%s' "$mode" | write_atomic "$(p /var/lib/vps-apps/site-mode)" 0644
+  mkdir -p "$(p /var/lib/vps-apps)" || return 1
+  printf '%s' "$mode" | write_atomic "$(p /var/lib/vps-apps/site-mode)" 0644 || return 1
   log "site mode: $mode"
 }
 
