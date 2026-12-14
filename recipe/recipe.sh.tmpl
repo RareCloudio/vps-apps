@@ -86,7 +86,10 @@ STATE="$R/var/lib/vps-apps"
 # install.sh's own copy of the password; it removes it when it exits, unless it was killed.
 PW_COPY="$STATE/.admin-password"
 STATUS_DIR="$STATE/public/.well-known"
-STATUS_FILE="$STATUS_DIR/rarecloud-app-status"
+STATUS_FILE="$STATUS_DIR/app-status"
+# The status file's old name, which a release before this recipe writes. While it exists it holds the
+# latest value, so it is read and written too (written last), as lib/steps.sh does.
+STATUS_FILE_OLD="$STATUS_DIR/rarecloud-app-status"
 FIRST="$STATE/first-attempt"
 ATTEMPTS="$STATE/attempts"
 LAST_FAILURE="$STATE/last-failure"
@@ -102,16 +105,24 @@ if [[ "${VPS_APPS_AFTER_FINISH_TIMEOUT:-}" =~ ^[1-9][0-9]*$ ]]; then
   AFTER_FINISH_TIMEOUT="$VPS_APPS_AFTER_FINISH_TIMEOUT"
 fi
 
-current_status() { cat "$STATUS_FILE" 2>/dev/null || true; }
+# current_status: the old file, else the current one, with no look first: lib/after-finish.sh (and
+# rc update) rename the old file over the current one at any moment (status_read in lib/steps.sh).
+current_status() { cat "$STATUS_FILE_OLD" 2>/dev/null || cat "$STATUS_FILE" 2>/dev/null || true; }
 
-# write_status <value>: atomic replace, same shape as lib/steps.sh set_status.
+# write_status <value>: atomic replace, same shape as lib/steps.sh set_status. Called under || true,
+# where errexit does not apply, so every step is checked: a failed write leaves the status as it was.
+# The directories are 0755 whatever the umask (077 here until install.sh starts): the proxy serves them.
 write_status() {
-  local tmp
-  mkdir -p "$STATUS_DIR"
-  tmp="$(mktemp "$STATE/.status.XXXXXX")"
-  printf '%s' "$1" >"$tmp"
-  chmod 0644 "$tmp"
-  mv -f "$tmp" "$STATUS_FILE"
+  local tmp f
+  mkdir -p "$STATUS_DIR" && chmod 0755 "$STATE/public" "$STATUS_DIR" || return 1
+  for f in "$STATUS_FILE" "$STATUS_FILE_OLD"; do
+    [ "$f" = "$STATUS_FILE" ] || [ -f "$f" ] || continue
+    tmp="$(mktemp "$STATE/.status.XXXXXX")" || return 1
+    if ! { printf '%s' "$1" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$f"; }; then
+      rm -f "$tmp"
+      return 1
+    fi
+  done
 }
 
 # Reserved bootstrap reasons: download, args, os, timeout, install. They are owned by this
@@ -143,14 +154,26 @@ after_finish() {
   ) || echo "vps-apps-bootstrap: $hook failed, ignored" >&2
 }
 
+# sync_status: when the old status file holds a value, the current one gets it too. Code from before
+# the current name (a pinned VERSION, or a release taken back) writes only the old file, and this
+# script wrote installing to the current one at the start of the attempt.
+sync_status() {
+  local v
+  v="$(cat "$STATUS_FILE_OLD" 2>/dev/null)" || return 0
+  [ -n "$v" ] || return 0
+  [ "$(cat "$STATUS_FILE" 2>/dev/null || true)" != "$v" ] || return 0
+  write_status "$v"
+}
+
 # finish: the timer is switched off and the password (and install.sh's copy of it) is destroyed,
-# then the optional after-finish step runs.
+# then both status names agree and the optional after-finish step runs.
 finish() {
   local f
   for f in "$PW_FILE" "$PW_COPY"; do
     if [ -e "$f" ]; then shred -u "$f" 2>/dev/null || rm -f "$f"; fi
   done
   systemctl disable --now "$TIMER" || true
+  sync_status || true
   after_finish || true
 }
 

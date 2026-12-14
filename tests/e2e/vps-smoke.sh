@@ -34,7 +34,7 @@ usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
 checks:
    1 install        render the recipe, substitute the Virtualizor tokens, run it as root
-   2 status         /.well-known/rarecloud-app-status reads installing, then ready
+   2 status         /.well-known/rarecloud-app-status reads installing, then ready; /.well-known/app-status too
    3 https          https://<ip-dashed>.sslip.io/ answers with a valid certificate
    4 n8n            UTC, Valkey password (pro), login, workflow run, password change, reboot, rc update (n8n only)
    5 docker         whoami over HTTPS, postgres closed/open/closed, IPv4 + IPv6 (docker only)
@@ -785,6 +785,8 @@ check_2_status() {
   SAW_INSTALLING=no
   wait_ready || return 1
   [ "$SAW_INSTALLING" = yes ] || { fail "the status never read installing before ready"; return 1; }
+  [ "$(curl -s --max-time 5 "http://$IP/.well-known/app-status" 2>/dev/null | tr -d '\r\n' || true)" = ready ] ||
+    { fail "/.well-known/app-status does not read ready"; return 1; }
   NOTE="attempts=$(vcmd 'cat /var/lib/vps-apps/attempts 2>/dev/null || echo unknown' | tr -d '\r\n') failed-seen=${FAILED_SEEN:-none}"
 }
 
@@ -1198,7 +1200,7 @@ until [ -f "$marker" ]; do
 done
 systemctl kill --signal=SIGKILL vps-apps-install.service || true
 sleep 1
-st="$(cat /var/lib/vps-apps/public/.well-known/rarecloud-app-status 2>/dev/null || true)"
+st="$(cat /var/lib/vps-apps/public/.well-known/app-status 2>/dev/null || true)"
 sum="$(sha256sum "$1" | cut -d' ' -f1)"
 echo "KILLED|$sum|$st"
 EOF
@@ -1365,7 +1367,7 @@ EOF
 check_9_timer() {
   local age wait out
   ensure_ready || return 1
-  age="$(vcmd 'echo $(( $(date +%s) - $(stat -c %Y /var/lib/vps-apps/public/.well-known/rarecloud-app-status) ))' | tr -d '\r\n')"
+  age="$(vcmd 'echo $(( $(date +%s) - $(stat -c %Y /var/lib/vps-apps/public/.well-known/app-status) ))' | tr -d '\r\n')"
   [[ "$age" =~ ^[0-9]+$ ]] || { fail "cannot read the age of the status file"; return 1; }
   if [ "$age" -lt 185 ]; then
     wait=$((185 - age))

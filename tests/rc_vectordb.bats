@@ -19,7 +19,7 @@ setup() {
   mkdir -p "$ETC" "$STATE/public/.well-known" "$APPS" "$DATA" "$BATS_TEST_TMPDIR/bin"
   ln -sfn "$BATS_TEST_DIRNAME/../apps/openwebui" "$APPS/openwebui"
   printf 'APP=openwebui\nMODE=\nVA_HOST=w.example.com\nVA_IP=203.0.113.7\nADMIN_EMAIL=owner@example.org\n' >"$ETC/app.env"
-  printf '%s' ready >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' ready >"$STATE/public/.well-known/app-status"
   printf '%s' app >"$STATE/site-mode"
   : >"$DATA/exposed"
   printf '%s\n' 'OPENWEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:0000' \
@@ -610,11 +610,11 @@ rc_stderr_full() {
 }
 
 @test "rc vectordb refuses while the install is still running, and before Open WebUI serves on its domain" {
-  printf '%s' installing >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
   run "$RC" vectordb qdrant "$URL_OK" <"$BATS_TEST_TMPDIR/key"
   [ "$status" -eq 1 ]
   [[ "$output" == *"the install is still running"* ]]
-  printf '%s' failed:app_expose >"$STATE/public/.well-known/rarecloud-app-status"
+  printf '%s' failed:app_expose >"$STATE/public/.well-known/app-status"
   printf '%s' failed >"$STATE/site-mode"
   run "$RC" vectordb chroma
   [ "$status" -eq 1 ]

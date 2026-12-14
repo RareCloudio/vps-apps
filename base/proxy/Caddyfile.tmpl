@@ -5,11 +5,15 @@
 	email abuse@rarecloud.io
 }
 
-# The install status, served over plain HTTP for requests that carry the IP as the Host header.
-# A request with the site name as Host is sent to HTTPS by automatic HTTPS.
+# The install status, served over plain HTTP for requests that carry the IP as the Host header, at
+# both of its paths. A request with the site name as Host is sent to HTTPS by automatic HTTPS.
+# The file is app-status; while a file under the old name is there, it holds the latest value
+# (lib/steps.sh), so it comes first.
 :80 {
-	handle /.well-known/rarecloud-app-status {
+	@status path /.well-known/rarecloud-app-status /.well-known/app-status
+	handle @status {
 		root * /srv/public
+		try_files /.well-known/rarecloud-app-status /.well-known/app-status
 		header Content-Type text/plain
 		header Cache-Control no-store
 		file_server

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Test stub: logs argv. Exits with the code in $STUB_TMP/curl_rc when that file exists.
 # Otherwise writes (to the -o target) a tarball with one top-level directory holding a
-# fake install.sh that logs its argv and exits with the code in $STUB_TMP/install_rc.
+# fake install.sh that logs its argv and exits with the code in $STUB_TMP/install_rc. It writes the
+# status in $STUB_TMP/install_status, when that file exists, to the file named in
+# $STUB_TMP/install_status_name (app-status without it; rarecloud-app-status for an older release).
 # Called as `install.sh --site-failed`, the fake only logs and exits with the code in
 # $STUB_TMP/site_failed_rc (0 without it), like the quick real entry point.
 # Without -o it prints $STUB_TMP/curl_body when that file exists (an API answer). The git ref
@@ -43,7 +45,7 @@ case "$*" in
     exit 0
     ;;
 esac
-out=""
+out="" url="${!#}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
@@ -51,6 +53,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$out" ]; then
+  # With $STUB_TMP/curl_proxy, the proxy on port 80 answers its status path from the Caddyfile on
+  # disk: the status (the old file first, as its try_files) once the Caddyfile serves that path, else
+  # an empty page, as one rendered by an older release does.
+  if [ -f "$STUB_TMP/curl_proxy" ] && [ "$url" = http://127.0.0.1/.well-known/app-status ]; then
+    well="$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known"
+    if grep -qF '/.well-known/app-status' "$VPS_APPS_ROOT/etc/vps-apps/caddy/Caddyfile" 2>/dev/null; then
+      cat "$well/rarecloud-app-status" 2>/dev/null || cat "$well/app-status" 2>/dev/null || true
+    fi
+    exit 0
+  fi
   [ ! -f "$STUB_TMP/curl_body" ] || cat "$STUB_TMP/curl_body"
   exit 0
 fi
@@ -65,7 +77,7 @@ cat >"$work/vps-apps-x/install.sh" <<SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$STUB_TMP/install.log"
 if [ "\${1:-}" = --site-failed ]; then exit "\$(cat "$STUB_TMP/site_failed_rc" 2>/dev/null || echo 0)"; fi
-if [ -f "$STUB_TMP/install_status" ]; then printf %s "\$(cat "$STUB_TMP/install_status")" >"\$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/rarecloud-app-status"; fi
+if [ -f "$STUB_TMP/install_status" ]; then printf %s "\$(cat "$STUB_TMP/install_status")" >"\$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/\$(cat "$STUB_TMP/install_status_name" 2>/dev/null || echo app-status)"; fi
 if [ -f "$STUB_TMP/install_sleep" ]; then exec sleep "\$(cat "$STUB_TMP/install_sleep")"; fi
 if [ -f "$STUB_TMP/install_rc" ]; then exit "\$(cat "$STUB_TMP/install_rc")"; fi
 exit 0

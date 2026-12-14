@@ -34,15 +34,17 @@ set_site_mode() {
       log "set_site_mode: $mode needs VA_HOST"
       return 1
     fi
-    sites="$(printf '\n%s {\n\troot * /srv/public\n\thandle /.well-known/rarecloud-app-status {\n\t\theader Content-Type text/plain\n\t\theader Cache-Control no-store\n\t\tfile_server\n\t}\n\thandle {\n\t\trewrite * /%s\n\t\tfile_server\n\t}\n}\n' "$addr" "$page")"
+    # The status at both of its paths, as on :80 in the template.
+    sites="$(printf '\n%s {\n\troot * /srv/public\n\t@status path /.well-known/rarecloud-app-status /.well-known/app-status\n\thandle @status {\n\t\ttry_files /.well-known/rarecloud-app-status /.well-known/app-status\n\t\theader Content-Type text/plain\n\t\theader Cache-Control no-store\n\t\tfile_server\n\t}\n\thandle {\n\t\trewrite * /%s\n\t\tfile_server\n\t}\n}\n' "$addr" "$page")"
   fi
   if [ ! -r "$tmpl" ]; then
     log "set_site_mode: cannot read $tmpl"
     return 1
   fi
 
+  # Each write is checked: rc update calls this in a condition, where errexit does not apply.
   dir="$(p /etc/vps-apps/caddy)"
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   {
     while IFS= read -r line || [ -n "$line" ]; do
       if [ "$line" = "@SITES@" ]; then
@@ -51,10 +53,10 @@ set_site_mode() {
         printf '%s\n' "${line//@MODE@/$mode}"
       fi
     done <"$tmpl"
-  } | write_atomic "$dir/Caddyfile" 0644
+  } | write_atomic "$dir/Caddyfile" 0644 || return 1
 
-  mkdir -p "$(p /var/lib/vps-apps)"
-  printf '%s' "$mode" | write_atomic "$(p /var/lib/vps-apps/site-mode)" 0644
+  mkdir -p "$(p /var/lib/vps-apps)" || return 1
+  printf '%s' "$mode" | write_atomic "$(p /var/lib/vps-apps/site-mode)" 0644 || return 1
   log "site mode: $mode"
 }
 
@@ -79,7 +81,22 @@ wait_for_name() {
 # (empty reply), which curl's own --retry does not retry.
 proxy_wait_serving() {
   local n=0 tries="${VA_PROXY_TRIES:-30}"
-  until curl -fsS -o /dev/null --max-time 5 http://127.0.0.1/.well-known/rarecloud-app-status; do
+  until curl -fsS -o /dev/null --max-time 5 http://127.0.0.1/.well-known/app-status; do
+    n=$((n + 1))
+    [ "$n" -lt "$tries" ] || return 1
+    sleep "${VA_PROXY_INTERVAL:-2}"
+  done
+}
+
+# proxy_wait_status: 0 once the proxy answers /.well-known/app-status on port 80 with the status, so
+# it has loaded a Caddyfile that serves the file's current name (one rendered by an older release
+# answers that path with an empty page), 1 after VA_PROXY_TRIES attempts VA_PROXY_INTERVAL seconds
+# apart. Needs lib/steps.sh.
+proxy_wait_status() {
+  local n=0 tries="${VA_PROXY_TRIES:-30}" want got
+  want="$(status_read)"
+  [ -n "$want" ] || return 1
+  until got="$(curl -fsS --max-time 5 http://127.0.0.1/.well-known/app-status)" && [ "$got" = "$want" ]; do
     n=$((n + 1))
     [ "$n" -lt "$tries" ] || return 1
     sleep "${VA_PROXY_INTERVAL:-2}"

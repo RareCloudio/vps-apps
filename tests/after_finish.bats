@@ -46,3 +46,53 @@ x' 'failed:' 'failed:a b' '../x'; do
 @test "the hook uses no network command" {
   refute_grep -qE '\b(curl|wget|nc|ssh|ip)\b' <(grep -v '^ *#' "$HOOK")
 }
+
+# The bootstrap of a recipe rendered before the status file got its current name writes the old name
+# (lib/steps.sh). It runs this hook after its last write and after turning its timer off.
+OLD=/var/lib/vps-apps/public/.well-known/rarecloud-app-status
+NEW=/var/lib/vps-apps/public/.well-known/app-status
+
+# run_hook_stubs <status>: run_hook, with the stubs' state directory for systemctl.
+run_hook_stubs() {
+  env -i PATH="$PATH" STUB_TMP="$STUB_TMP" VPS_APPS_ROOT="$VPS_APPS_ROOT" VPS_APPS_FINAL_STATUS="$1" bash "$HOOK"
+}
+
+old_status() {
+  mkdir -p "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known" "$VPS_APPS_ROOT/etc/systemd/system"
+  printf '%s' installing >"$VPS_APPS_ROOT$NEW"
+  printf '%s' "$1" >"$VPS_APPS_ROOT$OLD"
+  chmod 0644 "$VPS_APPS_ROOT$NEW" "$VPS_APPS_ROOT$OLD"
+  : >"$VPS_APPS_ROOT/etc/systemd/system/vps-apps-install.timer"
+  printf 'disabled\n' >"$STUB_TMP/systemctl_is-enabled"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+}
+
+@test "the hook moves a status written under the old name to the new one once the timer is off" {
+  old_status failed:timeout
+  run run_hook_stubs failed:timeout
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$FINISHED")" = failed:timeout ]
+  [ ! -e "$VPS_APPS_ROOT$OLD" ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW")" = failed:timeout ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT$NEW")" = 644 ]
+}
+
+@test "the hook keeps the old name while the timer is on, and still writes the marker" {
+  old_status ready
+  printf 'enabled\n' >"$STUB_TMP/systemctl_is-enabled"
+  run run_hook_stubs ready
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$FINISHED")" = ready ]
+  [ "$(cat "$VPS_APPS_ROOT$OLD")" = ready ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW")" = installing ]
+}
+
+@test "the hook changes nothing about the status on a server that has only the new name" {
+  mkdir -p "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known"
+  printf '%s' ready >"$VPS_APPS_ROOT$NEW"
+  run run_hook_stubs ready
+  [ "$status" -eq 0 ]
+  [ "$(cat "$VPS_APPS_ROOT$NEW")" = ready ]
+  [ ! -e "$VPS_APPS_ROOT$OLD" ]
+  [ ! -e "$STUB_TMP/systemctl.log" ]
+}

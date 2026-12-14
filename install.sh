@@ -213,8 +213,7 @@ VA_STEPS=(
 # second run must then not write the status at all (the ready wait would show installing again).
 already_ready() {
   local s status=""
-  [ ! -r "$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)" ] ||
-    status="$(cat "$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)")"
+  status="$(status_read)"
   [ "$status" = ready ] || return 1
   for s in "${VA_STEPS[@]}"; do
     [ -f "$(p "/var/lib/vps-apps/steps/${s%%:*}.done")" ] || return 1

@@ -5,11 +5,10 @@
 # only once there is something to ask docker about. During the install the app's .env or docker
 # itself may not exist yet, and rc status must still answer and exit 0.
 rc_status() {
-  local file status=""
+  local status=""
   [ "$#" -eq 0 ] || rc_usage
   rc_load_env
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
-  [ ! -r "$file" ] || status="$(cat "$file")"
+  status="$(status_read)"
   echo "Status: ${status:-unknown}"
   echo "Host:   https://$VA_HOST"
   if [ -f "$(p "/opt/vps-apps-data/$VA_APP/.env")" ] &&

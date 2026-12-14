@@ -8,15 +8,14 @@
 # when rc runs in a terminal, so psql can prompt there and a script gets plain output. Only on a
 # PostgreSQL server, and not while the install still runs.
 rc_psql() {
-  local file status=""
+  local status=""
   local -a tty=()
   rc_load_env
   if [ "$VA_APP" != postgresql ]; then
     echo "rc psql: psql here is PostgreSQL's command line, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
-  [ ! -r "$file" ] || status="$(cat "$file")"
+  status="$(status_read)"
   if [ "$status" = installing ]; then
     echo "rc psql: the install is still running; use psql once rc status says ready" >&2
     exit 1

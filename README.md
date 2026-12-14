@@ -90,7 +90,7 @@ Arguments:
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 
-Watch it work at `http://<server ip>/.well-known/rarecloud-app-status`. It answers from the proxy step on (a refused connection before that is normal). It says `installing`, `ready`, or `failed:<step>`. The same status and a link to your server show when you log in over SSH.
+Watch it work at `http://<server ip>/.well-known/app-status`, or at `http://<server ip>/.well-known/rarecloud-app-status`, the path servers installed by earlier releases answer on, which keeps working. It answers from the proxy step on (a refused connection before that is normal). It says `installing`, `ready`, or `failed:<step>`. The same status and a link to your server show when you log in over SSH.
 
 ### Troubleshoot an install
 
@@ -103,8 +103,10 @@ tail -n 100 /var/log/vps-apps-install.log
 If the proxy is not up yet, read the status file directly on the server:
 
 ```bash
-cat /var/lib/vps-apps/public/.well-known/rarecloud-app-status
+cat /var/lib/vps-apps/public/.well-known/app-status
 ```
+
+A server installed by an earlier release, or by a first-boot recipe rendered before this name, keeps the status in `rarecloud-app-status` in the same directory instead; while that file is there, it is the one to read. `rc update` moves it to the new name once the installer is done.
 
 `rc status` prints the same status from the firewall step on and, once the app's containers exist, their state; `rc logs` follows the app's logs. Both are separate from the install log above.
 
@@ -135,7 +137,7 @@ On its first attempt the bootstrap asks GitHub which commit the `stable` branch 
 
 So a new release needs no change in the panel: once a commit is on `stable`, every server created after that installs it. The recipe text changes only when the recipe itself must change, which is rare (see [CONTRIBUTING.md](CONTRIBUTING.md#releases-and-the-first-boot-recipe)). Servers already installed keep the code they were installed with until [they are moved](#move-a-server-to-newer-code).
 
-The status page is the same as for an install by hand: `http://<server ip>/.well-known/rarecloud-app-status` says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (GitHub could not say which commit is on `stable`, or the commit could not be downloaded), `failed:args` (a value from the panel is not valid, the server has no IPv4 address yet, or `install.sh` does not know the app), `failed:os` (not Ubuntu 24.04), `failed:timeout` and `failed:install` (an attempt failed before any step said why). A `failed` status can still turn into `ready` while the bootstrap retries. [Troubleshoot an install](#troubleshoot-an-install) says where to look when it does not.
+The status page is the same as for an install by hand: `http://<server ip>/.well-known/app-status` (or the older path, `/.well-known/rarecloud-app-status`) says `installing`, `ready` or `failed:<step>`. The bootstrap adds a few statuses of its own: `failed:download` (GitHub could not say which commit is on `stable`, or the commit could not be downloaded), `failed:args` (a value from the panel is not valid, the server has no IPv4 address yet, or `install.sh` does not know the app), `failed:os` (not Ubuntu 24.04), `failed:timeout` and `failed:install` (an attempt failed before any step said why). A `failed` status can still turn into `ready` while the bootstrap retries. [Troubleshoot an install](#troubleshoot-an-install) says where to look when it does not.
 
 When the bootstrap is done, ready or failed for good, it writes `/var/lib/vps-apps/finished`, for software on the server that waits for the install. It holds one line, `ready`, `failed:<reason>` or `unknown`, and only root can read it. A bootstrap that gives up before it has downloaded any code writes none, so such software also needs a time limit of its own, or stops waiting once `vps-apps-install.timer` is no longer active.
 
@@ -594,7 +596,7 @@ else
 fi
 ```
 
-Run `rc update` in the same session, right after the link: it adds the settings the newer code needs to the app's `.env` (a pro n8n server needs them before `rc status` or `rc logs` work again), then updates the images. This moves `rc` and the app to the new code; the installer's base steps do not run again.
+Run `rc update` in the same session, right after the link: it adds the settings the newer code needs to the app's `.env` (a pro n8n server needs them before `rc status` or `rc logs` work again), then updates the images. This moves `rc` and the app to the new code; the installer's base steps do not run again, but `rc update` writes the login message and the proxy's base Caddyfile of the new code, and on a server from an earlier release it moves the status file to its new name, `app-status`. The status keeps answering at both paths.
 
 On a Forgejo server installed by an earlier release, once `rc update` has run, your account password works only in the web sign-in. Git over HTTPS, Git LFS, the package registry login and API clients need an access token instead, made in **Settings** > **Applications**, or use git over SSH with your key.
 

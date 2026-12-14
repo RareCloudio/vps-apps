@@ -10,11 +10,15 @@ RC_ROOT="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
 # shellcheck source=/dev/null
 . "$RC_ROOT/lib/compose.sh"
 # shellcheck source=/dev/null
+. "$RC_ROOT/lib/steps.sh"
+# shellcheck source=/dev/null
 . "$RC_ROOT/lib/needrestart.sh"
 # shellcheck source=/dev/null
 . "$RC_ROOT/base/50-firewall.sh"
 # shellcheck source=/dev/null
 . "$RC_ROOT/base/60-proxy.sh"
+# shellcheck source=/dev/null
+. "$RC_ROOT/base/80-motd.sh"
 
 rc_usage() {
   {

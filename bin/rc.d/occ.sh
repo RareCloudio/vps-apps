@@ -8,15 +8,14 @@
 # TTY is asked for only when rc runs in a terminal, so occ can ask a question there and a script
 # gets plain output. Only on a Nextcloud server, and not while the install still runs.
 rc_occ() {
-  local file status=""
+  local status=""
   local -a tty=()
   rc_load_env
   if [ "$VA_APP" != nextcloud ]; then
     echo "rc occ: occ is Nextcloud's command line, and this server runs $VA_APP" >&2
     exit 2
   fi
-  file="$(p /var/lib/vps-apps/public/.well-known/rarecloud-app-status)"
-  [ ! -r "$file" ] || status="$(cat "$file")"
+  status="$(status_read)"
   if [ "$status" = installing ]; then
     echo "rc occ: the install is still running; use occ once rc status says ready" >&2
     exit 1

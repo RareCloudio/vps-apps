@@ -27,3 +27,22 @@ real_docker() {
 need_real_docker() {
   real_docker >/dev/null || skip "no real docker on this machine"
 }
+
+# race_bin <dir> <tool>: a <tool> first on PATH that, given the status file's old name, renames it
+# over the current one just before it reads (status_migrate landing between a reader's look and its
+# read), then runs the real <tool>. The real tools are the ones on PATH when it is called, so call it
+# before putting <dir> first on PATH.
+race_bin() {
+  local tool mv
+  tool="$(command -v "$2")"
+  mv="$(command -v mv)"
+  mkdir -p "$1"
+  cat >"$1/$2" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in */rarecloud-app-status) [ ! -e "\$a" ] || "$mv" -f "\$a" "\${a%/*}/app-status" ;; esac
+done
+exec "$tool" "\$@"
+SH
+  chmod 0755 "$1/$2"
+}

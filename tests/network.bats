@@ -281,7 +281,7 @@ YAML
     _ "$ROOT_DIR"
   [ "$status" -eq 0 ]
   [ -f "$VPS_APPS_ROOT/var/lib/vps-apps/steps/network.done" ]
-  [ "$(cat "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/rarecloud-app-status")" = installing ]
+  [ "$(cat "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/app-status")" = installing ]
 }
 
 @test "a second run changes nothing and reports nothing to fix" {

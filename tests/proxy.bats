@@ -21,7 +21,7 @@ setup() {
   set_site_mode http-only
   grep -qxF $'\temail abuse@rarecloud.io' "$CADDYFILE"
   grep -qxF ':80 {' "$CADDYFILE"
-  grep -qF 'handle /.well-known/rarecloud-app-status' "$CADDYFILE"
+  grep -qF 'handle @status' "$CADDYFILE"
   grep -qF 'root * /srv/public' "$CADDYFILE"
   grep -qF 'header Content-Type text/plain' "$CADDYFILE"
   refute_grep -qi 'redir' "$CADDYFILE"
@@ -165,12 +165,63 @@ status_block() {
   for mode in http-only installing failed app; do
     set_site_mode "$mode"
     block="$(status_block)"
-    grep -qF 'handle /.well-known/rarecloud-app-status' <<<"$block"
+    grep -qF 'handle @status' <<<"$block"
     grep -qF 'root * /srv/public' <<<"$block"
     grep -qF 'header Content-Type text/plain' <<<"$block"
     grep -qF 'file_server' <<<"$block"
     refute_grep -qi 'redir' <<<"$block"
   done
+}
+
+# status_handle <text>: the @status matcher and the lines of its handle block in <text>, trimmed,
+# without the root line (the :80 block sets it inside the handle, a site block for the whole site).
+status_handle() {
+  awk '
+    $1 == "@status" { sub(/^[ \t]+/, ""); print; next }
+    $1 == "handle" && $2 == "@status" && $3 == "{" { on = 1; next }
+    on && $1 == "}" { exit }
+    on && $1 != "root" { sub(/^[ \t]+/, ""); print }
+  ' <<<"$1"
+}
+
+# Hosting platforms poll /.well-known/rarecloud-app-status on every server, and the file may still
+# have that old name (an older recipe's bootstrap writes it, and it then holds the latest value, see
+# lib/steps.sh). Both paths are served, the old file first, with the same headers, in every mode,
+# on :80 and on the installing and failed sites alike.
+@test "both status paths serve the old file while it exists, else the current one, in every mode and site" {
+  local mode site want
+  want="$(printf '%s\n' \
+    '@status path /.well-known/rarecloud-app-status /.well-known/app-status' \
+    'try_files /.well-known/rarecloud-app-status /.well-known/app-status' \
+    'header Content-Type text/plain' \
+    'header Cache-Control no-store' \
+    'file_server')"
+  for mode in http-only installing failed app; do
+    set_site_mode "$mode"
+    [ "$(status_handle "$(status_block)")" = "$want" ]
+    site="$(sed '/^:80 {$/,/^}$/d' "$CADDYFILE")"
+    if [ "$mode" = app ]; then
+      refute_grep -qF '@status' <<<"$site"
+    else
+      [ "$(status_handle "$site")" = "$want" ]
+    fi
+  done
+}
+
+@test "proxy_wait_status waits until the proxy answers the current path with the status" {
+  # shellcheck source=../lib/steps.sh
+  . "$BATS_TEST_DIRNAME/../lib/steps.sh"
+  set_status ready
+  printf '' >"$STUB_TMP/curl_body"
+  VA_PROXY_TRIES=3 VA_PROXY_INTERVAL=0 run proxy_wait_status
+  [ "$status" -eq 1 ]
+  [ "$(grep -cxF -- '-fsS --max-time 5 http://127.0.0.1/.well-known/app-status' "$STUB_TMP/curl.log")" -eq 3 ]
+  printf 'ready' >"$STUB_TMP/curl_body"
+  VA_PROXY_TRIES=3 VA_PROXY_INTERVAL=0 run proxy_wait_status
+  [ "$status" -eq 0 ]
+  printf 'installing' >"$STUB_TMP/curl_body"
+  VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 run proxy_wait_status
+  [ "$status" -eq 1 ]
 }
 
 @test "wait_for_name stops at the wall-clock deadline even when every dig call is slow" {
@@ -206,7 +257,7 @@ status_block() {
 @test "base_proxy checks that the proxy serves the status on port 80 before it succeeds" {
   printf '%s\n' "$VA_IP" >"$STUB_TMP/dig_answer"
   base_proxy
-  grep -qxF -- '-fsS -o /dev/null --max-time 5 http://127.0.0.1/.well-known/rarecloud-app-status' "$STUB_TMP/curl.log"
+  grep -qxF -- '-fsS -o /dev/null --max-time 5 http://127.0.0.1/.well-known/app-status' "$STUB_TMP/curl.log"
 }
 
 @test "base_proxy fails when the proxy never serves, after a bounded number of tries" {
@@ -214,7 +265,7 @@ status_block() {
   echo 7 >"$STUB_TMP/curl_rc"
   VA_PROXY_TRIES=4 VA_PROXY_INTERVAL=0 run base_proxy
   [ "$status" -ne 0 ]
-  [ "$(grep -c 'rarecloud-app-status' "$STUB_TMP/curl.log")" -eq 4 ]
+  [ "$(grep -c '/.well-known/app-status' "$STUB_TMP/curl.log")" -eq 4 ]
   grep -q 'proxy: nothing answers on port 80' "$(p /var/log/vps-apps-install.log)"
 }
 
@@ -234,6 +285,6 @@ status_block() {
   }
   VA_PROXY_INTERVAL=0 run base_proxy
   [ "$status" -eq 0 ]
-  [ "$(grep -c 'rarecloud-app-status' "$BATS_TEST_TMPDIR/curl_calls")" -eq 4 ]
+  [ "$(grep -c '/.well-known/app-status' "$BATS_TEST_TMPDIR/curl_calls")" -eq 4 ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = installing ]
 }
