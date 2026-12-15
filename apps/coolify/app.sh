@@ -338,6 +338,32 @@ coolify_csrf() {
   printf '%s' "$token"
 }
 
+# coolify_sweep_secrets: the temporary files of the hooks below that hold a password (.admin-pw.*) or a
+# logged-in session (.jar.*), removed from the app's data dir.
+coolify_sweep_secrets() {
+  local d
+  d="$(app_data_dir)"
+  rm -f "$d"/.admin-pw.* "$d"/.jar.*
+}
+
+# coolify_with_cleanup <function> [args...]: run a hook that writes such files, with none left before
+# or after it: the ones an interrupted run left are removed first, a TERM, INT or HUP removes them
+# before the hook dies (with the shell's usual status for that signal), and the caller's own traps
+# for those signals come back when it ends. Its status is the hook's.
+coolify_with_cleanup() {
+  local rc=0 saved
+  saved="$(trap -p TERM INT HUP)"
+  coolify_sweep_secrets
+  trap 'coolify_sweep_secrets; exit 143' TERM
+  trap 'coolify_sweep_secrets; exit 130' INT
+  trap 'coolify_sweep_secrets; exit 129' HUP
+  "$@" || rc=$?
+  trap - TERM INT HUP
+  eval "$saved"
+  coolify_sweep_secrets
+  return "$rc"
+}
+
 # coolify_jar: a cookie jar in the app's data dir, mode 0600.
 coolify_jar() {
   local jar
@@ -459,11 +485,15 @@ coolify_seed_root() {
 # made counts only when the password opens it. A password that breaks Coolify's rule (by our check
 # or by Coolify's own answer, which also refuses a password found in a known breach) is replaced by a
 # generated one in /root/vps-apps-credentials.txt, and the seeder runs again. Once that file exists,
-# a retry uses it.
+# a retry uses it. Run through coolify_with_cleanup.
 app_create_admin() {
+  coolify_with_cleanup coolify_create_admin "$@"
+}
+
+coolify_create_admin() {
   local pwfile="$1" tmp rc=0
-  tmp="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")"
-  chmod 600 "$tmp"
+  tmp="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")" || return 1
+  chmod 600 "$tmp" || return 1
   if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
     log "coolify: a generated password is already in /root/vps-apps-credentials.txt, using it"
     coolify_fallback_password_file "$tmp"
@@ -586,8 +616,12 @@ coolify_give_back_web_ports() {
 # Then the status route and server, Coolify's instance domain, and the handover of ports 80 and 443
 # from the base proxy to Coolify's Traefik. Only once that worked is the marker written and the site
 # mode app. A failure in the handover shows the failed page, stops Coolify's proxy and brings the
-# base proxy back.
+# base proxy back. Run through coolify_with_cleanup.
 app_expose() {
+  coolify_with_cleanup coolify_expose
+}
+
+coolify_expose() {
   local pwf="${VA_PASSWORD_FILE:-}" tmp=""
   rm -f "$(app_data_dir)/exposed"
   coolify_wait_api || return 1
@@ -785,6 +819,10 @@ app_self_update() {
 # dashboard's route removed from Traefik (the apps deployed in Coolify keep theirs), and rc update
 # fails. Coolify writes the route again when it next starts.
 app_update_check() {
+  coolify_with_cleanup coolify_update_check
+}
+
+coolify_update_check() {
   local n=0 tries="${VA_COOLIFY_CHECK_TRIES:-10}"
   coolify_wait_api || log "coolify: Coolify does not answer after the update"
   while [ "$n" -lt "$tries" ]; do

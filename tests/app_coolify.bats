@@ -1079,6 +1079,55 @@ stable() {
   [ -e "$DYN/coolify.yaml" ]
 }
 
+# --- temporary files that hold a password or a session ----------------------------------------
+
+# leftovers: a password copy and a cookie jar an interrupted hook left in the data dir.
+leftovers() {
+  mkdir -p "$DATA"
+  printf 'Secret-123x' >"$DATA/.admin-pw.AbC123"
+  printf 'session' >"$DATA/.jar.XyZ789"
+  : >"$DATA/keep.txt"
+}
+
+@test "each hook that writes a password or a session file first removes the ones an interrupted run left" {
+  installed
+  a_proxy
+  leftovers
+  app_create_admin "$PWF"
+  [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
+  [ -e "$DATA/keep.txt" ]
+  leftovers
+  VA_PASSWORD_FILE="$PWF" app_expose
+  [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
+  leftovers
+  app_update_check
+  [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
+  [ -e "$DATA/keep.txt" ]
+}
+
+@test "a hook killed by TERM, INT or HUP removes its password and session files, and the caller's own traps come back" {
+  mkdir -p "$DATA"
+  killed() {
+    : >"$DATA/.admin-pw.AbC123"
+    : >"$DATA/.jar.XyZ789"
+    kill "-$1" "$BASHPID"
+    sleep 5
+  }
+  for sig in TERM:143 INT:130 HUP:129; do
+    run coolify_with_cleanup killed "${sig%%:*}"
+    [ "$status" -eq "${sig#*:}" ]
+    [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
+  done
+  trap 'echo mine' TERM
+  coolify_with_cleanup true
+  [ "$(trap -p TERM)" = "trap -- 'echo mine' SIGTERM" ]
+  [ -z "$(trap -p HUP)" ]
+  trap - TERM
+  # The hook's own status comes through.
+  run coolify_with_cleanup false
+  [ "$status" -eq 1 ]
+}
+
 @test "the whole install path leaves the password in no log, argument or file" {
   installed
   a_proxy
