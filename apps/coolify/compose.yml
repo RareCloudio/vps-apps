@@ -22,7 +22,9 @@ services:
       - /config
     volumes:
       - /var/lib/vps-apps/public:/srv/public:ro
-      - /opt/vps-apps-data/coolify/status.Caddyfile:/etc/caddy/Caddyfile:ro
+      # A directory, not the file alone: a Caddyfile rc update writes by a rename is then the one
+      # the container sees.
+      - /opt/vps-apps-data/coolify/status:/etc/caddy:ro
     networks:
       coolify:
         aliases:

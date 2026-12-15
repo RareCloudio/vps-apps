@@ -435,6 +435,23 @@ POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
   [ -e "$DATA/coolify-install.sh" ]
 }
 
+@test "rc update writes the status server's Caddyfile and the Traefik route again, and restarts the status server only when its Caddyfile changed" {
+  installed
+  : >"$STUB_TMP/docker.log"
+  echo '# old' >"$DATA/status/Caddyfile"
+  echo '# old' >"$DYN/vps-apps-status.yaml"
+  ino="$(stat -c %i "$DATA/status/Caddyfile")"
+  app_update_config
+  cmp "$DATA/status/Caddyfile" "$APP_DIR/status.Caddyfile"
+  cmp "$DYN/vps-apps-status.yaml" "$APP_DIR/traefik-status.yaml"
+  # Written by a rename: a new file, not the old one changed in place.
+  [ "$(stat -c %i "$DATA/status/Caddyfile")" != "$ino" ]
+  grep -qE "^compose -f $APP_DIR/compose\.yml --env-file $DATA/\.env restart status$" "$STUB_TMP/docker.log"
+  : >"$STUB_TMP/docker.log"
+  app_update_config
+  refute_grep -q 'restart' "$STUB_TMP/docker.log"
+}
+
 @test "rc update never restarts Docker" {
   coolify_runs 4.7.10
   mkdir -p "$DATA"
@@ -458,7 +475,7 @@ POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
   app_prepare
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
   refute_grep -q imagetools "$STUB_TMP/docker.log"
-  cmp "$DATA/status.Caddyfile" "$APP_DIR/status.Caddyfile"
+  cmp "$DATA/status/Caddyfile" "$APP_DIR/status.Caddyfile"
 }
 
 @test "the status image comes from its tag, never latest" {
@@ -611,6 +628,11 @@ keys() {
   [ "$(jq -r '.services.status.user' <<<"$cfg")" = 65534:65534 ]
   [ "$(jq -r '.services.status.cap_drop[0]' <<<"$cfg")" = ALL ]
   [ "$(jq -r '[.services.status.volumes[] | select(.target == "/srv/public")][0].read_only' <<<"$cfg")" = true ]
+  # The Caddyfile comes through its directory, so a new one written by a rename is the one the
+  # container sees.
+  [ "$(jq -r '[.services.status.volumes[] | select(.target == "/etc/caddy")][0].source' <<<"$cfg")" = /opt/vps-apps-data/coolify/status ]
+  [ "$(jq -r '[.services.status.volumes[] | select(.target == "/etc/caddy")][0].read_only' <<<"$cfg")" = true ]
+  [ "$(jq '[.services.status.volumes[] | select(.target == "/etc/caddy/Caddyfile")] | length' <<<"$cfg")" -eq 0 ]
 }
 
 @test "the Traefik route sends only the two status paths on port 80 to the status server, ahead of every other route" {

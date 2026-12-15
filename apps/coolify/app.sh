@@ -161,6 +161,27 @@ coolify_docker_pools() {
   fi
 }
 
+# coolify_write_status_caddyfile: the status server's Caddyfile, by a rename, in a directory of its
+# own that compose.yml mounts at /etc/caddy: a file mounted alone would keep showing the container
+# the old file after a rename. Caddy reads it when it starts.
+coolify_write_status_caddyfile() {
+  local dir
+  dir="$(app_data_dir)/status"
+  mkdir -p "$dir" || return 1
+  write_atomic "$dir/Caddyfile" 0644 <"$VA_APP_DIR/status.Caddyfile"
+}
+
+# app_update_config: rc update writes the status server's Caddyfile and our Traefik route for the
+# status file again, from this code. Traefik watches its route files; the status server, which reads
+# its Caddyfile only when it starts, is restarted when that file changed (nothing else is).
+app_update_config() {
+  local changed=no
+  cmp -s "$VA_APP_DIR/status.Caddyfile" "$(app_data_dir)/status/Caddyfile" || changed=yes
+  coolify_write_status_caddyfile || return 1
+  coolify_write_status_route || return 1
+  [ "$changed" = no ] || app_compose restart status
+}
+
 # app_prepare: Docker's address pools (coolify_docker_pools), the status server's Caddyfile,
 # Coolify's installer (checked), and the .env, created once, mode 0600: a re-run keeps it, so the
 # pinned digest stays. There is no secret to generate here: Coolify's installer makes its own (its
@@ -170,7 +191,7 @@ app_prepare() {
   coolify_docker_pools || return 1
   data="$(app_data_dir)"
   mkdir -p "$data"
-  write_atomic "$data/status.Caddyfile" 0644 <"$VA_APP_DIR/status.Caddyfile"
+  coolify_write_status_caddyfile || return 1
   coolify_installer_ok "$data/coolify-install.sh" || coolify_fetch_installer "$data/coolify-install.sh" || return 1
   [ ! -f "$data/.env" ] || return 0
   image="$(resolve_image_digest "$VA_COOLIFY_STATUS_IMAGE_REF")" || return 1
