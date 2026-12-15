@@ -545,7 +545,8 @@ setting_named() {
   [ "$(setting_named "$cfg" --bind-address)" = 0 ]
   [ "$(setting_named "$cfg" --port)" = 0 ]
   setting "$cfg" --innodb-buffer-pool-size=2048M
-  [ "$(jq -r '.services.mariadb.command | length' <<<"$cfg")" = 3 ]
+  setting "$cfg" --local-infile=0
+  [ "$(jq -r '.services.mariadb.command | length' <<<"$cfg")" = 4 ]
   [ "$(jq -r '.services.mariadb.command[0]' <<<"$cfg")" = mariadbd ]
   [ "$(jq -r '.services.mariadb.networks | keys | join(",")' <<<"$cfg")" = default ]
   [ "$(jq -r '.services.mariadb.labels // {} | length' <<<"$cfg")" = 0 ]
@@ -563,6 +564,16 @@ setting_named() {
 @test "after exposure TLS 1.2 takes only forward-secret AEAD ciphers, read as text" {
   grep -qxF -- '      - --ssl-cipher=ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305' \
     "$APP_DIR/compose.expose.yml"
+}
+
+@test "MariaDB reads no client file with LOAD DATA LOCAL, and looks up no client's name, read as text" {
+  # local_infile off: MariaDB refuses LOAD DATA LOCAL, so a statement, an app's injected one
+  # included, cannot pull a file from the machine of the client that runs it. skip_name_resolve: an
+  # account's host is matched by address alone, and a slow or hostile reverse DNS never holds up a
+  # login. Setup has no TCP clients to look up, so only the expose file names it.
+  grep -qxF -- '      - --local-infile=0' "$APP_DIR/compose.setup.yml"
+  grep -qxF -- '      - --local-infile=0' "$APP_DIR/compose.expose.yml"
+  grep -qxF -- '      - --skip-name-resolve=ON' "$APP_DIR/compose.expose.yml"
 }
 
 @test "the page depends on no service: starting it alone never starts or recreates MariaDB" {
@@ -586,7 +597,11 @@ setting_named() {
   [ "$(setting_named "$cfg" --skip-ssl)" = 0 ]
   [ "$(setting_named "$cfg" --skip-networking)" = 0 ]
   [ "$(setting_named "$cfg" --ssl)" = 0 ]
-  [ "$(jq -r '.services.mariadb.command | length' <<<"$cfg")" = 7 ]
+  setting "$cfg" --local-infile=0
+  setting "$cfg" --skip-name-resolve=ON
+  [ "$(setting_named "$cfg" --local-infile)" = 1 ]
+  [ "$(setting_named "$cfg" --skip-name-resolve)" = 1 ]
+  [ "$(jq -r '.services.mariadb.command | length' <<<"$cfg")" = 9 ]
   [ "$(jq -r '.services.mariadb.command[0]' <<<"$cfg")" = mariadbd ]
   # MariaDB is never on the proxy network and carries no caddy label; only the page publishes
   # nothing and joins web.
