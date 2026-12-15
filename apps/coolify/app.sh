@@ -521,7 +521,7 @@ coolify_version_newer() {
 # second upgrade, never a downgrade, then Coolify's upgrade.sh). It waits, bounded, until Coolify
 # runs the new version and answers again. Coolify also updates itself every day.
 app_self_update() {
-  local current latest deadline status
+  local current latest deadline before now
   current="$(coolify_version)"
   latest="$(curl -fsSL --max-time 30 "$VA_COOLIFY_VERSIONS_URL" 2>/dev/null | jq -r '.coolify.v4.version // empty' 2>/dev/null)" || latest=""
   if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -533,14 +533,17 @@ app_self_update() {
     return 0
   fi
   echo "Coolify: updating from $current to $latest with Coolify's own upgrade"
+  # Coolify's upgrade.sh writes its progress to .upgrade-status; what an earlier upgrade left there
+  # says nothing about this one.
+  before="$(cat "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
   if [ "$(coolify_php '\App\Actions\Server\UpdateCoolify::run(true); echo "VA:started".PHP_EOL;')" != started ]; then
     echo "rc update: Coolify did not start its upgrade" >&2
     return 1
   fi
   deadline=$((SECONDS + ${VA_COOLIFY_UPDATE_WAIT:-1200}))
   until [ "$(coolify_version)" = "$latest" ] && coolify_api_up; do
-    status="$(cut -d'|' -f1 "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
-    if [ "$status" = error ]; then
+    now="$(cat "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
+    if [ "$now" != "$before" ] && [ "${now%%|*}" = error ]; then
       echo "rc update: Coolify's upgrade failed, see $(coolify_source 'upgrade-*.log')" >&2
       return 1
     fi

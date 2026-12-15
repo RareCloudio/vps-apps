@@ -55,7 +55,8 @@ LOGIN_PAGE='<form action="/login" method="POST"><input type="hidden" name="_toke
 
 # A curl that records every argv entry on its own line and plays Coolify on the loopback port:
 #   - the installer download writes INSTALLER_BODY (or installer_other) to the -o file;
-#   - /api/health answers OK once STUB_TMP/coolify_up exists;
+#   - /api/health answers OK once STUB_TMP/coolify_up exists (but not the next time when
+#     STUB_TMP/health_down_once exists);
 #   - GET /login answers LOGIN_PAGE; a POST /login is a 302 to / when the password file holds the
 #     password the seeder stored (STUB_TMP/root_pw), else to /login;
 #   - GET /register is a 302 to /login, and a POST 403, unless STUB_TMP/signup_open exists (the
@@ -85,6 +86,10 @@ stub_curl() {
         ;;
       http://127.0.0.1:8000/api/health)
         [ -e "$STUB_TMP/coolify_up" ] || return 7
+        if [ -e "$STUB_TMP/health_down_once" ]; then
+          rm "$STUB_TMP/health_down_once"
+          return 7
+        fi
         printf OK
         ;;
       http://127.0.0.1:8000/login)
@@ -657,6 +662,24 @@ a_proxy() {
   run app_self_update
   [ "$status" -ne 0 ]
   refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
+}
+
+@test "app_self_update is not misled by the error status an earlier upgrade left" {
+  stub_curl
+  stub_docker
+  mkdir -p "$SRC"
+  : >"$STUB_TMP/coolify_up"
+  printf 'APP_ID=x
+LATEST_IMAGE=4.7.10
+' >"$SRC/.env"
+  printf 'error|Failed to pull|yesterday
+' >"$SRC/.upgrade-status"
+  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  # Coolify restarts during its upgrade: its health page fails once.
+  : >"$STUB_TMP/health_down_once"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  grep -qx 'LATEST_IMAGE=4.7.11' "$SRC/.env"
 }
 
 @test "app_self_update fails when Coolify's upgrade reports an error" {
