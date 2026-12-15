@@ -749,11 +749,13 @@ app_restart() {
 }
 
 # app_logs [name]: rc logs on a Coolify server, where Coolify's containers are not in the app's
-# compose stack. Without a name, Coolify's app container; with the name of one of Coolify's own
-# containers, that container; else a service of the status stack (status).
+# compose stack. Without a name, Coolify's app container (its realtime server runs inside it since
+# Coolify 4.4); with the name of one of Coolify's own containers (its database, Redis, its proxy, and
+# its metrics agent Sentinel when that is on), that container; else a service of the status stack
+# (status).
 app_logs() {
   case "${1:-coolify}" in
-    coolify | coolify-db | coolify-redis | coolify-realtime | coolify-proxy | coolify-sentinel)
+    coolify | coolify-db | coolify-redis | coolify-proxy | coolify-sentinel)
       docker logs --tail 200 -f "${1:-coolify}"
       ;;
     *) app_compose logs --tail 200 -f "$1" ;;

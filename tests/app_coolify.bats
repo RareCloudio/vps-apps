@@ -993,6 +993,24 @@ keys() {
   [ "$status" -ne 0 ]
 }
 
+@test "app_logs follows Coolify's app, one of Coolify's own containers by name, or a service of the status stack" {
+  stub_docker
+  mkdir -p "$DATA"
+  : >"$DATA/.env"
+  app_logs
+  grep -qx 'logs --tail 200 -f coolify' "$STUB_TMP/docker.log"
+  for c in coolify-db coolify-redis coolify-proxy coolify-sentinel; do
+    app_logs "$c"
+    grep -qx "logs --tail 200 -f $c" "$STUB_TMP/docker.log"
+  done
+  app_logs status
+  grep -qE "^compose -f $APP_DIR/compose\.yml --env-file $DATA/\.env logs --tail 200 -f status$" "$STUB_TMP/docker.log"
+  # Coolify's realtime server runs inside its app container since Coolify 4.4.
+  : >"$STUB_TMP/docker.log"
+  app_logs coolify-realtime || true
+  refute_grep -qx 'logs --tail 200 -f coolify-realtime' "$STUB_TMP/docker.log"
+}
+
 @test "app_restart restarts Coolify's app and the status server, and says what keeps running" {
   run app_restart
   [ "$status" -eq 0 ]
