@@ -498,6 +498,40 @@ restarts() {
   [ ! -e "$DATA/.pools-restart-needed" ]
 }
 
+@test "a retry that finds the marker but no pools in daemon.json (stopped before it was written) writes them, then restarts and checks" {
+  stub_curl
+  stub_docker
+  a_proxy
+  dj="$(p /etc/docker/daemon.json)"
+  # The first attempt wrote the marker and stopped before daemon.json: no pools there.
+  mkdir -p "$DATA"
+  : >"$DATA/.pools-restart-needed"
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    if [ "$*" = "restart docker" ]; then
+      jq -e 'has("default-address-pools")' "$(p /etc/docker/daemon.json)" >/dev/null && : >"$STUB_TMP/pools_at_restart"
+      [ -e "$DATA/.pools-restart-needed" ] && : >"$STUB_TMP/marker_at_restart"
+    fi
+    return 0
+  }
+  app_prepare
+  jq -e --argjson p "$POOLS" '."default-address-pools" == $p' "$dj"
+  jq -e '."live-restore" == true' "$dj"
+  [ -e "$STUB_TMP/pools_at_restart" ]
+  [ -e "$STUB_TMP/marker_at_restart" ]
+  [ "$(restarts)" -eq 1 ]
+  grep -qx 'iptables -w -C DOCKER-USER -i eth0 -j DROP' "$STUB_TMP/fw.log"
+  [ ! -e "$DATA/.pools-restart-needed" ]
+  # A marker with no pools is redone even once Coolify exists.
+  cp "$ROOT_DIR/base/files/daemon.json" "$dj"
+  mkdir -p "$SRC"
+  : >"$DATA/.pools-restart-needed"
+  app_prepare
+  jq -e --argjson p "$POOLS" '."default-address-pools" == $p' "$dj"
+  [ "$(restarts)" -eq 2 ]
+  [ ! -e "$DATA/.pools-restart-needed" ]
+}
+
 @test "app_prepare needs the firewall's IPv4 DOCKER-USER file, and the IPv6 one only when it exists" {
   stub_curl
   rm "$(p /etc/vps-apps/docker-user.v4)"

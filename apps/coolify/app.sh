@@ -141,25 +141,27 @@ coolify_docker_user_back() {
 # 10.0.0.0/8 for every network on the server. Then the firewall's DOCKER-USER rules must be back,
 # and the base proxy must serve again (restarted once if it does not). A marker, written before
 # daemon.json and removed only once all of that passed, makes a retry do the restart and the checks
-# again, though the pools are already there: Coolify must never start with the drop rule missing.
+# again: Coolify must never start with the drop rule missing. The marker only forces the restart;
+# daemon.json is read on every attempt, and the pools are written whenever they are missing, so an
+# attempt stopped between the marker and daemon.json never restarts Docker without them.
 # rc update never comes here.
 coolify_docker_pools() {
   local f marker body merged
   f="$(p /etc/docker/daemon.json)"
   marker="$(app_data_dir)/.pools-restart-needed"
-  if [ -e "$marker" ]; then
+  [ -e "$marker" ] || [ ! -d "$(p /data/coolify/source)" ] || return 0
+  body='{}'
+  if [ -f "$f" ] && grep -q '[^[:space:]]' "$f"; then
+    body="$(cat "$f")" || return 1
+  fi
+  if ! jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 <<<"$body"; then
+    log "coolify: $f is not a JSON object, Docker's address pools are not set"
+    return 1
+  fi
+  if jq -e 'has("default-address-pools")' >/dev/null <<<"$body"; then
+    [ -e "$marker" ] || return 0
     log "coolify: an earlier attempt set Docker's address pools without finishing Docker's restart and its checks, doing them again"
   else
-    [ ! -d "$(p /data/coolify/source)" ] || return 0
-    body='{}'
-    if [ -f "$f" ] && grep -q '[^[:space:]]' "$f"; then
-      body="$(cat "$f")" || return 1
-    fi
-    if ! jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 <<<"$body"; then
-      log "coolify: $f is not a JSON object, Docker's address pools are not set"
-      return 1
-    fi
-    jq -e 'has("default-address-pools")' >/dev/null <<<"$body" && return 0
     merged="$(jq --argjson pools "$VA_COOLIFY_DOCKER_POOLS" '. + {"default-address-pools": $pools}' <<<"$body")" || return 1
     mkdir -p "$(app_data_dir)" || return 1
     : >"$marker" || return 1
