@@ -251,10 +251,12 @@ stub_docker() {
   }
 }
 
-# installed: app_prepare and app_up_setup done, Coolify answering on loopback.
+# installed: app_prepare and app_up_setup done, Coolify answering on loopback. The CDN's stable
+# channel names the pinned release unless the test set it already.
 installed() {
   stub_curl
   stub_docker
+  [ -e "$STUB_TMP/versions_json" ] || stable 4.7.10
   app_prepare
   app_up_setup
 }
@@ -324,11 +326,14 @@ a_proxy() {
   refute_grep -q ':latest' "$APP_DIR/compose.yml" "$APP_DIR/app.sh"
 }
 
-@test "app_up_setup runs the checked installer with the pinned version as root, with no root user values, then the status route and server" {
+@test "app_up_setup runs the checked installer with the stable version as root, with no root user values, then the status route and server" {
   # Root user values in the caller's environment do not reach the installer either.
   export ROOT_USER_PASSWORD=Leaked-123x ROOT_USER_EMAIL=leak@example.org
+  stable 4.7.11
   installed
-  grep -qx 'args=4.7.10' "$STUB_TMP/installer.log"
+  # The version Coolify's stable channel names now, the one its compose files on the CDN are for.
+  grep -qx 'args=4.7.11' "$STUB_TMP/installer.log"
+  grep -qx 'https://cdn.coollabs.io/coolify/versions.json' "$CURL_ARGV"
   grep -qx 'user=root home=/root' "$STUB_TMP/installer.log"
   grep -qx 'rootpw= rootemail=' "$STUB_TMP/installer.log"
   grep -qx 'apt-get -o DPkg::Lock::Timeout=600 -y install wget git openssl' "$STUB_TMP/calls.log"
@@ -339,6 +344,7 @@ a_proxy() {
 @test "app_up_setup refuses an installer that changed, and does not run Coolify's installer again once it answers" {
   stub_curl
   stub_docker
+  stable 4.7.10
   app_prepare
   echo '# changed' >>"$DATA/coolify-install.sh"
   run app_up_setup
@@ -351,9 +357,33 @@ a_proxy() {
   [ "$(grep -c '^args=' "$STUB_TMP/installer.log")" -eq 1 ]
 }
 
+@test "app_up_setup refuses a stable version older than the pinned release, or one it cannot read, and runs nothing" {
+  stub_curl
+  stub_docker
+  stable 4.7.10
+  app_prepare
+  for v in 4.7.9 4.6.99 not-a-version 4.8.0-rc.1; do
+    stable "$v"
+    run app_up_setup
+    [ "$status" -ne 0 ]
+    [ ! -e "$STUB_TMP/installer.log" ]
+  done
+  grep -q "coolify: Coolify's stable channel names 4.7.9, older than 4.7.10: not installed" "$(p /var/log/vps-apps-install.log)"
+  rm "$STUB_TMP/versions_json"
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  [ ! -e "$STUB_TMP/installer.log" ]
+  grep -q "coolify: cannot read the stable version from https://cdn.coollabs.io/coolify/versions.json" "$(p /var/log/vps-apps-install.log)"
+  # The older key, as an older versions.json lays it out.
+  printf '{"coolify":{"v4":{"version":"4.7.12"}}}' >"$STUB_TMP/versions_json"
+  app_up_setup
+  grep -qx 'args=4.7.12' "$STUB_TMP/installer.log"
+}
+
 @test "a failed installer fails app_up_setup and starts nothing" {
   stub_curl
   stub_docker
+  stable 4.7.10
   app_prepare
   echo 1 >"$STUB_TMP/installer_rc"
   rm -f "$STUB_TMP/coolify_up"

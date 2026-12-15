@@ -7,8 +7,14 @@
 #
 # Coolify is installed by its own installer, the scripts/install.sh of the pinned release, downloaded
 # from Coolify's repository at that release's tag and checked against the sha256 below before it
-# runs (never piped from the network into a shell). It brings Coolify's app, PostgreSQL and Redis
-# up from /data/coolify/source, and starts Coolify's proxy, Traefik, itself.
+# runs (never piped from the network into a shell). It installs the version Coolify's stable channel
+# names at install time, never one older than the pinned release, brings Coolify's app, PostgreSQL
+# and Redis up from /data/coolify/source, and starts Coolify's proxy, Traefik, itself.
+#
+# Only that installer is checked against a sha256. What it fetches in turn (Coolify's compose files,
+# its .env template and upgrade.sh, from Coolify's CDN, cdn.coollabs.io) and the images they name
+# (from Docker Hub and GitHub's registry) are taken as Coolify publishes them, over HTTPS, the same
+# way Coolify's own daily automatic update fetches them on every Coolify server.
 #
 # The order that matters:
 #   1. The base proxy (Caddy) holds ports 80 and 443 through the whole install, so the status file
@@ -32,9 +38,12 @@
 #      shows the failed page.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# The pinned Coolify release: the stable version in https://cdn.coollabs.io/coolify/versions.json on
-# 15 Dec 2026. Its installer takes the version as its first argument. After the install, Coolify
-# updates itself (its auto-update is on), and rc update runs its upgrade at once (app_self_update).
+# The pinned Coolify release, the stable version in https://cdn.coollabs.io/coolify/versions.json
+# when this app was written: its installer is the one we run, and it is the oldest version we install.
+# The installer takes the version as its first argument; we give it the stable version of the day
+# (coolify_install_version), the one Coolify's CDN serves compose files for. After the install,
+# Coolify updates itself (its auto-update is on), and rc update runs its upgrade at once
+# (app_self_update).
 VA_COOLIFY_VERSION="4.7.10"
 VA_COOLIFY_INSTALLER_URL="https://raw.githubusercontent.com/coollabsio/coolify/v${VA_COOLIFY_VERSION}/scripts/install.sh"
 VA_COOLIFY_INSTALLER_SHA256="e882a112d2273794fc25672737ccc1ee8a52079e6a864b503593ca7214324b3a"
@@ -140,15 +149,32 @@ coolify_write_status_route() {
   write_atomic "$dir/vps-apps-status.yaml" 0644 <"$VA_APP_DIR/traefik-status.yaml"
 }
 
-# app_up_setup: Coolify's installer, the pinned release, once it passed its sha256 check again. It
-# runs with USER and HOME set for root (it names its SSH key after $USER and adds it to
+# coolify_install_version: the version to install, the one Coolify's stable channel names now. Fails,
+# so nothing is installed, when it cannot be read, is not a release (x.y.z), or is older than the
+# pinned release.
+coolify_install_version() {
+  local v
+  v="$(coolify_stable_version)"
+  if ! coolify_release "$v"; then
+    log "coolify: cannot read the stable version from $VA_COOLIFY_VERSIONS_URL"
+    return 1
+  fi
+  if coolify_version_newer "$VA_COOLIFY_VERSION" "$v"; then
+    log "coolify: Coolify's stable channel names $v, older than $VA_COOLIFY_VERSION: not installed"
+    return 1
+  fi
+  printf '%s' "$v"
+}
+
+# app_up_setup: Coolify's installer, the pinned release, once it passed its sha256 check again, given
+# the stable version of the day (coolify_install_version). It runs with USER and HOME set for root (it names its SSH key after $USER and adds it to
 # ~/.ssh/authorized_keys, and the first-boot service sets neither) and with no ROOT_USER_* values,
 # so it never writes a password anywhere: app_create_admin makes the root user. The packages it would
 # install itself go in first through apt_safe, which waits for the dpkg lock. A retry after Coolify
 # came up does not run it again. Its own log is /data/coolify/source/installation-<date>.log; what it
 # prints for a terminal goes to installer.out here. Then the status route and the status server.
 app_up_setup() {
-  local data installer
+  local data installer version
   data="$(app_data_dir)"
   installer="$data/coolify-install.sh"
   if ! coolify_installer_ok "$installer"; then
@@ -158,10 +184,11 @@ app_up_setup() {
   if coolify_api_up; then
     log "coolify: Coolify already answers on $VA_COOLIFY_URL, its installer is not run again"
   else
+    version="$(coolify_install_version)" || return 1
     apt_safe install wget git openssl || return 1
-    log "coolify: running Coolify's installer for $VA_COOLIFY_VERSION (its log is in $(coolify_source ''))"
+    log "coolify: running Coolify's installer for $version (its log is in $(coolify_source ''))"
     if ! USER=root HOME=/root ROOT_USERNAME='' ROOT_USER_EMAIL='' ROOT_USER_PASSWORD='' \
-      bash "$installer" "$VA_COOLIFY_VERSION" </dev/null >>"$data/installer.out" 2>&1; then
+      bash "$installer" "$version" </dev/null >>"$data/installer.out" 2>&1; then
       log "coolify: Coolify's installer failed (see $data/installer.out)"
       return 1
     fi

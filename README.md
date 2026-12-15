@@ -538,7 +538,7 @@ GitLab Runner runs from the newest release at install, pinned to that version. `
 
 ### coolify
 
-Coolify 4, a self-hosted platform that builds and runs your apps, databases and services from a Git repository, a Dockerfile, a Compose file or an image, with HTTPS for each. It is installed with Coolify's own installer, from the release 4.7.10, checked against that release's SHA-256 before it runs.
+Coolify 4, a self-hosted platform that builds and runs your apps, databases and services from a Git repository, a Dockerfile, a Compose file or an image, with HTTPS for each. It is installed with Coolify's own installer, the one of the release 4.7.10, checked against that release's SHA-256 before it runs. The installer sets up the version Coolify's stable channel names that day, never one older than 4.7.10. Only the installer is checked that way: the files it then downloads (Coolify's Compose files, its settings template and its upgrade script, from Coolify's CDN) and the images they name (from Docker Hub and GitHub's registry) come as Coolify publishes them, the same way Coolify's own daily update fetches them.
 
 Your login is your `--admin-email` and your password. The account is created before the dashboard is reachable from the internet, and sign-up is turned off, so nobody else can claim the server; the install does not finish until a login with your password works and a sign-up is refused. Coolify's rule for the password is at least 8 characters, with lowercase and capital letters, a digit and a symbol, and not one found in a known data breach. If yours does not meet it, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
 
