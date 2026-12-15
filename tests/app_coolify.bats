@@ -151,7 +151,9 @@ stub_curl() {
 #   - UpdateCoolify leaves what Coolify's upgrade.sh leaves before the new container runs: LATEST_IMAGE
 #     in the .env and its last status step (6), while the old container keeps running and answering
 #     with the old version for STUB_TMP/upgrade_polls more version reads (2 by default); with
-#     STUB_TMP/upgrade_error it writes an error status instead;
+#     STUB_TMP/upgrade_error it writes an error status instead, with STUB_TMP/upgrade_step that step
+#     (and the upgrade goes no further); with STUB_TMP/status_vanishes the status file is gone at the
+#     first version read after it, as upgrade.sh removes it 10 seconds after step 6;
 #   - Coolify's own proxy start (dispatched at its first boot) is still running for
 #     STUB_TMP/proxy_busy more reads of its state;
 #   - every tinker call fails with STUB_TMP/tinker_down; the instance domain reads as
@@ -188,6 +190,8 @@ stub_docker() {
           echo "VA:$(cat "$STUB_TMP/fqdn_now" 2>/dev/null || echo "https://$VA_HOST")"
           ;;
         *'constants.coolify.version'*)
+          # upgrade.sh removes its status file 10 seconds after step 6, whether or not anyone read it.
+          [ ! -e "$STUB_TMP/status_vanishes" ] || rm -f "$SRC/.upgrade-status"
           if [ -e "$STUB_TMP/upgrade_polls" ]; then
             n="$(cat "$STUB_TMP/upgrade_polls")"
             if [ "$n" -le 0 ]; then
@@ -250,6 +254,11 @@ stub_docker() {
           sed -i "s/^LATEST_IMAGE=.*/LATEST_IMAGE=$(cat "$STUB_TMP/upgrade_target")/" "$SRC/.env"
           if [ -e "$STUB_TMP/upgrade_error" ]; then
             echo "error|Failed to pull|$(date +%s%N)" >"$SRC/.upgrade-status"
+            echo 'VA:started'
+            return 0
+          fi
+          if [ -e "$STUB_TMP/upgrade_step" ]; then
+            echo "$(cat "$STUB_TMP/upgrade_step")|Pulling Docker images|$(date +%s%N)" >"$SRC/.upgrade-status"
             echo 'VA:started'
             return 0
           fi
@@ -1119,6 +1128,29 @@ stable() {
   [[ "$output" == *"4.8.0-rc.1 is not a stable release"* ]]
   refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
   [ "$SECONDS" -lt 30 ]
+}
+
+@test "app_self_update returns once the new version runs, also when upgrade.sh removed its status file first" {
+  coolify_runs 4.7.10
+  stable 4.7.11
+  : >"$STUB_TMP/status_vanishes"
+  VA_COOLIFY_UPDATE_WAIT=5 run app_self_update
+  [ "$status" -eq 0 ]
+  [ ! -e "$SRC/.upgrade-status" ]
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.11 ]
+  [[ "$output" == *"Coolify 4.7.11"* ]]
+}
+
+@test "app_self_update does not ask Coolify its version while the upgrade reports steps 1 to 5" {
+  coolify_runs 4.7.10
+  stable 4.7.11
+  echo 3 >"$STUB_TMP/upgrade_step"
+  : >"$STUB_TMP/docker.log"
+  VA_COOLIFY_UPDATE_WAIT=1 run app_self_update
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not run 4.7.11 yet"* ]]
+  # The version was read before the upgrade started, never after.
+  [ "$(sed -n '/UpdateCoolify/,$p' "$STUB_TMP/docker.log" | grep -c 'constants.coolify.version')" -eq 0 ]
 }
 
 @test "app_self_update is not misled by the error status an earlier upgrade left" {

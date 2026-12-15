@@ -817,9 +817,8 @@ coolify_version_newer() {
 # when that is newer than the one running, through the same code as the upgrade button of its
 # dashboard (UpdateCoolify: a database backup first when Coolify is set to make one, a lock against a
 # second upgrade, never a downgrade, then Coolify's upgrade.sh). A Coolify set to another update
-# channel, or running a pre-release, is left to Coolify. It waits, bounded, until the upgrade is over
-# as Coolify itself judges it (CoolifyUpgradeStatus: upgrade.sh's status at step 6, and the app
-# running the target version), and Coolify answers again. Coolify also updates itself every day.
+# channel, or running a pre-release, is left to Coolify. It waits, bounded, until the app runs the
+# target version and Coolify answers again; a fresh error status from upgrade.sh fails it at once. Coolify also updates itself every day.
 app_self_update() {
   local current latest channel deadline before now
   if ! coolify_wait_api; then
@@ -858,20 +857,19 @@ app_self_update() {
     return 1
   fi
   deadline=$((SECONDS + ${VA_COOLIFY_UPDATE_WAIT:-1200}))
+  # The version Coolify runs decides, as for Coolify's own installer: upgrade.sh removes its status
+  # file 10 seconds after step 6, so a slow check may never see step 6. Only a fresh error fails at
+  # once, and the version is not asked while this upgrade reports steps 1 to 5 (the old app is still
+  # up or Coolify is down).
   while :; do
     now="$(cat "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
-    if [ "$now" != "$before" ]; then
-      case "${now%%|*}" in
-        error)
-          echo "rc update: Coolify's upgrade failed (${now#*|}), see $(coolify_source 'upgrade-*.log')" >&2
-          return 1
-          ;;
-        [6-9])
-          if [ "$(coolify_running_version)" = "$latest" ] && coolify_api_up; then
-            break
-          fi
-          ;;
-      esac
+    if [ -n "$now" ] && [ "$now" != "$before" ] && [ "${now%%|*}" = error ]; then
+      echo "rc update: Coolify's upgrade failed (${now#*|}), see $(coolify_source 'upgrade-*.log')" >&2
+      return 1
+    fi
+    if { [ "$now" = "$before" ] || [[ "$now" != [1-5]\|* ]]; } &&
+      [ "$(coolify_running_version)" = "$latest" ] && coolify_api_up; then
+      break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "rc update: Coolify does not run $latest yet; its upgrade may still be running (see $(coolify_source 'upgrade-*.log'))" >&2
