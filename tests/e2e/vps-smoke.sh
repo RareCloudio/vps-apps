@@ -2731,7 +2731,7 @@ rc status 2>&1 | grep -qE '^TLS certificate: valid until [0-9]{4}-[0-9]{2}-[0-9]
   { echo "rc status does not show the certificate's date"; exit 1; }
 grep -qx '3306/tcp' /etc/vps-apps/open-ports || { echo "3306/tcp is not in /etc/vps-apps/open-ports"; exit 1; }
 [ "$(stat -c '%U %a' /root/vps-apps-credentials.txt)" = "root 600" ] || { echo "the credentials file is not root 0600"; exit 1; }
-roots="$(rc mariadb --batch --skip-column-names -e "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin')) FROM mysql.global_priv WHERE user = 'root'" </dev/null 2>&1)" ||
+roots="$(rc mariadb --batch --skip-column-names -e "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), IF(JSON_EXISTS(priv, '$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root'" </dev/null 2>&1)" ||
   { echo "rc mariadb failed: $(head -c 200 <<<"$roots")"; exit 1; }
 [ "$roots" = 'root@localhost=unix_socket' ] || { echo "root is not root@localhost by unix_socket alone: $(head -c 200 <<<"$roots")"; exit 1; }
 echo ok

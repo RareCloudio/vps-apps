@@ -111,7 +111,9 @@ READY_CHECK="exec -T mariadb sh -c mariadb-admin --no-defaults --protocol=socket
 # checks that fail first). Failure injection: DB/sql_fail fails every root session, DB/pw_sql_fail
 # only a session that holds IDENTIFIED BY (it changes nothing), DB/secure_fail only the session that
 # moves root to unix_socket, DB/login_fail every admin login with an error that is not about the
-# password. A login with a wrong password fails with MariaDB's own line for it.
+# password. A login with a wrong password fails with MariaDB's own line for it. A root session that
+# reads mysql.global_priv prints DB/root_rows, the root accounts as user@host=plugin, or
+# root@localhost=unix_socket without that file; it fails when DB/root_rows_fail exists.
 fake_mariadb() {
   DB="$BATS_TEST_TMPDIR/db"
   mkdir -p "$DB"
@@ -152,6 +154,13 @@ fake_mariadb() {
         fi
         pw="$(sed -n "s/^ALTER USER 'admin'@'%' IDENTIFIED BY '\([0-9a-f]*\)';\$/\1/p" "$DB/stdin")"
         [ -z "$pw" ] || printf '%s' "$pw" >"$DB/admin_pw"
+        if grep -qF 'FROM mysql.global_priv' "$DB/stdin"; then
+          if [ -e "$DB/root_rows_fail" ]; then
+            echo 'ERROR 2013 (HY000): Lost connection to server during query' >&2
+            return 1
+          fi
+          if [ -e "$DB/root_rows" ]; then cat "$DB/root_rows"; else echo 'root@localhost=unix_socket'; fi
+        fi
         ;;
       *" $ADMIN_LOGIN ")
         printf '%s\n' "${MYSQL_PWD:-}" >>"$DB/login_pw"
@@ -1780,6 +1789,7 @@ stack_state() {
   ready="$(grep -n ' exec -T mariadb sh -c mariadb-admin' "$STUB_TMP/docker.log" | tail -n 1 | cut -d: -f1)"
   tls="$(line_of ' --ssl-verify-server-cert ')"
   plain="$(line_of ' --protocol=tcp --user=admin --skip-ssl ')"
+  root="$(grep -nF " exec -T mariadb $ROOT_CLIENT" "$STUB_TMP/docker.log" | tail -n 1 | cut -d: -f1)"
   fw="$(line_is firewall_apply)"
   [ "$ping" -gt 0 ]
   [ "$ping" -lt "$setup" ]
@@ -1791,7 +1801,11 @@ stack_state() {
   [ "$pg" -lt "$ready" ]
   [ "$ready" -lt "$tls" ]
   [ "$tls" -lt "$plain" ]
-  [ "$plain" -lt "$fw" ]
+  [ "$plain" -lt "$root" ]
+  [ "$root" -lt "$fw" ]
+  # The last root session read the root accounts, and only that.
+  [ "$(awk '/^--- /{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' "$DB/sql")" = "--- root
+$(mariadb_root_accounts_sql)" ]
   # The port is the last thing done, and each service gets one exposed start.
   [ "$fw" -eq "$(wc -l <"$STUB_TMP/docker.log")" ]
   [ "$(grep -c 'compose.expose.yml.* up -d' "$STUB_TMP/docker.log")" -eq 2 ]
@@ -1972,6 +1986,38 @@ stack_state() {
   [ "$(cat "$NET/mariadb") $(cat "$NET/page")" = "down down" ]
   [ ! -e "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
+}
+
+@test "the root accounts are read with their plugin, and an alternative plugin shows" {
+  # One row per root account, user@host=plugin, with a + when the account takes another plugin too
+  # (auth_or: IDENTIFIED VIA unix_socket OR mysql_native_password keeps unix_socket as the plugin,
+  # checked on 12.3.4).
+  grep -qxF "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '\$.plugin'), IF(JSON_EXISTS(priv, '\$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root';" \
+    <(mariadb_root_accounts_sql)
+}
+
+@test "app_expose refuses to open 3306 unless root is root@localhost by unix_socket alone, back on the setup file" {
+  local rows
+  for rows in 'root@localhost=unix_socket
+root@%=mysql_native_password' 'root@localhost=mysql_native_password' 'root@localhost=unix_socket+' \
+    'root@127.0.0.1=unix_socket' ''; do
+    ready_to_expose
+    printf '%s' "$rows" >"$DB/root_rows"
+    rm -f "$INSTALL_LOG"
+    run app_expose
+    [ "$status" -ne 0 ]
+    [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+    grep -qF 'mariadb: refusing to expose, root is not root@localhost by unix_socket alone' "$INSTALL_LOG"
+  done
+  grep -qF 'mariadb: refusing to expose, root is not root@localhost by unix_socket alone: no root account' "$INSTALL_LOG"
+  # A root session that fails refuses too.
+  ready_to_expose
+  rm -f "$DB/root_rows"
+  : >"$DB/root_rows_fail"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ "$(stack_state)" = "$BACK_TO_SETUP" ]
+  grep -qF "mariadb: refusing to expose, cannot read the root accounts (ERROR 2013 (HY000): Lost connection to server during query)" "$INSTALL_LOG"
 }
 
 @test "a firewall that cannot open 3306 stops the exposure, back on the setup file" {

@@ -1145,6 +1145,35 @@ mariadb_open_port() {
   fi
 }
 
+# mariadb_root_accounts_sql: the root accounts, one row each as user@host=plugin, for a root session.
+# A + follows the plugin when the account takes another one too: IDENTIFIED VIA unix_socket OR
+# mysql_native_password keeps unix_socket as the plugin and puts the password in auth_or (checked on
+# 12.3.4), so the plugin alone would not show it.
+mariadb_root_accounts_sql() {
+  cat <<'SQL'
+SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), IF(JSON_EXISTS(priv, '$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root';
+SQL
+}
+
+# mariadb_root_socket_only: root is root@localhost by unix_socket alone, and no other root account
+# exists, read as root over the socket. app_create_admin made it so; this proves it again before
+# 3306 opens, so a root with a password, or one for another host, never meets the network.
+mariadb_root_socket_only() {
+  local out why
+  if ! out="$(mariadb_super_sql "$(mariadb_root_accounts_sql)" 2>&1)"; then
+    why="$(mariadb_reason "$out")"
+    log "mariadb: refusing to expose, cannot read the root accounts${why:+ ($why)}"
+    return 1
+  fi
+  if [ "$out" != 'root@localhost=unix_socket' ]; then
+    [ -n "$out" ] || out='no root account'
+    out="$(paste -sd' ' <<<"$out")"
+    out="${out//[^[:print:]]/}"
+    log "mariadb: refusing to expose, root is not root@localhost by unix_socket alone: ${out:0:300}"
+    return 1
+  fi
+}
+
 # mariadb_back_to_setup: after a failure once the page went on the server's names. The marker goes
 # first, so rc names the setup file again; then the stack starts again from it, which recreates
 # MariaDB on its socket only, publishing nothing, and the page off the proxy's network; then the
@@ -1176,7 +1205,8 @@ mariadb_back_to_setup() {
 #      closed to the outside by the firewall;
 #   6. the TLS login proved, then the connection without TLS proved refused, on the server's
 #      address;
-#   7. 3306 opened in the firewall.
+#   7. root read back as root@localhost by unix_socket alone (mariadb_root_socket_only);
+#   8. 3306 opened in the firewall.
 # A failure from step 3 on goes back to setup (mariadb_back_to_setup) and leaves 3306 as it was.
 app_expose() {
   local pw err
@@ -1228,6 +1258,10 @@ app_expose() {
   fi
   if ! err="$(mariadb_plain_refused 2>&1 >/dev/null)"; then
     log "mariadb: refusing to expose, a connection without TLS is not refused for its transport${err:+ ($err)}"
+    mariadb_back_to_setup
+    return 1
+  fi
+  if ! mariadb_root_socket_only; then
     mariadb_back_to_setup
     return 1
   fi
