@@ -661,14 +661,55 @@ coolify_expose() {
   set_site_mode app
 }
 
-# app_ready_check: the status file answers on port 80 (through Traefik and our route), and the
-# dashboard's login page answers over HTTPS on the server's own name with a valid certificate. The
-# body is captured first: a pipe into grep -q can fail curl with error 23 under pipefail.
-app_ready_check() {
+# coolify_login_page <url> <host> <port>: <url>/login, reached on this server for <host>:<port>
+# (--resolve, so the certificate is checked for <host>), is Coolify's login form. The body is
+# captured first: a pipe into grep -q can fail curl with error 23 under pipefail.
+coolify_login_page() {
   local body
-  curl -fsS --max-time 10 -o /dev/null http://127.0.0.1/.well-known/app-status || return 1
-  body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/login")" || return 1
+  body="$(curl -fsS --max-time 10 --resolve "$2:$3:127.0.0.1" "$1/login")" || return 1
   grep -qF 'action="/login"' <<<"$body" && grep -qF 'name="password"' <<<"$body"
+}
+
+# app_ready_check: the status file answers on port 80 (through Traefik and our route), and the
+# dashboard's login page answers over HTTPS on the server's own name with a valid certificate.
+app_ready_check() {
+  curl -fsS --max-time 10 -o /dev/null http://127.0.0.1/.well-known/app-status || return 1
+  coolify_login_page "https://$VA_HOST" "$VA_HOST" 443
+}
+
+# coolify_fqdn: the instance domain in Coolify's settings now (empty when none is set).
+coolify_fqdn() {
+  coolify_php 'echo "VA:".((string) instanceSettings()->fqdn).PHP_EOL;'
+}
+
+# coolify_dashboard_url: the dashboard's address: the instance domain set in Coolify's settings
+# (the customer may have changed it there), else, when there is none or it cannot be read or is not
+# a plain http(s)://<name>[:<port>], https://$VA_HOST.
+coolify_dashboard_url() {
+  local u
+  u="$(coolify_fqdn)"
+  u="${u%/}"
+  if [[ "$u" =~ ^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$ ]]; then
+    printf '%s' "$u"
+  else
+    printf 'https://%s' "$VA_HOST"
+  fi
+}
+
+# app_restart_check: for rc restart, which has no password file: Coolify's API answers on loopback,
+# the status file on port 80, and the login page on the dashboard's current address
+# (coolify_dashboard_url), so a domain changed in Coolify's settings does not fail it.
+app_restart_check() {
+  local url hostport host port
+  coolify_api_up || return 1
+  curl -fsS --max-time 10 -o /dev/null http://127.0.0.1/.well-known/app-status || return 1
+  url="$(coolify_dashboard_url)"
+  hostport="${url#*://}"
+  host="${hostport%%:*}"
+  port=443
+  [[ "$url" == https://* ]] || port=80
+  [ "$hostport" = "$host" ] || port="${hostport##*:}"
+  coolify_login_page "$url" "$host" "$port"
 }
 
 # On a Coolify server the dashboard's domain and every deployed app's domains are Coolify's: it writes
@@ -682,15 +723,20 @@ app_domain_added() {
   app_domain_check "$@"
 }
 
-# coolify_version: the Coolify version running, from Coolify's .env (its upgrade writes it there).
+# coolify_version: the Coolify version Coolify's .env names (its upgrade writes the new one there before
+# the new version runs; coolify_running_version reads the one that runs).
 coolify_version() {
   sed -n 's/^LATEST_IMAGE=//p' "$(coolify_source .env)" 2>/dev/null | head -n 1
 }
 
-# app_status: the Coolify version and Coolify's own containers, for rc status. The apps deployed in
-# Coolify are listed in its dashboard.
+# app_status: the Coolify version that runs and the dashboard's current address, and Coolify's own
+# containers, for rc status. While Coolify does not answer, the version its .env names. The apps
+# deployed in Coolify are listed in its dashboard.
 app_status() {
-  echo "Coolify $(coolify_version), its dashboard on https://$VA_HOST"
+  local v
+  v="$(coolify_running_version)"
+  [ -n "$v" ] || v="$(coolify_version) (Coolify does not answer right now)"
+  echo "Coolify $v, its dashboard on $(coolify_dashboard_url)"
   docker ps -a --filter 'name=^coolify' --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
 }
 

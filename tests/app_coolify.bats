@@ -128,6 +128,11 @@ stub_curl() {
         [ ! -e "$STUB_TMP/https_down" ] || return 60
         printf '%s' "$LOGIN_PAGE"
         ;;
+      https://*/login | http://*/login)
+        # The dashboard on a domain the customer set in Coolify's settings (STUB_TMP/fqdn_now).
+        [ ! -e "$STUB_TMP/https_down" ] || return 60
+        printf '%s' "$LOGIN_PAGE"
+        ;;
       "$VA_COOLIFY_VERSIONS_URL")
         cat "$STUB_TMP/versions_json" 2>/dev/null || return 22
         ;;
@@ -149,6 +154,8 @@ stub_curl() {
 #     STUB_TMP/upgrade_error it writes an error status instead;
 #   - Coolify's own proxy start (dispatched at its first boot) is still running for
 #     STUB_TMP/proxy_busy more reads of its state;
+#   - every tinker call fails with STUB_TMP/tinker_down; the instance domain reads as
+#     STUB_TMP/fqdn_now (https://$VA_HOST by default);
 #   - StopProxy stops Coolify's proxy and records force_stop (it fails with STUB_TMP/stop_proxy_fail);
 #     StartProxy starts it, and drops force_stop when the code resets it;
 #   - docker compose pull of Coolify's proxy file is logged, and fails with STUB_TMP/pull_fail;
@@ -175,7 +182,11 @@ stub_docker() {
     if [ "${1:-}" = exec ] && [ "${2:-}" = coolify ] && [ "${5:-}" = tinker ]; then
       code="${7:-}"
       printf 'tinker %s\n' "${code:0:60}" >>"$STUB_TMP/docker.log"
+      [ ! -e "$STUB_TMP/tinker_down" ] || return 1
       case "$code" in
+        *'(string) instanceSettings()->fqdn'*)
+          echo "VA:$(cat "$STUB_TMP/fqdn_now" 2>/dev/null || echo "https://$VA_HOST")"
+          ;;
         *'constants.coolify.version'*)
           if [ -e "$STUB_TMP/upgrade_polls" ]; then
             n="$(cat "$STUB_TMP/upgrade_polls")"
@@ -924,13 +935,62 @@ keys() {
   done
 }
 
-@test "app_status names the Coolify version and lists Coolify's containers" {
-  mkdir -p "$SRC"
-  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
+@test "app_status names the Coolify version that runs and the dashboard's current domain, and lists Coolify's containers" {
+  coolify_runs 4.7.11
+  echo https://dash.example.net >"$STUB_TMP/fqdn_now"
   run app_status
   [ "$status" -eq 0 ]
-  [ "${lines[0]}" = "Coolify 4.7.10, its dashboard on https://c.example.com" ]
+  [ "${lines[0]}" = "Coolify 4.7.11, its dashboard on https://dash.example.net" ]
   grep -qF 'ps -a --filter name=^coolify --format table {{.Names}}' "$STUB_TMP/docker.log"
+  # While Coolify does not answer: the version its .env names, and the install's domain.
+  printf 'APP_ID=x\nLATEST_IMAGE=4.7.12\n' >"$SRC/.env"
+  : >"$STUB_TMP/tinker_down"
+  run app_status
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "Coolify 4.7.12 (Coolify does not answer right now), its dashboard on https://c.example.com" ]
+}
+
+@test "app_restart_check needs Coolify's API, the status on port 80 and the login page on the dashboard's current domain, and no password" {
+  coolify_runs 4.7.10
+  unset VA_PASSWORD_FILE
+  app_restart_check
+  grep -qxF "c.example.com:443:127.0.0.1" "$CURL_ARGV"
+  grep -qxF "https://c.example.com/login" "$CURL_ARGV"
+  # A domain the customer set in Coolify's settings, over HTTPS or plain HTTP, on any port.
+  echo https://dash.example.net/ >"$STUB_TMP/fqdn_now"
+  app_restart_check
+  grep -qxF "dash.example.net:443:127.0.0.1" "$CURL_ARGV"
+  grep -qxF "https://dash.example.net/login" "$CURL_ARGV"
+  echo http://dash.example.net:8081 >"$STUB_TMP/fqdn_now"
+  app_restart_check
+  grep -qxF "dash.example.net:8081:127.0.0.1" "$CURL_ARGV"
+  grep -qxF "http://dash.example.net:8081/login" "$CURL_ARGV"
+  # No domain, or one that cannot be read: the server's own name.
+  : >"$CURL_ARGV"
+  echo '' >"$STUB_TMP/fqdn_now"
+  app_restart_check
+  grep -qxF "https://c.example.com/login" "$CURL_ARGV"
+  echo 'https://x.example.net; rm -rf /' >"$STUB_TMP/fqdn_now"
+  : >"$CURL_ARGV"
+  app_restart_check
+  grep -qxF "https://c.example.com/login" "$CURL_ARGV"
+  rm "$STUB_TMP/fqdn_now"
+  # Each part missing fails it.
+  rm "$STUB_TMP/coolify_up"
+  run app_restart_check
+  [ "$status" -ne 0 ]
+  : >"$STUB_TMP/coolify_up"
+  : >"$STUB_TMP/status_down"
+  run app_restart_check
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/status_down"
+  : >"$STUB_TMP/https_down"
+  run app_restart_check
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/https_down"
+  LOGIN_PAGE='<html>Coolify is starting</html>'
+  run app_restart_check
+  [ "$status" -ne 0 ]
 }
 
 @test "app_restart restarts Coolify's app and the status server, and says what keeps running" {
