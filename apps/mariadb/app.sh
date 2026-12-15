@@ -41,12 +41,14 @@
 # The account admin owns the database app the way MariaDB allows: it has no privilege on *.* at all
 # (no SUPER, FILE, SHUTDOWN, PROCESS, RELOAD, CREATE USER or any other server-wide one), and every
 # privilege on every database through the wildcard `%`, so it creates, uses and drops databases of
-# its own. The system schemas mysql and sys are taken out of that wildcard by a grant of their own
-# that holds only SHOW VIEW: MariaDB applies the most specific matching database grant alone, so
-# admin can neither read nor change the grant tables, nor replace sys's routines that root runs.
-# The grant option is on app alone: on the wildcard it would let admin hand `%`.* to another
-# account, which has no SHOW VIEW grant on mysql and sys to keep it out of them (checked on
-# 12.3.4). So admin grants other accounts rights on app; rights on other databases are given by
+# its own. MariaDB's own schemas are taken out of that wildcard by a grant of their own, a fence:
+# MariaDB applies the most specific matching database grant alone. mysql and sys get SHOW VIEW
+# only, so admin can neither read nor change the grant tables, nor replace sys's routines that root
+# runs. performance_schema takes no SHOW VIEW (ERROR 1044 on 12.3.4), so its fence is LOCK TABLES,
+# which reads and changes nothing there: without it admin could empty its setup tables or drop
+# the schema, and the drop outlives a restart (checked on 12.3.4). The grant option is on app
+# alone: on the wildcard it would let admin hand `%`.* to another account, which has no fences to
+# keep it out of MariaDB's schemas (checked on 12.3.4). So admin grants other accounts rights on app; rights on other databases are given by
 # root. admin cannot create accounts either: in MariaDB the CREATE USER privilege also lets its
 # holder ALTER, RENAME and DROP any account, root included (checked on 12.3.4), which would make
 # admin a superuser. root makes accounts and gives grants across databases, over SSH with
@@ -441,18 +443,22 @@ mariadb_socket_login() {
 #   - nothing on *.*;
 #   - ALL PRIVILEGES on every database through the wildcard `%`, without the grant option;
 #   - ALL PRIVILEGES WITH GRANT OPTION on app;
-#   - SHOW VIEW alone on mysql and on sys, more specific than `%`, so it is the only grant MariaDB
-#     applies to them (SHOW VIEW without SELECT shows nothing).
+#   - SHOW VIEW alone on mysql and on sys, and LOCK TABLES alone on performance_schema, more
+#     specific than `%`, so each is the only grant MariaDB applies to its schema (neither reads or
+#     changes anything there without SELECT).
+# The fences are given before the wildcard, so a session cut between two statements never leaves
+# `%` granted without them.
 mariadb_admin_sql() {
   cat <<'SQL'
 SET SESSION sql_log_bin = 0;
 CREATE DATABASE IF NOT EXISTS `app`;
 CREATE USER IF NOT EXISTS 'admin'@'%' IDENTIFIED VIA mysql_native_password USING 'invalid';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'admin'@'%';
-GRANT ALL PRIVILEGES ON `%`.* TO 'admin'@'%';
-GRANT ALL PRIVILEGES ON `app`.* TO 'admin'@'%' WITH GRANT OPTION;
 GRANT SHOW VIEW ON `mysql`.* TO 'admin'@'%';
 GRANT SHOW VIEW ON `sys`.* TO 'admin'@'%';
+GRANT LOCK TABLES ON `performance_schema`.* TO 'admin'@'%';
+GRANT ALL PRIVILEGES ON `%`.* TO 'admin'@'%';
+GRANT ALL PRIVILEGES ON `app`.* TO 'admin'@'%' WITH GRANT OPTION;
 SQL
 }
 

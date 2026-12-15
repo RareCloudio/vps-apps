@@ -960,11 +960,18 @@ setting_named() {
   [ "$(head -n 1 <<<"$acc")" = '--- root' ]
   grep -qxF 'CREATE DATABASE IF NOT EXISTS `app`;' <<<"$acc"
   grep -qxF "CREATE USER IF NOT EXISTS 'admin'@'%' IDENTIFIED VIA mysql_native_password USING 'invalid';" <<<"$acc"
-  grep -qxF "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'admin'@'%';" <<<"$acc"
-  grep -qxF "GRANT ALL PRIVILEGES ON \`%\`.* TO 'admin'@'%';" <<<"$acc"
-  grep -qxF "GRANT ALL PRIVILEGES ON \`app\`.* TO 'admin'@'%' WITH GRANT OPTION;" <<<"$acc"
-  grep -qxF "GRANT SHOW VIEW ON \`mysql\`.* TO 'admin'@'%';" <<<"$acc"
-  grep -qxF "GRANT SHOW VIEW ON \`sys\`.* TO 'admin'@'%';" <<<"$acc"
+  # The grants, in this order: everything taken back, then the three fences on MariaDB's own
+  # schemas, then the wildcard, then app. A session cut between two statements never leaves `%`
+  # granted without its fences. performance_schema takes no SHOW VIEW (ERROR 1044 on 12.3.4), so its
+  # fence is LOCK TABLES, which reads and changes nothing there.
+  diff <(sed -n '/^REVOKE ALL/,$p' <<<"$acc" | grep -E '^(REVOKE|GRANT) ') - <<'WANT'
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'admin'@'%';
+GRANT SHOW VIEW ON `mysql`.* TO 'admin'@'%';
+GRANT SHOW VIEW ON `sys`.* TO 'admin'@'%';
+GRANT LOCK TABLES ON `performance_schema`.* TO 'admin'@'%';
+GRANT ALL PRIVILEGES ON `%`.* TO 'admin'@'%';
+GRANT ALL PRIVILEGES ON `app`.* TO 'admin'@'%' WITH GRANT OPTION;
+WANT
   # The grant option on app alone: with it on the wildcard, admin could hand `%`.* to another
   # account, which has no SHOW VIEW rows to keep it out of mysql and sys.
   [ "$(grep -c 'WITH GRANT OPTION' "$DB/sql")" -eq 1 ]
@@ -972,8 +979,6 @@ setting_named() {
   # root), no SUPER, no FILE.
   refute_grep -qE "GRANT .* ON \*\.\*" "$DB/sql"
   refute_grep -qE 'CREATE USER ON|SUPER|FILE' <(grep '^GRANT' "$DB/sql")
-  # The REVOKE comes before the grants.
-  [ "$(grep -nF 'REVOKE ALL' <<<"$acc" | cut -d: -f1)" -lt "$(grep -nF 'GRANT ALL' <<<"$acc" | head -n 1 | cut -d: -f1)" ]
   # The password reached the client on stdin only, as an ALTER USER ... IDENTIFIED BY.
   grep -qxF "ALTER USER 'admin'@'%' IDENTIFIED BY '$pw';" "$DB/sql"
   [ "$(cat "$DB/admin_pw")" = "$pw" ]
