@@ -48,7 +48,7 @@ rc_load_env() {
     echo "rc: $(p /etc/vps-apps/app.env) is missing, no app is installed on this server" >&2
     exit 1
   fi
-  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner) ;; *)
+  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner | coolify) ;; *)
     echo "rc: $VA_ENV_FILE has no valid APP" >&2
     exit 1
     ;;
@@ -69,6 +69,10 @@ rc_load_env() {
 #   app_update_config        optional: write the app's config files once the new images are pulled
 #   app_update_check         optional: prove the app safe once updated, else leave it closed
 #   app_status               optional: print the app's own lines at the end of rc status (rc.d/status.sh)
+#   app_own_proxy            optional: 0 when the app's own proxy took 80 and 443 (rc.d/update.sh)
+#   app_self_update          optional: the app's own update, run by rc update (rc.d/update.sh)
+#   app_restart              optional: restart the app instead of compose stop and start (rc.d/restart.sh)
+#   app_logs [name]          optional: follow the app's logs instead of compose logs (rc.d/logs.sh)
 rc_load_app() {
   local app_sh
   rc_load_env

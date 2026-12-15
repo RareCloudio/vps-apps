@@ -20,6 +20,11 @@
 #                               writing <env>; fails when an image cannot be resolved. Without it, rc
 #                               update re-resolves the images (resolve_env_images in lib/images.sh)
 #   app_status                  optional: print the app's own lines at the end of rc status
+#   app_own_proxy               optional: 0 when the app took 80 and 443 from the base proxy with a
+#                               proxy of its own (coolify); rc update then leaves the base proxy alone
+#   app_self_update             optional: rc update's update of an app with its own update path
+#   app_restart                 optional: rc restart for an app whose containers are outside its stack
+#   app_logs [name]             optional: rc logs for an app whose containers are outside its stack
 # In site mode app the app's own caddy labels carry VA_HOST; the base Caddyfile has no block for it.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

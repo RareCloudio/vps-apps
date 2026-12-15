@@ -498,6 +498,18 @@ app_restart() {
   echo "Coolify's database, its proxy and the apps you deployed in it were not restarted"
 }
 
+# app_logs [name]: rc logs on a Coolify server, where Coolify's containers are not in the app's
+# compose stack. Without a name, Coolify's app container; with the name of one of Coolify's own
+# containers, that container; else a service of the status stack (status).
+app_logs() {
+  case "${1:-coolify}" in
+    coolify | coolify-db | coolify-redis | coolify-realtime | coolify-proxy | coolify-sentinel)
+      docker logs --tail 200 -f "${1:-coolify}"
+      ;;
+    *) app_compose logs --tail 200 -f "$1" ;;
+  esac
+}
+
 # coolify_version_newer <a> <b>: version a is newer than version b.
 coolify_version_newer() {
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]

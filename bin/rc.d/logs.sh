@@ -22,6 +22,11 @@ rc_logs() {
     echo "rc logs: container:<name> is only on a Docker server; rc logs <service> follows one of the app's services" >&2
     exit 2
   fi
+  if declare -F app_logs >/dev/null; then
+    # An app whose own containers are not in its compose stack (Coolify) follows them itself.
+    app_logs "$@"
+    return
+  fi
   rc_compose logs --tail 200 -f "$@"
 }
 
