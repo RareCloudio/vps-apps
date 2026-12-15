@@ -1152,12 +1152,15 @@ mariadb_open_port() {
 }
 
 # mariadb_root_accounts_sql: the root accounts, one row each as user@host=plugin, for a root session.
-# A + follows the plugin when the account takes another one too: IDENTIFIED VIA unix_socket OR
-# mysql_native_password keeps unix_socket as the plugin and puts the password in auth_or (checked on
-# 12.3.4), so the plugin alone would not show it.
+# A + follows the plugin when the account takes two plugins or more. Such an account keeps one of
+# them in plugin and lists them all in auth_or, with {} for the one in plugin, so the plugin alone
+# would not show the others: IDENTIFIED VIA unix_socket OR mysql_native_password keeps
+# mysql_native_password as the plugin, and unix_socket only in auth_or. ALTER USER back to one
+# plugin leaves auth_or as [{}], which is one plugin, so only two entries or more count (all checked
+# on 12.3.4).
 mariadb_root_accounts_sql() {
   cat <<'SQL'
-SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), IF(JSON_EXISTS(priv, '$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root';
+SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), IF(IFNULL(JSON_LENGTH(priv, '$.auth_or'), 0) > 1, '+', '')) FROM mysql.global_priv WHERE user = 'root';
 SQL
 }
 

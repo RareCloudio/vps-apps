@@ -1994,11 +1994,21 @@ $(mariadb_root_accounts_sql)" ]
 }
 
 @test "the root accounts are read with their plugin, and an alternative plugin shows" {
-  # One row per root account, user@host=plugin, with a + when the account takes another plugin too
-  # (auth_or: IDENTIFIED VIA unix_socket OR mysql_native_password keeps unix_socket as the plugin,
-  # checked on 12.3.4).
-  grep -qxF "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '\$.plugin'), IF(JSON_EXISTS(priv, '\$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root';" \
+  # One row per root account, user@host=plugin, with a + when the account takes two plugins or more.
+  # An account with several keeps one of them in plugin and lists them all in auth_or, with {} for
+  # the one in plugin; ALTER USER back to one plugin leaves auth_or as [{}]. So only an auth_or of
+  # two entries or more counts. On 12.3.4 this query gave:
+  #   unix_socket, made so:                                  root@localhost=unix_socket
+  #   mysql_native_password OR unix_socket, then ALTER USER
+  #     IDENTIFIED VIA unix_socket (auth_or [{}]):           root@localhost=unix_socket
+  #   mysql_native_password OR unix_socket (2 entries):      root@localhost=mysql_native_password+
+  #   unix_socket OR mysql_native_password (2 entries):      root@localhost=mysql_native_password+
+  #   three plugins (3 entries):                             root@localhost=mysql_native_password+
+  grep -qxF "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '\$.plugin'), IF(IFNULL(JSON_LENGTH(priv, '\$.auth_or'), 0) > 1, '+', '')) FROM mysql.global_priv WHERE user = 'root';" \
     <(mariadb_root_accounts_sql)
+  # The smoke test proves the same expression on the real server with three probe accounts.
+  grep -qF "IF(IFNULL(JSON_LENGTH(priv, '\$.auth_or'), 0) > 1, '+', '')" "$ROOT_DIR/tests/e2e/vps-smoke.sh"
+  refute_grep -qF 'JSON_EXISTS' "$APP_DIR/app.sh" "$ROOT_DIR/tests/e2e/vps-smoke.sh"
 }
 
 @test "app_expose refuses to open 3306 unless root is root@localhost by unix_socket alone, back on the setup file" {

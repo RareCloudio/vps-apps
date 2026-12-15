@@ -2739,7 +2739,23 @@ rc status 2>&1 | grep -qE '^TLS certificate: valid until [0-9]{4}-[0-9]{2}-[0-9]
   { echo "rc status does not show the certificate's date"; exit 1; }
 grep -qx '3306/tcp' /etc/vps-apps/open-ports || { echo "3306/tcp is not in /etc/vps-apps/open-ports"; exit 1; }
 [ "$(stat -c '%U %a' /root/vps-apps-credentials.txt)" = "root 600" ] || { echo "the credentials file is not root 0600"; exit 1; }
-roots="$(rc mariadb --batch --skip-column-names -e "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), IF(JSON_EXISTS(priv, '$.auth_or'), '+', '')) FROM mysql.global_priv WHERE user = 'root'" </dev/null 2>&1)" ||
+# The same expression as app.sh's mariadb_root_accounts_sql: + when an account takes two plugins
+# or more. First proved on three probe accounts, made and dropped here (localhost only, passwords
+# no client can send): one moved back to unix_socket alone, whose auth_or is left as [{}], and one
+# each with two and three plugins.
+plugins="IF(IFNULL(JSON_LENGTH(priv, '$.auth_or'), 0) > 1, '+', '')"
+probe="$(rc mariadb --batch --skip-column-names </dev/null 2>&1 -e "SET SESSION sql_log_bin = 0;
+DROP USER IF EXISTS 'vps_smoke_or1'@'localhost', 'vps_smoke_or2'@'localhost', 'vps_smoke_or3'@'localhost';
+CREATE USER 'vps_smoke_or1'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket;
+ALTER USER 'vps_smoke_or1'@'localhost' IDENTIFIED VIA unix_socket;
+CREATE USER 'vps_smoke_or2'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket;
+CREATE USER 'vps_smoke_or3'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket OR mysql_native_password USING 'invalid';
+SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), $plugins) FROM mysql.global_priv WHERE user LIKE 'vps\_smoke\_or_' ORDER BY user;
+DROP USER 'vps_smoke_or1'@'localhost', 'vps_smoke_or2'@'localhost', 'vps_smoke_or3'@'localhost';")" ||
+  { echo "rc mariadb failed on the probe accounts: $(head -c 200 <<<"$probe")"; exit 1; }
+[ "$probe" = "$(printf '%s\n' 'vps_smoke_or1@localhost=unix_socket' 'vps_smoke_or2@localhost=mysql_native_password+' 'vps_smoke_or3@localhost=mysql_native_password+')" ] ||
+  { echo "the root check's plugin test reads the probe accounts wrong: $(paste -sd' ' <<<"$probe" | head -c 300)"; exit 1; }
+roots="$(rc mariadb --batch --skip-column-names -e "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), $plugins) FROM mysql.global_priv WHERE user = 'root'" </dev/null 2>&1)" ||
   { echo "rc mariadb failed: $(head -c 200 <<<"$roots")"; exit 1; }
 [ "$roots" = 'root@localhost=unix_socket' ] || { echo "root is not root@localhost by unix_socket alone: $(head -c 200 <<<"$roots")"; exit 1; }
 echo ok
