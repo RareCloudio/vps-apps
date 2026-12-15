@@ -274,7 +274,10 @@ class Page(pagelib.Handler):
         out.append('<section><h2>On the server</h2><p class="hint">Over SSH, <code>rc mariadb</code> opens the '
                    "MariaDB client as <code>root</code>, which logs in only there, for what admin cannot do: making "
                    "another account, or giving an account rights on another database than <code>app</code>. "
-                   "admin can give an account rights on <code>app</code>.</p>"
+                   "admin can give an account rights on <code>app</code>. With <code>CREATE USER</code>, give "
+                   "a new account the host <code>'%'</code> or a client's IP address, not "
+                   "<code>localhost</code> or a host name: MariaDB matches a network connection by its IP "
+                   "address alone.</p>"
                    '</section>')
         if not busy:
             out.append('<section><h2>Make a new password</h2><p class="hint">The server makes it, puts it in '

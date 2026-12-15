@@ -289,6 +289,15 @@ class WhatItShows(MariadbPageTest):
         self.assertIn("rights on another database", html)
         self.assertIn("rights on <code>app</code>", html)
 
+    def test_the_hint_says_new_accounts_match_by_ip(self):
+        # skip_name_resolve: an account for localhost or a host name never matches a network client
+        # (checked on 12.3.4), so the page says which hosts to give a new account.
+        self.login()
+        _, html = self.page()
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "", html))
+        self.assertIn("give a new account the host '%' or a client's IP address, not localhost or a "
+                      "host name: MariaDB matches a network connection by its IP address alone.", text)
+
     def test_an_extra_domain_still_shows_the_server_name_the_certificate_is_for(self):
         self.login(host=EXTRA)
         _, html = self.page(host=EXTRA)
