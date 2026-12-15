@@ -258,18 +258,16 @@ VA_COOLIFY_SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/
 VA_COOLIFY_KEY_TYPE_RE='^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)$'
 VA_COOLIFY_KEY_DATA_RE='^[A-Za-z0-9+/=]+$'
 
-# VA_COOLIFY_SSH_KEY: Coolify's private key for this server, where its installer makes it (named
-# after the user it runs as, root here). Coolify's seeder stores it as the localhost server's key.
-VA_COOLIFY_SSH_KEY=/data/coolify/ssh/keys/id.root@host.docker.internal
-
-# coolify_ssh_pubkey: the type and base64 data of Coolify's own key ("ssh-ed25519 AAAA..."), from its
-# private key. Coolify's key is found by these, never by its comment: a key of the customer's may
-# have the comment coolify too.
+# coolify_ssh_pubkey: the type and base64 data ("ssh-ed25519 AAAA...") of the key Coolify logs in to
+# this server with: the private key of its localhost server (server 0), as Coolify keeps it in its
+# database. The file its installer makes does not stay: Coolify's first boot stores it in the
+# database and writes the keys directory again as ssh_key@<uuid>. Coolify's key is found by these
+# two words, never by its comment: a key of the customer's may have the comment coolify too. Fails
+# when Coolify does not answer or names no such key.
 coolify_ssh_pubkey() {
-  local k w
-  k="$(p "$VA_COOLIFY_SSH_KEY")"
-  [ -f "$k" ] || return 1
-  read -r -a w < <(ssh-keygen -y -f "$k" 2>/dev/null) || return 1
+  local w
+  # shellcheck disable=SC2016 # PHP code
+  read -r -a w <<<"$(coolify_php 'echo "VA:".\App\Models\Server::find(0)?->privateKey?->getPublicKey().PHP_EOL;')"
   [[ "${w[0]:-}" =~ $VA_COOLIFY_KEY_TYPE_RE ]] && [[ "${w[1]:-}" =~ $VA_COOLIFY_KEY_DATA_RE ]] || return 1
   printf '%s %s' "${w[0]}" "${w[1]}"
 }
@@ -372,7 +370,7 @@ coolify_restrict_ssh_key() {
   f="$(p /root/.ssh/authorized_keys)"
   [ -f "$f" ] || return 0
   if ! pub="$(coolify_ssh_pubkey)"; then
-    log "coolify: cannot read Coolify's SSH key from $(p "$VA_COOLIFY_SSH_KEY"), $f was not changed"
+    log "coolify: cannot read Coolify's SSH key (its localhost server's key) from Coolify, $f was not changed"
     return 1
   fi
   type="${pub%% *}"
@@ -415,9 +413,12 @@ coolify_restrict_ssh_key() {
 }
 
 # app_update_host: rc update limits Coolify's SSH key again, in case its installer added it again.
-# Without Coolify's key file there is no key of Coolify's to find, and nothing changes.
+# When Coolify cannot name its key, nothing changes: the install limited it already.
 app_update_host() {
-  [ -e "$(p "$VA_COOLIFY_SSH_KEY")" ] || return 0
+  if ! coolify_ssh_pubkey >/dev/null; then
+    log "coolify: Coolify did not name its SSH key, /root/.ssh/authorized_keys was not changed"
+    return 0
+  fi
   coolify_restrict_ssh_key
 }
 

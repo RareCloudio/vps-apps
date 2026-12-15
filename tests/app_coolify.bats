@@ -44,14 +44,17 @@ setup() {
   echo "rootpw=${ROOT_USER_PASSWORD:-} rootemail=${ROOT_USER_EMAIL:-}"
 } >>"$STUB_TMP/installer.log"
 mkdir -p "$VPS_APPS_ROOT/data/coolify/source" "$VPS_APPS_ROOT/data/coolify/proxy/dynamic"
-# Coolify's key, made and added the way the real installer (v4.7.10, lines 1074-1081) does it: the
-# private key under /data/coolify/ssh/keys, every authorized_keys line whose comment is coolify or
-# root@coolify deleted with its own sed, then the public key appended (cat id.pub >> authorized_keys).
-# STUB_TMP/coolify_key names a key pair the test made.
+# Coolify's key, made and added the way the real installer (v4.7.10, lines 1074-1081) does it:
+# every authorized_keys line whose comment is coolify or root@coolify deleted with its own sed, then
+# the public key appended (cat id.pub >> authorized_keys). The private key ends up where Coolify's
+# first boot leaves it: its seeders store id.root@host.docker.internal as the localhost server's key
+# and write the keys directory again from the database, as ssh_key@<uuid>, so the installer's file is
+# gone. STUB_TMP/coolify_key names a key pair the test made.
 if [ -e "$STUB_TMP/coolify_key" ]; then
   k="$(cat "$STUB_TMP/coolify_key")"
   mkdir -p "$VPS_APPS_ROOT/data/coolify/ssh/keys" "$VPS_APPS_ROOT/root/.ssh"
-  cp "$k" "$VPS_APPS_ROOT/data/coolify/ssh/keys/id.root@host.docker.internal"
+  cp "$k" "$VPS_APPS_ROOT/data/coolify/ssh/keys/ssh_key@stub"
+  echo "$k" >"$STUB_TMP/localhost_key"
   touch "$VPS_APPS_ROOT/root/.ssh/authorized_keys"
   sed -i -E "/[[:space:]](root@)?coolify[[:space:]]*$/d" "$VPS_APPS_ROOT/root/.ssh/authorized_keys"
   cat "$k.pub" >>"$VPS_APPS_ROOT/root/.ssh/authorized_keys"
@@ -198,6 +201,14 @@ stub_docker() {
       printf 'tinker %s\n' "${code:0:60}" >>"$STUB_TMP/docker.log"
       [ ! -e "$STUB_TMP/tinker_down" ] || return 1
       case "$code" in
+        *'privateKey?->getPublicKey()'*)
+          # The localhost server's key, as Coolify keeps it in its database.
+          if [ -e "$STUB_TMP/localhost_key" ] && [ ! -e "$STUB_TMP/no_localhost_key" ]; then
+            echo "VA:$(ssh-keygen -y -f "$(cat "$STUB_TMP/localhost_key")" | cut -d' ' -f1,2)"
+          else
+            echo 'VA:'
+          fi
+          ;;
         *'(string) instanceSettings()->fqdn'*)
           echo "VA:$(cat "$STUB_TMP/fqdn_now" 2>/dev/null || echo "https://$VA_HOST")"
           ;;
@@ -645,7 +656,7 @@ SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
 
 # keys: /root/.ssh/authorized_keys as Coolify's installer leaves it: the customer's key, Coolify's
 # key (comment coolify), and a key Coolify rotated in earlier (it copies the old line's options);
-# Coolify's private key where its installer leaves it.
+# Coolify names that key as its localhost server's (STUB_TMP/localhost_key, read by the docker stub).
 keys() {
   local d
   d="$(p /root/.ssh)"
@@ -654,8 +665,8 @@ keys() {
   ssh-keygen -q -t ed25519 -N '' -C customer -f "$BATS_TEST_TMPDIR/customer"
   ssh-keygen -q -t ed25519 -N '' -C coolify -f "$BATS_TEST_TMPDIR/coolify"
   ssh-keygen -q -t ed25519 -N '' -C 'cpk:abc:uuid' -f "$BATS_TEST_TMPDIR/rotated"
-  mkdir -p "$(p /data/coolify/ssh/keys)"
-  cp "$BATS_TEST_TMPDIR/coolify" "$(p /data/coolify/ssh/keys/id.root@host.docker.internal)"
+  stub_docker
+  echo "$BATS_TEST_TMPDIR/coolify" >"$STUB_TMP/localhost_key"
   {
     cat "$BATS_TEST_TMPDIR/customer.pub"
     cat "$BATS_TEST_TMPDIR/coolify.pub"
@@ -865,7 +876,7 @@ limited_lines() {
 @test "the install fails when Coolify's own key cannot be read, and rc update without that key changes nothing" {
   keys
   ak="$(p /root/.ssh/authorized_keys)"
-  rm "$(p /data/coolify/ssh/keys/id.root@host.docker.internal)"
+  : >"$STUB_TMP/no_localhost_key"
   cp "$ak" "$BATS_TEST_TMPDIR/before"
   run coolify_restrict_ssh_key
   [ "$status" -ne 0 ]

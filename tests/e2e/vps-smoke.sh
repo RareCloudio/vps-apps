@@ -2748,7 +2748,7 @@ docker logs coolify || unread "docker logs coolify"')"
   r="$(vscript <<'EOF'
 c=/root/vps-apps-credentials.txt
 [ ! -e "$c" ] || [ "$(stat -c '%U %a' "$c")" = "root 600" ] || { echo "$c is not root 0600"; exit 1; }
-pub="$(ssh-keygen -y -f /data/coolify/ssh/keys/id.root@host.docker.internal 2>/dev/null | awk 'NF >= 2 {print $1" "$2}')"
+pub="$(docker exec coolify php artisan tinker --execute 'echo "VA:".\App\Models\Server::find(0)?->privateKey?->getPublicKey().PHP_EOL;' 2>/dev/null | tr -d '\r' | sed -n 's/^VA://p' | tail -n 1 | awk 'NF >= 2 {print $1" "$2}')"
 [ -n "$pub" ] || { echo "cannot read Coolify's SSH key"; exit 1; }
 k="$(grep -F " $pub" /root/.ssh/authorized_keys)" || { echo "no Coolify key in authorized_keys"; exit 1; }
 o='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding '
