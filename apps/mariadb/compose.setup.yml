@@ -1,0 +1,11 @@
+# Before exposure: MariaDB runs with skip-networking (it opens no TCP port at all, only its socket
+# inside the container) and publishes no port, so the database and its account are made over the
+# socket before anyone else can reach it. No certificate is set: MariaDB 12.3 then makes a
+# self-signed one of its own at start, which nothing can reach while it listens on no TCP port. The
+# page joins no network but its default one, so the proxy cannot reach it either.
+services:
+  mariadb:
+    command:
+      - mariadbd
+      - --skip-networking
+      - --innodb-buffer-pool-size=${MARIADB_BUFFER_POOL:?MARIADB_BUFFER_POOL is not set}
