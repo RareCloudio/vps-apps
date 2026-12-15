@@ -1417,6 +1417,39 @@ leftovers() {
   [ "$status" -eq 1 ]
 }
 
+@test "a hook run through coolify_with_cleanup stops at its first failing command" {
+  mkdir -p "$DATA"
+  half() {
+    false
+    : >"$BATS_TEST_TMPDIR/went_on"
+  }
+  # Called as run_step calls a step, not through bats' run or in a condition: bash ignores set -e in
+  # everything a condition (||, &&, !, if) runs, subshells included.
+  set +e
+  coolify_with_cleanup half
+  st=$?
+  set -e
+  [ "$st" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/went_on" ]
+}
+
+@test "when the generated password cannot be saved, the step fails before Coolify gets it" {
+  installed
+  printf '%s' 'weakpassword' >"$PWF"
+  # /root cannot take the credentials file.
+  mkdir -p "$(p /root)"
+  chmod 555 "$(p /root)"
+  step() { app_create_admin "$PWF"; }
+  run run_step app_create_admin step
+  chmod 755 "$(p /root)"
+  [ "$status" -ne 0 ]
+  [ ! -e "$(p /var/lib/vps-apps/steps/app_create_admin.done)" ]
+  [ ! -e "$STUB_TMP/root_email" ]
+  refute_grep -q 'db:seed' "$STUB_TMP/docker.log"
+  [ ! -e "$(p /root/vps-apps-credentials.txt)" ]
+  [ -z "$(find "$DATA" -name '.admin-pw.*')" ]
+}
+
 @test "the whole install path leaves the password in no log, argument or file" {
   installed
   a_proxy

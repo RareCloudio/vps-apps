@@ -421,15 +421,26 @@ coolify_sweep_secrets() {
 # coolify_with_cleanup <function> [args...]: run a hook that writes such files, with none left before
 # or after it: the ones an interrupted run left are removed first, a TERM, INT or HUP removes them
 # before the hook dies (with the shell's usual status for that signal), and the caller's own traps
-# for those signals come back when it ends. Its status is the hook's.
+# for those signals come back when it ends. The hook runs in a subshell with set -e, as run_step
+# runs every step (lib/steps.sh), so its first failing command ends it. Its status is the hook's.
+# A caller that runs the hook in a condition (rc update's "! app_update_check") makes bash ignore
+# set -e all the same, so the hooks also end every write that matters with || return 1.
 coolify_with_cleanup() {
-  local rc=0 saved
+  local rc saved errexit=0
   saved="$(trap -p TERM INT HUP)"
   coolify_sweep_secrets
   trap 'coolify_sweep_secrets; exit 143' TERM
   trap 'coolify_sweep_secrets; exit 130' INT
   trap 'coolify_sweep_secrets; exit 129' HUP
-  "$@" || rc=$?
+  # Not "( ... ) || rc=$?": bash ignores set -e inside a command on the left of ||.
+  case $- in *e*) errexit=1 ;; esac
+  set +e
+  (
+    set -e
+    "$@"
+  )
+  rc=$?
+  [ "$errexit" = 0 ] || set -e
   trap - TERM INT HUP
   eval "$saved"
   coolify_sweep_secrets
@@ -509,23 +520,29 @@ coolify_password_ok() {
   ! [[ "$pw" =~ ^\".*\"$ || "$pw" =~ ^\'.*\'$ ]]
 }
 
-# coolify_fallback_password_file <file>: write a password that meets Coolify's rule into <file> and
-# keep it in /root/vps-apps-credentials.txt (mode 600). A retry reuses the one already there.
+# coolify_fallback_password_file <file>: write a password that meets Coolify's rule into <file>, kept
+# in /root/vps-apps-credentials.txt (mode 600) first: a password that could not be saved is never
+# used. A retry reuses the one already there. Fails when either file cannot be written.
 coolify_fallback_password_file() {
-  local cred
+  local cred pw hex
   cred="$(p /root/vps-apps-credentials.txt)"
   if [ -f "$cred" ]; then
-    sed -n 's/^Password: //p' "$cred" | head -n1 | tr -d '\n' >"$1"
+    sed -n 's/^Password: //p' "$cred" | head -n1 | tr -d '\n' >"$1" || return 1
   fi
   if [ ! -s "$1" ]; then
-    printf 'Rc9-%s' "$(openssl rand -hex 16)" >"$1"
+    hex="$(openssl rand -hex 16)" || return 1
+    [[ "$hex" =~ ^[0-9a-f]{32}$ ]] || return 1
+    pw="Rc9-$hex"
     (
       umask 077
-      mkdir -p "$(dirname "$cred")"
-      printf "Coolify admin login, generated because the password you chose does not meet Coolify's rules\nEmail: %s\nPassword: %s\n" \
-        "$VA_ADMIN_EMAIL" "$(cat "$1")" | write_atomic "$cred" 0600
-    )
+      mkdir -p "$(dirname "$cred")" &&
+        printf "Coolify admin login, generated because the password you chose does not meet Coolify's rules\nEmail: %s\nPassword: %s\n" \
+          "$VA_ADMIN_EMAIL" "$pw" | write_atomic "$cred" 0600
+    ) || { pw=""; return 1; }
+    printf '%s' "$pw" >"$1" || { pw=""; return 1; }
+    pw=""
   fi
+  [ -s "$1" ]
 }
 
 # coolify_seed_root <password file>: Coolify's RootUserSeeder, with the admin email and the password
@@ -568,18 +585,18 @@ coolify_create_admin() {
   chmod 600 "$tmp" || return 1
   if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
     log "coolify: a generated password is already in /root/vps-apps-credentials.txt, using it"
-    coolify_fallback_password_file "$tmp"
+    coolify_fallback_password_file "$tmp" || return 1
     pwfile="$tmp"
   elif ! coolify_password_ok "$pwfile"; then
     log "coolify: the chosen password does not meet Coolify's rule, using a generated one"
-    coolify_fallback_password_file "$tmp"
+    coolify_fallback_password_file "$tmp" || return 1
     pwfile="$tmp"
   fi
   if coolify_wait_api; then
     coolify_seed_root "$pwfile" || rc=$?
     if [ "$rc" -eq 2 ] && [ "$pwfile" != "$tmp" ]; then
       log "coolify: Coolify refused the chosen password, using a generated one"
-      coolify_fallback_password_file "$tmp"
+      coolify_fallback_password_file "$tmp" || return 1
       pwfile="$tmp"
       rc=0
       coolify_seed_root "$pwfile" || rc=$?
@@ -708,7 +725,7 @@ coolify_expose() {
   if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
     tmp="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")" || return 1
     chmod 600 "$tmp"
-    coolify_fallback_password_file "$tmp"
+    coolify_fallback_password_file "$tmp" || return 1
     pwf="$tmp"
   fi
   if [ ! -s "$pwf" ] || ! coolify_login_ok "$pwf"; then
@@ -729,7 +746,7 @@ coolify_expose() {
     coolify_give_back_web_ports
     return 1
   fi
-  : >"$(app_data_dir)/exposed"
+  : >"$(app_data_dir)/exposed" || return 1
   set_site_mode app
 }
 
