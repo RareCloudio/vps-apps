@@ -745,6 +745,31 @@ keys() {
   [ "$(stat -c %a "$(p /root/keys/ak)")" = 644 ]
 }
 
+@test "a symlinked authorized_keys keeps its target's owner and group, and its mode" {
+  keys
+  d="$(p /root/.ssh)"
+  mkdir -p "$(p /home/ops/.ssh)"
+  mv "$d/authorized_keys" "$(p /home/ops/.ssh/authorized_keys)"
+  ln -s "$(p /home/ops/.ssh/authorized_keys)" "$d/authorized_keys"
+  t="$(p /home/ops/.ssh/authorized_keys)"
+  chmod 640 "$t"
+  # A group of ours other than our primary one stands in for the owner's group (only root can give a
+  # file to another user); when there is none, the chown call itself is what the test checks.
+  g="$(id -G | tr ' ' '\n' | grep -vx "$(id -g)" | head -n 1 || true)"
+  [ -z "$g" ] || chgrp "$g" "$t"
+  owner="$(stat -c %u:%g "$t")"
+  chown() {
+    printf '%s\n' "$*" >>"$STUB_TMP/chown.log"
+    command chown "$@"
+  }
+  coolify_restrict_ssh_key
+  [ -L "$d/authorized_keys" ]
+  [ "$(sed -n 2p "$t")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/coolify.pub")" ]
+  [ "$(stat -c %u:%g "$t")" = "$owner" ]
+  [ "$(stat -c %a "$t")" = 640 ]
+  grep -qE "^$owner $(p /home/ops/.ssh)/\.authorized_keys\." "$STUB_TMP/chown.log"
+}
+
 @test "once limited, Coolify's key does not count as the customer's key for turning password login off" {
   # shellcheck source=../base/70-ssh.sh
   . "$ROOT_DIR/base/70-ssh.sh"

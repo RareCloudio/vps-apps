@@ -272,12 +272,12 @@ coolify_ssh_newline() {
 # from the internet. The customer's lines stay byte for byte, and comment lines are skipped. A line
 # where another key comes before Coolify's (two keys joined on one line) is never rewritten, since
 # that would drop the customer's key: the function fails and says so. The file (the target, when it
-# is a symlink) is rewritten by a rename with its own mode, never a wider one (no group or world
-# write; 600 when the mode cannot be read), and only when a line changes, so a second run writes
-# nothing. A key Coolify rotates in later copies the options of the line it replaces (Coolify's
+# is a symlink) is rewritten by a rename with its own owner and group and its own mode, never a
+# wider one (no group or world write; 600 when the mode cannot be read), and only when a line
+# changes, so a second run writes nothing. A key Coolify rotates in later copies the options of the line it replaces (Coolify's
 # AuthorizedKeys::add), so it stays limited.
 coolify_restrict_ssh_key() {
-  local f target tmp line prefix key mode changed=no joined=no
+  local f target tmp line prefix key mode owner changed=no joined=no
   f="$(p /root/.ssh/authorized_keys)"
   [ -f "$f" ] || return 0
   target="$(readlink -f "$f")" || return 1
@@ -309,7 +309,8 @@ coolify_restrict_ssh_key() {
   mode="$(stat -Lc %a "$f" 2>/dev/null)" || mode=600
   [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=600
   mode="$(printf '%o' $((8#$mode & 8#755)))"
-  if ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
+  owner="$(stat -Lc %u:%g "$f")" || { rm -f "$tmp"; return 1; }
+  if ! chown "$owner" "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
     rm -f "$tmp"
     return 1
   fi
