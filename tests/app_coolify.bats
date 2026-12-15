@@ -49,6 +49,10 @@ printf 'APP_ID=x\nLATEST_IMAGE=%s\n' "$1" >"$VPS_APPS_ROOT/data/coolify/source/.
 exit "$(cat "$STUB_TMP/installer_rc" 2>/dev/null || echo 0)"
 SH
   VA_COOLIFY_INSTALLER_SHA256="$(sha256sum <"$INSTALLER_BODY" | cut -d' ' -f1)"
+  # Docker's settings and the firewall's DOCKER-USER rules, as the base steps leave them.
+  mkdir -p "$(p /etc/docker)" "$(p /etc/vps-apps)"
+  cp "$ROOT_DIR/base/files/daemon.json" "$(p /etc/docker/daemon.json)"
+  printf '*filter\n:DOCKER-USER - [0:0]\n-A DOCKER-USER -i eth0 -j DROP\n-A DOCKER-USER -j RETURN\nCOMMIT\n' >"$(p /etc/vps-apps/docker-user.v4)"
 }
 
 LOGIN_PAGE='<form action="/login" method="POST"><input type="hidden" name="_token" value="tok123" autocomplete="off"><input type="password" name="password"></form>'
@@ -61,7 +65,8 @@ LOGIN_PAGE='<form action="/login" method="POST"><input type="hidden" name="_toke
 #     password the seeder stored (STUB_TMP/root_pw), else to /login;
 #   - GET /register is a 302 to /login, and a POST 403, unless STUB_TMP/signup_open exists (the
 #     GET shows the form also when STUB_TMP/register_page_open exists, the setting off);
-#   - http://127.0.0.1/.well-known/app-status answers unless STUB_TMP/status_down exists;
+#   - http://127.0.0.1/.well-known/app-status answers unless STUB_TMP/status_down exists, or
+#     STUB_TMP/status_down_until_restart until the base proxy is restarted;
 #   - https://<host>/login answers LOGIN_PAGE (with --resolve), unless STUB_TMP/https_down exists;
 #   - versions.json prints STUB_TMP/versions_json.
 stub_curl() {
@@ -117,6 +122,7 @@ stub_curl() {
         ;;
       http://127.0.0.1/.well-known/app-status)
         [ ! -e "$STUB_TMP/status_down" ] || return 7
+        [ ! -e "$STUB_TMP/status_down_until_restart" ] || return 7
         ;;
       "https://$VA_HOST/login")
         [ ! -e "$STUB_TMP/https_down" ] || return 60
@@ -254,6 +260,11 @@ stub_docker() {
       [ ! -e "$STUB_TMP/pull_fail" ]
       return
     fi
+    if [ "${1:-}" = compose ] && [[ "$*" == *"/opt/vps-apps-data/proxy/compose.yml "* ]] && [ "${*: -1}" = restart ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      rm -f "$STUB_TMP/status_down_until_restart"
+      return 0
+    fi
     if [ "${1:-}" = compose ] && [[ "$*" == *"/opt/vps-apps-data/proxy/compose.yml "* ]] && [ "${*: -2}" = "up -d" ]; then
       echo "base-proxy-up mode=$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" >>"$STUB_TMP/coolify.log"
     fi
@@ -323,6 +334,105 @@ a_proxy() {
   run app_prepare
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/coolify-install.sh" ]
+}
+
+# --- Docker's address pools -------------------------------------------------------------------
+
+POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
+
+@test "app_prepare gives Docker address pools in the private ranges Coolify's key accepts, before Coolify, once" {
+  stub_curl
+  sed 's/-A DOCKER-USER -i eth0/-A DOCKER-USER -i ens3/' "$(p /etc/vps-apps/docker-user.v4)" >"$(p /etc/vps-apps/docker-user.v6)"
+  app_prepare
+  dj="$(p /etc/docker/daemon.json)"
+  jq -e --argjson p "$POOLS" '."default-address-pools" == $p' "$dj"
+  # The rest of the base settings stays.
+  jq -e '."live-restore" == true and ."firewall-backend" == "iptables" and ."log-opts"."max-size" == "10m"' "$dj"
+  [ "$(stat -c %a "$dj")" = 644 ]
+  [ "$(grep -cx 'restart docker' "$STUB_TMP/systemctl.log")" -eq 1 ]
+  # The firewall's drop rule is checked once Docker is back, on both layers.
+  grep -qx 'iptables -w -C DOCKER-USER -i eth0 -j DROP' "$STUB_TMP/fw.log"
+  grep -qx 'ip6tables -w -C DOCKER-USER -i ens3 -j DROP' "$STUB_TMP/fw.log"
+  grep -q "coolify: Docker's address pools set" "$(p /var/log/vps-apps-install.log)"
+  # Every range Docker can give a network is one Coolify's SSH key accepts.
+  grep -qF '172.16.0.0/12' <<<"$VA_COOLIFY_SSH_OPTS"
+  grep -qF '192.168.0.0/16' <<<"$VA_COOLIFY_SSH_OPTS"
+  app_prepare
+  [ "$(grep -cx 'restart docker' "$STUB_TMP/systemctl.log")" -eq 1 ]
+}
+
+@test "app_prepare leaves Docker alone when it has address pools already, or once Coolify is installed" {
+  stub_curl
+  dj="$(p /etc/docker/daemon.json)"
+  jq '. + {"default-address-pools": [{"base": "10.10.0.0/16", "size": 24}]}' "$ROOT_DIR/base/files/daemon.json" >"$dj"
+  cp "$dj" "$BATS_TEST_TMPDIR/theirs"
+  app_prepare
+  cmp "$dj" "$BATS_TEST_TMPDIR/theirs"
+  cp "$ROOT_DIR/base/files/daemon.json" "$dj"
+  mkdir -p "$SRC"
+  app_prepare
+  cmp "$dj" "$ROOT_DIR/base/files/daemon.json"
+  refute_grep -q 'restart docker' "$STUB_TMP/systemctl.log"
+}
+
+@test "app_prepare puts the firewall rules back when Docker's restart dropped them, and fails when they stay away" {
+  stub_curl
+  iptables() {
+    printf 'iptables %s\n' "$*" >>"$STUB_TMP/fw.log"
+    [[ " $* " != *" -C "* ]] || [ -e "$STUB_TMP/rules_back" ]
+  }
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    if [ "$*" = "restart vps-apps-docker-user.service" ] && [ ! -e "$STUB_TMP/rules_stay_away" ]; then
+      : >"$STUB_TMP/rules_back"
+    fi
+  }
+  : >"$STUB_TMP/rules_stay_away"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  grep -q "coolify: the firewall's DOCKER-USER rules are not back after Docker's restart" "$(p /var/log/vps-apps-install.log)"
+  [ ! -e "$DATA/coolify-install.sh" ]
+  rm "$STUB_TMP/rules_stay_away"
+  cp "$ROOT_DIR/base/files/daemon.json" "$(p /etc/docker/daemon.json)"
+  app_prepare
+  grep -qx 'restart vps-apps-docker-user.service' "$STUB_TMP/systemctl.log"
+}
+
+@test "app_prepare fails, changing nothing, on a daemon.json it cannot read, and when the base proxy does not serve after the restart" {
+  stub_curl
+  dj="$(p /etc/docker/daemon.json)"
+  echo '{ not json' >"$dj"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ "$(cat "$dj")" = '{ not json' ]
+  refute_grep -q 'restart docker' "$STUB_TMP/systemctl.log"
+  cp "$ROOT_DIR/base/files/daemon.json" "$dj"
+  : >"$STUB_TMP/status_down"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/coolify-install.sh" ]
+  grep -q "coolify: the base proxy does not serve after Docker's restart" "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "app_prepare restarts the base proxy once when it does not serve after Docker's restart" {
+  stub_curl
+  stub_docker
+  a_proxy
+  : >"$STUB_TMP/status_down_until_restart"
+  app_prepare
+  grep -qE 'proxy/compose\.yml --env-file .*/proxy/\.env restart$' "$STUB_TMP/docker.log"
+  [ -e "$DATA/coolify-install.sh" ]
+}
+
+@test "rc update never restarts Docker" {
+  coolify_runs 4.7.10
+  mkdir -p "$DATA"
+  stable 4.7.11
+  app_update_host
+  app_self_update
+  app_update_check
+  refute_grep -q docker "$STUB_TMP/systemctl.log"
+  ! jq -e 'has("default-address-pools")' "$(p /etc/docker/daemon.json)"
 }
 
 @test "the .env is mode 600, carries the pinned status image and its ref, and a second run keeps it byte-identical" {

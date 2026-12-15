@@ -106,11 +106,68 @@ coolify_fetch_installer() {
   chmod 600 "$tmp" && mv -f "$tmp" "$1"
 }
 
-# app_prepare: the status server's Caddyfile, Coolify's installer (checked), and the .env, created
-# once, mode 0600: a re-run keeps it, so the pinned digest stays. There is no secret to generate here:
-# Coolify's installer makes its own (its APP_KEY, database and Redis passwords) on this server.
+# The address pools Docker gives Coolify's networks (coolify_docker_pools): the private ranges Docker
+# itself uses by default, all inside the ranges Coolify's SSH key accepts (VA_COOLIFY_SSH_OPTS).
+VA_COOLIFY_DOCKER_POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
+
+# coolify_docker_user_back: the firewall's DOCKER-USER drop rule (base/50-firewall.sh) is loaded
+# again, on IPv4 and, when the firewall has an IPv6 file, on IPv6. Its unit is PartOf docker.service,
+# so a restart of Docker reloads it; when a rule is still missing, the unit is restarted once more.
+coolify_docker_user_back() {
+  local f cmd rule tries
+  for f in docker-user.v4:iptables docker-user.v6:ip6tables; do
+    cmd="${f#*:}"
+    f="$(p "/etc/vps-apps/${f%%:*}")"
+    [ -f "$f" ] || continue
+    rule="$(grep -m1 -E '^-A DOCKER-USER -i [^ ]+ -j DROP$' "$f")" || return 1
+    for tries in 1 2; do
+      # shellcheck disable=SC2086 # the rule is split into iptables arguments on purpose
+      "$cmd" -w ${rule/#-A /-C } 2>/dev/null && continue 2
+      [ "$tries" -eq 2 ] || systemctl restart vps-apps-docker-user.service || true
+    done
+    return 1
+  done
+}
+
+# coolify_docker_pools: only before Coolify is installed (no /data/coolify/source yet) and when
+# Docker has no address pools set: the pools above merged into /etc/docker/daemon.json, the rest of
+# it kept, and Docker restarted (its live-restore keeps the base proxy running). Without them,
+# Coolify's installer would set 10.0.0.0/8 for every network on the server. Then the firewall's
+# DOCKER-USER rules must be back, and the base proxy must serve again (restarted once if it does not:
+# a retry of the step would not come back here). rc update never comes here.
+coolify_docker_pools() {
+  local f merged
+  f="$(p /etc/docker/daemon.json)"
+  [ ! -d "$(p /data/coolify/source)" ] || return 0
+  if [ -f "$f" ]; then
+    if ! merged="$(jq --argjson pools "$VA_COOLIFY_DOCKER_POOLS" 'if has("default-address-pools") then empty else . + {"default-address-pools": $pools} end' "$f" 2>/dev/null)"; then
+      log "coolify: cannot read $f, Docker's address pools are not set"
+      return 1
+    fi
+  else
+    merged="$(jq -n --argjson pools "$VA_COOLIFY_DOCKER_POOLS" '{"default-address-pools": $pools}')" || return 1
+  fi
+  [ -n "$merged" ] || return 0
+  printf '%s\n' "$merged" | write_atomic "$f" 0644 || return 1
+  log "coolify: Docker's address pools set to $VA_COOLIFY_DOCKER_POOLS, restarting Docker"
+  systemctl restart docker || return 1
+  if ! coolify_docker_user_back; then
+    log "coolify: the firewall's DOCKER-USER rules are not back after Docker's restart"
+    return 1
+  fi
+  if ! proxy_wait_serving && ! { proxy_compose restart && proxy_wait_serving; }; then
+    log "coolify: the base proxy does not serve after Docker's restart"
+    return 1
+  fi
+}
+
+# app_prepare: Docker's address pools (coolify_docker_pools), the status server's Caddyfile,
+# Coolify's installer (checked), and the .env, created once, mode 0600: a re-run keeps it, so the
+# pinned digest stays. There is no secret to generate here: Coolify's installer makes its own (its
+# APP_KEY, database and Redis passwords) on this server.
 app_prepare() {
   local data image
+  coolify_docker_pools || return 1
   data="$(app_data_dir)"
   mkdir -p "$data"
   write_atomic "$data/status.Caddyfile" 0644 <"$VA_APP_DIR/status.Caddyfile"
