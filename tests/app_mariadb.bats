@@ -3098,12 +3098,14 @@ unit_files() {
   grep -qF ' --ssl-verify-server-cert ' "$STUB_TMP/docker.log"
 }
 
-# The answers libpq gives before any password when TLS cannot be trusted or is not there: a
-# certificate that does not verify, one for another name, and a server without TLS.
+# The answers the mariadb client gives before any password when TLS cannot be trusted or is not
+# there, as the 12.3.4 client prints them with --ssl-verify-server-cert and --ssl-ca: a certificate
+# no CA in the bundle issued, one for another name, an expired one, and a server without TLS.
 TLS_ERRORS=(
-  'SSL error: certificate verify failed'
-  'server certificate for "other.example.com" does not match host name "db.example.com"'
-  'server does not support SSL, but SSL was required'
+  'ERROR 2026 (HY000): TLS/SSL error: unable to get local issuer certificate'
+  'ERROR 2026 (HY000): TLS/SSL error: Hostname verification failed'
+  'ERROR 2026 (HY000): TLS/SSL error: certificate has expired'
+  'ERROR 2026 (HY000): TLS/SSL error: SSL is required, but the server does not support it'
 )
 
 @test "app_update_check and app_restart_check fail on every TLS error before the password, with the recorded password and with one the customer set" {
@@ -3139,7 +3141,7 @@ TLS_ERRORS=(
   app_expose
   fake_https
   export VA_PAGE_CHECK_TRIES=3 VA_PAGE_CHECK_INTERVAL=0
-  printf 'SSL error: certificate verify failed\n' >"$NET/tls_badcert"
+  printf '%s\n' 'ERROR 2026 (HY000): TLS/SSL error: unable to get local issuer certificate' >"$NET/tls_badcert"
   : >"$STUB_TMP/docker.log"
   run app_update_check
   [ "$status" -ne 0 ]
