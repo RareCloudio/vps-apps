@@ -2665,6 +2665,21 @@ cl_proxies_ok() {
     { REASON="the base proxy runs next to Coolify's"; return 1; }
 }
 
+# cl_dashboard_opens: with the session in JAR, the dashboard answers 200, or sends the owner to the
+# onboarding page Coolify shows after the first login (on the same name) and that page answers 200;
+# REASON says what is wrong.
+cl_dashboard_opens() {
+  local out
+  out="$(cl_req GET /)"
+  case "$out" in
+    "200 "*) return 0 ;;
+    "302 https://$HOST/onboarding") ;;
+    *) REASON="the dashboard answered '$out' after the login"; return 1 ;;
+  esac
+  out="$(cl_req GET /onboarding)"
+  [ "${out%% *}" = 200 ] || { REASON="Coolify's onboarding page answered '$out' after the login"; return 1; }
+}
+
 # cl_login_works: the owner email still logs in through HTTPS and the dashboard opens.
 cl_login_works() {
   local pwf="$TMP/app.pw" out
@@ -2675,9 +2690,8 @@ cl_login_works() {
     "302 https://$HOST"*) ;;
     *) REASON="the login as $OWNER_EMAIL answered '$out'"; return 1 ;;
   esac
-  out="$(cl_req GET /)"
+  cl_dashboard_opens || { rm -f "$JAR"; return 1; }
   rm -f "$JAR"
-  [ "${out%% *}" = 200 ] || { REASON="the dashboard answered '$out' after the login"; return 1; }
 }
 
 check_24_coolify() {
@@ -2724,8 +2738,7 @@ check_24_coolify() {
     "302 https://$HOST"*) ;;
     *) fail "the login as $OWNER_EMAIL answered '$out'"; return 1 ;;
   esac
-  out="$(cl_req GET /)"
-  [ "${out%% *}" = 200 ] || { fail "the dashboard answered '$out' after the login"; return 1; }
+  cl_dashboard_opens || { rm -f "$pat"; fail "$REASON"; return 1; }
   rm -f "$JAR"
   say "coolify: 8000, 6001, 6002 and 8080 are closed from outside, on ${TARGETS[*]}"
   # Positive control: 22 answers on every target, so a closed answer means the firewall.

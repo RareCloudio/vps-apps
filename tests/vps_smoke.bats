@@ -184,3 +184,33 @@ logs_of vps-apps-qdrant page'
   grep -qF 'ip6tables -w -S DOCKER-USER' <<<"$body"
   grep -qF '[ -e /etc/vps-apps/docker-user.v6 ]' <<<"$body"
 }
+
+@test "check 24 counts Coolify's dashboard as open on 200, and on the onboarding page Coolify shows after the first login" {
+  eval "$(sed -n '/^cl_dashboard_opens() {/,/^}/p' "$SMOKE")"
+  declare -F cl_dashboard_opens
+  HOST=h.example
+  cl_req() {
+    case "$2" in
+      /) printf '%s' "$ROOT_ANSWER" ;;
+      /onboarding) printf '%s' "$ONBOARDING_ANSWER" ;;
+      *) printf 000 ;;
+    esac
+  }
+  ROOT_ANSWER='200 '
+  cl_dashboard_opens
+  ROOT_ANSWER='302 https://h.example/onboarding'
+  ONBOARDING_ANSWER='200 '
+  cl_dashboard_opens
+  # The onboarding page itself sends the visitor back to the login page: not logged in.
+  ONBOARDING_ANSWER='302 https://h.example/login'
+  run cl_dashboard_opens
+  [ "$status" -ne 0 ]
+  ONBOARDING_ANSWER='200 '
+  for ROOT_ANSWER in '302 https://h.example/login' '302 https://other.example/onboarding' '500 ' '000'; do
+    run cl_dashboard_opens
+    [ "$status" -ne 0 ]
+  done
+  # Both places that open the dashboard after a login use it.
+  grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
+  grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^cl_login_works() {/,/^}/p' "$SMOKE")"
+}
