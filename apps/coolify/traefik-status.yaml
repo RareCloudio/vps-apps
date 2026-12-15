@@ -1,0 +1,18 @@
+# Written by vps-apps into Coolify's Traefik configuration (/data/coolify/proxy/dynamic). Hosting
+# platforms read the install status over plain HTTP on the server's IP, at both of its paths, at any
+# time. On a Coolify server Traefik owns port 80, so this route sends those two paths, for every host
+# name, to the vps-apps status server (apps/coolify/status.Caddyfile). Its priority puts it ahead of
+# the routes Coolify writes for the dashboard and the apps deployed in it; nothing else goes there.
+http:
+  routers:
+    vps-apps-status:
+      entryPoints:
+        - http
+      rule: "Path(`/.well-known/app-status`) || Path(`/.well-known/rarecloud-app-status`)"
+      priority: 1000000
+      service: vps-apps-status
+  services:
+    vps-apps-status:
+      loadBalancer:
+        servers:
+          - url: "http://vps-apps-status:8080"

@@ -1,0 +1,558 @@
+#!/usr/bin/env bash
+# The "coolify" app: Coolify 4, a self-hosted PaaS (apps from Git or Docker Compose, and hundreds of
+# one-click services, each with its own HTTPS). Sourced by install.sh and by rc, never executed. It
+# implements the hook contract described in apps/docker/app.sh, with two hooks of its own:
+# app_own_proxy (Coolify's Traefik owns ports 80 and 443, so the base proxy steps aside once the
+# dashboard is exposed) and app_self_update (rc update runs Coolify's own upgrade).
+#
+# Coolify is installed by its own installer, the scripts/install.sh of the pinned release, downloaded
+# from Coolify's repository at that release's tag and checked against the sha256 below before it
+# runs (never piped from the network into a shell). It brings Coolify's app, PostgreSQL and Redis
+# up from /data/coolify/source, and starts Coolify's proxy, Traefik, itself.
+#
+# The order that matters:
+#   1. The base proxy (Caddy) holds ports 80 and 443 through the whole install, so the status file
+#      is served on port 80 from the first minute and the installing page on https://<host>. While it
+#      does, the Traefik Coolify tries to start at its first boot cannot bind them, and nothing of
+#      Coolify is on the web. Coolify's own ports (8000 for the dashboard over plain HTTP, 6001 and
+#      6002 for its realtime server, 8080 for Traefik) are published by Docker on every address, and
+#      the firewall drops them from the outside (DOCKER-USER, base/50-firewall.sh) until rc port
+#      opens one; the hooks below reach the dashboard on 127.0.0.1:8000.
+#   2. app_create_admin makes the root user with Coolify's own seeder (RootUserSeeder, the one
+#      Coolify's installer runs), its email and password given in the environment of that one
+#      docker exec: the password is in no file, no .env, no container environment, no argument and
+#      no log. Then sign-up is turned off in Coolify's instance settings, and a login over loopback
+#      proves the password opens the account.
+#   3. app_expose refuses unless the root user is the only account and has the admin email, sign-up
+#      is refused (the registration page sends a visitor to the login page and a registration post
+#      answers 403), and the password logs in. Only then does it set Coolify's instance domain to
+#      https://<host> (which writes the dashboard's Traefik route with a Let's Encrypt certificate),
+#      stop the base proxy and start Coolify's Traefik on 80 and 443, with a route of ours that keeps
+#      the status file on port 80 (traefik-status.yaml). A failure there puts the base proxy back and
+#      shows the failed page.
+
+VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The pinned Coolify release: the stable version in https://cdn.coollabs.io/coolify/versions.json on
+# 15 Dec 2026. Its installer takes the version as its first argument. After the install, Coolify
+# updates itself (its auto-update is on), and rc update runs its upgrade at once (app_self_update).
+VA_COOLIFY_VERSION="4.7.10"
+VA_COOLIFY_INSTALLER_URL="https://raw.githubusercontent.com/coollabsio/coolify/v${VA_COOLIFY_VERSION}/scripts/install.sh"
+VA_COOLIFY_INSTALLER_SHA256="e882a112d2273794fc25672737ccc1ee8a52079e6a864b503593ca7214324b3a"
+# Where Coolify publishes its stable version (the file its own installer and updater read).
+VA_COOLIFY_VERSIONS_URL="https://cdn.coollabs.io/coolify/versions.json"
+# The dashboard on loopback: Coolify publishes it on port 8000, which the firewall keeps closed.
+VA_COOLIFY_URL="http://127.0.0.1:8000"
+# The status server's image (compose.yml): Caddy 2, the same image the Docker server's landing page
+# uses. rc update re-resolves the tag.
+VA_COOLIFY_STATUS_IMAGE_REF="caddy:2-alpine"
+
+app_data_dir() {
+  p /opt/vps-apps-data/coolify
+}
+
+app_compose_files() {
+  printf '%s\n' "$VA_APP_DIR/compose.yml"
+}
+
+# app_compose <docker compose args...>
+app_compose() {
+  compose_run "$(app_data_dir)/.env" "$@"
+}
+
+# app_own_proxy: Coolify's Traefik owns ports 80 and 443 once the dashboard is exposed, so rc update
+# leaves the base proxy stopped (bin/rc.d/update.sh).
+app_own_proxy() {
+  return 0
+}
+
+# coolify_source <file>: a path in Coolify's own directory.
+coolify_source() {
+  p "/data/coolify/source/$1"
+}
+
+coolify_dynamic_dir() {
+  p /data/coolify/proxy/dynamic
+}
+
+# coolify_installer_ok <file>: the file is Coolify's installer of the pinned release, byte for byte.
+coolify_installer_ok() {
+  [ -f "$1" ] && [ "$(sha256sum <"$1" | cut -d' ' -f1)" = "$VA_COOLIFY_INSTALLER_SHA256" ]
+}
+
+# coolify_fetch_installer <dest>: download the pinned installer next to <dest>, check its sha256 and
+# only then move it into place (0600). A download that does not match is removed.
+coolify_fetch_installer() {
+  local tmp
+  tmp="$(mktemp "$(dirname "$1")/.installer.XXXXXX")" || return 1
+  if ! curl -fsSL --max-time 120 -o "$tmp" "$VA_COOLIFY_INSTALLER_URL"; then
+    rm -f "$tmp"
+    log "coolify: cannot download $VA_COOLIFY_INSTALLER_URL"
+    return 1
+  fi
+  if ! coolify_installer_ok "$tmp"; then
+    rm -f "$tmp"
+    log "coolify: $VA_COOLIFY_INSTALLER_URL does not have the pinned sha256, not used"
+    return 1
+  fi
+  chmod 600 "$tmp" && mv -f "$tmp" "$1"
+}
+
+# app_prepare: the status server's Caddyfile, Coolify's installer (checked), and the .env, created
+# once, mode 0600: a re-run keeps it, so the pinned digest stays. There is no secret to generate here:
+# Coolify's installer makes its own (its APP_KEY, database and Redis passwords) on this server.
+app_prepare() {
+  local data image
+  data="$(app_data_dir)"
+  mkdir -p "$data"
+  write_atomic "$data/status.Caddyfile" 0644 <"$VA_APP_DIR/status.Caddyfile"
+  coolify_installer_ok "$data/coolify-install.sh" || coolify_fetch_installer "$data/coolify-install.sh" || return 1
+  [ ! -f "$data/.env" ] || return 0
+  image="$(resolve_image_digest "$VA_COOLIFY_STATUS_IMAGE_REF")" || return 1
+  printf 'STATUS_IMAGE=%s\nSTATUS_IMAGE_REF=%s\n' "$image" "$VA_COOLIFY_STATUS_IMAGE_REF" |
+    write_atomic "$data/.env" 0600
+}
+
+# coolify_api_up: Coolify's health page answers on the loopback port.
+coolify_api_up() {
+  local body
+  body="$(curl -fsS --max-time 10 "$VA_COOLIFY_URL/api/health" 2>/dev/null)" && [ "$body" = OK ]
+}
+
+# coolify_wait_api: wait, bounded, until Coolify answers on the loopback port.
+coolify_wait_api() {
+  local deadline=$((SECONDS + ${VA_COOLIFY_WAIT:-600}))
+  until coolify_api_up; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      log "coolify: not answering on $VA_COOLIFY_URL"
+      return 1
+    fi
+    sleep "${VA_COOLIFY_INTERVAL:-3}"
+  done
+}
+
+# coolify_write_status_route: our Traefik route for the status file (traefik-status.yaml) in
+# Coolify's dynamic configuration, which Traefik watches. Written by a rename, under a name Traefik
+# skips until it is whole.
+coolify_write_status_route() {
+  local dir
+  dir="$(coolify_dynamic_dir)"
+  mkdir -p "$dir" || return 1
+  write_atomic "$dir/vps-apps-status.yaml" 0644 <"$VA_APP_DIR/traefik-status.yaml"
+}
+
+# app_up_setup: Coolify's installer, the pinned release, once it passed its sha256 check again. It
+# runs with USER and HOME set for root (it names its SSH key after $USER and adds it to
+# ~/.ssh/authorized_keys, and the first-boot service sets neither) and with no ROOT_USER_* values,
+# so it never writes a password anywhere: app_create_admin makes the root user. The packages it would
+# install itself go in first through apt_safe, which waits for the dpkg lock. A retry after Coolify
+# came up does not run it again. Its own log is /data/coolify/source/installation-<date>.log; what it
+# prints for a terminal goes to installer.out here. Then the status route and the status server.
+app_up_setup() {
+  local data installer
+  data="$(app_data_dir)"
+  installer="$data/coolify-install.sh"
+  if ! coolify_installer_ok "$installer"; then
+    log "coolify: $installer is missing or not the pinned installer"
+    return 1
+  fi
+  if coolify_api_up; then
+    log "coolify: Coolify already answers on $VA_COOLIFY_URL, its installer is not run again"
+  else
+    apt_safe install wget git openssl || return 1
+    log "coolify: running Coolify's installer for $VA_COOLIFY_VERSION (its log is in $(coolify_source ''))"
+    if ! USER=root HOME=/root ROOT_USERNAME='' ROOT_USER_EMAIL='' ROOT_USER_PASSWORD='' \
+      bash "$installer" "$VA_COOLIFY_VERSION" </dev/null >>"$data/installer.out" 2>&1; then
+      log "coolify: Coolify's installer failed (see $data/installer.out)"
+      return 1
+    fi
+  fi
+  coolify_wait_api || return 1
+  coolify_write_status_route || return 1
+  app_compose up -d
+}
+
+# coolify_php <php code>: run PHP code in Coolify's app container through artisan tinker (the way
+# Coolify's own docs change an instance from the shell) and print what it echoed after "VA:", the
+# last such line. The code holds no secret.
+coolify_php() {
+  docker exec coolify php artisan tinker --execute "$1" 2>/dev/null | tr -d '\r' | sed -n 's/^VA://p' | tail -n 1
+}
+
+# coolify_state: one line of JSON: the number of accounts, the root user's email (user 0, the one
+# Coolify's seeder and its first registration make) and whether sign-up is on.
+coolify_state() {
+  # shellcheck disable=SC2016 # PHP code
+  coolify_php 'echo "VA:".json_encode(["users" => \App\Models\User::count(), "root" => \App\Models\User::find(0)?->email, "signup" => (bool) instanceSettings()->is_registration_enabled]).PHP_EOL;'
+}
+
+# coolify_root_is_admin: the root user is the only account and has the admin email, and sign-up is
+# off in the instance settings. Fails closed when the state cannot be read.
+coolify_root_is_admin() {
+  local state
+  state="$(coolify_state)" || return 1
+  jq -e --arg e "$VA_ADMIN_EMAIL" '.users == 1 and .root == $e and .signup == false' <<<"$state" >/dev/null 2>&1
+}
+
+# coolify_apply_settings: the instance settings, as Coolify's settings pages save them: sign-up off
+# (even where the seeder already turned it off, so no new default can open it) and automatic updates
+# on (Coolify's default, set so it cannot change).
+coolify_apply_settings() {
+  [ "$(coolify_php 'instanceSettings()->update(["is_registration_enabled" => false, "is_auto_update_enabled" => true]); echo "VA:ok".PHP_EOL;')" = ok ]
+}
+
+# coolify_csrf <cookie jar>: the CSRF value of Coolify's login form on the loopback port, its session
+# kept in the jar. Fails when there is no login form (Coolify sends a visitor to its registration
+# page instead while no account exists and sign-up is on).
+coolify_csrf() {
+  local body token
+  body="$(curl -fsS --max-time 30 -c "$1" -b "$1" "$VA_COOLIFY_URL/login" 2>/dev/null)" || return 1
+  token="$(sed -n 's/.*name="_token" value="\([^"]*\)".*/\1/p' <<<"$body" | head -n 1)"
+  [ -n "$token" ] || return 1
+  printf '%s' "$token"
+}
+
+# coolify_jar: a cookie jar in the app's data dir, mode 0600.
+coolify_jar() {
+  local jar
+  jar="$(mktemp "$(app_data_dir)/.jar.XXXXXX")" || return 1
+  chmod 600 "$jar"
+  printf '%s' "$jar"
+}
+
+# coolify_login_ok <password file>: the admin email and the password from the file log in through
+# Coolify's login form on the loopback port: the form answers with a redirect away from the login
+# page. curl reads the password from the file itself (--data-urlencode name@file), so it is on no
+# command line.
+coolify_login_ok() {
+  local jar token out rc=1
+  jar="$(coolify_jar)" || return 1
+  if token="$(coolify_csrf "$jar")" &&
+    out="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" -b "$jar" \
+      --data-urlencode "_token=$token" --data-urlencode "email=$VA_ADMIN_EMAIL" \
+      --data-urlencode "password@$1" "$VA_COOLIFY_URL/login" 2>/dev/null)"; then
+    case "$out" in
+      "302 "*/login | "302 "*/login?* | "302 ") ;;
+      "302 http"*) rc=0 ;;
+    esac
+  fi
+  rm -f "$jar"
+  return "$rc"
+}
+
+# coolify_signup_closed: sign-up is refused, as a visitor meets it: the registration page sends a
+# visitor to the login page, and a registration post answers 403 (Coolify's CreateNewUser aborts when
+# its instance settings refuse registration). The post carries an address that is not one, so even
+# an open sign-up would not make an account from it. The instance setting itself must say off too.
+coolify_signup_closed() {
+  local jar token out rc=1
+  out="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$VA_COOLIFY_URL/register" 2>/dev/null)" || return 1
+  case "$out" in
+    "302 "*/login) ;;
+    *) return 1 ;;
+  esac
+  jar="$(coolify_jar)" || return 1
+  if token="$(coolify_csrf "$jar")" &&
+    out="$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -c "$jar" -b "$jar" \
+      --data-urlencode "_token=$token" --data-urlencode "name=vps-apps check" \
+      --data-urlencode "email=vps-apps-check" --data-urlencode "password=not-a-password" \
+      --data-urlencode "password_confirmation=not-a-password" "$VA_COOLIFY_URL/register" 2>/dev/null)" &&
+    [ "$out" = 403 ]; then
+    rc=0
+  fi
+  rm -f "$jar"
+  [ "$rc" -eq 0 ] || return 1
+  jq -e '.signup == false' <<<"$(coolify_state)" >/dev/null 2>&1
+}
+
+# coolify_password_ok <file>: Coolify's rule for the root user (database/seeders/RootUserSeeder.php in
+# 4.7.10: 8 characters at least, upper and lower case letters, a digit and a symbol, and not in a
+# known breach, which only Coolify can check), judged on the exact bytes of the file. Only printable
+# ASCII is accepted, so the password is one the customer can type in the login form. Also refused,
+# so the seeder stores exactly the bytes that log in: more than 72 bytes (bcrypt reads no further),
+# and a password wrapped in a pair of the same quotes (Laravel's env() takes those quotes off).
+coolify_password_ok() {
+  local LC_ALL=C pw
+  pw="$(
+    cat "$1"
+    printf x
+  )"
+  pw="${pw%x}"
+  [[ "$pw" =~ ^[[:print:]]+$ ]] || return 1
+  [ "${#pw}" -ge 8 ] && [ "${#pw}" -le 72 ] || return 1
+  [[ "$pw" =~ [a-z] ]] && [[ "$pw" =~ [A-Z] ]] && [[ "$pw" =~ [0-9] ]] || return 1
+  [[ "$pw" =~ [[:punct:]] ]] || [[ "$pw" == *" "* ]] || return 1
+  ! [[ "$pw" =~ ^\".*\"$ || "$pw" =~ ^\'.*\'$ ]]
+}
+
+# coolify_fallback_password_file <file>: write a password that meets Coolify's rule into <file> and
+# keep it in /root/vps-apps-credentials.txt (mode 600). A retry reuses the one already there.
+coolify_fallback_password_file() {
+  local cred
+  cred="$(p /root/vps-apps-credentials.txt)"
+  if [ -f "$cred" ]; then
+    sed -n 's/^Password: //p' "$cred" | head -n1 | tr -d '\n' >"$1"
+  fi
+  if [ ! -s "$1" ]; then
+    printf 'Rc9-%s' "$(openssl rand -hex 16)" >"$1"
+    (
+      umask 077
+      mkdir -p "$(dirname "$cred")"
+      printf "Coolify admin login, generated because the password you chose does not meet Coolify's rules\nEmail: %s\nPassword: %s\n" \
+        "$VA_ADMIN_EMAIL" "$(cat "$1")" | write_atomic "$cred" 0600
+    )
+  fi
+}
+
+# coolify_seed_root <password file>: Coolify's RootUserSeeder, with the admin email and the password
+# in the environment of this one docker exec (docker exec -e NAME takes the value from its own
+# environment, so it is on no command line). 0 when the root user was made or already exists, 2
+# when Coolify refuses the password by its rule, 1 for anything else. The seeder's reasons go to the
+# log; they never hold the password.
+coolify_seed_root() {
+  local out pw
+  pw="$(cat "$1")" || return 1
+  out="$(ROOT_USER_EMAIL="$VA_ADMIN_EMAIL" ROOT_USER_PASSWORD="$pw" docker exec -e ROOT_USER_EMAIL \
+    -e ROOT_USER_PASSWORD coolify php artisan db:seed --class=RootUserSeeder --force 2>&1)" || true
+  pw=""
+  case "$out" in
+    *"Root user created successfully"* | *"Root user already exists"*) return 0 ;;
+    *"Invalid Root User Environment Variables"*)
+      # Laravel's validation messages name the rule, never the value.
+      log "coolify: Coolify refused the root user: $(sed -n 's/^[[:space:]]*→[[:space:]]*//p' <<<"$out" | paste -sd ';' -)"
+      return 2
+      ;;
+  esac
+  log "coolify: the root user seeder failed: $(grep -m1 -E 'ERROR|rror' <<<"$out" | head -c 300)"
+  return 1
+}
+
+# app_create_admin <password-file>: the root user from the password file, with the admin email as its
+# login, through Coolify's own seeder (coolify_seed_root); then sign-up off and automatic updates on
+# in the instance settings; then a login with the same password, so a retry after the account was
+# made counts only when the password opens it. A password that breaks Coolify's rule (by our check
+# or by Coolify's own answer, which also refuses a password found in a known breach) is replaced by a
+# generated one in /root/vps-apps-credentials.txt, and the seeder runs again. Once that file exists,
+# a retry uses it.
+app_create_admin() {
+  local pwfile="$1" tmp rc=0
+  tmp="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")"
+  chmod 600 "$tmp"
+  if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
+    log "coolify: a generated password is already in /root/vps-apps-credentials.txt, using it"
+    coolify_fallback_password_file "$tmp"
+    pwfile="$tmp"
+  elif ! coolify_password_ok "$pwfile"; then
+    log "coolify: the chosen password does not meet Coolify's rule, using a generated one"
+    coolify_fallback_password_file "$tmp"
+    pwfile="$tmp"
+  fi
+  if coolify_wait_api; then
+    coolify_seed_root "$pwfile" || rc=$?
+    if [ "$rc" -eq 2 ] && [ "$pwfile" != "$tmp" ]; then
+      log "coolify: Coolify refused the chosen password, using a generated one"
+      coolify_fallback_password_file "$tmp"
+      pwfile="$tmp"
+      rc=0
+      coolify_seed_root "$pwfile" || rc=$?
+    fi
+  else
+    rc=1
+  fi
+  if [ "$rc" -eq 0 ] && ! coolify_apply_settings; then
+    log "coolify: cannot turn sign-up off in the instance settings"
+    rc=1
+  fi
+  if [ "$rc" -eq 0 ] && ! coolify_login_ok "$pwfile"; then
+    log "coolify: the root user does not log in with the password"
+    rc=1
+  fi
+  rm -f "$tmp"
+  [ "$rc" -eq 0 ]
+}
+
+# coolify_admin_password_file <out>: the password the root user logs in with, into <out>: the
+# generated one when the install made one, else the install's password file.
+coolify_admin_password_file() {
+  if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
+    coolify_fallback_password_file "$1"
+  elif [ -r "${VA_PASSWORD_FILE:-}" ]; then
+    cat "$VA_PASSWORD_FILE" >"$1"
+  else
+    return 1
+  fi
+  [ -s "$1" ]
+}
+
+# coolify_set_fqdn: Coolify's instance domain https://<host>, saved and applied the way its settings
+# page does (app/Livewire/Settings/Index.php: save the setting, then the localhost server's
+# setupDynamicProxyConfiguration, which writes the dashboard's Traefik routes to coolify.yaml with the
+# Let's Encrypt resolver). Then that file must name the host.
+coolify_set_fqdn() {
+  local out
+  out="$(coolify_php "\$s = instanceSettings(); \$s->fqdn = 'https://$VA_HOST'; \$s->save(); \\App\\Models\\Server::findOrFail(0)->setupDynamicProxyConfiguration(); echo 'VA:'.\$s->fqdn.PHP_EOL;")"
+  [ "$out" = "https://$VA_HOST" ] || return 1
+  grep -qF "Host(\`$VA_HOST\`)" "$(coolify_dynamic_dir)/coolify.yaml" 2>/dev/null
+}
+
+# coolify_start_proxy: Coolify's proxy started the way its proxy page does (StartProxy, waited for,
+# forced so an earlier start that could not bind the ports is replaced), then running.
+coolify_start_proxy() {
+  [ "$(coolify_php '\App\Actions\Proxy\StartProxy::run(\App\Models\Server::findOrFail(0), async: false, force: true); echo "VA:ok".PHP_EOL;')" = ok ] || return 1
+  [ "$(docker inspect -f '{{.State.Running}}' coolify-proxy 2>/dev/null)" = true ]
+}
+
+# coolify_take_web_ports: the base proxy down (its volume kept), Coolify's Traefik up on 80 and 443,
+# and the status file served on port 80 through our route.
+coolify_take_web_ports() {
+  proxy_compose down || return 1
+  coolify_start_proxy || return 1
+  proxy_wait_serving
+}
+
+# coolify_give_back_web_ports: Coolify's Traefik stopped and the base proxy up again, best effort.
+coolify_give_back_web_ports() {
+  docker stop coolify-proxy >/dev/null 2>&1 || true
+  proxy_compose up -d || true
+}
+
+# app_expose: refuses while Coolify is not safe to put on the internet: the root user must be the
+# only account, with the admin email, sign-up must be refused, and the password must log in. Then the
+# status route and server, Coolify's instance domain, and the handover of ports 80 and 443 from the
+# base proxy to Coolify's Traefik. A failure in the handover puts the base proxy back, drops the
+# marker and shows the failed page.
+app_expose() {
+  local pwf
+  rm -f "$(app_data_dir)/exposed"
+  coolify_wait_api || return 1
+  if ! coolify_root_is_admin; then
+    log "coolify: refusing to expose, the root user is not the only account with the admin email, or sign-up is on, or the state is unreadable"
+    return 1
+  fi
+  if ! coolify_signup_closed; then
+    log "coolify: refusing to expose, sign-up is not refused"
+    return 1
+  fi
+  pwf="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")"
+  chmod 600 "$pwf"
+  if ! coolify_admin_password_file "$pwf" || ! coolify_login_ok "$pwf"; then
+    rm -f "$pwf"
+    log "coolify: refusing to expose, the root user does not log in with the password"
+    return 1
+  fi
+  rm -f "$pwf"
+  coolify_write_status_route || return 1
+  app_compose up -d || return 1
+  if ! coolify_set_fqdn; then
+    log "coolify: cannot set the instance domain https://$VA_HOST"
+    return 1
+  fi
+  : >"$(app_data_dir)/exposed"
+  set_site_mode app
+  if ! coolify_take_web_ports; then
+    log "coolify: Coolify's proxy did not take ports 80 and 443, the base proxy is back"
+    coolify_give_back_web_ports
+    rm -f "$(app_data_dir)/exposed"
+    set_site_mode failed
+    return 1
+  fi
+}
+
+# app_ready_check: the status file answers on port 80 (through Traefik and our route), and the
+# dashboard's login page answers over HTTPS on the server's own name with a valid certificate. The
+# body is captured first: a pipe into grep -q can fail curl with error 23 under pipefail.
+app_ready_check() {
+  local body
+  curl -fsS --max-time 10 -o /dev/null http://127.0.0.1/.well-known/app-status || return 1
+  body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/login")" || return 1
+  grep -qF 'action="/login"' <<<"$body" && grep -qF 'name="password"' <<<"$body"
+}
+
+# On a Coolify server the dashboard's domain and every deployed app's domains are Coolify's: it writes
+# their Traefik routes and certificates itself. rc domain add has nothing to do here.
+app_domain_check() {
+  echo "On a Coolify server, set domains in Coolify's dashboard: the dashboard's own under Settings, and an app's on that app's page" >&2
+  return 1
+}
+
+app_domain_added() {
+  app_domain_check "$@"
+}
+
+# coolify_version: the Coolify version running, from Coolify's .env (its upgrade writes it there).
+coolify_version() {
+  sed -n 's/^LATEST_IMAGE=//p' "$(coolify_source .env)" 2>/dev/null | head -n 1
+}
+
+# app_status: the Coolify version and Coolify's own containers, for rc status. The apps deployed in
+# Coolify are listed in its dashboard.
+app_status() {
+  echo "Coolify $(coolify_version), its dashboard on https://$VA_HOST"
+  docker ps -a --filter 'name=^coolify' --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
+}
+
+# app_restart: rc restart restarts Coolify's app container (its own advice for a stuck dashboard) and
+# the status server. Coolify's database, its proxy and the apps deployed in it keep running.
+app_restart() {
+  docker restart coolify >/dev/null || return 1
+  app_compose restart || return 1
+  echo "Coolify's database, its proxy and the apps you deployed in it were not restarted"
+}
+
+# coolify_version_newer <a> <b>: version a is newer than version b.
+coolify_version_newer() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+# app_self_update: rc update's own step for Coolify: Coolify's upgrade to its newest stable release,
+# when that is newer than the one running, through the same code as the upgrade button of its
+# dashboard (UpdateCoolify: a database backup first when Coolify is set to make one, a lock against a
+# second upgrade, never a downgrade, then Coolify's upgrade.sh). It waits, bounded, until Coolify
+# runs the new version and answers again. Coolify also updates itself every day.
+app_self_update() {
+  local current latest deadline status
+  current="$(coolify_version)"
+  latest="$(curl -fsSL --max-time 30 "$VA_COOLIFY_VERSIONS_URL" 2>/dev/null | jq -r '.coolify.v4.version // empty' 2>/dev/null)" || latest=""
+  if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "rc update: cannot tell Coolify's version (running '${current}', newest stable '${latest}')" >&2
+    return 1
+  fi
+  if ! coolify_version_newer "$latest" "$current"; then
+    echo "Coolify $current is up to date (newest stable: $latest)"
+    return 0
+  fi
+  echo "Coolify: updating from $current to $latest with Coolify's own upgrade"
+  if [ "$(coolify_php '\App\Actions\Server\UpdateCoolify::run(true); echo "VA:started".PHP_EOL;')" != started ]; then
+    echo "rc update: Coolify did not start its upgrade" >&2
+    return 1
+  fi
+  deadline=$((SECONDS + ${VA_COOLIFY_UPDATE_WAIT:-1200}))
+  until [ "$(coolify_version)" = "$latest" ] && coolify_api_up; do
+    status="$(cut -d'|' -f1 "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
+    if [ "$status" = error ]; then
+      echo "rc update: Coolify's upgrade failed, see $(coolify_source 'upgrade-*.log')" >&2
+      return 1
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "rc update: Coolify does not run $latest yet; its upgrade may still be running (see $(coolify_source 'upgrade-*.log'))" >&2
+      return 1
+    fi
+    sleep "${VA_COOLIFY_INTERVAL:-3}"
+  done
+  echo "Coolify $latest"
+}
+
+# app_update_check: after rc update, sign-up must still be refused. When it is not, it is turned off
+# again; when it still is not, the dashboard's route is removed from Traefik (the apps deployed in
+# Coolify keep theirs) and rc update fails. Coolify writes the route again when it next starts.
+app_update_check() {
+  if coolify_signup_closed; then
+    return 0
+  fi
+  log "coolify: sign-up is not refused after the update, turning it off again"
+  if coolify_apply_settings && coolify_signup_closed; then
+    return 0
+  fi
+  rm -f "$(coolify_dynamic_dir)/coolify.yaml"
+  log "coolify: sign-up stays open, the dashboard's route is removed"
+  return 1
+}

@@ -1,0 +1,24 @@
+# The install status on a Coolify server. Coolify's own proxy (Traefik) owns ports 80 and 443 there,
+# so the base proxy is stopped once the dashboard is exposed, and Traefik sends both status paths on
+# port 80 to this small server (apps/coolify/traefik-status.yaml). It serves the status file the same
+# way the base Caddyfile does on :80: the old name first while it exists (lib/steps.sh), as plain text,
+# never cached. Anything else gets a 404.
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:8080 {
+	@status path /.well-known/rarecloud-app-status /.well-known/app-status
+	handle @status {
+		root * /srv/public
+		try_files /.well-known/rarecloud-app-status /.well-known/app-status
+		header Content-Type text/plain
+		header Cache-Control no-store
+		file_server
+	}
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,706 @@
+#!/usr/bin/env bats
+load test_helper
+
+setup() {
+  ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  APP_DIR="$ROOT_DIR/apps/coolify"
+  # shellcheck source=../lib/common.sh
+  . "$ROOT_DIR/lib/common.sh"
+  # shellcheck source=../lib/compose.sh
+  . "$ROOT_DIR/lib/compose.sh"
+  # shellcheck source=../lib/images.sh
+  . "$ROOT_DIR/lib/images.sh"
+  # shellcheck source=../lib/apt.sh
+  . "$ROOT_DIR/lib/apt.sh"
+  # shellcheck source=../lib/steps.sh
+  . "$ROOT_DIR/lib/steps.sh"
+  # shellcheck source=../base/60-proxy.sh
+  . "$ROOT_DIR/base/60-proxy.sh"
+  # shellcheck source=../apps/coolify/app.sh
+  . "$APP_DIR/app.sh"
+  VA_HOST=c.example.com
+  VA_ADMIN_EMAIL=owner@example.org
+  export VA_HOST VA_ADMIN_EMAIL
+  DATA="$(p /opt/vps-apps-data/coolify)"
+  SRC="$(p /data/coolify/source)"
+  DYN="$(p /data/coolify/proxy/dynamic)"
+  PWF="$BATS_TEST_TMPDIR/password"
+  printf '%s' 'Secret-123x' >"$PWF"
+  # The install's password file, as install.sh exports it: each refusal below is then the check it
+  # names, never a missing password.
+  export VA_PASSWORD_FILE="$PWF"
+  export VA_COOLIFY_WAIT=2 VA_COOLIFY_INTERVAL=0 VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 VA_APT_LOCK_WAIT=0
+  CURL_ARGV="$BATS_TEST_TMPDIR/curl_argv"
+  : >"$CURL_ARGV"
+  : >"$STUB_TMP/docker.log"
+  # The fake installer: it logs its arguments and environment and makes Coolify's .env, as the real
+  # one does.
+  INSTALLER_BODY="$BATS_TEST_TMPDIR/installer_body"
+  cat >"$INSTALLER_BODY" <<'SH'
+#!/usr/bin/env bash
+{
+  echo "args=$*"
+  echo "user=${USER:-} home=${HOME:-}"
+  echo "rootpw=${ROOT_USER_PASSWORD:-} rootemail=${ROOT_USER_EMAIL:-}"
+} >>"$STUB_TMP/installer.log"
+mkdir -p "$VPS_APPS_ROOT/data/coolify/source" "$VPS_APPS_ROOT/data/coolify/proxy/dynamic"
+printf 'APP_ID=x\nLATEST_IMAGE=%s\n' "$1" >"$VPS_APPS_ROOT/data/coolify/source/.env"
+: >"$STUB_TMP/coolify_up"
+exit "$(cat "$STUB_TMP/installer_rc" 2>/dev/null || echo 0)"
+SH
+  VA_COOLIFY_INSTALLER_SHA256="$(sha256sum <"$INSTALLER_BODY" | cut -d' ' -f1)"
+}
+
+LOGIN_PAGE='<form action="/login" method="POST"><input type="hidden" name="_token" value="tok123" autocomplete="off"><input type="password" name="password"></form>'
+
+# A curl that records every argv entry on its own line and plays Coolify on the loopback port:
+#   - the installer download writes INSTALLER_BODY (or installer_other) to the -o file;
+#   - /api/health answers OK once STUB_TMP/coolify_up exists;
+#   - GET /login answers LOGIN_PAGE; a POST /login is a 302 to / when the password file holds the
+#     password the seeder stored (STUB_TMP/root_pw), else to /login;
+#   - GET /register is a 302 to /login, and a POST 403, unless STUB_TMP/signup_open exists (the
+#     GET shows the form also when STUB_TMP/register_page_open exists, the setting off);
+#   - http://127.0.0.1/.well-known/app-status answers unless STUB_TMP/status_down exists;
+#   - https://<host>/login answers LOGIN_PAGE (with --resolve), unless STUB_TMP/https_down exists;
+#   - versions.json prints STUB_TMP/versions_json.
+stub_curl() {
+  curl() {
+    local a prev="" out="" url="" pwfile="" post=no
+    printf '%s\n' "$@" >>"$CURL_ARGV"
+    for a in "$@"; do
+      case "$prev" in
+        -o) out="$a" ;;
+        --data-urlencode)
+          post=yes
+          [[ "$a" != password@* ]] || pwfile="${a#password@}"
+          ;;
+      esac
+      case "$a" in http://* | https://*) url="$a" ;; esac
+      prev="$a"
+    done
+    case "$url" in
+      "$VA_COOLIFY_INSTALLER_URL")
+        [ ! -e "$STUB_TMP/download_fail" ] || return 22
+        if [ -e "$STUB_TMP/installer_other" ]; then echo tampered >"$out"; else cat "$INSTALLER_BODY" >"$out"; fi
+        ;;
+      http://127.0.0.1:8000/api/health)
+        [ -e "$STUB_TMP/coolify_up" ] || return 7
+        printf OK
+        ;;
+      http://127.0.0.1:8000/login)
+        if [ "$post" = no ]; then
+          printf '%s' "$LOGIN_PAGE"
+        elif [ -n "$pwfile" ] && [ -e "$STUB_TMP/root_pw" ] && cmp -s "$pwfile" "$STUB_TMP/root_pw"; then
+          echo login-ok >>"$STUB_TMP/coolify.log"
+          printf '302 http://127.0.0.1:8000/'
+        else
+          echo login-refused >>"$STUB_TMP/coolify.log"
+          printf '302 http://127.0.0.1:8000/login'
+        fi
+        ;;
+      http://127.0.0.1:8000/register)
+        if [ "$post" = no ]; then
+          if [ -e "$STUB_TMP/signup_open" ] || [ -e "$STUB_TMP/register_page_open" ]; then
+            printf '200 '
+          else
+            printf '302 http://127.0.0.1:8000/login'
+          fi
+        else
+          echo register-post >>"$STUB_TMP/coolify.log"
+          if [ -e "$STUB_TMP/signup_open" ]; then printf 422; else printf 403; fi
+        fi
+        ;;
+      http://127.0.0.1/.well-known/app-status)
+        [ ! -e "$STUB_TMP/status_down" ] || return 7
+        ;;
+      "https://$VA_HOST/login")
+        [ ! -e "$STUB_TMP/https_down" ] || return 60
+        printf '%s' "$LOGIN_PAGE"
+        ;;
+      "$VA_COOLIFY_VERSIONS_URL")
+        cat "$STUB_TMP/versions_json" 2>/dev/null || return 22
+        ;;
+    esac
+    return 0
+  }
+}
+
+# A docker that plays Coolify's container and hands every other call to the stub on PATH (which logs
+# argv to docker.log). An exec of the root user seeder logs its argv and the environment names it was
+# given in docker.log, and keeps what it got in STUB_TMP (root_email, root_pw) unless a root user
+# exists already, or the password is in STUB_TMP/refused_pw. A tinker exec is logged as "tinker
+# <first 60 characters>" and answers like Coolify.
+stub_docker() {
+  docker() {
+    local code
+    if [ "${1:-}" = exec ] && [[ " $* " == *" db:seed --class=RootUserSeeder "* ]]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      printf 'seed email=%s\n' "${ROOT_USER_EMAIL:-}" >>"$STUB_TMP/coolify.log"
+      if [ -e "$STUB_TMP/root_email" ]; then
+        printf '\n  INFO  Root user already exists. Skipping creation.\n\n'
+      elif [ -e "$STUB_TMP/refused_pw" ] && [ "$ROOT_USER_PASSWORD" = "$(cat "$STUB_TMP/refused_pw")" ]; then
+        printf '\n  ERROR  Invalid Root User Environment Variables\n  → The given password has appeared in a data leak.\n\n'
+      else
+        printf '%s' "$ROOT_USER_EMAIL" >"$STUB_TMP/root_email"
+        printf '%s' "$ROOT_USER_PASSWORD" >"$STUB_TMP/root_pw"
+        rm -f "$STUB_TMP/signup_open"
+        printf '\n  SUCCESS  Root user created successfully.\n\n'
+      fi
+      return 0
+    fi
+    if [ "${1:-}" = exec ] && [ "${2:-}" = coolify ] && [ "${5:-}" = tinker ]; then
+      code="${7:-}"
+      printf 'tinker %s\n' "${code:0:60}" >>"$STUB_TMP/docker.log"
+      case "$code" in
+        *'User::count()'*)
+          printf 'VA:{"users":%s,"root":%s,"signup":%s}\n' "${COOLIFY_USERS:-$([ -e "$STUB_TMP/root_email" ] && echo 1 || echo 0)}" \
+            "$([ -e "$STUB_TMP/root_email" ] && printf '"%s"' "$(cat "$STUB_TMP/root_email")" || echo null)" \
+            "$([ -e "$STUB_TMP/signup_open" ] && echo true || echo false)"
+          ;;
+        *is_registration_enabled*)
+          [ ! -e "$STUB_TMP/settings_fail" ] || return 1
+          [ -e "$STUB_TMP/signup_sticks" ] || rm -f "$STUB_TMP/signup_open"
+          echo settings >>"$STUB_TMP/coolify.log"
+          echo 'VA:ok'
+          ;;
+        *fqdn*)
+          [ ! -e "$STUB_TMP/fqdn_fail" ] || return 1
+          echo fqdn >>"$STUB_TMP/coolify.log"
+          mkdir -p "$DYN"
+          printf 'http:\n  routers:\n    coolify-https:\n      rule: Host(`%s`)\n' "$VA_HOST" >"$DYN/coolify.yaml"
+          echo "VA:https://$VA_HOST"
+          ;;
+        *StartProxy*)
+          echo start-proxy >>"$STUB_TMP/coolify.log"
+          [ ! -e "$STUB_TMP/proxy_fail" ] || { echo 'Exception: port is already allocated'; return 1; }
+          : >"$STUB_TMP/proxy_running"
+          echo 'VA:ok'
+          ;;
+        *UpdateCoolify*)
+          echo update >>"$STUB_TMP/coolify.log"
+          sed -i "s/^LATEST_IMAGE=.*/LATEST_IMAGE=$(jq -r .coolify.v4.version "$STUB_TMP/versions_json")/" "$SRC/.env"
+          echo 'VA:started'
+          ;;
+      esac
+      return 0
+    fi
+    if [ "${1:-}" = inspect ] && [ "${*: -1}" = coolify-proxy ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      [ -e "$STUB_TMP/proxy_running" ] && echo true || echo false
+      return 0
+    fi
+    if [ "${1:-}" = stop ] && [ "${2:-}" = coolify-proxy ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      rm -f "$STUB_TMP/proxy_running"
+      return 0
+    fi
+    command docker "$@"
+  }
+}
+
+# installed: app_prepare and app_up_setup done, Coolify answering on loopback.
+installed() {
+  stub_curl
+  stub_docker
+  app_prepare
+  app_up_setup
+}
+
+# a_proxy: the base proxy's files, as base_proxy leaves them.
+a_proxy() {
+  mkdir -p "$(p /opt/vps-apps-data/proxy)"
+  : >"$(p /opt/vps-apps-data/proxy/.env)"
+  : >"$(p /opt/vps-apps-data/proxy/compose.yml)"
+}
+
+# --- the pinned release and its installer ------------------------------------------------------
+
+@test "Coolify is pinned to 4.7.10 and its installer to that release's tag and sha256, never piped into a shell" {
+  # The constants as the app ships them, not the test's fake installer.
+  ( . "$APP_DIR/app.sh"
+    [ "$VA_COOLIFY_VERSION" = 4.7.10 ]
+    [ "$VA_COOLIFY_INSTALLER_URL" = https://raw.githubusercontent.com/coollabsio/coolify/v4.7.10/scripts/install.sh ]
+    [ "$VA_COOLIFY_INSTALLER_SHA256" = e882a112d2273794fc25672737ccc1ee8a52079e6a864b503593ca7214324b3a ] )
+  refute_grep -qE 'curl[^|]*\|[[:space:]]*(ba)?sh' "$APP_DIR/app.sh"
+  refute_grep -qE 'coolify:(latest|nightly|.*-beta)' "$APP_DIR/app.sh" "$APP_DIR/compose.yml"
+}
+
+@test "app_prepare downloads the installer, keeps it 0600 only when its sha256 matches, and does not fetch it again" {
+  stub_curl
+  app_prepare
+  cmp "$DATA/coolify-install.sh" "$INSTALLER_BODY"
+  [ "$(stat -c %a "$DATA/coolify-install.sh")" = 600 ]
+  [ "$(grep -c "^$VA_COOLIFY_INSTALLER_URL\$" "$CURL_ARGV")" -eq 1 ]
+  app_prepare
+  [ "$(grep -c "^$VA_COOLIFY_INSTALLER_URL\$" "$CURL_ARGV")" -eq 1 ]
+}
+
+@test "an installer that does not match its sha256 fails app_prepare and leaves nothing to run" {
+  stub_curl
+  : >"$STUB_TMP/installer_other"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/coolify-install.sh" ]
+  [ -z "$(find "$DATA" -name '.installer.*')" ]
+  grep -q 'does not have the pinned sha256' "$(p /var/log/vps-apps-install.log)"
+  rm "$STUB_TMP/installer_other"
+  : >"$STUB_TMP/download_fail"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/coolify-install.sh" ]
+}
+
+@test "the .env is mode 600, carries the pinned status image and its ref, and a second run keeps it byte-identical" {
+  stub_curl
+  app_prepare
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  want="$(printf '%s' "caddy:2-alpine" | sha256sum | cut -d' ' -f1)"
+  grep -qxF "STATUS_IMAGE=caddy@sha256:$want" "$DATA/.env"
+  grep -qxF "STATUS_IMAGE_REF=caddy:2-alpine" "$DATA/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  : >"$STUB_TMP/docker.log"
+  app_prepare
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+  cmp "$DATA/status.Caddyfile" "$APP_DIR/status.Caddyfile"
+}
+
+@test "the status image comes from its tag, never latest" {
+  [ "$VA_COOLIFY_STATUS_IMAGE_REF" = caddy:2-alpine ]
+  grep -qF 'image: ${STATUS_IMAGE:-caddy:2-alpine}' "$APP_DIR/compose.yml"
+  refute_grep -q ':latest' "$APP_DIR/compose.yml" "$APP_DIR/app.sh"
+}
+
+@test "app_up_setup runs the checked installer with the pinned version as root, with no root user values, then the status route and server" {
+  # Root user values in the caller's environment do not reach the installer either.
+  export ROOT_USER_PASSWORD=Leaked-123x ROOT_USER_EMAIL=leak@example.org
+  installed
+  grep -qx 'args=4.7.10' "$STUB_TMP/installer.log"
+  grep -qx 'user=root home=/root' "$STUB_TMP/installer.log"
+  grep -qx 'rootpw= rootemail=' "$STUB_TMP/installer.log"
+  grep -qx 'apt-get -o DPkg::Lock::Timeout=600 -y install wget git openssl' "$STUB_TMP/calls.log"
+  cmp "$DYN/vps-apps-status.yaml" "$APP_DIR/traefik-status.yaml"
+  grep -qE "^compose -f $APP_DIR/compose\.yml --env-file $DATA/\.env up -d$" "$STUB_TMP/docker.log"
+}
+
+@test "app_up_setup refuses an installer that changed, and does not run Coolify's installer again once it answers" {
+  stub_curl
+  stub_docker
+  app_prepare
+  echo '# changed' >>"$DATA/coolify-install.sh"
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  [ ! -e "$STUB_TMP/installer.log" ]
+  cp "$INSTALLER_BODY" "$DATA/coolify-install.sh"
+  app_up_setup
+  [ "$(grep -c '^args=' "$STUB_TMP/installer.log")" -eq 1 ]
+  app_up_setup
+  [ "$(grep -c '^args=' "$STUB_TMP/installer.log")" -eq 1 ]
+}
+
+@test "a failed installer fails app_up_setup and starts nothing" {
+  stub_curl
+  stub_docker
+  app_prepare
+  echo 1 >"$STUB_TMP/installer_rc"
+  rm -f "$STUB_TMP/coolify_up"
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+}
+
+@test "the status server publishes nothing, joins Coolify's network by its alias, carries no caddy label and runs locked down" {
+  need_real_docker
+  stub_curl
+  app_prepare
+  docker="$(real_docker)"
+  cfg="$("$docker" compose -f "$APP_DIR/compose.yml" --env-file "$DATA/.env" config --format json)"
+  [ "$(jq '[.services[] | .ports // [] | length] | add' <<<"$cfg")" -eq 0 ]
+  [ "$(jq -r '.services.status.networks.coolify.aliases[0]' <<<"$cfg")" = vps-apps-status ]
+  [ "$(jq -r '.networks.coolify.external' <<<"$cfg")" = true ]
+  [ "$(jq '[.services[] | .labels // {} | keys[] | select(startswith("caddy"))] | length' <<<"$cfg")" -eq 0 ]
+  [ "$(jq -r '.services.status.read_only' <<<"$cfg")" = true ]
+  [ "$(jq -r '.services.status.user' <<<"$cfg")" = 65534:65534 ]
+  [ "$(jq -r '.services.status.cap_drop[0]' <<<"$cfg")" = ALL ]
+  [ "$(jq -r '[.services.status.volumes[] | select(.target == "/srv/public")][0].read_only' <<<"$cfg")" = true ]
+}
+
+@test "the Traefik route sends only the two status paths on port 80 to the status server, ahead of every other route" {
+  grep -qF 'rule: "Path(`/.well-known/app-status`) || Path(`/.well-known/rarecloud-app-status`)"' "$APP_DIR/traefik-status.yaml"
+  grep -qF -- '- http' "$APP_DIR/traefik-status.yaml"
+  refute_grep -q -- '- https' "$APP_DIR/traefik-status.yaml"
+  grep -qF 'url: "http://vps-apps-status:8080"' "$APP_DIR/traefik-status.yaml"
+  grep -qE '^      priority: [0-9]{6,}$' "$APP_DIR/traefik-status.yaml"
+  # The status server reads the old name first, as the base proxy does.
+  grep -qF 'try_files /.well-known/rarecloud-app-status /.well-known/app-status' "$APP_DIR/status.Caddyfile"
+}
+
+@test "the status server's Caddyfile is valid for Caddy" {
+  need_real_docker
+  docker="$(real_docker)"
+  "$docker" run --rm -v "$APP_DIR/status.Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine \
+    caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+}
+
+# --- the root user ------------------------------------------------------------------------------
+
+@test "app_create_admin makes the root user with Coolify's seeder, the password only in that exec's environment" {
+  installed
+  app_create_admin "$PWF"
+  [ "$(cat "$STUB_TMP/root_email")" = owner@example.org ]
+  cmp "$STUB_TMP/root_pw" "$PWF"
+  grep -qx 'exec -e ROOT_USER_EMAIL -e ROOT_USER_PASSWORD coolify php artisan db:seed --class=RootUserSeeder --force' "$STUB_TMP/docker.log"
+  # The password is in no docker or curl argument, no log, and nowhere under the data dirs.
+  refute_grep -qF 'Secret-123x' "$STUB_TMP/docker.log" "$CURL_ARGV" "$(p /var/log/vps-apps-install.log)"
+  refute_grep -rqF 'Secret-123x' "$DATA" "$(p /data)"
+  # Sign-up off, then a login with the same password.
+  [ "$(grep -v '^seed' "$STUB_TMP/coolify.log" | paste -sd ' ' -)" = "settings login-ok" ]
+  grep -qxF "password@$PWF" "$CURL_ARGV"
+  [ ! -e "$(p /root/vps-apps-credentials.txt)" ]
+  [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
+}
+
+@test "the sign-up and auto-update settings are written through Coolify's instance settings" {
+  grep -qF '"is_registration_enabled" => false, "is_auto_update_enabled" => true' "$APP_DIR/app.sh"
+}
+
+@test "a retry with the account already made passes only when the password logs in" {
+  installed
+  app_create_admin "$PWF"
+  app_create_admin "$PWF"
+  printf '%s' 'Other-456y' >"$BATS_TEST_TMPDIR/other"
+  run app_create_admin "$BATS_TEST_TMPDIR/other"
+  [ "$status" -ne 0 ]
+  grep -q 'does not log in with the password' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "coolify_password_ok follows Coolify's rule on the exact bytes" {
+  ok() { printf '%s' "$1" >"$BATS_TEST_TMPDIR/pw"; coolify_password_ok "$BATS_TEST_TMPDIR/pw"; }
+  ok 'Secret-123x'
+  ok 'Abcdef1!'
+  ok 'Abc def 12'
+  ok "$(printf 'Aa1-%.0s' $(seq 18))"
+  run ok 'Abcde1!'
+  [ "$status" -ne 0 ]
+  run ok 'Secret123x'
+  [ "$status" -ne 0 ]
+  run ok 'secret-123x'
+  [ "$status" -ne 0 ]
+  run ok 'SECRET-123X'
+  [ "$status" -ne 0 ]
+  run ok 'Secret-abcx'
+  [ "$status" -ne 0 ]
+  run ok "$(printf 'Aa1-%.0s' $(seq 19))"
+  [ "$status" -ne 0 ]
+  run ok '"Secret-123x"'
+  [ "$status" -ne 0 ]
+  run ok "'Secret-123x'"
+  [ "$status" -ne 0 ]
+  run ok $'Secret-123x\n'
+  [ "$status" -ne 0 ]
+  run ok 'Sécret-123x'
+  [ "$status" -ne 0 ]
+}
+
+@test "a password that breaks the rule is replaced by a generated one, saved 0600 with the email, and reused on a retry" {
+  installed
+  printf '%s' 'weakpassword' >"$PWF"
+  app_create_admin "$PWF"
+  cred="$(p /root/vps-apps-credentials.txt)"
+  [ "$(stat -c %a "$cred")" = 600 ]
+  grep -qx 'Email: owner@example.org' "$cred"
+  gen="$(sed -n 's/^Password: //p' "$cred")"
+  [[ "$gen" =~ ^Rc9-[0-9a-f]{32}$ ]]
+  [ "$(cat "$STUB_TMP/root_pw")" = "$gen" ]
+  app_create_admin "$PWF"
+  [ "$(sed -n 's/^Password: //p' "$cred")" = "$gen" ]
+  refute_grep -qF "$gen" "$(p /var/log/vps-apps-install.log)" "$STUB_TMP/docker.log" "$CURL_ARGV"
+}
+
+@test "a password Coolify itself refuses (a known breach) is replaced by a generated one" {
+  installed
+  cp "$PWF" "$STUB_TMP/refused_pw"
+  app_create_admin "$PWF"
+  gen="$(sed -n 's/^Password: //p' "$(p /root/vps-apps-credentials.txt)")"
+  [ "$(cat "$STUB_TMP/root_pw")" = "$gen" ]
+  grep -q 'Coolify refused the root user: The given password has appeared in a data leak' "$(p /var/log/vps-apps-install.log)"
+  grep -q 'Coolify refused the chosen password, using a generated one' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "app_create_admin fails when sign-up cannot be turned off" {
+  installed
+  : >"$STUB_TMP/settings_fail"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
+}
+
+# --- exposure -----------------------------------------------------------------------------------
+
+@test "app_expose refuses while there is no root user, another account, or another email, and changes nothing" {
+  installed
+  a_proxy
+  run app_expose
+  [ "$status" -ne 0 ]
+  app_create_admin "$PWF"
+  COOLIFY_USERS=2 run app_expose
+  [ "$status" -ne 0 ]
+  VA_ADMIN_EMAIL=someone@example.org run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  refute_grep -q fqdn "$STUB_TMP/coolify.log"
+  refute_grep -q start-proxy "$STUB_TMP/coolify.log"
+  refute_grep -q 'proxy/compose.yml' "$STUB_TMP/docker.log"
+}
+
+@test "app_expose refuses while sign-up is on, by the setting or by the registration page" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  # The setting on.
+  : >"$STUB_TMP/signup_open"
+  run app_expose
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/signup_open"
+  # The setting says off, but the registration page still shows its form.
+  : >"$STUB_TMP/register_page_open"
+  run app_expose
+  [ "$status" -ne 0 ]
+  grep -q 'refusing to expose, sign-up is not refused' "$(p /var/log/vps-apps-install.log)"
+  [ ! -e "$DATA/exposed" ]
+  refute_grep -q fqdn "$STUB_TMP/coolify.log"
+}
+
+@test "app_expose refuses when the password does not log in" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  printf '%s' 'Other-456y' >"$STUB_TMP/root_pw"
+  VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  grep -q 'does not log in with the password' "$(p /var/log/vps-apps-install.log)"
+  refute_grep -q fqdn "$STUB_TMP/coolify.log"
+}
+
+@test "app_expose sets the instance domain, then hands 80 and 443 from the base proxy to Coolify's Traefik" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  : >"$STUB_TMP/docker.log"
+  VA_PASSWORD_FILE="$PWF" app_expose
+  [ -e "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+  grep -qF 'Host(`c.example.com`)' "$DYN/coolify.yaml"
+  cmp "$DYN/vps-apps-status.yaml" "$APP_DIR/traefik-status.yaml"
+  # The order: the domain first, the base proxy down, then Coolify's proxy.
+  [ "$(grep -E '^(fqdn|start-proxy)$' "$STUB_TMP/coolify.log" | paste -sd ' ' -)" = "fqdn start-proxy" ]
+  down="$(grep -nE 'proxy/compose\.yml --env-file .*/proxy/\.env down$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  start="$(grep -n '^tinker .*StartProxy' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  [ -n "$down" ] && [ -n "$start" ] && [ "$down" -lt "$start" ]
+  # The proxy's volume (its certificates) is kept.
+  refute_grep -q 'down -v' "$STUB_TMP/docker.log"
+  [ -e "$STUB_TMP/proxy_running" ]
+}
+
+@test "app_expose with a generated password logs in with it, without the install's password file" {
+  installed
+  a_proxy
+  printf '%s' 'weakpassword' >"$PWF"
+  app_create_admin "$PWF"
+  VA_PASSWORD_FILE="" app_expose
+  [ -e "$DATA/exposed" ]
+}
+
+@test "a failed handover gives 80 and 443 back to the base proxy, drops the marker and shows the failed page" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  : >"$STUB_TMP/proxy_fail"
+  VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
+  grep -qx 'stop coolify-proxy' "$STUB_TMP/docker.log"
+  grep -qE 'proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/docker.log"
+  # The status not served after the handover counts as a failure too.
+  rm "$STUB_TMP/proxy_fail"
+  : >"$STUB_TMP/status_down"
+  VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -e "$STUB_TMP/proxy_running" ]
+  # A retry once it works exposes.
+  rm "$STUB_TMP/status_down"
+  VA_PASSWORD_FILE="$PWF" app_expose
+  [ -e "$DATA/exposed" ]
+}
+
+@test "a domain that cannot be set fails app_expose before the base proxy is touched" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  : >"$STUB_TMP/fqdn_fail"
+  VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  refute_grep -q 'proxy/compose.yml' "$STUB_TMP/docker.log"
+  refute_grep -q start-proxy "$STUB_TMP/coolify.log"
+}
+
+@test "app_expose opens no port: Coolify's 8000, 6001, 6002 and Traefik's 8080 stay closed by the firewall" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  VA_PASSWORD_FILE="$PWF" app_expose
+  [ ! -s "$(p /etc/vps-apps/open-ports)" ]
+  # shellcheck source=../base/50-firewall.sh
+  . "$ROOT_DIR/base/50-firewall.sh"
+  : >"$BATS_TEST_TMPDIR/ports"
+  rules="$(render_docker_user eth0 "$BATS_TEST_TMPDIR/ports")"
+  for port in 8000 6001 6002 8080; do
+    refute_grep -q -- "--ctorigdstport $port " <<<"$rules"
+  done
+  grep -qF -- '-A DOCKER-USER -i eth0 -j DROP' <<<"$rules"
+  refute_grep -q 'firewall_apply\|open-ports' "$APP_DIR/app.sh"
+}
+
+# --- ready, domains, status, restart --------------------------------------------------------------
+
+@test "app_ready_check needs the status on port 80 and the login page over HTTPS on the server's name" {
+  stub_curl
+  app_ready_check
+  grep -qxF "c.example.com:443:127.0.0.1" "$CURL_ARGV"
+  grep -qxF "https://c.example.com/login" "$CURL_ARGV"
+  : >"$STUB_TMP/status_down"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/status_down"
+  : >"$STUB_TMP/https_down"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/https_down"
+  LOGIN_PAGE='<html>Coolify is starting</html>'
+  run app_ready_check
+  [ "$status" -ne 0 ]
+}
+
+@test "rc domain add is refused: domains are set in Coolify's dashboard" {
+  run app_domain_check shop.example.com
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"set domains in Coolify's dashboard"* ]]
+  run app_domain_added shop.example.com
+  [ "$status" -eq 1 ]
+}
+
+@test "coolify brings its own proxy, and no other app does" {
+  app_own_proxy
+  local app
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql ghrunner glrunner; do
+    (
+      unset -f app_own_proxy
+      # shellcheck source=/dev/null
+      . "$ROOT_DIR/apps/$app/app.sh"
+      ! declare -F app_own_proxy >/dev/null
+    ) || { echo "$app defines app_own_proxy" >&2; return 1; }
+  done
+}
+
+@test "app_status names the Coolify version and lists Coolify's containers" {
+  mkdir -p "$SRC"
+  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
+  run app_status
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "Coolify 4.7.10, its dashboard on https://c.example.com" ]
+  grep -qF 'ps -a --filter name=^coolify --format table {{.Names}}' "$STUB_TMP/docker.log"
+}
+
+@test "app_restart restarts Coolify's app and the status server, and says what keeps running" {
+  run app_restart
+  [ "$status" -eq 0 ]
+  grep -qx 'restart coolify' "$STUB_TMP/docker.log"
+  grep -qE "^compose -f $APP_DIR/compose\.yml --env-file $DATA/\.env restart$" "$STUB_TMP/docker.log"
+  [[ "$output" == *"its proxy and the apps you deployed in it were not restarted"* ]]
+}
+
+# --- rc update ----------------------------------------------------------------------------------
+
+@test "app_self_update runs Coolify's own upgrade when a newer stable release is out, and waits for it" {
+  stub_curl
+  stub_docker
+  mkdir -p "$SRC"
+  : >"$STUB_TMP/coolify_up"
+  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
+  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"updating from 4.7.10 to 4.7.11"* ]]
+  grep -q '^tinker \\App\\Actions\\Server\\UpdateCoolify::run(true)' "$STUB_TMP/docker.log"
+  grep -qx 'LATEST_IMAGE=4.7.11' "$SRC/.env"
+}
+
+@test "app_self_update changes nothing when Coolify is up to date or newer, and fails when it cannot tell" {
+  stub_curl
+  stub_docker
+  mkdir -p "$SRC"
+  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
+  printf '{"coolify":{"v4":{"version":"4.7.10"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Coolify 4.7.10 is up to date"* ]]
+  printf '{"coolify":{"v4":{"version":"4.7.9"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
+  printf '{"coolify":{"v4":{"version":"latest; rm -rf /"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -ne 0 ]
+  rm "$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -ne 0 ]
+  refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
+}
+
+@test "app_self_update fails when Coolify's upgrade reports an error" {
+  stub_curl
+  stub_docker
+  mkdir -p "$SRC"
+  : >"$STUB_TMP/coolify_up"
+  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
+  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  # An upgrade that never reaches the new version and writes an error status.
+  docker() {
+    if [[ "$*" == *UpdateCoolify* ]]; then
+      printf 'error|Failed to pull|now\n' >"$SRC/.upgrade-status"
+      echo 'VA:started'
+      return 0
+    fi
+    command docker "$@"
+  }
+  run app_self_update
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Coolify's upgrade failed"* ]]
+}
+
+@test "app_update_check turns sign-up off again when it is on, and removes the dashboard route when it stays on" {
+  installed
+  app_create_admin "$PWF"
+  app_update_check
+  : >"$STUB_TMP/signup_open"
+  app_update_check
+  [ ! -e "$STUB_TMP/signup_open" ]
+  mkdir -p "$DYN"
+  : >"$DYN/coolify.yaml"
+  : >"$STUB_TMP/signup_open"
+  : >"$STUB_TMP/signup_sticks"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  [ ! -e "$DYN/coolify.yaml" ]
+}
+
+@test "the whole install path leaves the password in no log, argument or file" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  VA_PASSWORD_FILE="$PWF" app_expose
+  refute_grep -rqF 'Secret-123x' "$(p /var/log)" "$DATA" "$(p /data)" "$(p /etc)"
+  refute_grep -qF 'Secret-123x' "$STUB_TMP/docker.log" "$CURL_ARGV"
+}

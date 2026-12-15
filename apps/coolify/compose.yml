@@ -1,0 +1,33 @@
+# The vps-apps side of a Coolify server: the install status server only. Coolify itself (its app,
+# database, Redis and proxy) is installed by Coolify's own installer and runs from its own compose
+# files in /data/coolify/source and /data/coolify/proxy. The status server joins Coolify's network,
+# where Traefik reaches it by its alias; it publishes nothing, runs as nobody on a read-only file
+# system and reads the status directory read-only. The image comes from the .env under
+# /opt/vps-apps-data/coolify (digest pinned); the default only keeps the file valid alone.
+name: vps-apps-coolify
+
+services:
+  status:
+    image: ${STATUS_IMAGE:-caddy:2-alpine}
+    restart: unless-stopped
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /data
+      - /config
+    volumes:
+      - /var/lib/vps-apps/public:/srv/public:ro
+      - /opt/vps-apps-data/coolify/status.Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      coolify:
+        aliases:
+          - vps-apps-status
+
+networks:
+  coolify:
+    external: true
