@@ -345,7 +345,7 @@ app_up_setup() {
 # exits 0 whenever the server answers, an "Access denied" included, so it needs no account.
 mariadb_ready() {
   # shellcheck disable=SC2016 # expanded by the container's sh, not here
-  app_compose exec -T mariadb sh -c 'mariadb-admin --no-defaults --protocol=socket ping --silent && [ "$(cat /proc/1/comm)" = mariadbd ]' >/dev/null 2>&1
+  app_compose exec -T mariadb sh -c 'mariadb-admin --no-defaults --protocol=socket --skip-ssl ping --silent && [ "$(cat /proc/1/comm)" = mariadbd ]' >/dev/null 2>&1
 }
 
 # mariadb_wait_ready: wait, bounded by VA_MARIADB_WAIT (300 seconds), until MariaDB is ready on
@@ -369,9 +369,13 @@ mariadb_wait_ready() {
 # a statement returns, without column names. Batch mode also prints a failed statement whole by
 # default (print-query-on-error, checked on 12.3.4), and the statement that sets a password holds
 # it: --skip-print-query-on-error keeps the error's code and message only. --no-defaults: no option
-# file in the image changes it.
+# file in the image changes it. --skip-ssl: the client asks for TLS on the socket too, and once the
+# certificate has expired, say while the proxy cannot renew it, it fails with ERROR 2026 before it
+# logs in (checked on 12.3.4), which would lock root out of the server that FLUSH SSL must reload.
+# The socket never leaves the container, so every client call over it in this file, in rc mariadb
+# and in the README carries --skip-ssl.
 mariadb_super_sql() {
-  printf '%s\n' "$1" | app_compose exec -T mariadb mariadb --no-defaults --protocol=socket -u root --batch --skip-column-names --skip-print-query-on-error
+  printf '%s\n' "$1" | app_compose exec -T mariadb mariadb --no-defaults --protocol=socket --skip-ssl -u root --batch --skip-column-names --skip-print-query-on-error
 }
 
 # mariadb_root_socket_sql: root@localhost identified by unix_socket only, and no other root account.
@@ -390,7 +394,7 @@ SQL
 # already, which takes the socket's own user and ignores the password, so the same call passes.
 mariadb_secure_root() {
   # shellcheck disable=SC2016 # expanded by the container's sh, not here
-  mariadb_root_socket_sql | app_compose exec -T mariadb sh -c 'MYSQL_PWD="$(cat /etc/vps-apps/superuser-password)" exec mariadb --no-defaults --protocol=socket -u root --batch --skip-column-names --skip-print-query-on-error'
+  mariadb_root_socket_sql | app_compose exec -T mariadb sh -c 'MYSQL_PWD="$(cat /etc/vps-apps/superuser-password)" exec mariadb --no-defaults --protocol=socket --skip-ssl -u root --batch --skip-column-names --skip-print-query-on-error'
 }
 
 # mariadb_password_sql <password>: the SQL that gives admin this password, for a root session. The
@@ -424,7 +428,7 @@ mariadb_socket_login() {
   out="$(
     # shellcheck disable=SC2030 # local to this subshell on purpose: it must not outlive the client
     export MYSQL_PWD="$1"
-    app_compose exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket -u admin --batch --skip-column-names -e 'SELECT 1' app
+    app_compose exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket --skip-ssl -u admin --batch --skip-column-names -e 'SELECT 1' app
   )" || return 1
   [ "$out" = 1 ]
 }
@@ -1423,7 +1427,7 @@ mariadb_socket_check() {
   out="$(
     # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
     export MYSQL_PWD="$1"
-    app_compose exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket -u admin --batch --skip-column-names -e 'SELECT 1' app 2>&1
+    app_compose exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket --skip-ssl -u admin --batch --skip-column-names -e 'SELECT 1' app 2>&1
   )" || rc=$?
   if [ "$rc" -eq 0 ] && [ "$(tail -n 1 <<<"$out")" = 1 ]; then
     return 0

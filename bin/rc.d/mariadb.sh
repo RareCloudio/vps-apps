@@ -24,5 +24,5 @@ rc_mariadb() {
   rc_load_app
   [ -t 0 ] && [ -t 1 ] || tty=(-T)
   # compose_run, not rc_compose: rc mariadb ends with the client's own exit code.
-  compose_run "$(p /opt/vps-apps-data/mariadb/.env)" exec "${tty[@]}" mariadb mariadb --no-defaults --protocol=socket -u root "$@"
+  compose_run "$(p /opt/vps-apps-data/mariadb/.env)" exec "${tty[@]}" mariadb mariadb --no-defaults --protocol=socket --skip-ssl -u root "$@"
 }

@@ -1438,7 +1438,8 @@ STUB
   run "$RC" mariadb -e 'CREATE DATABASE reports' '$(id)'
   [ "$status" -eq 0 ]
   # Without a terminal, as here, no TTY is asked for. The client logs in as root by unix_socket: no
-  # password, no option file.
+  # password, no option file, and no TLS on the socket, so an expired certificate never locks root
+  # out.
   diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
 exec
 -T
@@ -1446,6 +1447,7 @@ mariadb
 mariadb
 --no-defaults
 --protocol=socket
+--skip-ssl
 -u
 root
 -e

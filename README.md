@@ -539,8 +539,10 @@ Back up with `mariadb-dump`. On the server, as root, this writes a dump of `app`
 
 ```bash
 cd /opt/vps-apps/current/apps/mariadb
-docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/mariadb/.env exec -T mariadb mariadb-dump --no-defaults --protocol=socket -u root --single-transaction --routines --events --databases app > /root/app.sql
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/mariadb/.env exec -T mariadb mariadb-dump --no-defaults --protocol=socket --skip-ssl -u root --single-transaction --routines --events --databases app > /root/app.sql
 ```
+
+`--skip-ssl` turns TLS off on MariaDB's local socket alone, which never leaves the container; with TLS asked for there, the client would fail once the certificate has expired. `rc mariadb` does the same.
 
 From another machine, over TLS, `mariadb-dump --host=<your host> --user=admin --ssl-verify-server-cert --ssl-ca=/etc/ssl/certs/ca-certificates.crt --single-transaction --routines --events --databases app > app.sql`, with the password in `MYSQL_PWD`, dumps what `admin` can read. Restore with the `mariadb` client and the same TLS options: `mariadb ... < app.sql`. The data itself is in the `vps-apps-mariadb_mariadb_data` volume; a copy of it is consistent only while MariaDB is stopped, or as part of a snapshot of the whole server.
 

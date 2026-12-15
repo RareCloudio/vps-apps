@@ -95,8 +95,13 @@ fake_image_id() {
 # The client's command lines inside MariaDB's container, as app.sh runs them.
 # The root client never prints a failed statement, which its batch mode does by default
 # (print-query-on-error, checked on 12.3.4): the statement that sets a password holds it.
-ROOT_CLIENT="mariadb --no-defaults --protocol=socket -u root --batch --skip-column-names --skip-print-query-on-error"
-ADMIN_LOGIN="exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket -u admin --batch --skip-column-names -e SELECT 1 app"
+# Every client call over the socket carries --skip-ssl: without it the client asks for TLS on the
+# socket too, and once the certificate has expired every call fails with ERROR 2026 (checked on
+# 12.3.4), the readiness check, root's sessions and rc mariadb included. The fake below answers only
+# the calls that skip it, as a server with an expired certificate would.
+ROOT_CLIENT="mariadb --no-defaults --protocol=socket --skip-ssl -u root --batch --skip-column-names --skip-print-query-on-error"
+ADMIN_LOGIN="exec -T -e MYSQL_PWD mariadb mariadb --no-defaults --protocol=socket --skip-ssl -u admin --batch --skip-column-names -e SELECT 1 app"
+READY_CHECK="exec -T mariadb sh -c mariadb-admin --no-defaults --protocol=socket --skip-ssl ping"
 
 # fake_mariadb: "docker compose ... exec" answers as the running MariaDB would, on top of
 # fake_image_id's docker. The fake's state, in DB: sql (every root session: a "--- <how>" line, root
@@ -122,7 +127,7 @@ fake_mariadb() {
     printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
     local n pw
     case " $* " in
-      *" exec -T mariadb sh -c mariadb-admin "*)
+      *" $READY_CHECK "*)
         n="$(cat "$DB/not_ready" 2>/dev/null || echo 0)"
         if [ "$n" -gt 0 ]; then
           echo "$((n - 1))" >"$DB/not_ready"
@@ -887,6 +892,20 @@ setting_named() {
   grep -qxF 'VA_SITE_ADDRS="db.example.com db.example.org"' "$DATA/.env"
 }
 
+@test "every client call over the socket skips TLS, so an expired certificate never locks root out, read as text" {
+  # The fakes above answer only calls that carry --skip-ssl; this also covers the lines no test
+  # runs: rc mariadb's and the README's dump command. Each call is one line in these files.
+  local f n=0 line
+  for f in "$APP_DIR/app.sh" "$ROOT_DIR/bin/rc.d/mariadb.sh" "$ROOT_DIR/README.md"; do
+    while IFS= read -r line; do
+      n=$((n + 1))
+      [[ "$line" == *"--protocol=socket --skip-ssl "* ]] || { echo "no --skip-ssl in $f: $line"; return 1; }
+    done < <(grep -F -- '--protocol=socket' "$f")
+  done
+  # The readiness check, root's two sessions, the two admin logins, rc mariadb and the dump.
+  [ "$n" -eq 7 ]
+}
+
 @test "app_up_setup starts MariaDB alone with the setup file, and exposes nothing" {
   app_prepare
   : >"$STUB_TMP/docker.log"
@@ -908,7 +927,7 @@ setting_named() {
   sec="$(session_with 'IDENTIFIED VIA unix_socket')"
   [ "$(head -n 1 <<<"$sec")" = '--- secure' ]
   grep -qxF "ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket;" <<<"$sec"
-  grep -qF 'exec -T mariadb sh -c MYSQL_PWD="$(cat /etc/vps-apps/superuser-password)" exec mariadb --no-defaults --protocol=socket -u root' \
+  grep -qF 'exec -T mariadb sh -c MYSQL_PWD="$(cat /etc/vps-apps/superuser-password)" exec mariadb --no-defaults --protocol=socket --skip-ssl -u root' \
     "$STUB_TMP/docker.log"
   [ "$(grep -c '^--- secure' "$DB/sql")" -eq 1 ]
   # Then app and admin, as root over the socket: made when missing, and admin's grants given again,
@@ -1082,7 +1101,7 @@ setting_named() {
   echo 3 >"$DB/not_ready"
   mariadb_wait_ready
   [ "$(cat "$DB/not_ready")" = 0 ]
-  [ "$(grep -c 'exec -T mariadb sh -c mariadb-admin --no-defaults --protocol=socket ping' "$STUB_TMP/docker.log")" -eq 4 ]
+  [ "$(grep -cF "$READY_CHECK" "$STUB_TMP/docker.log")" -eq 4 ]
   echo 999999 >"$DB/not_ready"
   run mariadb_wait_ready
   [ "$status" -ne 0 ]
@@ -1606,7 +1625,7 @@ sys.exit(0 if auth.Crypt().matches(sys.argv[2].encode(), sys.argv[3]) else 1)' "
   printf 'APP=mariadb\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$(p /etc/vps-apps/app.env)"
   # The fakes, for the script's own bash.
   export -f docker fake_caddy_docker fake_mariadb_docker fake_image_id_docker chown id
-  export DB CADDY NET IMAGE_DB_UID USERS ME_UID ME_GID ROOT_CLIENT ADMIN_LOGIN
+  export DB CADDY NET IMAGE_DB_UID USERS ME_UID ME_GID ROOT_CLIENT ADMIN_LOGIN READY_CHECK
   # No certificate yet: mariadb_cert_sync's 1 becomes 75 (EX_TEMPFAIL), the one exit the unit
   # counts as a success, so a 1 from anything else in the script still fails the unit.
   run bash "$APP_DIR/certsync.sh"
@@ -1745,7 +1764,7 @@ stack_state() {
   pg="$(line_is "$(compose_line expose 'up -d mariadb')")"
   ready="$(grep -n ' exec -T mariadb sh -c mariadb-admin' "$STUB_TMP/docker.log" | tail -n 1 | cut -d: -f1)"
   tls="$(line_of ' --ssl-verify-server-cert ')"
-  plain="$(line_of ' --skip-ssl ')"
+  plain="$(line_of ' --protocol=tcp --user=admin --skip-ssl ')"
   fw="$(line_is firewall_apply)"
   [ "$ping" -gt 0 ]
   [ "$ping" -lt "$setup" ]
@@ -1893,7 +1912,7 @@ stack_state() {
   [ "$(line_is "$(compose_line expose 'up -d mariadb')")" -lt "$tls" ]
   [ "$tls" -lt "$back" ]
   [ "$back" -lt "$failed" ]
-  refute_grep -qF ' --skip-ssl ' "$STUB_TMP/docker.log"
+  refute_grep -qF ' --protocol=tcp --user=admin --skip-ssl ' "$STUB_TMP/docker.log"
   refute_grep -qx firewall_apply "$STUB_TMP/docker.log"
   grep -qF 'mariadb: refusing to expose, admin cannot log in over TLS on db.example.com:3306' "$INSTALL_LOG"
 }
