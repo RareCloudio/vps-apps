@@ -583,7 +583,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql ghrunner glrunner; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb ghrunner glrunner; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -777,6 +777,10 @@ loads_app() {
   loads_app postgresql
 }
 
+@test "rc takes APP=mariadb and loads its hooks" {
+  loads_app mariadb
+}
+
 @test "rc takes APP=ghrunner and loads its hooks" {
   loads_app ghrunner
 }
@@ -891,6 +895,21 @@ motd_for() {
   mkdir -p "$(p /root)"
   printf 'PostgreSQL user: admin\nPassword: %s\n' "$(printf 'e%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for postgresql
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'does not meet' <<<"$output"
+  refute_grep -qF "$(printf 'e%.0s' $(seq 64))" <<<"$output"
+}
+
+@test "the motd sends a MariaDB customer to the server page for the database password, and never prints it" {
+  local hint="  Log in to https://app.example.com/_server/ with the root password for the database password."
+  motd_for mariadb
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'Login:' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  mkdir -p "$(p /root)"
+  printf 'MariaDB user: admin\nPassword: %s\n' "$(printf 'e%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for mariadb
   [[ "$output" == *"$hint"* ]]
   refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'e%.0s' $(seq 64))" <<<"$output"
@@ -1396,6 +1415,116 @@ postgresql_status_server() {
   refute_grep -q '^Warning' <<<"$output"
 }
 
+# mariadb_server: rc on a MariaDB server, with nextcloud_server's docker stand-in (each argument of
+# every call on a line of its own in $STUB_TMP/docker.args).
+mariadb_server() {
+  local dir
+  dir="$(p /opt/vps-apps/current/apps/mariadb)"
+  mkdir -p "$dir" "$(p /opt/vps-apps-data/mariadb)" "$BATS_TEST_TMPDIR/bin"
+  : >"$(p /opt/vps-apps-data/mariadb/.env)"
+  printf 'app_compose_files() { printf "%%s\n" "%s/compose.yml"; }\napp_domain_added() { :; }\n' "$dir" >"$dir/app.sh"
+  printf 'APP=mariadb\nMODE=\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc mariadb runs the client in the MariaDB container as root over the socket, with each argument as it was given" {
+  mariadb_server
+  run "$RC" mariadb -e 'CREATE DATABASE reports' '$(id)'
+  [ "$status" -eq 0 ]
+  # Without a terminal, as here, no TTY is asked for. The client logs in as root by unix_socket: no
+  # password, no option file.
+  diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
+exec
+-T
+mariadb
+mariadb
+--no-defaults
+--protocol=socket
+-u
+root
+-e
+CREATE DATABASE reports
+$(id)
+---
+WANT
+  grep -qE '^compose -f .*/mariadb/compose\.yml --env-file .*/opt/vps-apps-data/mariadb/\.env exec ' "$STUB_TMP/docker.log"
+}
+
+@test "rc mariadb on any other app says it is MariaDB's command and runs nothing" {
+  : >"$DATA/.env"
+  run "$RC" mariadb -e 'SELECT 1'
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"MariaDB"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc mariadb refuses while the install is still running" {
+  mariadb_server
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
+  run "$RC" mariadb
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc mariadb ends with the client's own exit code" {
+  mariadb_server
+  printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
+  run "$RC" mariadb -e 'SELECT broken'
+  [ "$status" -eq 3 ]
+}
+
+@test "the rc usage names rc mariadb" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc mariadb \[args\.\.\.\] +MariaDB only' <<<"$output"
+}
+
+# mariadb_status_server <days>: a MariaDB server with the real app code installed and, for a number
+# of days, a certificate in tls/ that expires that many days from now (none for "none").
+mariadb_status_server() {
+  local apps data
+  apps="$(p /opt/vps-apps/current/apps)"
+  data="$(p /opt/vps-apps-data/mariadb)"
+  mkdir -p "$apps" "$data/tls"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/mariadb" "$apps/mariadb"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/_page-common" "$apps/_page-common"
+  : >"$data/.env"
+  printf 'APP=mariadb\nMODE=\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  if [ "$1" != none ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$data/tls/server.key" \
+      -out "$data/tls/server.crt" -subj /CN=db.example.com -days "$1" 2>/dev/null
+  fi
+}
+
+@test "rc status on a MariaDB server prints when the certificate expires, and warns under 14 days" {
+  mariadb_status_server 60
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF "TLS certificate: valid until $(date -u -d '+60 days' +%F)" <<<"$output"
+  refute_grep -q '^Warning' <<<"$output"
+  mariadb_status_server 13
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF "TLS certificate: valid until $(date -u -d '+13 days' +%F)" <<<"$output"
+  grep -qxF "Warning: the certificate expires in 13 days; check that the server's name still points here." <<<"$output"
+  grep -qE " ps$" "$STUB_TMP/docker.log"
+}
+
+@test "rc status on a MariaDB server without a certificate yet says so in one line" {
+  mariadb_status_server none
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF 'TLS certificate: not installed yet' <<<"$output"
+  refute_grep -q '^Warning' <<<"$output"
+}
+
 @test "rc status on an app without app_status prints nothing about a certificate" {
   : >"$DATA/.env"
   run "$RC" status
@@ -1448,7 +1577,7 @@ APP
 
 @test "every reader of the install status reads it in one go through status_read" {
   local f root="$BATS_TEST_DIRNAME/.."
-  for f in install.sh bin/rc.d/status.sh bin/rc.d/occ.sh bin/rc.d/psql.sh bin/rc.d/restart.sh \
+  for f in install.sh bin/rc.d/status.sh bin/rc.d/occ.sh bin/rc.d/psql.sh bin/rc.d/mariadb.sh bin/rc.d/restart.sh \
     bin/rc.d/vectordb.sh base/60-proxy.sh; do
     grep -qw 'status_read' "$root/$f"
   done

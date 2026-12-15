@@ -69,6 +69,11 @@ export PG_SHARED_BUFFERS=128MB PG_EFFECTIVE_CACHE_SIZE=384MB
 pg=apps/postgresql
 check $pg/compose.yml $pg/compose.setup.yml
 check $pg/compose.yml $pg/compose.expose.yml
+# MariaDB: its InnoDB buffer pool size, besides VA_SITE_ADDRS and the page's user and group.
+export MARIADB_BUFFER_POOL=128M
+mdb=apps/mariadb
+check $mdb/compose.yml $mdb/compose.setup.yml
+check $mdb/compose.yml $mdb/compose.expose.yml
 # The CI runner apps have no setup overlay: before exposure the stack is compose.yml alone. They need
 # the page's user and group, set above.
 for rn in apps/ghrunner apps/glrunner; do
