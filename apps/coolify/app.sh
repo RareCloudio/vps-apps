@@ -111,14 +111,19 @@ coolify_fetch_installer() {
 VA_COOLIFY_DOCKER_POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
 
 # coolify_docker_user_back: the firewall's DOCKER-USER drop rule (base/50-firewall.sh) is loaded
-# again, on IPv4 and, when the firewall has an IPv6 file, on IPv6. Its unit is PartOf docker.service,
-# so a restart of Docker reloads it; when a rule is still missing, the unit is restarted once more.
+# again, on IPv4 (its file must exist) and, when the firewall has an IPv6 file, on IPv6. Its unit is
+# PartOf docker.service, so a restart of Docker reloads it; when a rule is still missing, the unit is
+# restarted once more.
 coolify_docker_user_back() {
   local f cmd rule tries
   for f in docker-user.v4:iptables docker-user.v6:ip6tables; do
     cmd="${f#*:}"
     f="$(p "/etc/vps-apps/${f%%:*}")"
-    [ -f "$f" ] || continue
+    if [ ! -f "$f" ]; then
+      [ "$cmd" = ip6tables ] && continue
+      log "coolify: $f is missing"
+      return 1
+    fi
     rule="$(grep -m1 -E '^-A DOCKER-USER -i [^ ]+ -j DROP$' "$f")" || return 1
     for tries in 1 2; do
       # shellcheck disable=SC2086 # the rule is split into iptables arguments on purpose
@@ -131,25 +136,36 @@ coolify_docker_user_back() {
 
 # coolify_docker_pools: only before Coolify is installed (no /data/coolify/source yet) and when
 # Docker has no address pools set: the pools above merged into /etc/docker/daemon.json, the rest of
-# it kept, and Docker restarted (its live-restore keeps the base proxy running). Without them,
-# Coolify's installer would set 10.0.0.0/8 for every network on the server. Then the firewall's
-# DOCKER-USER rules must be back, and the base proxy must serve again (restarted once if it does not:
-# a retry of the step would not come back here). rc update never comes here.
+# it kept (an empty file counts as {}; anything but one JSON object is refused), and Docker restarted
+# (its live-restore keeps the base proxy running). Without them, Coolify's installer would set
+# 10.0.0.0/8 for every network on the server. Then the firewall's DOCKER-USER rules must be back,
+# and the base proxy must serve again (restarted once if it does not). A marker, written before
+# daemon.json and removed only once all of that passed, makes a retry do the restart and the checks
+# again, though the pools are already there: Coolify must never start with the drop rule missing.
+# rc update never comes here.
 coolify_docker_pools() {
-  local f merged
+  local f marker body merged
   f="$(p /etc/docker/daemon.json)"
-  [ ! -d "$(p /data/coolify/source)" ] || return 0
-  if [ -f "$f" ]; then
-    if ! merged="$(jq --argjson pools "$VA_COOLIFY_DOCKER_POOLS" 'if has("default-address-pools") then empty else . + {"default-address-pools": $pools} end' "$f" 2>/dev/null)"; then
-      log "coolify: cannot read $f, Docker's address pools are not set"
+  marker="$(app_data_dir)/.pools-restart-needed"
+  if [ -e "$marker" ]; then
+    log "coolify: an earlier attempt set Docker's address pools without finishing Docker's restart and its checks, doing them again"
+  else
+    [ ! -d "$(p /data/coolify/source)" ] || return 0
+    body='{}'
+    if [ -f "$f" ] && grep -q '[^[:space:]]' "$f"; then
+      body="$(cat "$f")" || return 1
+    fi
+    if ! jq -e -s 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1 <<<"$body"; then
+      log "coolify: $f is not a JSON object, Docker's address pools are not set"
       return 1
     fi
-  else
-    merged="$(jq -n --argjson pools "$VA_COOLIFY_DOCKER_POOLS" '{"default-address-pools": $pools}')" || return 1
+    jq -e 'has("default-address-pools")' >/dev/null <<<"$body" && return 0
+    merged="$(jq --argjson pools "$VA_COOLIFY_DOCKER_POOLS" '. + {"default-address-pools": $pools}' <<<"$body")" || return 1
+    mkdir -p "$(app_data_dir)" || return 1
+    : >"$marker" || return 1
+    printf '%s\n' "$merged" | write_atomic "$f" 0644 || return 1
+    log "coolify: Docker's address pools set to $VA_COOLIFY_DOCKER_POOLS, restarting Docker"
   fi
-  [ -n "$merged" ] || return 0
-  printf '%s\n' "$merged" | write_atomic "$f" 0644 || return 1
-  log "coolify: Docker's address pools set to $VA_COOLIFY_DOCKER_POOLS, restarting Docker"
   systemctl restart docker || return 1
   if ! coolify_docker_user_back; then
     log "coolify: the firewall's DOCKER-USER rules are not back after Docker's restart"
@@ -159,6 +175,7 @@ coolify_docker_pools() {
     log "coolify: the base proxy does not serve after Docker's restart"
     return 1
   fi
+  rm -f "$marker"
 }
 
 # coolify_write_status_caddyfile: the status server's Caddyfile, by a rename, in a directory of its

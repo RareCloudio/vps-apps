@@ -434,6 +434,91 @@ POOLS='[{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]'
   grep -q "coolify: the base proxy does not serve after Docker's restart" "$(p /var/log/vps-apps-install.log)"
 }
 
+# restarts: how many times Docker was restarted.
+restarts() {
+  grep -cx 'restart docker' "$STUB_TMP/systemctl.log" 2>/dev/null || true
+}
+
+@test "a second app_prepare redoes Docker's restart and its checks when the first stopped after setting the pools" {
+  stub_curl
+  stub_docker
+  a_proxy
+  dj="$(p /etc/docker/daemon.json)"
+  # 1. Docker's restart itself fails.
+  systemctl() {
+    printf '%s\n' "$*" >>"$STUB_TMP/systemctl.log"
+    [ "$*" != "restart docker" ] || [ ! -e "$STUB_TMP/docker_restart_fails" ]
+  }
+  : >"$STUB_TMP/docker_restart_fails"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  jq -e 'has("default-address-pools")' "$dj"
+  [ -e "$DATA/.pools-restart-needed" ]
+  rm "$STUB_TMP/docker_restart_fails"
+  : >"$STUB_TMP/fw.log"
+  app_prepare
+  [ "$(restarts)" -eq 2 ]
+  grep -qx 'iptables -w -C DOCKER-USER -i eth0 -j DROP' "$STUB_TMP/fw.log"
+  [ ! -e "$DATA/.pools-restart-needed" ]
+  # Done: a third run restarts nothing.
+  app_prepare
+  [ "$(restarts)" -eq 2 ]
+}
+
+@test "a second app_prepare redoes Docker's restart when the firewall rules or the base proxy did not come back the first time" {
+  stub_curl
+  stub_docker
+  a_proxy
+  # 2. The DOCKER-USER rules are not back.
+  : >"$STUB_TMP/fail_iptables_C"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ -e "$DATA/.pools-restart-needed" ]
+  rm "$STUB_TMP/fail_iptables_C"
+  app_prepare
+  [ "$(restarts)" -eq 2 ]
+  [ ! -e "$DATA/.pools-restart-needed" ]
+  # 3. The base proxy does not serve.
+  cp "$ROOT_DIR/base/files/daemon.json" "$(p /etc/docker/daemon.json)"
+  : >"$STUB_TMP/status_down"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ "$(restarts)" -eq 3 ]
+  [ -e "$DATA/.pools-restart-needed" ]
+  rm "$STUB_TMP/status_down"
+  : >"$STUB_TMP/fw.log"
+  app_prepare
+  [ "$(restarts)" -eq 4 ]
+  grep -qx 'iptables -w -C DOCKER-USER -i eth0 -j DROP' "$STUB_TMP/fw.log"
+  [ ! -e "$DATA/.pools-restart-needed" ]
+}
+
+@test "app_prepare needs the firewall's IPv4 DOCKER-USER file, and the IPv6 one only when it exists" {
+  stub_curl
+  rm "$(p /etc/vps-apps/docker-user.v4)"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  grep -q "coolify: the firewall's DOCKER-USER rules are not back after Docker's restart" "$(p /var/log/vps-apps-install.log)"
+  [ -e "$DATA/.pools-restart-needed" ]
+}
+
+@test "app_prepare sets the pools in an empty daemon.json, and refuses one that is not a single JSON object" {
+  stub_curl
+  dj="$(p /etc/docker/daemon.json)"
+  printf ' \n\t\n' >"$dj"
+  app_prepare
+  jq -e --argjson p "$POOLS" '. == {"default-address-pools": $p}' "$dj"
+  rm -rf "$DATA" && : >"$STUB_TMP/systemctl.log"
+  for body in '[]' '"x"' '1' 'null' '{} {}'; do
+    printf '%s\n' "$body" >"$dj"
+    run app_prepare
+    [ "$status" -ne 0 ]
+    [ "$(cat "$dj")" = "$body" ]
+  done
+  grep -q "is not a JSON object" "$(p /var/log/vps-apps-install.log)"
+  refute_grep -q 'restart docker' "$STUB_TMP/systemctl.log"
+}
+
 @test "app_prepare restarts the base proxy once when it does not serve after Docker's restart" {
   stub_curl
   stub_docker
