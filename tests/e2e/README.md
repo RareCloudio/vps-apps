@@ -10,7 +10,7 @@ Needs `bash`, `curl`, `jq` and an OpenSSH client on the machine that runs it (on
 
 ```bash
 tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
-  --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner> [--mode starter|pro] \
+  --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner> [--mode starter|pro] \
   --version <40-char commit> --password-file <file> [--root-password-file <file>] [--checks 1,2,3] \
   [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
 ```
@@ -28,7 +28,7 @@ tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
   checks send it in a curl config on stdin (`curl -K -`), have curl read it from a file in that temp dir,
   or send it over ssh stdin, so it is never on a command line.
 - `--root-password-file` holds the test server's root password, the one it was created with. The server
-  page of ghrunner, glrunner, qdrant and postgresql takes it (checks 19, 20, 22 and 23), and without the option those
+  page of ghrunner, glrunner, qdrant, postgresql and mariadb takes it (checks 19, 20, 22, 23 and 24), and without the option those
   checks fail and say so. It is read like `--password-file` (one trailing newline removed), copied into
   the same private temp dir, read by curl from there and sent to the server only on ssh stdin. When the
   provider set the root password to the order password, pass the same file twice.
@@ -85,6 +85,7 @@ not two minutes.
 | 21 | openwebui | `/api/config` offers no onboarding and says sign-up is off; `POST /api/v1/auths/signup` answers 403 (with an address that is not one, so it never makes an account); `POST /api/v1/auths/signin` as `e2e-owner@<ip-dashed>.sslip.io` gives an admin session, `GET /api/v1/auths/` with it names the admin, `/ollama/config` and `/openai/config` say both connections are off, and a wrong password answers 400; a websocket handshake on `/ws/socket.io/` upgrades (101) with the server's own `Origin` and not with a foreign one; 8080 is closed from outside and listens on loopback only (openwebui only) |
 | 22 | qdrant | `GET /collections` answers 401 without a key, with a wrong one and with the install password; with the generated key from `/root/vps-apps-credentials.txt` it answers, and a test collection `vps-smoke` is made, read and dropped; `/dashboard/` loads without a key; `GET /` as a browser navigation (`Sec-Fetch-Mode: navigate`) is a 302 to `/_server/` with `Vary: Sec-Fetch-Mode`, and without it Qdrant's version, also with `Accept: application/json` and with Java's default `Accept` header, which names `text/html`; the server page's login (below); logged in, `/_server/` shows the key in force once, the REST address and examples that read `$QDRANT_API_KEY`; "Make a new API key" asks to confirm (a form from another `Origin` answers 403), then the page shows the new key in force, the old key answers 401 and the new one 200, and the credentials file holds the new one; 6333, 6334 and 8080 are closed from outside and nothing listens on 6333 or 6334 beyond loopback (qdrant only) |
 | 23 | postgresql | `GET /` is a 302 to `/_server/`; the server page's login (below); logged in, `/_server/` shows the host (the server's own name), port 5432, database `app`, user `admin` and a generated password (64 hex characters, not the install password, the same as in `/root/vps-apps-credentials.txt`, compared by its SHA-256), twice (on its own and in the connection string) and in no example; the connection string has `sslmode=verify-full&sslrootcert=system`, no TLS mode that skips the check is offered, and the Node.js example reads `process.env.PGPASSWORD`. Then psql (below): `admin` with that password over TLS with `sslmode=verify-full` is `admin`, over TLS 1.2 or newer, on PostgreSQL 18, `SELECT extname FROM pg_extension` lists `vector` and a pgvector distance is right; `sslmode=disable` is refused with the hba rules' "no encryption" before any password; `postgres` over TLS is refused by the hba rules; a wrong password answers "password authentication failed". "Make a new password" asks to confirm (a form from another `Origin` answers 403), then the page shows the new password in force: it logs in the same way, the old one answers "password authentication failed", and the credentials file holds the new one. On the server, `rc status` shows `TLS certificate: valid until <date>`, 5432 is in `/etc/vps-apps/open-ports`, the credentials file is root 0600, and neither password is in the journals of the new-password, boot check and certificate units, the PostgreSQL and page containers' logs or the install log; 5432 answers from outside (postgresql only) |
+| 24 | mariadb | `GET /` is a 302 to `/_server/`; the server page's login (below); logged in, `/_server/` shows the host (the server's own name), port 3306, database `app`, user `admin` and a generated password (64 hex characters, not the install password, the same as in `/root/vps-apps-credentials.txt`, compared by its SHA-256), twice (on its own and in the connection string) and in no example; the connection string has `ssl-mode=VERIFY_IDENTITY`, the `mariadb` example `--ssl-verify-server-cert --ssl-ca=`, the Node.js example `verifyIdentity: true` and `process.env.MYSQL_PWD`, and no TLS setting that skips a check is offered. Then the mariadb client (below): `admin` with that password over TLS, the certificate verified for the name, is `admin@%`, over TLS 1.2 or newer, on MariaDB 12.3; without TLS (`--skip-ssl`) it is refused with error 3159 (insecure transport) both without a password and with the right one; `root` over TLS answers "Access denied"; a wrong password answers "Access denied"; `CREATE USER` as `admin` answers error 1227. "Make a new password" asks to confirm (a form from another `Origin` answers 403), then the page shows the new password in force: it logs in the same way, the old one answers "Access denied", and the credentials file holds the new one. On the server, `rc status` shows `TLS certificate: valid until <date>`, 3306 is in `/etc/vps-apps/open-ports`, the credentials file is root 0600, `rc mariadb` shows `root@localhost` by `unix_socket` as the only root account, and neither password is in the journals of the new-password, boot check and certificate units, the MariaDB and page containers' logs or the install log; 3306 answers from outside (mariadb only) |
 
 Check 23's psql runs in a one-off container of the PostgreSQL image the server's `.env` pins (it has no CA
 bundle of its own, so one is mounted). When Docker answers on the machine that runs the script, it runs
@@ -97,9 +98,14 @@ not cross the firewall, so the check then also probes 5432 from outside. `E2E_PS
 `PGPASSWORD`, which docker gets by name only: from the script's environment, or read on the server from
 ssh stdin. It is on no command line.
 
-The server page's login, in checks 19, 20, 22 and 23. It first restarts `vps-apps-auth`, so a run cut off while
+Check 24's mariadb client runs the same way, in a one-off container of the MariaDB image the server's
+`.env` pins, with the CA bundle mounted and `--add-host` pointing the server's name at its address;
+`E2E_MARIADB=runner` or `E2E_MARIADB=server` picks where. The password reaches the client as `MYSQL_PWD`,
+by name only, as above.
+
+The server page's login, in checks 19, 20, 22, 23 and 24. It first restarts `vps-apps-auth`, so a run cut off while
 this address was locked does not fail the next one at its first login. Without a session the page (`/` on
-the runners, `/_server/` on Qdrant and PostgreSQL) answers a 303 to its login form; a wrong password, sent over IPv4,
+the runners, `/_server/` on Qdrant, PostgreSQL and MariaDB) answers a 303 to its login form; a wrong password, sent over IPv4,
 answers 401, and `journalctl -u vps-apps-auth` names this machine's public IPv4 address for it (the address
 the server sees the SSH connection come from), so the page counts the visitor's own address and not the
 proxy's; the root password from `--root-password-file` logs in with a session cookie; five more wrong passwords answer 429, and then
@@ -115,12 +121,12 @@ The health page of check 3 and check 7: Nextcloud `/status.php` with `installed`
 `/api/healthz` with `status` pass, WordPress `/?rest_route=/` with `home` `https://<ip-dashed>.sslip.io`,
 Uptime Kuma `/api/entry-page` with `type` entryPage (its `/` only redirects), Grafana `/api/health` with `database` ok,
 Open WebUI `/health` with `status` true, Qdrant `/healthz` answering "healthz check passed" (it needs no key),
-ghrunner and glrunner `/healthz` and PostgreSQL `/_server/healthz` answering `ok`, without a login.
+ghrunner and glrunner `/healthz` and PostgreSQL and MariaDB `/_server/healthz` answering `ok`, without a login.
 
 Default checks: docker `1 2 3 5 7 8 9 10 11 12 13`, n8n `1 2 3 4 7 8 9 10 11 12 13`, and for nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner and glrunner `1 2 3`, the app's own check (14 to 23), then
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner and glrunner `1 2 3`, the app's own check (14 to 24), then
 `7 8 9 10 11 12 13`. Check 6 installs by itself, so it is never a default and cannot be combined with check 1.
-Checks run in this order whatever the order of `--checks`: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 7 8 10 12 13 9 11.
+Checks run in this order whatever the order of `--checks`: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 7 8 10 12 13 9 11.
 
 Checks 19 and 20 register the runner with GitHub or GitLab only when both `E2E_RUNNER_URL` (the repository
 or organization address, or the GitLab address) and `E2E_RUNNER_TOKEN_FILE` (a file holding a fresh
@@ -159,6 +165,7 @@ tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app grafana --version $V --passw
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app openwebui --version $V --password-file <pwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app qdrant --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app postgresql --version $V --password-file <pwfile> --root-password-file <rootpwfile>
+tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app mariadb --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app ghrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 ```

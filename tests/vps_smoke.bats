@@ -27,21 +27,29 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 23 and refuses 24" {
-  run_smoke --app postgresql --checks 23
+@test "vps-smoke takes --app mariadb and runs its own check 24 by default" {
+  run_smoke --app mariadb
   [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,24,7,8,9,10,11,12,13"* ]]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app postgresql --checks 24
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 23"* ]]
 }
 
-@test "vps-smoke names postgresql in its usage and its --app error" {
+@test "vps-smoke takes check numbers up to 24 and refuses 25" {
+  run_smoke --app mariadb --checks 24
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"codeload answers"* ]]
+  run_smoke --app mariadb --checks 25
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--checks takes numbers from 1 to 24"* ]]
+}
+
+@test "vps-smoke names postgresql and mariadb in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, ghrunner or glrunner"* ]]
-  [[ "$output" == *"|qdrant|postgresql|ghrunner|glrunner>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, ghrunner or glrunner"* ]]
+  [[ "$output" == *"|qdrant|postgresql|mariadb|ghrunner|glrunner>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
+  [[ "$output" == *"24 mariadb"* ]]
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,
@@ -162,7 +170,7 @@ logs_of vps-apps-qdrant page'
   [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no answer over ssh' ]
 }
 
-@test "the smoke script's three leak checks go through leak_scan, and none pipes into grep on its own" {
-  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 3 ]
+@test "the smoke script's four leak checks go through leak_scan, and none pipes into grep on its own" {
+  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 4 ]
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
 }
