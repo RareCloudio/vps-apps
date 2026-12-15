@@ -912,21 +912,25 @@ setting_named() {
     "$STUB_TMP/docker.log"
   [ "$(grep -c '^--- secure' "$DB/sql")" -eq 1 ]
   # Then app and admin, as root over the socket: made when missing, and admin's grants given again,
-  # every server-wide one taken back first.
+  # every one of them, at every level and with every grant option, taken back first.
   acc="$(session_with "CREATE USER IF NOT EXISTS 'admin'@'%'")"
   [ "$(head -n 1 <<<"$acc")" = '--- root' ]
   grep -qxF 'CREATE DATABASE IF NOT EXISTS `app`;' <<<"$acc"
   grep -qxF "CREATE USER IF NOT EXISTS 'admin'@'%' IDENTIFIED VIA mysql_native_password USING 'invalid';" <<<"$acc"
-  grep -qxF "REVOKE ALL PRIVILEGES ON *.* FROM 'admin'@'%';" <<<"$acc"
-  grep -qxF "GRANT ALL PRIVILEGES ON \`%\`.* TO 'admin'@'%' WITH GRANT OPTION;" <<<"$acc"
+  grep -qxF "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'admin'@'%';" <<<"$acc"
+  grep -qxF "GRANT ALL PRIVILEGES ON \`%\`.* TO 'admin'@'%';" <<<"$acc"
+  grep -qxF "GRANT ALL PRIVILEGES ON \`app\`.* TO 'admin'@'%' WITH GRANT OPTION;" <<<"$acc"
   grep -qxF "GRANT SHOW VIEW ON \`mysql\`.* TO 'admin'@'%';" <<<"$acc"
   grep -qxF "GRANT SHOW VIEW ON \`sys\`.* TO 'admin'@'%';" <<<"$acc"
+  # The grant option on app alone: with it on the wildcard, admin could hand `%`.* to another
+  # account, which has no SHOW VIEW rows to keep it out of mysql and sys.
+  [ "$(grep -c 'WITH GRANT OPTION' "$DB/sql")" -eq 1 ]
   # Nothing on the server as a whole: no grant on *.*, so no CREATE USER (it lets its holder change
   # root), no SUPER, no FILE.
   refute_grep -qE "GRANT .* ON \*\.\*" "$DB/sql"
   refute_grep -qE 'CREATE USER ON|SUPER|FILE' <(grep '^GRANT' "$DB/sql")
   # The REVOKE comes before the grants.
-  [ "$(grep -nF 'REVOKE ALL' <<<"$acc" | cut -d: -f1)" -lt "$(grep -nF 'GRANT ALL' <<<"$acc" | cut -d: -f1)" ]
+  [ "$(grep -nF 'REVOKE ALL' <<<"$acc" | cut -d: -f1)" -lt "$(grep -nF 'GRANT ALL' <<<"$acc" | head -n 1 | cut -d: -f1)" ]
   # The password reached the client on stdin only, as an ALTER USER ... IDENTIFIED BY.
   grep -qxF "ALTER USER 'admin'@'%' IDENTIFIED BY '$pw';" "$DB/sql"
   [ "$(cat "$DB/admin_pw")" = "$pw" ]

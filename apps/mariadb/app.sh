@@ -40,14 +40,17 @@
 #
 # The account admin owns the database app the way MariaDB allows: it has no privilege on *.* at all
 # (no SUPER, FILE, SHUTDOWN, PROCESS, RELOAD, CREATE USER or any other server-wide one), and every
-# privilege, with the grant option, on every database through the wildcard `%`, so it creates,
-# uses and drops databases of its own and grants other accounts rights on them. The system schemas
-# mysql and sys are taken out of that wildcard by a grant of their own that holds only SHOW VIEW:
-# MariaDB applies the most specific matching database grant alone, so admin can neither read nor
-# change the grant tables, nor replace sys's routines that root runs. admin cannot create accounts:
-# in MariaDB the CREATE USER privilege also lets its holder ALTER, RENAME and DROP any account, root
-# included (checked on 12.3.4), which would make admin a superuser. root makes accounts, over SSH
-# with rc mariadb.
+# privilege on every database through the wildcard `%`, so it creates, uses and drops databases of
+# its own. The system schemas mysql and sys are taken out of that wildcard by a grant of their own
+# that holds only SHOW VIEW: MariaDB applies the most specific matching database grant alone, so
+# admin can neither read nor change the grant tables, nor replace sys's routines that root runs.
+# The grant option is on app alone: on the wildcard it would let admin hand `%`.* to another
+# account, which has no SHOW VIEW grant on mysql and sys to keep it out of them (checked on
+# 12.3.4). So admin grants other accounts rights on app; rights on other databases are given by
+# root. admin cannot create accounts either: in MariaDB the CREATE USER privilege also lets its
+# holder ALTER, RENAME and DROP any account, root included (checked on 12.3.4), which would make
+# admin a superuser. root makes accounts and gives grants across databases, over SSH with
+# rc mariadb.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=apps/_page-common/page.sh
@@ -429,10 +432,11 @@ mariadb_socket_login() {
 # mariadb_admin_sql: the database app and the account admin, for a root session. Both are made only
 # when missing (IF NOT EXISTS): a new admin gets a password that no client can send ('invalid' is
 # no mysql_native_password hash), which mariadb_set_admin_password replaces. The grants are given
-# again on every run, and every privilege admin may have on *.* is taken back first, so a rerun
-# leaves exactly the grants the header of this file explains:
+# again on every run, and every privilege and grant option admin may have, at every level, is
+# taken back first, so a rerun leaves exactly the grants the header of this file explains:
 #   - nothing on *.*;
-#   - ALL PRIVILEGES WITH GRANT OPTION on every database through the wildcard `%`;
+#   - ALL PRIVILEGES on every database through the wildcard `%`, without the grant option;
+#   - ALL PRIVILEGES WITH GRANT OPTION on app;
 #   - SHOW VIEW alone on mysql and on sys, more specific than `%`, so it is the only grant MariaDB
 #     applies to them (SHOW VIEW without SELECT shows nothing).
 mariadb_admin_sql() {
@@ -440,8 +444,9 @@ mariadb_admin_sql() {
 SET SESSION sql_log_bin = 0;
 CREATE DATABASE IF NOT EXISTS `app`;
 CREATE USER IF NOT EXISTS 'admin'@'%' IDENTIFIED VIA mysql_native_password USING 'invalid';
-REVOKE ALL PRIVILEGES ON *.* FROM 'admin'@'%';
-GRANT ALL PRIVILEGES ON `%`.* TO 'admin'@'%' WITH GRANT OPTION;
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'admin'@'%';
+GRANT ALL PRIVILEGES ON `%`.* TO 'admin'@'%';
+GRANT ALL PRIVILEGES ON `app`.* TO 'admin'@'%' WITH GRANT OPTION;
 GRANT SHOW VIEW ON `mysql`.* TO 'admin'@'%';
 GRANT SHOW VIEW ON `sys`.* TO 'admin'@'%';
 SQL

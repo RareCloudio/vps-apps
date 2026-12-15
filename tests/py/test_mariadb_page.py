@@ -243,6 +243,15 @@ class WhatItShows(MariadbPageTest):
         _, html = self.page()
         self.assertIn("<code>rc mariadb</code>", html)
 
+    def test_the_hint_says_root_gives_rights_beyond_app(self):
+        # admin has the grant option on app alone, so the page must not promise that admin gives
+        # another account rights on its other databases: root does that, next to CREATE USER.
+        self.login()
+        _, html = self.page()
+        self.assertNotIn("rights on its databases", html)
+        self.assertIn("rights on another database", html)
+        self.assertIn("rights on <code>app</code>", html)
+
     def test_an_extra_domain_still_shows_the_server_name_the_certificate_is_for(self):
         self.login(host=EXTRA)
         _, html = self.page(host=EXTRA)

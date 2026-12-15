@@ -68,8 +68,8 @@ checks:
                    refused), the passwords in no log, 5432 open (postgresql only)
   24 mariadb        the page's root password login and lockout, the password it shows; the mariadb client
                    over the internet: TLS verified as admin on 12.3, no TLS refused for its transport
-                   with or without the password, root and a wrong password refused, CREATE USER refused
-                   to admin; a new password from the page (the old one refused), root by the socket
+                   with or without the password, root and a wrong password refused, CREATE USER and
+                   grants on the wildcard and on mysql refused to admin; a new password from the page (the old one refused), root by the socket
                    only, the passwords in no log, 3306 open (mariadb only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner and glrunner
@@ -2646,7 +2646,7 @@ my_refused() {
 # and its name and read MYSQL_PWD. Then the mariadb client (my_client, where my_setup put it): admin
 # with that password over verified TLS on MariaDB 12.3; without TLS refused for its transport (3159)
 # with no password and with the right one; root refused over TLS; a wrong password refused; admin
-# refused CREATE USER. "Make a new password" asks to confirm (a form from another Origin answers
+# refused CREATE USER and a grant on the wildcard `%` or on mysql. "Make a new password" asks to confirm (a form from another Origin answers
 # 403), then the page shows the new password in force: it opens app over TLS, the old one is
 # refused, and the credentials file holds it. On the server: rc status shows the certificate's date,
 # 3306 is listed in open-ports, root@localhost is the only root and logs in by unix_socket, and
@@ -2698,6 +2698,9 @@ check_24_mariadb() {
   rm -f "$badf"
   say "mariadb: admin cannot make an account (that right would reach root)"
   my_refused tls admin "$pwf" "CREATE USER 'vps_smoke_probe'@'%';" '*ERROR 1227 (42000)*CREATE USER*' "CREATE USER as admin" || return 1
+  say "mariadb: admin cannot pass on its wildcard grant, nor grant on mysql"
+  my_refused tls admin "$pwf" "GRANT SELECT ON \`%\`.* TO 'admin'@'%';" '*ERROR 1044 (42000)*' "a grant on the wildcard as admin" || return 1
+  my_refused tls admin "$pwf" "GRANT SELECT ON \`mysql\`.* TO 'admin'@'%';" '*ERROR 1044 (42000)*' "a grant on mysql as admin" || return 1
   say "mariadb: Make a new password: the new one opens app over TLS, the old one is refused"
   code="$(page_get /_server/)"
   [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
