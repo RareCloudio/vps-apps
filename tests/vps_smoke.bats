@@ -170,7 +170,7 @@ logs_of vps-apps-qdrant page'
   [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no answer over ssh' ]
 }
 
-@test "the smoke script's three leak checks go through leak_scan, and none pipes into grep on its own" {
-  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 3 ]
+@test "the smoke script's four leak checks (Coolify's is the fourth) go through leak_scan, and none pipes into grep on its own" {
+  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 4 ]
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
 }

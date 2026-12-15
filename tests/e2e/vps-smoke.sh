@@ -67,7 +67,9 @@ checks:
                    refused), the passwords in no log, 5432 open (postgresql only)
   24 coolify        the dashboard's login page over HTTPS, sign-up closed (the page and a post), a wrong
                    password refused, the owner email logs in through HTTPS, 8000, 6001, 6002 and 8080
-                   closed, Coolify's proxy on 80 and 443 with the base proxy stopped (coolify only)
+                   closed on IPv4 and IPv6, the password in no file or log, Coolify's SSH key limited
+                   and still working, Docker's address pools, Coolify's proxy on 80 and 443 with the
+                   base proxy stopped (coolify only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner, glrunner and
 coolify 1 2 3, their own check (14 to 24), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -2652,9 +2654,10 @@ cl_login() {
 }
 
 check_24_coolify() {
-  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" out tok p names
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" pat="$TMP/cl-leak.pat" out tok p names r leak
   [ "$APP" = coolify ] || { fail "needs --app coolify"; return 1; }
   ensure_ready || return 1
+  detect_targets || return 1
   rm -f "$JAR"
   say "coolify: the dashboard's login page answers over HTTPS on the server's name"
   out="$(cl_req GET /login)"
@@ -2685,6 +2688,9 @@ check_24_coolify() {
   say "coolify: the owner email logs in through HTTPS, and the dashboard opens"
   app_pw_file "$pwf"
   out="$(cl_login "$pwf")"
+  # The password that logs in and the one the install was given (they differ when the install had to
+  # generate one) are what the leak scan looks for, one per line.
+  { cat "$pwf"; echo; [ "$(cat "$pwf")" = "$PW" ] || printf '%s\n' "$PW"; } >"$pat"
   rm -f "$pwf"
   case "$out" in
     "302 "*/login | "302 "*/login\?*) fail "the login as $OWNER_EMAIL was refused"; return 1 ;;
@@ -2694,14 +2700,47 @@ check_24_coolify() {
   out="$(cl_req GET /)"
   [ "${out%% *}" = 200 ] || { fail "the dashboard answered '$out' after the login"; return 1; }
   rm -f "$JAR"
-  say "coolify: 8000, 6001, 6002 and 8080 are closed from outside"
+  say "coolify: 8000, 6001, 6002 and 8080 are closed from outside, on ${TARGETS[*]}"
+  # Positive control: 22 answers on every target, so a closed answer means the firewall.
+  reachable 22 || { rm -f "$pat"; fail "control failed: $REASON"; return 1; }
   for p in 8000 6001 6002 8080; do
-    if tcp_open "$IP" "$p"; then
-      fail "port $p answers from outside"
-      return 1
-    fi
+    unreachable "$p" || { rm -f "$pat"; fail "$REASON"; return 1; }
   done
-  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so the ports were not really tested"; return 1; }
+  say "coolify: no password in the install log, the app's files, Coolify's .env, install and upgrade logs, or Coolify's log"
+  leak="$(leak_scan "$pat" 'cat /var/log/vps-apps-install.log || unread "the install log"
+find /opt/vps-apps-data/coolify -type f -exec cat {} + || unread /opt/vps-apps-data/coolify
+for f in /data/coolify/source/.env* /data/coolify/source/installation-*.log /data/coolify/source/upgrade-*.log; do
+  [ -e "$f" ] || continue
+  cat "$f" || unread "$f"
+done
+docker logs coolify || unread "docker logs coolify"')"
+  rm -f "$pat"
+  [ "$leak" != leak ] || { fail "a file or log on the server holds the admin password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the files on the server: $leak"; return 1; }
+  say "coolify: on the server, the credentials file, Coolify's SSH key, Docker's address pools and the firewall"
+  r="$(vscript <<'EOF'
+c=/root/vps-apps-credentials.txt
+[ ! -e "$c" ] || [ "$(stat -c '%U %a' "$c")" = "root 600" ] || { echo "$c is not root 0600"; exit 1; }
+k="$(grep -E '[[:space:]](root@)?coolify[[:space:]]*$' /root/.ssh/authorized_keys)" || { echo "no Coolify key in authorized_keys"; exit 1; }
+o='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding '
+while IFS= read -r l; do
+  [ "${l#"$o"}" != "$l" ] || { echo "Coolify's key is not limited: ${l%% *}"; exit 1; }
+done <<<"$k"
+s="$(docker exec coolify php artisan tinker --execute 'echo "VA:".trim(instant_remote_process(["echo vps-smoke-ssh"], \App\Models\Server::findOrFail(0))).PHP_EOL;' 2>&1 | tr -d '\r' | sed -n 's/^VA://p' | tail -n 1)"
+[ "$s" = vps-smoke-ssh ] || { echo "Coolify cannot run a command on this server over SSH with its limited key"; exit 1; }
+jq -e '."default-address-pools" == [{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]' /etc/docker/daemon.json >/dev/null ||
+  { echo "Docker's address pools are not the ones the install sets"; exit 1; }
+n="$(docker network inspect coolify -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}')" || { echo "no coolify network"; exit 1; }
+for sub in $n; do
+  case "$sub" in
+    172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 192.168.* | f[cd]*) ;;
+    *) echo "Coolify's network $sub is outside the ranges Coolify's key accepts"; exit 1 ;;
+  esac
+done
+iptables -w -S DOCKER-USER | grep -qE '^-A DOCKER-USER -i [^ ]+ -j DROP$' || { echo "DOCKER-USER has no drop rule"; exit 1; }
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
   say "coolify: Coolify's proxy serves 80 and 443, the base proxy is stopped, rc status lists Coolify"
   names="$(vcmd "docker ps --format '{{.Names}}'" 2>/dev/null | tr -d '\r')"
   grep -qx coolify-proxy <<<"$names" || { fail "coolify-proxy is not running"; return 1; }
