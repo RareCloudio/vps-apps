@@ -167,7 +167,9 @@ EXAMPLES = (
     ("mariadb", "On Debian and Ubuntu: <code>sudo apt install mariadb-client</code>",
      "mariadb --host={host} --port=3306 --user=admin \\\n"
      "  --ssl-verify-server-cert --ssl-ca=/etc/ssl/certs/ca-certificates.crt app"),
-    ("mysql", "The MySQL client, 8.0 or newer.",
+    ("mysql", "The MySQL client, 8.0 or newer. On Debian, <code>mysql</code> is MariaDB's client: use the "
+              "mariadb example there. A MySQL 9 client may need its <code>mysql_native_password</code> plugin, "
+              "which admin logs in with.",
      "mysql --host={host} --port=3306 --user=admin \\\n"
      "  --ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt app"),
     ("Python, with PyMySQL", "Install: <code>pip install PyMySQL</code>",
@@ -250,9 +252,11 @@ class Page(pagelib.Handler):
                        '<details><summary>Show the connection string</summary>'
                        f'{pre("database-url", connection_url(shown, password))}</details>'
                        f'{copy_button("database-url", "Copy the connection string")}'
-                       '<p class="hint">Each tool spells the TLS setting its own way: make sure yours verifies '
-                       "the certificate and the name, as <code>ssl-mode=VERIFY_IDENTITY</code> asks the MySQL "
-                       "and MariaDB connectors to.</p></section>")
+                       '<p class="hint">Not every tool reads <code>ssl-mode=VERIFY_IDENTITY</code> from the '
+                       "URL: mysql2, PyMySQL and SQLAlchemy ignore it. With those, set TLS in code, as the "
+                       "examples below do; for SQLAlchemy with PyMySQL, "
+                       '<code>connect_args={"ssl": ssl.create_default_context()}</code>. Whatever the tool, '
+                       "make sure it verifies the certificate and the name.</p></section>")
         else:
             out.append('<section class="error"><h2>Password</h2><p>The password cannot be read right now.</p>'
                        "</section>")

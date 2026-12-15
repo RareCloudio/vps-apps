@@ -521,9 +521,12 @@ The password of `admin` is always generated on the server, 64 random hex charact
 Every network connection uses TLS (`rc mariadb` on the server goes through MariaDB's local socket, not the network). A connection without it is refused with error 3159 (`Connections using insecure transport are prohibited`) whatever its user and password, and TLS 1.2 is the oldest version it takes. In the MySQL protocol the client sends its user name and a one-time scramble of its password (never the password itself) in its first message, before the server can refuse it; a client set up without TLS sends those once, in the clear, and gets the refusal. The certificate is the one the proxy gets for the server's own name from a public certificate authority, so your clients check it with the CA certificates their system already has, with no file from you. Ask your client to verify the certificate and its name:
 
 - **`mariadb` client:** `--ssl-verify-server-cert --ssl-ca=/etc/ssl/certs/ca-certificates.crt` (the system's CA bundle on Debian and Ubuntu; elsewhere, your system's file). Give `--ssl-ca`: without it, a client of MariaDB 11.4 or newer may accept a certificate it cannot verify, by checking it against the password instead.
-- **`mysql` client, 8.0 or newer:** `--ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt`.
+- **`mysql` client, 8.0 or newer:** `--ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt`. On Debian, `mysql` is MariaDB's client, which takes the `mariadb` options above. `admin` logs in with `mysql_native_password`, which a MySQL 9 client may need to load as a plugin.
 - **Python (PyMySQL):** `ssl=ssl.create_default_context()`; PyMySQL verifies nothing when it gets no CA or context.
+- **SQLAlchemy, with PyMySQL:** `connect_args={"ssl": ssl.create_default_context()}` in `create_engine`.
 - **Node.js (`mysql2`):** `ssl: { rejectUnauthorized: true, verifyIdentity: true }`; without `verifyIdentity`, `mysql2` does not check the name.
+
+The connection string on the page ends in `?ssl-mode=VERIFY_IDENTITY`. Not every tool reads that from a URL: `mysql2`, PyMySQL and SQLAlchemy ignore it, so set TLS for them in code, as above.
 
 The certificate renews by itself: twice a day, and two minutes after every reboot, the server gives MariaDB the newest one the proxy holds, and MariaDB loads it with `FLUSH SSL`, without a restart, so open connections keep their session. `rc status` shows when the certificate expires, and warns when that is less than 14 days away, which most often means the server's name no longer points at the server.
 

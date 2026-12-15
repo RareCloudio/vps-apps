@@ -2,6 +2,7 @@
 after the login, and the "Make a new password" request it hands to the host. Run by
 tests/app_mariadb.bats."""
 
+import ast
 import hashlib
 import html as htmllib
 import http.client
@@ -9,8 +10,10 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -221,6 +224,40 @@ class WhatItShows(MariadbPageTest):
         self.assertIn("<code>.mjs</code>", html)
         self.assertIn('<code>"type": "module"</code>', html)
 
+    def test_the_python_example_parses_and_the_node_one_too_when_node_is_here(self):
+        # What a customer copies must run: a typo in the template would break it for everyone.
+        self.login()
+        _, html = self.page()
+        ast.parse(self.element(html, "example-2"))
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        path = os.path.join(self.dir, "example.mjs")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.element(html, "example-3"))
+        run = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_the_connection_string_hint_gives_each_tool_its_own_tls_setting(self):
+        # Some connectors ignore ssl-mode in a URL (mysql2, PyMySQL, SQLAlchemy): the hint must not
+        # promise that the URL alone verifies, and it says how those tools take TLS.
+        self.login()
+        _, html = self.page()
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "", html))
+        self.assertNotIn("asks the MySQL and MariaDB connectors to", text)
+        self.assertIn("mysql2, PyMySQL and SQLAlchemy ignore it", text)
+        self.assertIn('connect_args={"ssl": ssl.create_default_context()}', text)
+        self.assertIn("verifies the certificate and the name", text)
+
+    def test_the_mysql_hint_names_debian_and_mysql_9(self):
+        # On Debian, mysql is MariaDB's client, which takes no --ssl-mode; a MySQL 9 client may need
+        # its mysql_native_password plugin, which admin logs in with.
+        self.login()
+        _, html = self.page()
+        text = htmllib.unescape(re.sub(r"<[^>]+>", "", html))
+        self.assertIn("On Debian, mysql is MariaDB's client: use the mariadb example there.", text)
+        self.assertIn("A MySQL 9 client may need its mysql_native_password plugin", text)
+
     def test_tls_only_is_said(self):
         self.login()
         _, html = self.page()
@@ -351,6 +388,32 @@ class TheNewPassword(MariadbPageTest):
         self.cookies.pop("__Host-vps_session")
         resp, _ = self.request("POST", "/_server/new-password/confirm", urlencode({"csrf": "x"}))
         self.assertEqual(resp.status, 303)
+        self.assertEqual(os.listdir(self.inbox), [])
+
+    def test_a_confirmation_from_another_origin_is_refused_and_requests_nothing(self):
+        self.login()
+        _, html = self.page()
+        csrf = self.csrf_of(html)
+        for origin in ("https://evil.example.com", "http://" + HOST, "null"):
+            resp, _ = self.request("POST", "/_server/new-password/confirm", urlencode({"csrf": csrf}),
+                                   headers={"Origin": origin})
+            self.assertEqual(resp.status, 403, origin)
+        self.assertEqual(os.listdir(self.inbox), [])
+        # The same form from the page's own origin goes through.
+        resp, _ = self.request("POST", "/_server/new-password/confirm", urlencode({"csrf": csrf}))
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(os.listdir(self.inbox), ["request"])
+
+    def test_paths_outside_the_prefix_show_nothing_even_logged_in(self):
+        self.login()
+        for path in ("/", "/new-password", "/new-password/confirm", "/_serverx/", "/x/_server/",
+                     "/_server/../new-password"):
+            for method in ("GET", "POST"):
+                body = urlencode({"csrf": "x"}) if method == "POST" else None
+                resp, html = self.request(method, path, body)
+                self.assertEqual(resp.status, 404, (method, path))
+                self.assertNotIn(HEX64, html)
+                self.assertNotIn(HOST + ":3306", html)
         self.assertEqual(os.listdir(self.inbox), [])
 
     def test_the_page_shows_what_the_host_wrote(self):
