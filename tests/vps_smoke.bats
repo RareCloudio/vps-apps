@@ -174,3 +174,13 @@ logs_of vps-apps-qdrant page'
   [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 4 ]
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
 }
+
+@test "check 24 runs rc restart and rc update, then checks the proxies and the HTTPS login again, and the IPv6 drop rule" {
+  body="$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
+  grep -qF "vcmd_t 600 'rc restart'" <<<"$body"
+  grep -qF "vcmd_t 1800 'rc update'" <<<"$body"
+  [ "$(grep -c 'cl_proxies_ok ||' <<<"$body")" -eq 3 ]
+  [ "$(grep -c 'retry [0-9]* 5 cl_login_works' <<<"$body")" -eq 2 ]
+  grep -qF 'ip6tables -w -S DOCKER-USER' <<<"$body"
+  grep -qF '[ -e /etc/vps-apps/docker-user.v6 ]' <<<"$body"
+}

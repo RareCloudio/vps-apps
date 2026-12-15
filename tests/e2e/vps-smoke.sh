@@ -68,8 +68,9 @@ checks:
   24 coolify        the dashboard's login page over HTTPS, sign-up closed (the page and a post), a wrong
                    password refused, the owner email logs in through HTTPS, 8000, 6001, 6002 and 8080
                    closed on IPv4 and IPv6, the password in no file or log, Coolify's SSH key limited
-                   and still working, Docker's address pools, Coolify's proxy on 80 and 443 with the
-                   base proxy stopped (coolify only)
+                   and still working, Docker's address pools, the DOCKER-USER drop rules, Coolify's proxy
+                   on 80 and 443 with the base proxy stopped, and both again with the HTTPS login after
+                   rc restart and after rc update (coolify only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner, glrunner and
 coolify 1 2 3, their own check (14 to 24), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -2653,8 +2654,34 @@ cl_login() {
     --data-urlencode "password@$(winpath "$1")"
 }
 
+# cl_proxies_ok: Coolify's proxy and the status server run and the base proxy does not; REASON says
+# what is wrong.
+cl_proxies_ok() {
+  local names
+  names="$(vcmd "docker ps --format '{{.Names}}'" 2>/dev/null | tr -d '\r')"
+  grep -qx coolify-proxy <<<"$names" || { REASON="coolify-proxy is not running"; return 1; }
+  grep -qx 'vps-apps-coolify-status-1' <<<"$names" || { REASON="the status server is not running"; return 1; }
+  [ -z "$(vcmd "docker ps -q --filter label=com.docker.compose.project=vps-apps-proxy" 2>/dev/null | tr -d '\r\n')" ] ||
+    { REASON="the base proxy runs next to Coolify's"; return 1; }
+}
+
+# cl_login_works: the owner email still logs in through HTTPS and the dashboard opens.
+cl_login_works() {
+  local pwf="$TMP/app.pw" out
+  app_pw_file "$pwf"
+  out="$(cl_login "$pwf")"
+  rm -f "$pwf"
+  case "$out" in
+    "302 https://$HOST"*) ;;
+    *) REASON="the login as $OWNER_EMAIL answered '$out'"; return 1 ;;
+  esac
+  out="$(cl_req GET /)"
+  rm -f "$JAR"
+  [ "${out%% *}" = 200 ] || { REASON="the dashboard answered '$out' after the login"; return 1; }
+}
+
 check_24_coolify() {
-  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" pat="$TMP/cl-leak.pat" out tok p names r leak
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" pat="$TMP/cl-leak.pat" out tok p r leak
   [ "$APP" = coolify ] || { fail "needs --app coolify"; return 1; }
   ensure_ready || return 1
   detect_targets || return 1
@@ -2738,19 +2765,28 @@ for sub in $n; do
   esac
 done
 iptables -w -S DOCKER-USER | grep -qE '^-A DOCKER-USER -i [^ ]+ -j DROP$' || { echo "DOCKER-USER has no drop rule"; exit 1; }
+if [ -e /etc/vps-apps/docker-user.v6 ]; then
+  ip6tables -w -S DOCKER-USER | grep -qE '^-A DOCKER-USER -i [^ ]+ -j DROP$' || { echo "the IPv6 DOCKER-USER has no drop rule"; exit 1; }
+fi
 echo ok
 EOF
   )" || { fail "on the server: $r"; return 1; }
   say "coolify: Coolify's proxy serves 80 and 443, the base proxy is stopped, rc status lists Coolify"
-  names="$(vcmd "docker ps --format '{{.Names}}'" 2>/dev/null | tr -d '\r')"
-  grep -qx coolify-proxy <<<"$names" || { fail "coolify-proxy is not running"; return 1; }
-  grep -qx 'vps-apps-coolify-status-1' <<<"$names" || { fail "the status server is not running"; return 1; }
-  [ -z "$(vcmd "docker ps -q --filter label=com.docker.compose.project=vps-apps-proxy" 2>/dev/null | tr -d '\r\n')" ] ||
-    { fail "the base proxy still runs next to Coolify's"; return 1; }
+  cl_proxies_ok || { fail "$REASON"; return 1; }
   out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed: $out"; return 1; }
   { grep -q "^Coolify 4\." <<<"$out" && grep -q 'coolify-db' <<<"$out"; } ||
     { fail "rc status does not name Coolify's version and containers"; return 1; }
   NOTE="$(grep -m1 '^Coolify ' <<<"$out")"
+  say "coolify: rc restart, then Coolify's proxy still serves, the base proxy stays stopped, and the login works"
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 5 <<<"$out")"; return 1; }
+  cl_proxies_ok || { fail "after rc restart: $REASON"; return 1; }
+  retry 120 5 cl_login_works || { fail "after rc restart: $REASON"; return 1; }
+  say "coolify: rc update, then the same"
+  out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
+  cl_proxies_ok || { fail "after rc update: $REASON"; return 1; }
+  retry 300 5 cl_login_works || { fail "after rc update: $REASON"; return 1; }
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed after rc update: $out"; return 1; }
+  NOTE="$(grep -m1 '^Coolify ' <<<"$out"), after rc restart and rc update"
 }
 
 name_of() {
