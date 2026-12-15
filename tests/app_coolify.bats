@@ -44,10 +44,17 @@ setup() {
   echo "rootpw=${ROOT_USER_PASSWORD:-} rootemail=${ROOT_USER_EMAIL:-}"
 } >>"$STUB_TMP/installer.log"
 mkdir -p "$VPS_APPS_ROOT/data/coolify/source" "$VPS_APPS_ROOT/data/coolify/proxy/dynamic"
-# Coolify's key, appended the way the real installer does it (cat id.pub >> authorized_keys).
-if [ -e "$STUB_TMP/coolify_pub" ]; then
-  mkdir -p "$VPS_APPS_ROOT/root/.ssh"
-  cat "$STUB_TMP/coolify_pub" >>"$VPS_APPS_ROOT/root/.ssh/authorized_keys"
+# Coolify's key, made and added the way the real installer (v4.7.10, lines 1074-1081) does it: the
+# private key under /data/coolify/ssh/keys, every authorized_keys line whose comment is coolify or
+# root@coolify deleted with its own sed, then the public key appended (cat id.pub >> authorized_keys).
+# STUB_TMP/coolify_key names a key pair the test made.
+if [ -e "$STUB_TMP/coolify_key" ]; then
+  k="$(cat "$STUB_TMP/coolify_key")"
+  mkdir -p "$VPS_APPS_ROOT/data/coolify/ssh/keys" "$VPS_APPS_ROOT/root/.ssh"
+  cp "$k" "$VPS_APPS_ROOT/data/coolify/ssh/keys/id.root@host.docker.internal"
+  touch "$VPS_APPS_ROOT/root/.ssh/authorized_keys"
+  sed -i -E "/[[:space:]](root@)?coolify[[:space:]]*$/d" "$VPS_APPS_ROOT/root/.ssh/authorized_keys"
+  cat "$k.pub" >>"$VPS_APPS_ROOT/root/.ssh/authorized_keys"
 fi
 printf 'APP_ID=x\nLATEST_IMAGE=%s\n' "$1" >"$VPS_APPS_ROOT/data/coolify/source/.env"
 : >"$STUB_TMP/coolify_up"
@@ -637,7 +644,8 @@ restarts() {
 SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding'
 
 # keys: /root/.ssh/authorized_keys as Coolify's installer leaves it: the customer's key, Coolify's
-# key (comment coolify), and a key Coolify rotated in earlier (it copies the old line's options).
+# key (comment coolify), and a key Coolify rotated in earlier (it copies the old line's options);
+# Coolify's private key where its installer leaves it.
 keys() {
   local d
   d="$(p /root/.ssh)"
@@ -646,6 +654,8 @@ keys() {
   ssh-keygen -q -t ed25519 -N '' -C customer -f "$BATS_TEST_TMPDIR/customer"
   ssh-keygen -q -t ed25519 -N '' -C coolify -f "$BATS_TEST_TMPDIR/coolify"
   ssh-keygen -q -t ed25519 -N '' -C 'cpk:abc:uuid' -f "$BATS_TEST_TMPDIR/rotated"
+  mkdir -p "$(p /data/coolify/ssh/keys)"
+  cp "$BATS_TEST_TMPDIR/coolify" "$(p /data/coolify/ssh/keys/id.root@host.docker.internal)"
   {
     cat "$BATS_TEST_TMPDIR/customer.pub"
     cat "$BATS_TEST_TMPDIR/coolify.pub"
@@ -694,7 +704,7 @@ keys() {
     mine="$(cut -d' ' -f1-3 "$BATS_TEST_TMPDIR/k.pub" | sed 's/ *$//')"
     printf '%s' "$mine" >"$ak"
     chmod 600 "$ak"
-    cp "$BATS_TEST_TMPDIR/c.pub" "$STUB_TMP/coolify_pub"
+    echo "$BATS_TEST_TMPDIR/c" >"$STUB_TMP/coolify_key"
     installed
     grep -qx 'args=4.7.10' "$STUB_TMP/installer.log"
     [ "$(sed -n 1p "$ak")" = "$mine" ]
@@ -768,6 +778,100 @@ keys() {
   [ "$(stat -c %u:%g "$t")" = "$owner" ]
   [ "$(stat -c %a "$t")" = 640 ]
   grep -qE "^$owner $(p /home/ops/.ssh)/\.authorized_keys\." "$STUB_TMP/chown.log"
+}
+
+# a_customer_key <name> <comment>: a key pair of the customer's in BATS_TEST_TMPDIR.
+a_customer_key() {
+  rm -f "$BATS_TEST_TMPDIR/$1" "$BATS_TEST_TMPDIR/$1.pub"
+  ssh-keygen -q -t ed25519 -N '' -C "$2" -f "$BATS_TEST_TMPDIR/$1"
+}
+
+# limited_lines <file>: how many lines carry the options Coolify's key gets.
+limited_lines() {
+  grep -cF "$SSH_OPTS " "$1" || true
+}
+
+@test "customer keys whose comment is coolify or root@coolify survive Coolify's installer in their place, and only Coolify's own key is limited" {
+  mkdir -p "$(p /root/.ssh)"
+  a_customer_key k1 coolify
+  a_customer_key k2 root@coolify
+  a_customer_key k3 laptop
+  a_customer_key c coolify
+  ak="$(p /root/.ssh/authorized_keys)"
+  {
+    cat "$BATS_TEST_TMPDIR/k3.pub"
+    cat "$BATS_TEST_TMPDIR/k1.pub"
+    printf 'no-pty %s\n' "$(cat "$BATS_TEST_TMPDIR/k2.pub")"
+  } >"$ak"
+  chmod 600 "$ak"
+  cp "$ak" "$BATS_TEST_TMPDIR/before"
+  echo "$BATS_TEST_TMPDIR/c" >"$STUB_TMP/coolify_key"
+  installed
+  # The customer's three lines, byte for byte and in their order, then Coolify's key, limited.
+  [ "$(head -n 3 "$ak")" = "$(cat "$BATS_TEST_TMPDIR/before")" ]
+  [ "$(sed -n 4p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/c.pub")" ]
+  [ "$(wc -l <"$ak")" -eq 4 ]
+  [ "$(limited_lines "$ak")" -eq 1 ]
+  [ "$(stat -c %a "$ak")" = 600 ]
+  grep -q "coolify: Coolify's installer removed 2 of the lines in $ak, they are back" "$(p /var/log/vps-apps-install.log)"
+  [ -z "$(find "$DATA" -name '.authorized_keys*')" ]
+}
+
+@test "rc update leaves alone a customer key whose comment is coolify, added after the install" {
+  mkdir -p "$(p /root/.ssh)"
+  a_customer_key c coolify
+  echo "$BATS_TEST_TMPDIR/c" >"$STUB_TMP/coolify_key"
+  installed
+  ak="$(p /root/.ssh/authorized_keys)"
+  a_customer_key k1 coolify
+  a_customer_key k2 root@coolify
+  cat "$BATS_TEST_TMPDIR/k1.pub" "$BATS_TEST_TMPDIR/k2.pub" >>"$ak"
+  cp "$ak" "$BATS_TEST_TMPDIR/before"
+  app_update_host
+  cmp "$ak" "$BATS_TEST_TMPDIR/before"
+  [ "$(limited_lines "$ak")" -eq 1 ]
+  [ "$(sed -n 1p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/c.pub")" ]
+}
+
+@test "the customer's lines come back when Coolify's installer fails after its sed, and from an earlier attempt's copy" {
+  mkdir -p "$(p /root/.ssh)"
+  a_customer_key k1 coolify
+  a_customer_key c coolify
+  ak="$(p /root/.ssh/authorized_keys)"
+  cat "$BATS_TEST_TMPDIR/k1.pub" >"$ak"
+  chmod 600 "$ak"
+  echo "$BATS_TEST_TMPDIR/c" >"$STUB_TMP/coolify_key"
+  echo 1 >"$STUB_TMP/installer_rc"
+  stub_curl
+  stub_docker
+  stable 4.7.10
+  app_prepare
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  [ "$(sed -n 1p "$ak")" = "$(cat "$BATS_TEST_TMPDIR/k1.pub")" ]
+  # An attempt stopped between Coolify's installer and the restore: the next attempt, with Coolify
+  # already up, puts the lines back from the copy the first one took before the installer.
+  rm "$STUB_TMP/installer_rc"
+  mkdir -p "$DATA"
+  cp "$ak" "$DATA/.authorized_keys.before"
+  cat "$BATS_TEST_TMPDIR/c.pub" >"$ak"
+  : >"$STUB_TMP/coolify_up"
+  app_up_setup
+  [ "$(sed -n 1p "$ak")" = "$(cat "$BATS_TEST_TMPDIR/k1.pub")" ]
+  [ "$(sed -n 2p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/c.pub")" ]
+  [ ! -e "$DATA/.authorized_keys.before" ]
+}
+
+@test "the install fails when Coolify's own key cannot be read, and rc update without that key changes nothing" {
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  rm "$(p /data/coolify/ssh/keys/id.root@host.docker.internal)"
+  cp "$ak" "$BATS_TEST_TMPDIR/before"
+  run coolify_restrict_ssh_key
+  [ "$status" -ne 0 ]
+  grep -q "coolify: cannot read Coolify's SSH key" "$(p /var/log/vps-apps-install.log)"
+  app_update_host
+  cmp "$ak" "$BATS_TEST_TMPDIR/before"
 }
 
 @test "once limited, Coolify's key does not count as the customer's key for turning password login off" {

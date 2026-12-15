@@ -253,8 +253,26 @@ coolify_write_status_route() {
 # ClearAllForwardings=yes and ForwardAgent=no. A terminal (a pty) stays allowed.
 VA_COOLIFY_SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding'
 
-# VA_COOLIFY_KEY_RE: a public key in an authorized_keys line: a key type, then its base64 data.
-VA_COOLIFY_KEY_RE='(ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/=]+'
+# VA_COOLIFY_KEY_TYPE_RE and VA_COOLIFY_KEY_DATA_RE: the two words of a public key in an
+# authorized_keys line, its type and its base64 data.
+VA_COOLIFY_KEY_TYPE_RE='^(ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)$'
+VA_COOLIFY_KEY_DATA_RE='^[A-Za-z0-9+/=]+$'
+
+# VA_COOLIFY_SSH_KEY: Coolify's private key for this server, where its installer makes it (named
+# after the user it runs as, root here). Coolify's seeder stores it as the localhost server's key.
+VA_COOLIFY_SSH_KEY=/data/coolify/ssh/keys/id.root@host.docker.internal
+
+# coolify_ssh_pubkey: the type and base64 data of Coolify's own key ("ssh-ed25519 AAAA..."), from its
+# private key. Coolify's key is found by these, never by its comment: a key of the customer's may
+# have the comment coolify too.
+coolify_ssh_pubkey() {
+  local k w
+  k="$(p "$VA_COOLIFY_SSH_KEY")"
+  [ -f "$k" ] || return 1
+  read -r -a w < <(ssh-keygen -y -f "$k" 2>/dev/null) || return 1
+  [[ "${w[0]:-}" =~ $VA_COOLIFY_KEY_TYPE_RE ]] && [[ "${w[1]:-}" =~ $VA_COOLIFY_KEY_DATA_RE ]] || return 1
+  printf '%s %s' "${w[0]}" "${w[1]}"
+}
 
 # coolify_ssh_newline: /root/.ssh/authorized_keys, when it is not empty, ends with a newline before
 # Coolify's installer appends its key (cat id.pub >> authorized_keys): otherwise the customer's last
@@ -266,34 +284,120 @@ coolify_ssh_newline() {
   [ -z "$(tail -c 1 "$f")" ] || printf '\n' >>"$f"
 }
 
-# coolify_restrict_ssh_key: Coolify's key in /root/.ssh/authorized_keys, the line its installer adds
-# (comment coolify, or root@coolify, the lines its installer itself replaces), gets the options above
-# instead of any it had, so a copy of that key taken from /data/coolify/ssh does not open the server
-# from the internet. The customer's lines stay byte for byte, and comment lines are skipped. A line
-# where another key comes before Coolify's (two keys joined on one line) is never rewritten, since
-# that would drop the customer's key: the function fails and says so. The file (the target, when it
-# is a symlink) is rewritten by a rename with its own owner and group and its own mode, never a
-# wider one (no group or world write; 600 when the mode cannot be read), and only when a line
-# changes, so a second run writes nothing. A key Coolify rotates in later copies the options of the line it replaces (Coolify's
-# AuthorizedKeys::add), so it stays limited.
+# coolify_ssh_replace <file> <new file>: the file (its target, when it is a symlink) replaced by the
+# new one, made in the same directory, through a rename, with the old file's owner and group and its
+# mode, never a wider one (no group or world write; 600 when the mode cannot be read). The new file
+# is removed when that fails.
+coolify_ssh_replace() {
+  local f="$1" tmp="$2" target mode owner
+  mode="$(stat -Lc %a "$f" 2>/dev/null)" || mode=600
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=600
+  mode="$(printf '%o' $((8#$mode & 8#755)))"
+  if ! target="$(readlink -f "$f")" || ! owner="$(stat -Lc %u:%g "$f")" ||
+    ! chown "$owner" "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# coolify_ssh_snapshot: a copy of /root/.ssh/authorized_keys, taken before Coolify's installer, which
+# deletes every line whose comment is coolify or root@coolify before it adds its own key (sed in its
+# install.sh, line 1079 in v4.7.10): a key of the customer's with that comment would go, and with it
+# their login. A copy an earlier attempt took stays, since it was taken before any installer ran.
+coolify_ssh_snapshot() {
+  local f snap
+  f="$(p /root/.ssh/authorized_keys)"
+  snap="$(app_data_dir)/.authorized_keys.before"
+  [ ! -e "$snap" ] || return 0
+  [ -f "$f" ] || return 0
+  mkdir -p "$(app_data_dir)" || return 1
+  (umask 077 && cp "$f" "$snap.tmp") && mv -f "$snap.tmp" "$snap"
+}
+
+# coolify_ssh_restore: the lines of the copy above that Coolify's installer removed come back, except
+# a line that holds Coolify's own key: the copy's lines in their order, then the lines the installer
+# added. Written only when a line is missing; the copy is removed once done.
+coolify_ssh_restore() {
+  local f snap target pub tmp n rc=0
+  f="$(p /root/.ssh/authorized_keys)"
+  snap="$(app_data_dir)/.authorized_keys.before"
+  [ -e "$snap" ] || return 0
+  [ -f "$f" ] || touch "$f" || return 1
+  pub="$(coolify_ssh_pubkey)" || pub=""
+  target="$(readlink -f "$f")" || return 1
+  tmp="$(mktemp "$(dirname "$target")/.authorized_keys.XXXXXX")" || return 1
+  awk -v t="${pub%% *}" -v b="${pub#* }" -v tmp="$tmp" '
+    function coolify(l,   n, w, i) {
+      if (t == "" || l ~ /^[[:space:]]*#/) return 0
+      n = split(l, w, /[[:space:]]+/)
+      for (i = 1; i < n; i++) if (w[i] == t && w[i + 1] == b) return 1
+      return 0
+    }
+    FILENAME == ARGV[1] { now[++nn] = $0; have[$0] = 1; next }
+    { snap[++ns] = $0; had[$0] = 1 }
+    END {
+      for (i = 1; i <= ns; i++) if (!(snap[i] in have) && !coolify(snap[i])) lost++
+      if (!lost) exit 3
+      for (i = 1; i <= ns; i++) if ((snap[i] in have) || !coolify(snap[i])) print snap[i] >tmp
+      for (i = 1; i <= nn; i++) if (!(now[i] in had)) print now[i] >tmp
+      print lost
+    }' "$target" "$snap" >"$tmp.n" || rc=$?
+  n="$(cat "$tmp.n" 2>/dev/null)"
+  rm -f "$tmp.n"
+  if [ "$rc" = 3 ]; then
+    rm -f "$tmp" "$snap"
+    return 0
+  fi
+  if [ "$rc" != 0 ] || ! coolify_ssh_replace "$f" "$tmp"; then
+    rm -f "$tmp"
+    log "coolify: cannot put back the lines Coolify's installer removed from $f (they are in $snap)"
+    return 1
+  fi
+  log "coolify: Coolify's installer removed $n of the lines in $f, they are back"
+  rm -f "$snap"
+}
+
+# coolify_restrict_ssh_key: the line of /root/.ssh/authorized_keys with Coolify's own key (its type and
+# data, coolify_ssh_pubkey, whatever its comment) gets the options above instead of any it had, so a
+# copy of that key taken from /data/coolify/ssh does not open the server from the internet. Every
+# other line stays byte for byte, a key of the customer's with the comment coolify too, and comment
+# lines are skipped. A line where another key comes before Coolify's (two keys joined on one line) is
+# never rewritten, since that would drop the other key: the function fails and says so. Fails when
+# Coolify's key cannot be read. The file is written (coolify_ssh_replace) only when a line changes,
+# so a second run writes nothing. A key Coolify rotates in later copies the options of the line it
+# replaces (Coolify's AuthorizedKeys::add), so it stays limited.
 coolify_restrict_ssh_key() {
-  local f target tmp line prefix key mode owner changed=no joined=no
+  local f target tmp line pub type data rest new i j changed=no joined=no
+  local -a w
   f="$(p /root/.ssh/authorized_keys)"
   [ -f "$f" ] || return 0
+  if ! pub="$(coolify_ssh_pubkey)"; then
+    log "coolify: cannot read Coolify's SSH key from $(p "$VA_COOLIFY_SSH_KEY"), $f was not changed"
+    return 1
+  fi
+  type="${pub%% *}"
+  data="${pub#* }"
   target="$(readlink -f "$f")" || return 1
   tmp="$(mktemp "$(dirname "$target")/.authorized_keys.XXXXXX")" || return 1
   while IFS= read -r line || [ -n "$line" ]; do
-    if ! [[ "$line" =~ ^[[:space:]]*# ]] &&
-      [[ "$line" =~ ^(.*[[:space:]])?(${VA_COOLIFY_KEY_RE}[[:space:]]+(root@)?coolify[[:space:]]*)$ ]] &&
-      [ "$line" != "$VA_COOLIFY_SSH_OPTS ${BASH_REMATCH[2]}" ]; then
-      prefix="${BASH_REMATCH[1]}"
-      key="${BASH_REMATCH[2]}"
-      if [[ "$prefix" =~ (^|[[:space:]])${VA_COOLIFY_KEY_RE} ]]; then
-        joined=yes
+    if ! [[ "$line" =~ ^[[:space:]]*# ]]; then
+      read -r -a w <<<"$line"
+      for ((i = 0; i + 1 < ${#w[@]}; i++)); do
+        [ "${w[i]}" = "$type" ] && [ "${w[i + 1]}" = "$data" ] || continue
+        for ((j = 0; j + 2 <= i; j++)); do
+          if [[ "${w[j]}" =~ $VA_COOLIFY_KEY_TYPE_RE ]] && [[ "${w[j + 1]}" =~ $VA_COOLIFY_KEY_DATA_RE ]]; then
+            joined=yes
+          fi
+        done
+        rest="${line#*"$data"}"
+        new="$VA_COOLIFY_SSH_OPTS $type $data$rest"
+        if [ "$joined" = no ] && [ "$line" != "$new" ]; then
+          line="$new"
+          changed=yes
+        fi
         break
-      fi
-      line="$VA_COOLIFY_SSH_OPTS $key"
-      changed=yes
+      done
+      [ "$joined" = no ] || break
     fi
     printf '%s\n' "$line"
   done <"$target" >"$tmp" || { rm -f "$tmp"; return 1; }
@@ -306,19 +410,14 @@ coolify_restrict_ssh_key() {
     rm -f "$tmp"
     return 0
   fi
-  mode="$(stat -Lc %a "$f" 2>/dev/null)" || mode=600
-  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=600
-  mode="$(printf '%o' $((8#$mode & 8#755)))"
-  owner="$(stat -Lc %u:%g "$f")" || { rm -f "$tmp"; return 1; }
-  if ! chown "$owner" "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
-    rm -f "$tmp"
-    return 1
-  fi
+  coolify_ssh_replace "$f" "$tmp" || return 1
   log "coolify: Coolify's SSH key in $f now logs in from private addresses only, with no forwarding"
 }
 
 # app_update_host: rc update limits Coolify's SSH key again, in case its installer added it again.
+# Without Coolify's key file there is no key of Coolify's to find, and nothing changes.
 app_update_host() {
+  [ -e "$(p "$VA_COOLIFY_SSH_KEY")" ] || return 0
   coolify_restrict_ssh_key
 }
 
@@ -359,14 +458,17 @@ app_up_setup() {
   else
     version="$(coolify_install_version)" || return 1
     coolify_ssh_newline || return 1
+    coolify_ssh_snapshot || return 1
     apt_safe install wget git openssl || return 1
     log "coolify: running Coolify's installer for $version (its log is in $(coolify_source ''))"
     if ! USER=root HOME=/root ROOT_USERNAME='' ROOT_USER_EMAIL='' ROOT_USER_PASSWORD='' \
       bash "$installer" "$version" </dev/null >>"$data/installer.out" 2>&1; then
       log "coolify: Coolify's installer failed (see $data/installer.out)"
+      coolify_ssh_restore
       return 1
     fi
   fi
+  coolify_ssh_restore || return 1
   coolify_wait_api || return 1
   coolify_restrict_ssh_key || return 1
   coolify_write_status_route || return 1
