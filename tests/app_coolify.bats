@@ -29,7 +29,7 @@ setup() {
   # The install's password file, as install.sh exports it: each refusal below is then the check it
   # names, never a missing password.
   export VA_PASSWORD_FILE="$PWF"
-  export VA_COOLIFY_WAIT=2 VA_COOLIFY_INTERVAL=0 VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 VA_APT_LOCK_WAIT=0
+  export VA_COOLIFY_WAIT=2 VA_COOLIFY_INTERVAL=0 VA_COOLIFY_UPDATE_WAIT=20 VA_COOLIFY_CHECK_TRIES=3 VA_PROXY_TRIES=2 VA_PROXY_INTERVAL=0 VA_APT_LOCK_WAIT=0
   CURL_ARGV="$BATS_TEST_TMPDIR/curl_argv"
   : >"$CURL_ARGV"
   : >"$STUB_TMP/docker.log"
@@ -134,10 +134,19 @@ stub_curl() {
 # argv to docker.log). An exec of the root user seeder logs its argv and the environment names it was
 # given in docker.log, and keeps what it got in STUB_TMP (root_email, root_pw) unless a root user
 # exists already, or the password is in STUB_TMP/refused_pw. A tinker exec is logged as "tinker
-# <first 60 characters>" and answers like Coolify.
+# <first 60 characters>" and answers like Coolify:
+#   - the running version is STUB_TMP/running_version (4.7.10 by default), the update channel
+#     STUB_TMP/channel (stable by default), the instance domain STUB_TMP/fqdn;
+#   - UpdateCoolify leaves what Coolify's upgrade.sh leaves before the new container runs: LATEST_IMAGE
+#     in the .env and its last status step (6), while the old container keeps running and answering
+#     with the old version for STUB_TMP/upgrade_polls more version reads (2 by default); with
+#     STUB_TMP/upgrade_error it writes an error status instead;
+#   - Coolify's own proxy start (dispatched at its first boot) is still running for
+#     STUB_TMP/proxy_busy more reads of its state;
+#   - StopProxy stops Coolify's proxy and records force_stop; StartProxy starts it.
 stub_docker() {
   docker() {
-    local code
+    local code n
     if [ "${1:-}" = exec ] && [[ " $* " == *" db:seed --class=RootUserSeeder "* ]]; then
       printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
       printf 'seed email=%s\n' "${ROOT_USER_EMAIL:-}" >>"$STUB_TMP/coolify.log"
@@ -157,6 +166,37 @@ stub_docker() {
       code="${7:-}"
       printf 'tinker %s\n' "${code:0:60}" >>"$STUB_TMP/docker.log"
       case "$code" in
+        *'constants.coolify.version'*)
+          if [ -e "$STUB_TMP/upgrade_polls" ]; then
+            n="$(cat "$STUB_TMP/upgrade_polls")"
+            if [ "$n" -le 0 ]; then
+              cp "$STUB_TMP/upgrade_target" "$STUB_TMP/running_version"
+              rm "$STUB_TMP/upgrade_polls"
+            else
+              echo $((n - 1)) >"$STUB_TMP/upgrade_polls"
+            fi
+          fi
+          echo "VA:$(cat "$STUB_TMP/running_version" 2>/dev/null || echo 4.7.10)"
+          ;;
+        *update_channel*)
+          echo "VA:$(cat "$STUB_TMP/channel" 2>/dev/null || echo stable)"
+          ;;
+        *isProxyTransitionInProgress*)
+          n="$(cat "$STUB_TMP/proxy_busy" 2>/dev/null || echo 0)"
+          echo proxy-state >>"$STUB_TMP/coolify.log"
+          if [ "$n" -gt 0 ]; then
+            echo $((n - 1)) >"$STUB_TMP/proxy_busy"
+            echo 'VA:busy'
+          else
+            echo 'VA:idle'
+          fi
+          ;;
+        *StopProxy*)
+          echo stop-proxy >>"$STUB_TMP/coolify.log"
+          rm -f "$STUB_TMP/proxy_running"
+          : >"$STUB_TMP/force_stop"
+          echo 'VA:ok'
+          ;;
         *'User::count()'*)
           printf 'VA:{"users":%s,"root":%s,"signup":%s}\n' "${COOLIFY_USERS:-$([ -e "$STUB_TMP/root_email" ] && echo 1 || echo 0)}" \
             "$([ -e "$STUB_TMP/root_email" ] && printf '"%s"' "$(cat "$STUB_TMP/root_email")" || echo null)" \
@@ -183,7 +223,15 @@ stub_docker() {
           ;;
         *UpdateCoolify*)
           echo update >>"$STUB_TMP/coolify.log"
-          sed -i "s/^LATEST_IMAGE=.*/LATEST_IMAGE=$(jq -r .coolify.v4.version "$STUB_TMP/versions_json")/" "$SRC/.env"
+          jq -r '.stable.coolify.version // .coolify.v4.version' "$STUB_TMP/versions_json" >"$STUB_TMP/upgrade_target"
+          sed -i "s/^LATEST_IMAGE=.*/LATEST_IMAGE=$(cat "$STUB_TMP/upgrade_target")/" "$SRC/.env"
+          if [ -e "$STUB_TMP/upgrade_error" ]; then
+            echo "error|Failed to pull|$(date +%s%N)" >"$SRC/.upgrade-status"
+            echo 'VA:started'
+            return 0
+          fi
+          echo "6|Upgrade complete|$(date +%s%N)" >"$SRC/.upgrade-status"
+          [ -e "$STUB_TMP/upgrade_polls" ] || echo 2 >"$STUB_TMP/upgrade_polls"
           echo 'VA:started'
           ;;
       esac
@@ -628,34 +676,59 @@ a_proxy() {
 
 # --- rc update ----------------------------------------------------------------------------------
 
-@test "app_self_update runs Coolify's own upgrade when a newer stable release is out, and waits for it" {
+# coolify_runs <version>: Coolify answering on loopback, running <version>, its .env naming it.
+coolify_runs() {
   stub_curl
   stub_docker
   mkdir -p "$SRC"
   : >"$STUB_TMP/coolify_up"
-  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
-  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  printf '%s' "$1" >"$STUB_TMP/running_version"
+  printf 'APP_ID=x\nLATEST_IMAGE=%s\n' "$1" >"$SRC/.env"
+}
+
+# stable <version>: the CDN's versions.json, its stable channel at <version>, as it is laid out now.
+stable() {
+  printf '{"coolify":{"v4":{"version":"%s"}},"stable":{"coolify":{"version":"%s"}},"nightly":{"coolify":{"version":"9.9.9-nightly"}}}' \
+    "$1" "$1" >"$STUB_TMP/versions_json"
+}
+
+@test "app_self_update runs Coolify's own upgrade and returns only once the new version runs, not when the .env says so" {
+  coolify_runs 4.7.10
+  stable 4.7.11
   run app_self_update
   [ "$status" -eq 0 ]
   [[ "$output" == *"updating from 4.7.10 to 4.7.11"* ]]
   grep -q '^tinker \\App\\Actions\\Server\\UpdateCoolify::run(true)' "$STUB_TMP/docker.log"
-  grep -qx 'LATEST_IMAGE=4.7.11' "$SRC/.env"
+  # Coolify's upgrade wrote the .env at once, but the hook waited for the running version.
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.11 ]
+  [ ! -e "$STUB_TMP/upgrade_polls" ]
+  [ "${lines[-1]}" = "Coolify 4.7.11" ]
+}
+
+@test "app_self_update reads the stable version, and the older key when that is all there is" {
+  coolify_runs 4.7.10
+  # The stable channel wins over the older key.
+  printf '{"coolify":{"v4":{"version":"4.7.10"}},"stable":{"coolify":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.11 ]
+  printf '{"coolify":{"v4":{"version":"4.7.12"}}}' >"$STUB_TMP/versions_json"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.12 ]
 }
 
 @test "app_self_update changes nothing when Coolify is up to date or newer, and fails when it cannot tell" {
-  stub_curl
-  stub_docker
-  mkdir -p "$SRC"
-  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
-  printf '{"coolify":{"v4":{"version":"4.7.10"}}}' >"$STUB_TMP/versions_json"
+  coolify_runs 4.7.10
+  stable 4.7.10
   run app_self_update
   [ "$status" -eq 0 ]
   [[ "$output" == *"Coolify 4.7.10 is up to date"* ]]
-  printf '{"coolify":{"v4":{"version":"4.7.9"}}}' >"$STUB_TMP/versions_json"
+  stable 4.7.9
   run app_self_update
   [ "$status" -eq 0 ]
   refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
-  printf '{"coolify":{"v4":{"version":"latest; rm -rf /"}}}' >"$STUB_TMP/versions_json"
+  stable 'latest; rm -rf /'
   run app_self_update
   [ "$status" -ne 0 ]
   rm "$STUB_TMP/versions_json"
@@ -664,46 +737,51 @@ a_proxy() {
   refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
 }
 
+@test "app_self_update leaves a Coolify on another update channel, or on a pre-release, to Coolify" {
+  coolify_runs 4.7.10
+  stable 4.7.11
+  echo nightly >"$STUB_TMP/channel"
+  SECONDS=0
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"follows its nightly update channel"* ]]
+  rm "$STUB_TMP/channel"
+  echo 4.8.0-rc.1 >"$STUB_TMP/running_version"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"4.8.0-rc.1 is not a stable release"* ]]
+  refute_grep -q UpdateCoolify "$STUB_TMP/docker.log"
+  [ "$SECONDS" -lt 30 ]
+}
+
 @test "app_self_update is not misled by the error status an earlier upgrade left" {
-  stub_curl
-  stub_docker
-  mkdir -p "$SRC"
-  : >"$STUB_TMP/coolify_up"
-  printf 'APP_ID=x
-LATEST_IMAGE=4.7.10
-' >"$SRC/.env"
-  printf 'error|Failed to pull|yesterday
-' >"$SRC/.upgrade-status"
-  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
+  coolify_runs 4.7.10
+  stable 4.7.11
+  echo 'error|Failed to pull|yesterday' >"$SRC/.upgrade-status"
   # Coolify restarts during its upgrade: its health page fails once.
   : >"$STUB_TMP/health_down_once"
   run app_self_update
   [ "$status" -eq 0 ]
-  grep -qx 'LATEST_IMAGE=4.7.11' "$SRC/.env"
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.11 ]
 }
 
-@test "app_self_update fails when Coolify's upgrade reports an error" {
-  stub_curl
-  stub_docker
-  mkdir -p "$SRC"
-  : >"$STUB_TMP/coolify_up"
-  printf 'APP_ID=x\nLATEST_IMAGE=4.7.10\n' >"$SRC/.env"
-  printf '{"coolify":{"v4":{"version":"4.7.11"}}}' >"$STUB_TMP/versions_json"
-  # An upgrade that never reaches the new version and writes an error status.
-  docker() {
-    if [[ "$*" == *UpdateCoolify* ]]; then
-      printf 'error|Failed to pull|now\n' >"$SRC/.upgrade-status"
-      echo 'VA:started'
-      return 0
-    fi
-    command docker "$@"
-  }
+@test "app_self_update fails when Coolify's upgrade reports an error, or never brings the new version up" {
+  coolify_runs 4.7.10
+  stable 4.7.11
+  : >"$STUB_TMP/upgrade_error"
   run app_self_update
   [ "$status" -ne 0 ]
-  [[ "$output" == *"Coolify's upgrade failed"* ]]
+  [[ "$output" == *"Coolify's upgrade failed (Failed to pull"* ]]
+  [ "$(cat "$STUB_TMP/running_version")" = 4.7.10 ]
+  # An upgrade that says done while the old version keeps running: the wait ends with a failure.
+  rm "$STUB_TMP/upgrade_error"
+  echo 1000000 >"$STUB_TMP/upgrade_polls"
+  VA_COOLIFY_UPDATE_WAIT=1 run app_self_update
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not run 4.7.11 yet"* ]]
 }
 
-@test "app_update_check turns sign-up off again when it is on, and removes the dashboard route when it stays on" {
+@test "app_update_check turns sign-up off again when it is on, and removes the dashboard route only when it stays on" {
   installed
   app_create_admin "$PWF"
   app_update_check
@@ -714,9 +792,24 @@ LATEST_IMAGE=4.7.10
   : >"$DYN/coolify.yaml"
   : >"$STUB_TMP/signup_open"
   : >"$STUB_TMP/signup_sticks"
-  run app_update_check
+  VA_COOLIFY_CHECK_TRIES=2 run app_update_check
   [ "$status" -ne 0 ]
   [ ! -e "$DYN/coolify.yaml" ]
+}
+
+@test "app_update_check waits for Coolify to answer after its upgrade, and keeps the route while it comes back" {
+  installed
+  app_create_admin "$PWF"
+  mkdir -p "$DYN"
+  : >"$DYN/coolify.yaml"
+  # Coolify is restarting: its health page fails once, and its first answers are not yet a login page.
+  : >"$STUB_TMP/health_down_once"
+  : >"$STUB_TMP/register_page_open"
+  ( sleep 1; rm -f "$STUB_TMP/register_page_open" ) &
+  VA_COOLIFY_CHECK_TRIES=10 VA_COOLIFY_INTERVAL=0.5 run app_update_check
+  wait
+  [ "$status" -eq 0 ]
+  [ -e "$DYN/coolify.yaml" ]
 }
 
 @test "the whole install path leaves the password in no log, argument or file" {

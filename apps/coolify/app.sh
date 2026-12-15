@@ -510,6 +510,31 @@ app_logs() {
   esac
 }
 
+# coolify_running_version: the version of the Coolify app that runs now, as it reports it itself
+# (config('constants.coolify.version'), from the release.json built into its image). Not the .env:
+# Coolify's upgrade.sh writes the new LATEST_IMAGE there before it replaces the container.
+coolify_running_version() {
+  coolify_php 'echo "VA:".config("constants.coolify.version").PHP_EOL;'
+}
+
+# coolify_update_channel: the update channel set in Coolify's settings (stable, preview, nightly or
+# custom).
+coolify_update_channel() {
+  coolify_php 'echo "VA:".(instanceSettings()->update_channel ?: "stable").PHP_EOL;'
+}
+
+# coolify_stable_version: the newest stable Coolify on Coolify's CDN: .stable.coolify.version in its
+# versions.json (what Coolify's own installer and updater read), else the older .coolify.v4.version.
+coolify_stable_version() {
+  curl -fsSL --max-time 30 "$VA_COOLIFY_VERSIONS_URL" 2>/dev/null |
+    jq -r '.stable.coolify.version // .coolify.v4.version // empty' 2>/dev/null
+}
+
+# coolify_release <version>: a plain stable release number, x.y.z.
+coolify_release() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
 # coolify_version_newer <a> <b>: version a is newer than version b.
 coolify_version_newer() {
   [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
@@ -518,13 +543,32 @@ coolify_version_newer() {
 # app_self_update: rc update's own step for Coolify: Coolify's upgrade to its newest stable release,
 # when that is newer than the one running, through the same code as the upgrade button of its
 # dashboard (UpdateCoolify: a database backup first when Coolify is set to make one, a lock against a
-# second upgrade, never a downgrade, then Coolify's upgrade.sh). It waits, bounded, until Coolify
-# runs the new version and answers again. Coolify also updates itself every day.
+# second upgrade, never a downgrade, then Coolify's upgrade.sh). A Coolify set to another update
+# channel, or running a pre-release, is left to Coolify. It waits, bounded, until the upgrade is over
+# as Coolify itself judges it (CoolifyUpgradeStatus: upgrade.sh's status at step 6, and the app
+# running the target version), and Coolify answers again. Coolify also updates itself every day.
 app_self_update() {
-  local current latest deadline before now
-  current="$(coolify_version)"
-  latest="$(curl -fsSL --max-time 30 "$VA_COOLIFY_VERSIONS_URL" 2>/dev/null | jq -r '.coolify.v4.version // empty' 2>/dev/null)" || latest=""
-  if ! [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  local current latest channel deadline before now
+  if ! coolify_wait_api; then
+    echo "rc update: Coolify does not answer on $VA_COOLIFY_URL, so it was not updated" >&2
+    return 1
+  fi
+  channel="$(coolify_update_channel)"
+  if [ -z "$channel" ]; then
+    echo "rc update: cannot read Coolify's update channel" >&2
+    return 1
+  fi
+  if [ "$channel" != stable ]; then
+    echo "Coolify follows its $channel update channel: rc update leaves its updates to Coolify"
+    return 0
+  fi
+  current="$(coolify_running_version)"
+  if [ -n "$current" ] && ! coolify_release "$current"; then
+    echo "Coolify $current is not a stable release: rc update leaves its updates to Coolify"
+    return 0
+  fi
+  latest="$(coolify_stable_version)" || latest=""
+  if ! coolify_release "$current" || ! coolify_release "$latest"; then
     echo "rc update: cannot tell Coolify's version (running '${current}', newest stable '${latest}')" >&2
     return 1
   fi
@@ -533,19 +577,28 @@ app_self_update() {
     return 0
   fi
   echo "Coolify: updating from $current to $latest with Coolify's own upgrade"
-  # Coolify's upgrade.sh writes its progress to .upgrade-status; what an earlier upgrade left there
-  # says nothing about this one.
+  # upgrade.sh writes its progress to .upgrade-status (step|message|time); what an earlier upgrade
+  # left there says nothing about this one.
   before="$(cat "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
   if [ "$(coolify_php '\App\Actions\Server\UpdateCoolify::run(true); echo "VA:started".PHP_EOL;')" != started ]; then
     echo "rc update: Coolify did not start its upgrade" >&2
     return 1
   fi
   deadline=$((SECONDS + ${VA_COOLIFY_UPDATE_WAIT:-1200}))
-  until [ "$(coolify_version)" = "$latest" ] && coolify_api_up; do
+  while :; do
     now="$(cat "$(coolify_source .upgrade-status)" 2>/dev/null || true)"
-    if [ "$now" != "$before" ] && [ "${now%%|*}" = error ]; then
-      echo "rc update: Coolify's upgrade failed, see $(coolify_source 'upgrade-*.log')" >&2
-      return 1
+    if [ "$now" != "$before" ]; then
+      case "${now%%|*}" in
+        error)
+          echo "rc update: Coolify's upgrade failed (${now#*|}), see $(coolify_source 'upgrade-*.log')" >&2
+          return 1
+          ;;
+        [6-9])
+          if [ "$(coolify_running_version)" = "$latest" ] && coolify_api_up; then
+            break
+          fi
+          ;;
+      esac
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       echo "rc update: Coolify does not run $latest yet; its upgrade may still be running (see $(coolify_source 'upgrade-*.log'))" >&2
@@ -556,18 +609,26 @@ app_self_update() {
   echo "Coolify $latest"
 }
 
-# app_update_check: after rc update, sign-up must still be refused. When it is not, it is turned off
-# again; when it still is not, the dashboard's route is removed from Traefik (the apps deployed in
-# Coolify keep theirs) and rc update fails. Coolify writes the route again when it next starts.
+# app_update_check: after rc update, sign-up must still be refused. It first waits for Coolify to
+# answer (an upgrade restarts it), then checks, turning sign-up off again when it is on, a bounded
+# number of times. Only when sign-up is still not refused, or cannot be checked, at the end is the
+# dashboard's route removed from Traefik (the apps deployed in Coolify keep theirs), and rc update
+# fails. Coolify writes the route again when it next starts.
 app_update_check() {
-  if coolify_signup_closed; then
-    return 0
-  fi
-  log "coolify: sign-up is not refused after the update, turning it off again"
-  if coolify_apply_settings && coolify_signup_closed; then
-    return 0
-  fi
+  local n=0 tries="${VA_COOLIFY_CHECK_TRIES:-10}"
+  coolify_wait_api || log "coolify: Coolify does not answer after the update"
+  while [ "$n" -lt "$tries" ]; do
+    if coolify_signup_closed; then
+      return 0
+    fi
+    log "coolify: sign-up is not refused after the update, turning it off again"
+    if coolify_apply_settings && coolify_signup_closed; then
+      return 0
+    fi
+    n=$((n + 1))
+    sleep "${VA_COOLIFY_INTERVAL:-3}"
+  done
   rm -f "$(coolify_dynamic_dir)/coolify.yaml"
-  log "coolify: sign-up stays open, the dashboard's route is removed"
+  log "coolify: sign-up is not refused after the update, or cannot be checked: the dashboard's route is removed"
   return 1
 }
