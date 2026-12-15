@@ -135,9 +135,8 @@ major when `stable` moves to a new one is covered by the bats tests only.
 
 Check 13 derives the expected `PasswordAuthentication` from the VPS: `no` when `authorized_keys` holds a
 usable plain key (the installer's rule), else `yes`. A VPS that carries only the test key therefore expects
-`no`. Pass `--expect-pw-auth yes|no` to override. On Coolify, Coolify's installer adds its own key to
-`authorized_keys` after the SSH step ran, so a VPS created without a key keeps password login and needs
-`--expect-pw-auth yes`.
+`no`. Pass `--expect-pw-auth yes|no` to override. On Coolify, the key Coolify's installer adds carries
+`from=` and other options, so it is not a plain key and does not change what check 13 expects.
 
 ## The four runs
 

@@ -341,6 +341,70 @@ a_proxy() {
   grep -qE "^compose -f $APP_DIR/compose\.yml --env-file $DATA/\.env up -d$" "$STUB_TMP/docker.log"
 }
 
+# --- Coolify's SSH key ---------------------------------------------------------------------------
+
+SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding'
+
+# keys: /root/.ssh/authorized_keys as Coolify's installer leaves it: the customer's key, Coolify's
+# key (comment coolify), and a key Coolify rotated in earlier (it copies the old line's options).
+keys() {
+  local d
+  d="$(p /root/.ssh)"
+  mkdir -p "$d"
+  chmod 700 "$(p /root)" "$d"
+  ssh-keygen -q -t ed25519 -N '' -C customer -f "$BATS_TEST_TMPDIR/customer"
+  ssh-keygen -q -t ed25519 -N '' -C coolify -f "$BATS_TEST_TMPDIR/coolify"
+  ssh-keygen -q -t ed25519 -N '' -C 'cpk:abc:uuid' -f "$BATS_TEST_TMPDIR/rotated"
+  {
+    cat "$BATS_TEST_TMPDIR/customer.pub"
+    cat "$BATS_TEST_TMPDIR/coolify.pub"
+    printf '%s %s\n' "$SSH_OPTS" "$(cat "$BATS_TEST_TMPDIR/rotated.pub")"
+  } >"$d/authorized_keys"
+  chmod 600 "$d/authorized_keys"
+}
+
+@test "Coolify's SSH key is limited to private addresses with no forwarding, once, and the customer's keys are untouched" {
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  installed
+  [ "$(sed -n 1p "$ak")" = "$(cat "$BATS_TEST_TMPDIR/customer.pub")" ]
+  [ "$(sed -n 2p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/coolify.pub")" ]
+  [ "$(sed -n 3p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/rotated.pub")" ]
+  [ "$(wc -l <"$ak")" -eq 3 ]
+  [ "$(stat -c %a "$ak")" = 600 ]
+  cp "$ak" "$BATS_TEST_TMPDIR/first"
+  coolify_restrict_ssh_key
+  app_update_host
+  cmp "$ak" "$BATS_TEST_TMPDIR/first"
+}
+
+@test "rc update limits a Coolify key the installer added again, in the root@coolify form too, and other options are replaced" {
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  key="$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/coolify.pub")"
+  printf '%s root@coolify\ncommand="/bin/true" %s coolify \n' "$key" "$key" >"$ak"
+  app_update_host
+  [ "$(sed -n 1p "$ak")" = "$SSH_OPTS $key root@coolify" ]
+  [ "$(sed -n 2p "$ak")" = "$SSH_OPTS $key coolify " ]
+  # No authorized_keys, or no Coolify key in it: nothing to do.
+  rm "$ak"
+  app_update_host
+  [ ! -e "$ak" ]
+}
+
+@test "once limited, Coolify's key does not count as the customer's key for turning password login off" {
+  # shellcheck source=../base/70-ssh.sh
+  . "$ROOT_DIR/base/70-ssh.sh"
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  # Coolify's key alone, as on a server created without a key of the customer's.
+  sed -i '1d;3d' "$ak"
+  ssh_usable_key "$ak"
+  coolify_restrict_ssh_key
+  run ssh_usable_key "$ak"
+  [ "$status" -ne 0 ]
+}
+
 @test "app_up_setup refuses an installer that changed, and does not run Coolify's installer again once it answers" {
   stub_curl
   stub_docker

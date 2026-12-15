@@ -149,6 +149,48 @@ coolify_write_status_route() {
   write_atomic "$dir/vps-apps-status.yaml" 0644 <"$VA_APP_DIR/traefik-status.yaml"
 }
 
+# The options Coolify's own SSH key gets in /root/.ssh/authorized_keys (coolify_restrict_ssh_key):
+# the key logs in only from loopback and the private ranges Docker gives its networks (Coolify
+# connects from its container, over the coolify network, to host.docker.internal), and cannot
+# forward agents, ports or X11. Coolify needs none of those: its SSH multiplexer runs with
+# ClearAllForwardings=yes and ForwardAgent=no. A terminal (a pty) stays allowed.
+VA_COOLIFY_SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding'
+
+# coolify_restrict_ssh_key: Coolify's key in /root/.ssh/authorized_keys, the line its installer adds
+# (comment coolify, or root@coolify, the lines its installer itself replaces), gets the options above
+# instead of any it had, so a copy of that key taken from /data/coolify/ssh does not open the server
+# from the internet. The customer's lines stay byte for byte. Rewritten by a rename with the file's
+# mode, and only when a line changes, so a second run writes nothing. A key Coolify rotates in later
+# copies the options of the line it replaces (Coolify's AuthorizedKeys::add), so it stays limited.
+coolify_restrict_ssh_key() {
+  local f tmp line changed=no
+  f="$(p /root/.ssh/authorized_keys)"
+  [ -f "$f" ] || return 0
+  tmp="$(mktemp "$(dirname "$f")/.authorized_keys.XXXXXX")" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^(.*[[:space:]])?((ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/=]+[[:space:]]+(root@)?coolify[[:space:]]*)$ ]] &&
+      [ "$line" != "$VA_COOLIFY_SSH_OPTS ${BASH_REMATCH[2]}" ]; then
+      line="$VA_COOLIFY_SSH_OPTS ${BASH_REMATCH[2]}"
+      changed=yes
+    fi
+    printf '%s\n' "$line"
+  done <"$f" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [ "$changed" = no ]; then
+    rm -f "$tmp"
+    return 0
+  fi
+  if ! chmod "$(stat -c %a "$f")" "$tmp" || ! mv -f "$tmp" "$f"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  log "coolify: Coolify's SSH key in $f now logs in from private addresses only, with no forwarding"
+}
+
+# app_update_host: rc update limits Coolify's SSH key again, in case its installer added it again.
+app_update_host() {
+  coolify_restrict_ssh_key
+}
+
 # coolify_install_version: the version to install, the one Coolify's stable channel names now. Fails,
 # so nothing is installed, when it cannot be read, is not a release (x.y.z), or is older than the
 # pinned release.
@@ -194,6 +236,7 @@ app_up_setup() {
     fi
   fi
   coolify_wait_api || return 1
+  coolify_restrict_ssh_key || return 1
   coolify_write_status_route || return 1
   app_compose up -d
 }
