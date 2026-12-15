@@ -119,17 +119,43 @@ run_recipe() {
   sh "$BATS_TEST_TMPDIR/recipe.sh" >"$BATS_TEST_TMPDIR/recipe.out" 2>&1
 }
 
-# A systemctl that also records, at each call, whether the exclusion is in place with the right bytes.
+# The rule the recipe's copy exists for: the installer, which runs apt, is never restarted.
+INSTALL_RULE='$nrconf{override_rc}->{qr(^vps-apps-install\.service$)} = 0;'
+
+# A systemctl that also records, at each call, whether the exclusion is in place with the
+# installer's rule.
 conf_watching_systemctl() {
   mkdir -p "$BATS_TEST_TMPDIR/bin"
   cat >"$BATS_TEST_TMPDIR/bin/systemctl" <<'STUB'
 #!/usr/bin/env bash
 state=missing
-cmp -s "$NR_SRC" "$VPS_APPS_ROOT/etc/needrestart/conf.d/vps-apps.conf" && state=present
+grep -qxF "$INSTALL_RULE" "$VPS_APPS_ROOT/etc/needrestart/conf.d/vps-apps.conf" 2>/dev/null && state=present
 printf '%s conf=%s\n' "$*" "$state" >>"$STUB_TMP/systemctl.log"
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/systemctl"
+  export INSTALL_RULE
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+# recipe_copy_ok <file>: the copy the first-boot recipe writes holds what the recipe is there for,
+# without being the source's bytes: the recipe is uploaded to the panel on its own, so a unit added
+# later (an app's timer, say) reaches the file through install.sh, which rewrites it whole before its
+# first step and runs within the same boot, not through a new upload of the recipe. The copy parses
+# as Perl, keeps the installer out of needrestart's restarts, has nothing the panel would fill in,
+# and every rule in it is one the source has, so it never skips a unit the source would restart.
+recipe_copy_ok() {
+  local rule
+  if command -v perl >/dev/null 2>&1; then
+    perl -c "$1" 2>&1 | grep -q 'syntax OK' || { echo "the recipe's copy is not valid Perl"; return 1; }
+    [ "$(nr_decide "$1" vps-apps-install.service)" = "vps-apps-install.service 0" ] ||
+      { echo "the recipe's copy does not skip vps-apps-install.service"; return 1; }
+  fi
+  grep -qxF "$INSTALL_RULE" "$1" || { echo "the recipe's copy has no rule for the installer"; return 1; }
+  ! grep -qF '{{' "$1" || { echo "the recipe's copy holds {{"; return 1; }
+  ! grep -qF '}}' "$1" || { echo "the recipe's copy holds }}"; return 1; }
+  while IFS= read -r rule; do
+    grep -qxF -- "$rule" "$NR_SRC" || { echo "a rule the source does not have: $rule"; return 1; }
+  done < <(grep -F 'nrconf{' "$1")
 }
 
 @test "the exclusion is exactly the expected Perl, with nothing the panel would fill in" {
@@ -189,11 +215,11 @@ STUB
   [ "$found" = "$(printf '%s' "$known" | sort -u)" ]
 }
 
-@test "the recipe writes the exclusion, byte for byte, before it starts the installer's timer" {
+@test "the recipe writes the exclusion before it starts the installer's timer" {
   conf_watching_systemctl
   run_recipe docker
   grep -qx 'enable --now vps-apps-install.timer conf=present' "$STUB_TMP/systemctl.log"
-  cmp "$NR_SRC" "$VPS_APPS_ROOT$CONF"
+  recipe_copy_ok "$VPS_APPS_ROOT$CONF"
   [ "$(stat -c %a "$VPS_APPS_ROOT$CONF")" = 644 ]
   [ "$(stat -c %a "$VPS_APPS_ROOT/etc/needrestart/conf.d")" = 755 ]
   [ "$(stat -c %a "$VPS_APPS_ROOT/etc/needrestart")" = 755 ]
@@ -205,7 +231,22 @@ STUB
   mkdir -p "$VPS_APPS_ROOT/etc/needrestart/conf.d"
   printf '# old\n' >"$VPS_APPS_ROOT$CONF"
   run_recipe n8n
-  cmp "$NR_SRC" "$VPS_APPS_ROOT$CONF"
+  refute_grep -qx '# old' "$VPS_APPS_ROOT$CONF"
+  recipe_copy_ok "$VPS_APPS_ROOT$CONF"
+}
+
+@test "recipe_copy_ok refuses a copy with a rule the source does not have, and one without the installer's rule" {
+  local f="$BATS_TEST_TMPDIR/copy.conf"
+  { cat "$NR_SRC"; echo '$nrconf{override_rc}->{qr(^ssh\.service$)} = 0;'; } >"$f"
+  run recipe_copy_ok "$f"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"a rule the source does not have"* ]]
+  grep -vxF "$INSTALL_RULE" "$NR_SRC" >"$f"
+  run recipe_copy_ok "$f"
+  [ "$status" -ne 0 ]
+  cp "$NR_SRC" "$f"
+  run recipe_copy_ok "$f"
+  [ "$status" -eq 0 ]
 }
 
 # install_driver: install.sh with every step replaced by one that records whether the exclusion is in
