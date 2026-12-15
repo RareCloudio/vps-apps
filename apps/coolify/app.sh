@@ -251,30 +251,63 @@ coolify_write_status_route() {
 # ClearAllForwardings=yes and ForwardAgent=no. A terminal (a pty) stays allowed.
 VA_COOLIFY_SSH_OPTS='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding'
 
+# VA_COOLIFY_KEY_RE: a public key in an authorized_keys line: a key type, then its base64 data.
+VA_COOLIFY_KEY_RE='(ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/=]+'
+
+# coolify_ssh_newline: /root/.ssh/authorized_keys, when it is not empty, ends with a newline before
+# Coolify's installer appends its key (cat id.pub >> authorized_keys): otherwise the customer's last
+# key and Coolify's would end up on one line.
+coolify_ssh_newline() {
+  local f
+  f="$(p /root/.ssh/authorized_keys)"
+  [ -s "$f" ] || return 0
+  [ -z "$(tail -c 1 "$f")" ] || printf '\n' >>"$f"
+}
+
 # coolify_restrict_ssh_key: Coolify's key in /root/.ssh/authorized_keys, the line its installer adds
 # (comment coolify, or root@coolify, the lines its installer itself replaces), gets the options above
 # instead of any it had, so a copy of that key taken from /data/coolify/ssh does not open the server
-# from the internet. The customer's lines stay byte for byte. Rewritten by a rename with the file's
-# mode, and only when a line changes, so a second run writes nothing. A key Coolify rotates in later
-# copies the options of the line it replaces (Coolify's AuthorizedKeys::add), so it stays limited.
+# from the internet. The customer's lines stay byte for byte, and comment lines are skipped. A line
+# where another key comes before Coolify's (two keys joined on one line) is never rewritten, since
+# that would drop the customer's key: the function fails and says so. The file (the target, when it
+# is a symlink) is rewritten by a rename with its own mode, never a wider one (no group or world
+# write; 600 when the mode cannot be read), and only when a line changes, so a second run writes
+# nothing. A key Coolify rotates in later copies the options of the line it replaces (Coolify's
+# AuthorizedKeys::add), so it stays limited.
 coolify_restrict_ssh_key() {
-  local f tmp line changed=no
+  local f target tmp line prefix key mode changed=no joined=no
   f="$(p /root/.ssh/authorized_keys)"
   [ -f "$f" ] || return 0
-  tmp="$(mktemp "$(dirname "$f")/.authorized_keys.XXXXXX")" || return 1
+  target="$(readlink -f "$f")" || return 1
+  tmp="$(mktemp "$(dirname "$target")/.authorized_keys.XXXXXX")" || return 1
   while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" =~ ^(.*[[:space:]])?((ssh-[a-z0-9-]+|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/=]+[[:space:]]+(root@)?coolify[[:space:]]*)$ ]] &&
+    if ! [[ "$line" =~ ^[[:space:]]*# ]] &&
+      [[ "$line" =~ ^(.*[[:space:]])?(${VA_COOLIFY_KEY_RE}[[:space:]]+(root@)?coolify[[:space:]]*)$ ]] &&
       [ "$line" != "$VA_COOLIFY_SSH_OPTS ${BASH_REMATCH[2]}" ]; then
-      line="$VA_COOLIFY_SSH_OPTS ${BASH_REMATCH[2]}"
+      prefix="${BASH_REMATCH[1]}"
+      key="${BASH_REMATCH[2]}"
+      if [[ "$prefix" =~ (^|[[:space:]])${VA_COOLIFY_KEY_RE} ]]; then
+        joined=yes
+        break
+      fi
+      line="$VA_COOLIFY_SSH_OPTS $key"
       changed=yes
     fi
     printf '%s\n' "$line"
-  done <"$f" >"$tmp" || { rm -f "$tmp"; return 1; }
+  done <"$target" >"$tmp" || { rm -f "$tmp"; return 1; }
+  if [ "$joined" = yes ]; then
+    rm -f "$tmp"
+    log "coolify: a line of $f holds another key before Coolify's, it was not changed: put each key on its own line"
+    return 1
+  fi
   if [ "$changed" = no ]; then
     rm -f "$tmp"
     return 0
   fi
-  if ! chmod "$(stat -c %a "$f")" "$tmp" || ! mv -f "$tmp" "$f"; then
+  mode="$(stat -Lc %a "$f" 2>/dev/null)" || mode=600
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] || mode=600
+  mode="$(printf '%o' $((8#$mode & 8#755)))"
+  if ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$target"; then
     rm -f "$tmp"
     return 1
   fi
@@ -322,6 +355,7 @@ app_up_setup() {
     log "coolify: Coolify already answers on $VA_COOLIFY_URL, its installer is not run again"
   else
     version="$(coolify_install_version)" || return 1
+    coolify_ssh_newline || return 1
     apt_safe install wget git openssl || return 1
     log "coolify: running Coolify's installer for $version (its log is in $(coolify_source ''))"
     if ! USER=root HOME=/root ROOT_USERNAME='' ROOT_USER_EMAIL='' ROOT_USER_PASSWORD='' \

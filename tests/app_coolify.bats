@@ -44,6 +44,11 @@ setup() {
   echo "rootpw=${ROOT_USER_PASSWORD:-} rootemail=${ROOT_USER_EMAIL:-}"
 } >>"$STUB_TMP/installer.log"
 mkdir -p "$VPS_APPS_ROOT/data/coolify/source" "$VPS_APPS_ROOT/data/coolify/proxy/dynamic"
+# Coolify's key, appended the way the real installer does it (cat id.pub >> authorized_keys).
+if [ -e "$STUB_TMP/coolify_pub" ]; then
+  mkdir -p "$VPS_APPS_ROOT/root/.ssh"
+  cat "$STUB_TMP/coolify_pub" >>"$VPS_APPS_ROOT/root/.ssh/authorized_keys"
+fi
 printf 'APP_ID=x\nLATEST_IMAGE=%s\n' "$1" >"$VPS_APPS_ROOT/data/coolify/source/.env"
 : >"$STUB_TMP/coolify_up"
 exit "$(cat "$STUB_TMP/installer_rc" 2>/dev/null || echo 0)"
@@ -642,6 +647,68 @@ keys() {
   rm "$ak"
   app_update_host
   [ ! -e "$ak" ]
+}
+
+@test "a customer key with no newline at the end is not joined to the key Coolify's installer appends" {
+  for comment in customer ''; do
+    rm -rf "$(p /root)" "$STUB_TMP/installer.log" "$DATA" "$SRC" "$STUB_TMP/coolify_up"
+    mkdir -p "$(p /root/.ssh)"
+    rm -f "$BATS_TEST_TMPDIR"/k "$BATS_TEST_TMPDIR"/k.pub "$BATS_TEST_TMPDIR"/c "$BATS_TEST_TMPDIR"/c.pub
+    ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "$BATS_TEST_TMPDIR/k"
+    ssh-keygen -q -t ed25519 -N '' -C coolify -f "$BATS_TEST_TMPDIR/c"
+    ak="$(p /root/.ssh/authorized_keys)"
+    mine="$(cut -d' ' -f1-3 "$BATS_TEST_TMPDIR/k.pub" | sed 's/ *$//')"
+    printf '%s' "$mine" >"$ak"
+    chmod 600 "$ak"
+    cp "$BATS_TEST_TMPDIR/c.pub" "$STUB_TMP/coolify_pub"
+    installed
+    grep -qx 'args=4.7.10' "$STUB_TMP/installer.log"
+    [ "$(sed -n 1p "$ak")" = "$mine" ]
+    [ "$(sed -n 2p "$ak")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/c.pub")" ]
+    [ "$(wc -l <"$ak")" -eq 2 ]
+  done
+}
+
+@test "a line that holds another key before Coolify's is refused loudly and the file is left as it is" {
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  # The customer's key with a comment that ends in a space, and Coolify's key joined to it.
+  printf '%s %s\n' "$(cat "$BATS_TEST_TMPDIR/customer.pub")" "$(cat "$BATS_TEST_TMPDIR/coolify.pub")" >"$ak"
+  cp "$ak" "$BATS_TEST_TMPDIR/before"
+  run coolify_restrict_ssh_key
+  [ "$status" -ne 0 ]
+  cmp "$ak" "$BATS_TEST_TMPDIR/before"
+  grep -q "coolify: a line of $ak holds another key before Coolify's, it was not changed" "$(p /var/log/vps-apps-install.log)"
+  [ -z "$(find "$(p /root/.ssh)" -name '.authorized_keys.*')" ]
+}
+
+@test "a commented-out Coolify line stays as it is, and a Coolify line with a trailing space is limited" {
+  keys
+  ak="$(p /root/.ssh/authorized_keys)"
+  key="$(cut -d' ' -f1,2 "$BATS_TEST_TMPDIR/coolify.pub")"
+  printf '# %s coolify\n  #%s root@coolify\n%s coolify \n' "$key" "$key" "$key" >"$ak"
+  coolify_restrict_ssh_key
+  [ "$(sed -n 1p "$ak")" = "# $key coolify" ]
+  [ "$(sed -n 2p "$ak")" = "  #$key root@coolify" ]
+  [ "$(sed -n 3p "$ak")" = "$SSH_OPTS $key coolify " ]
+}
+
+@test "a symlinked authorized_keys stays a symlink, its target is rewritten, and its mode is never widened" {
+  keys
+  d="$(p /root/.ssh)"
+  mkdir -p "$(p /root/keys)"
+  mv "$d/authorized_keys" "$(p /root/keys/ak)"
+  ln -s ../keys/ak "$d/authorized_keys"
+  chmod 640 "$(p /root/keys/ak)"
+  coolify_restrict_ssh_key
+  [ -L "$d/authorized_keys" ]
+  [ "$(sed -n 2p "$(p /root/keys/ak)")" = "$SSH_OPTS $(cat "$BATS_TEST_TMPDIR/coolify.pub")" ]
+  [ "$(stat -c %a "$(p /root/keys/ak)")" = 640 ]
+  # A group- or world-writable file is not copied as such: it comes out without those bits.
+  sed -i "s|^$SSH_OPTS ||" "$(p /root/keys/ak)"
+  chmod 666 "$(p /root/keys/ak)"
+  coolify_restrict_ssh_key
+  [ "$(stat -c %a "$(p /root/keys/ak)")" = 644 ]
 }
 
 @test "once limited, Coolify's key does not count as the customer's key for turning password login off" {
