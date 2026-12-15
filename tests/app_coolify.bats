@@ -1214,6 +1214,11 @@ leftovers() {
     sleep 5
   }
   for sig in TERM:143 INT:130 HUP:129; do
+    # A signal the shell started with ignored cannot be trapped (bats -j runs tests in the background,
+    # where INT is ignored); TERM never is.
+    if [ "$sig" != TERM:143 ] && [ -n "$(bash -c "trap -p ${sig%%:*}")" ]; then
+      continue
+    fi
     run coolify_with_cleanup killed "${sig%%:*}"
     [ "$status" -eq "${sig#*:}" ]
     [ -z "$(find "$DATA" -name '.admin-pw.*' -o -name '.jar.*')" ]
