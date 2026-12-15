@@ -440,18 +440,6 @@ app_create_admin() {
   [ "$rc" -eq 0 ]
 }
 
-# coolify_admin_password_file <out>: the password the root user logs in with, into <out>: the
-# generated one when the install made one, else the install's password file.
-coolify_admin_password_file() {
-  if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
-    coolify_fallback_password_file "$1"
-  elif [ -r "${VA_PASSWORD_FILE:-}" ]; then
-    cat "$VA_PASSWORD_FILE" >"$1"
-  else
-    return 1
-  fi
-  [ -s "$1" ]
-}
 
 # coolify_set_fqdn: Coolify's instance domain https://<host>, saved and applied the way its settings
 # page does (app/Livewire/Settings/Index.php: save the setting, then the localhost server's
@@ -464,34 +452,86 @@ coolify_set_fqdn() {
   grep -qF "Host(\`$VA_HOST\`)" "$(coolify_dynamic_dir)/coolify.yaml" 2>/dev/null
 }
 
+# coolify_wait_proxy_idle: wait, bounded, until no proxy start of Coolify's own is running. Its first
+# boot dispatches one (StartProxy, async), which pulls Traefik's image, removes any coolify-proxy and
+# starts a new one; while it runs, Coolify marks it in its cache for at most 5 minutes
+# (Server::isProxyTransitionInProgress). Starting ours meanwhile would race it. Fails, so the base
+# proxy stays, when the state cannot be read or the start does not end in time.
+coolify_wait_proxy_idle() {
+  local deadline=$((SECONDS + ${VA_COOLIFY_WAIT:-600}))
+  # shellcheck disable=SC2016 # PHP code
+  until [ "$(coolify_php 'echo "VA:".(\App\Models\Server::findOrFail(0)->isProxyTransitionInProgress() ? "busy" : "idle").PHP_EOL;')" = idle ]; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      log "coolify: Coolify's own proxy start is still running, or its state cannot be read"
+      return 1
+    fi
+    sleep "${VA_COOLIFY_INTERVAL:-3}"
+  done
+}
+
+# coolify_pull_proxy: Traefik's image, from the compose file Coolify wrote for its proxy, pulled while
+# the base proxy still serves, so the ports change hands without waiting for a download. Coolify's
+# StartProxy pulls it again, which is then instant. Nothing to do before Coolify wrote that file
+# (StartProxy writes it, then pulls).
+coolify_pull_proxy() {
+  local f
+  f="$(p /data/coolify/proxy/docker-compose.yml)"
+  [ -f "$f" ] || return 0
+  if ! docker compose -f "$f" pull --quiet >/dev/null 2>&1; then
+    log "coolify: cannot pull the image of Coolify's proxy"
+    return 1
+  fi
+}
+
 # coolify_start_proxy: Coolify's proxy started the way its proxy page does (StartProxy, waited for,
-# forced so an earlier start that could not bind the ports is replaced), then running.
+# forced so an earlier start that could not bind the ports is replaced), then running. The stop that
+# a failed handover persisted (force_stop) is lifted first, so Coolify keeps its proxy up from then
+# on.
 coolify_start_proxy() {
-  [ "$(coolify_php '\App\Actions\Proxy\StartProxy::run(\App\Models\Server::findOrFail(0), async: false, force: true); echo "VA:ok".PHP_EOL;')" = ok ] || return 1
+  # shellcheck disable=SC2016 # PHP code
+  [ "$(coolify_php '$s = \App\Models\Server::findOrFail(0); $s->proxy->force_stop = false; $s->save(); \App\Actions\Proxy\StartProxy::run($s, async: false, force: true); echo "VA:ok".PHP_EOL;')" = ok ] || return 1
   [ "$(docker inspect -f '{{.State.Running}}' coolify-proxy 2>/dev/null)" = true ]
 }
 
-# coolify_take_web_ports: the base proxy down (its volume kept), Coolify's Traefik up on 80 and 443,
-# and the status file served on port 80 through our route.
+# coolify_stop_proxy: Coolify's proxy stopped through Coolify (StopProxy with force_stop, persisted in
+# the server's proxy settings), so its server check does not start it again against the base proxy.
+# When Coolify cannot do it, the container is removed.
+coolify_stop_proxy() {
+  if [ "$(coolify_php '\App\Actions\Proxy\StopProxy::run(\App\Models\Server::findOrFail(0), forceStop: true); echo "VA:ok".PHP_EOL;')" != ok ]; then
+    log "coolify: Coolify could not stop its proxy, removing the container"
+  fi
+  if [ "$(docker inspect -f '{{.State.Running}}' coolify-proxy 2>/dev/null)" = true ]; then
+    docker rm -f coolify-proxy >/dev/null 2>&1 || true
+  fi
+}
+
+# coolify_take_web_ports: once Coolify's own proxy start is over and Traefik's image is here, the base
+# proxy down (its volume kept), Coolify's Traefik up on 80 and 443, and the status file served on port
+# 80 through our route.
 coolify_take_web_ports() {
+  coolify_wait_proxy_idle || return 1
+  coolify_pull_proxy || return 1
   proxy_compose down || return 1
   coolify_start_proxy || return 1
   proxy_wait_serving
 }
 
-# coolify_give_back_web_ports: Coolify's Traefik stopped and the base proxy up again, best effort.
+# coolify_give_back_web_ports: Coolify's Traefik stopped and the base proxy up again, best effort. The
+# caller sets the failed page first, so the base proxy comes back showing it.
 coolify_give_back_web_ports() {
-  docker stop coolify-proxy >/dev/null 2>&1 || true
+  coolify_stop_proxy
   proxy_compose up -d || true
 }
 
 # app_expose: refuses while Coolify is not safe to put on the internet: the root user must be the
-# only account, with the admin email, sign-up must be refused, and the password must log in. Then the
-# status route and server, Coolify's instance domain, and the handover of ports 80 and 443 from the
-# base proxy to Coolify's Traefik. A failure in the handover puts the base proxy back, drops the
-# marker and shows the failed page.
+# only account, with the admin email, sign-up must be refused, and the password must log in (the
+# generated one when the install made one, else the install's password file, read where it is).
+# Then the status route and server, Coolify's instance domain, and the handover of ports 80 and 443
+# from the base proxy to Coolify's Traefik. Only once that worked is the marker written and the site
+# mode app. A failure in the handover shows the failed page, stops Coolify's proxy and brings the
+# base proxy back.
 app_expose() {
-  local pwf
+  local pwf="${VA_PASSWORD_FILE:-}" tmp=""
   rm -f "$(app_data_dir)/exposed"
   coolify_wait_api || return 1
   if ! coolify_root_is_admin; then
@@ -502,29 +542,32 @@ app_expose() {
     log "coolify: refusing to expose, sign-up is not refused"
     return 1
   fi
-  pwf="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")"
-  chmod 600 "$pwf"
-  if ! coolify_admin_password_file "$pwf" || ! coolify_login_ok "$pwf"; then
-    rm -f "$pwf"
+  if [ -f "$(p /root/vps-apps-credentials.txt)" ]; then
+    tmp="$(mktemp "$(app_data_dir)/.admin-pw.XXXXXX")" || return 1
+    chmod 600 "$tmp"
+    coolify_fallback_password_file "$tmp"
+    pwf="$tmp"
+  fi
+  if [ ! -s "$pwf" ] || ! coolify_login_ok "$pwf"; then
+    [ -z "$tmp" ] || rm -f "$tmp"
     log "coolify: refusing to expose, the root user does not log in with the password"
     return 1
   fi
-  rm -f "$pwf"
+  [ -z "$tmp" ] || rm -f "$tmp"
   coolify_write_status_route || return 1
   app_compose up -d || return 1
   if ! coolify_set_fqdn; then
     log "coolify: cannot set the instance domain https://$VA_HOST"
     return 1
   fi
-  : >"$(app_data_dir)/exposed"
-  set_site_mode app
   if ! coolify_take_web_ports; then
     log "coolify: Coolify's proxy did not take ports 80 and 443, the base proxy is back"
-    coolify_give_back_web_ports
-    rm -f "$(app_data_dir)/exposed"
     set_site_mode failed
+    coolify_give_back_web_ports
     return 1
   fi
+  : >"$(app_data_dir)/exposed"
+  set_site_mode app
 }
 
 # app_ready_check: the status file answers on port 80 (through Traefik and our route), and the

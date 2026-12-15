@@ -143,7 +143,11 @@ stub_curl() {
 #     STUB_TMP/upgrade_error it writes an error status instead;
 #   - Coolify's own proxy start (dispatched at its first boot) is still running for
 #     STUB_TMP/proxy_busy more reads of its state;
-#   - StopProxy stops Coolify's proxy and records force_stop; StartProxy starts it.
+#   - StopProxy stops Coolify's proxy and records force_stop (it fails with STUB_TMP/stop_proxy_fail);
+#     StartProxy starts it, and drops force_stop when the code resets it;
+#   - docker compose pull of Coolify's proxy file is logged, and fails with STUB_TMP/pull_fail;
+#   - docker compose up -d of the base proxy records the site mode at that moment in coolify.log;
+#   - docker rm -f coolify-proxy removes Coolify's proxy.
 stub_docker() {
   docker() {
     local code n
@@ -193,6 +197,7 @@ stub_docker() {
           ;;
         *StopProxy*)
           echo stop-proxy >>"$STUB_TMP/coolify.log"
+          [ ! -e "$STUB_TMP/stop_proxy_fail" ] || return 1
           rm -f "$STUB_TMP/proxy_running"
           : >"$STUB_TMP/force_stop"
           echo 'VA:ok'
@@ -217,6 +222,7 @@ stub_docker() {
           ;;
         *StartProxy*)
           echo start-proxy >>"$STUB_TMP/coolify.log"
+          [[ "$code" != *'force_stop = false'* ]] || rm -f "$STUB_TMP/force_stop"
           [ ! -e "$STUB_TMP/proxy_fail" ] || { echo 'Exception: port is already allocated'; return 1; }
           : >"$STUB_TMP/proxy_running"
           echo 'VA:ok'
@@ -240,6 +246,20 @@ stub_docker() {
     if [ "${1:-}" = inspect ] && [ "${*: -1}" = coolify-proxy ]; then
       printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
       [ -e "$STUB_TMP/proxy_running" ] && echo true || echo false
+      return 0
+    fi
+    if [ "${1:-}" = compose ] && [ "${3:-}" = "$(p /data/coolify/proxy/docker-compose.yml)" ] && [ "${4:-}" = pull ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      echo pull-proxy >>"$STUB_TMP/coolify.log"
+      [ ! -e "$STUB_TMP/pull_fail" ]
+      return
+    fi
+    if [ "${1:-}" = compose ] && [[ "$*" == *"/opt/vps-apps-data/proxy/compose.yml "* ]] && [ "${*: -2}" = "up -d" ]; then
+      echo "base-proxy-up mode=$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" >>"$STUB_TMP/coolify.log"
+    fi
+    if [ "${1:-}" = rm ] && [ "${2:-}" = -f ] && [ "${3:-}" = coolify-proxy ]; then
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      rm -f "$STUB_TMP/proxy_running"
       return 0
     fi
     if [ "${1:-}" = stop ] && [ "${2:-}" = coolify-proxy ]; then
@@ -632,17 +652,28 @@ keys() {
   installed
   a_proxy
   app_create_admin "$PWF"
+  # Coolify's own proxy start from its first boot is still running for two more reads, and its proxy
+  # file is there to pull.
+  echo 2 >"$STUB_TMP/proxy_busy"
+  mkdir -p "$(p /data/coolify/proxy)"
+  : >"$(p /data/coolify/proxy/docker-compose.yml)"
   : >"$STUB_TMP/docker.log"
+  : >"$STUB_TMP/coolify.log"
   VA_PASSWORD_FILE="$PWF" app_expose
   [ -e "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
   grep -qF 'Host(`c.example.com`)' "$DYN/coolify.yaml"
   cmp "$DYN/vps-apps-status.yaml" "$APP_DIR/traefik-status.yaml"
-  # The order: the domain first, the base proxy down, then Coolify's proxy.
-  [ "$(grep -E '^(fqdn|start-proxy)$' "$STUB_TMP/coolify.log" | paste -sd ' ' -)" = "fqdn start-proxy" ]
+  # The order: the domain first, Coolify's own proxy start over, the Traefik image pulled while the
+  # base proxy still serves, the base proxy down, then Coolify's proxy.
+  [ "$(grep -E '^(fqdn|proxy-state|pull-proxy|start-proxy)$' "$STUB_TMP/coolify.log" | uniq | paste -sd ' ' -)" = "fqdn proxy-state pull-proxy start-proxy" ]
+  [ "$(grep -c '^proxy-state$' "$STUB_TMP/coolify.log")" -eq 3 ]
+  pull="$(grep -n 'docker-compose\.yml pull' "$STUB_TMP/docker.log" | cut -d: -f1)"
   down="$(grep -nE 'proxy/compose\.yml --env-file .*/proxy/\.env down$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   start="$(grep -n '^tinker .*StartProxy' "$STUB_TMP/docker.log" | cut -d: -f1)"
-  [ -n "$down" ] && [ -n "$start" ] && [ "$down" -lt "$start" ]
+  [ -n "$pull" ] && [ -n "$down" ] && [ -n "$start" ] && [ "$pull" -lt "$down" ] && [ "$down" -lt "$start" ]
+  # The install's password file is used where it is, never copied.
+  grep -qxF "password@$PWF" "$CURL_ARGV"
   # The proxy's volume (its certificates) is kept.
   refute_grep -q 'down -v' "$STUB_TMP/docker.log"
   [ -e "$STUB_TMP/proxy_running" ]
@@ -657,28 +688,60 @@ keys() {
   [ -e "$DATA/exposed" ]
 }
 
-@test "a failed handover gives 80 and 443 back to the base proxy, drops the marker and shows the failed page" {
+@test "a failed handover gives 80 and 443 back to the base proxy, never marked exposed, the failed page up first" {
   installed
   a_proxy
   app_create_admin "$PWF"
+  : >"$STUB_TMP/coolify.log"
   : >"$STUB_TMP/proxy_fail"
   VA_PASSWORD_FILE="$PWF" run app_expose
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = failed ]
-  grep -qx 'stop coolify-proxy' "$STUB_TMP/docker.log"
-  grep -qE 'proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/docker.log"
-  # The status not served after the handover counts as a failure too.
+  refute_grep -qx 'site mode: app' "$(p /var/log/vps-apps-install.log)"
+  # Coolify's proxy stopped through Coolify, so its server check does not start it again, and the
+  # base proxy comes back already showing the failed page.
+  grep -qx stop-proxy "$STUB_TMP/coolify.log"
+  [ -e "$STUB_TMP/force_stop" ]
+  grep -qx 'base-proxy-up mode=failed' "$STUB_TMP/coolify.log"
+  # The status not served after the handover counts as a failure too; when Coolify cannot stop its
+  # proxy, the container is removed.
   rm "$STUB_TMP/proxy_fail"
   : >"$STUB_TMP/status_down"
+  : >"$STUB_TMP/stop_proxy_fail"
   VA_PASSWORD_FILE="$PWF" run app_expose
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/exposed" ]
   [ ! -e "$STUB_TMP/proxy_running" ]
-  # A retry once it works exposes.
-  rm "$STUB_TMP/status_down"
+  grep -qx 'rm -f coolify-proxy' "$STUB_TMP/docker.log"
+  # A retry once it works exposes, and lets Coolify keep its proxy up again.
+  rm "$STUB_TMP/status_down" "$STUB_TMP/stop_proxy_fail"
+  : >"$STUB_TMP/force_stop"
   VA_PASSWORD_FILE="$PWF" app_expose
   [ -e "$DATA/exposed" ]
+  [ ! -e "$STUB_TMP/force_stop" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+}
+
+@test "app_expose leaves the base proxy up while Coolify's own proxy start never ends, or its image cannot be pulled" {
+  installed
+  a_proxy
+  app_create_admin "$PWF"
+  echo 1000000 >"$STUB_TMP/proxy_busy"
+  : >"$STUB_TMP/docker.log"
+  VA_COOLIFY_WAIT=1 VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  grep -q "Coolify's own proxy start is still running" "$(p /var/log/vps-apps-install.log)"
+  refute_grep -qE 'proxy/compose\.yml --env-file .*/proxy/\.env down$' "$STUB_TMP/docker.log"
+  refute_grep -q '^tinker .*StartProxy' "$STUB_TMP/docker.log"
+  rm "$STUB_TMP/proxy_busy"
+  mkdir -p "$(p /data/coolify/proxy)"
+  : >"$(p /data/coolify/proxy/docker-compose.yml)"
+  : >"$STUB_TMP/pull_fail"
+  VA_PASSWORD_FILE="$PWF" run app_expose
+  [ "$status" -ne 0 ]
+  refute_grep -qE 'proxy/compose\.yml --env-file .*/proxy/\.env down$' "$STUB_TMP/docker.log"
+  [ ! -e "$DATA/exposed" ]
 }
 
 @test "a domain that cannot be set fails app_expose before the base proxy is touched" {
