@@ -103,6 +103,15 @@ proxy_wait_status() {
   done
 }
 
+# proxy_compose <docker compose args...>: docker compose for the base proxy, with its own .env. An
+# app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify) takes it down with this once
+# its proxy takes over, and brings it back up when that fails.
+proxy_compose() {
+  local data
+  data="$(p /opt/vps-apps-data/proxy)"
+  docker compose -f "$data/compose.yml" --env-file "$data/.env" "$@"
+}
+
 base_proxy() {
   local data pub caddy_image socket_image
   data="$(p /opt/vps-apps-data/proxy)"

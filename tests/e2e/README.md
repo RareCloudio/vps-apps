@@ -10,7 +10,7 @@ Needs `bash`, `curl`, `jq` and an OpenSSH client on the machine that runs it (on
 
 ```bash
 tests/e2e/vps-smoke.sh --ssh-key <private key> --ip <ipv4> \
-  --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner> [--mode starter|pro] \
+  --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner|coolify> [--mode starter|pro] \
   --version <40-char commit> --password-file <file> [--root-password-file <file>] [--checks 1,2,3] \
   [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
 ```
@@ -68,7 +68,7 @@ not two minutes.
 | 4 | n8n | n8n and its workers have `GENERIC_TIMEZONE=UTC` and `TZ=UTC`; in pro mode, Valkey answers `NOAUTH` without its password and `PONG` with it, the password is on no command line in `ps`, and both workers are healthy, each with an n8n folder of its own and none on n8n's volume; `/rest/settings` says `personalizationSurveyEnabled` false; login as `e2e-owner@<ip-dashed>.sslip.io` (the email the script puts in `{{username}}`), API key, webhook workflow runs, password change, reboot, `rc update`, login each time (n8n only) |
 | 5 | docker | whoami over HTTPS, and `rc status` lists it; the landing page's compose example has `restart: unless-stopped`; postgres on 5432 closed, `rc port open`, restarts of docker and `vps-apps-nft`, `rc port close`, on IPv4 and IPv6 (docker only). Port 22 is probed first as a positive control |
 | 6 | resume | install killed after `app_up_setup`, the timer resumes it, same `.env` checksum (fresh OS only) |
-| 7 | domain | `rc domain add app.<ip-dashed>.sslip.io` serves the app there; n8n URL variables move to the new name and the first name keeps serving. Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, ghrunner and glrunner: the health page answers on the new name (the runner page and the server page of Qdrant and PostgreSQL send a visitor without a session to the login on the new name too), the `.env` and the container's caddy label list both names (Grafana's Loki container too), Forgejo's URL variables, Grafana's root URL and Nextcloud's `overwrite.cli.url` move to the new name, Nextcloud trusts both, Open WebUI's CORS origins list both, PostgreSQL's certificate still names the server's own name and not the new one, and the first name keeps serving. Docker and WordPress: the designed refusal, and the first name keeps serving |
+| 7 | domain | `rc domain add app.<ip-dashed>.sslip.io` serves the app there; n8n URL variables move to the new name and the first name keeps serving. Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, ghrunner and glrunner: the health page answers on the new name (the runner page and the server page of Qdrant and PostgreSQL send a visitor without a session to the login on the new name too), the `.env` and the container's caddy label list both names (Grafana's Loki container too), Forgejo's URL variables, Grafana's root URL and Nextcloud's `overwrite.cli.url` move to the new name, Nextcloud trusts both, Open WebUI's CORS origins list both, PostgreSQL's certificate still names the server's own name and not the new one, and the first name keeps serving. Docker, WordPress and Coolify: the designed refusal (Coolify's names the dashboard, where its domains are set), and the first name keeps serving |
 | 8 | hub-64 | records the VPS IPv6 /64; the image pull count and Docker Hub rate limit headers are taken the moment the install is ready (before any restart), or reported as unreliable when that moment was not seen in this run |
 | 9 | timer | three minutes after ready: still ready, timer inactive and disabled, password file gone |
 | 10 | docker-info | `docker info` works with the `daemon.json` (firewall-backend iptables) |
@@ -85,6 +85,7 @@ not two minutes.
 | 21 | openwebui | `/api/config` offers no onboarding and says sign-up is off; `POST /api/v1/auths/signup` answers 403 (with an address that is not one, so it never makes an account); `POST /api/v1/auths/signin` as `e2e-owner@<ip-dashed>.sslip.io` gives an admin session, `GET /api/v1/auths/` with it names the admin, `/ollama/config` and `/openai/config` say both connections are off, and a wrong password answers 400; a websocket handshake on `/ws/socket.io/` upgrades (101) with the server's own `Origin` and not with a foreign one; 8080 is closed from outside and listens on loopback only (openwebui only) |
 | 22 | qdrant | `GET /collections` answers 401 without a key, with a wrong one and with the install password; with the generated key from `/root/vps-apps-credentials.txt` it answers, and a test collection `vps-smoke` is made, read and dropped; `/dashboard/` loads without a key; `GET /` as a browser navigation (`Sec-Fetch-Mode: navigate`) is a 302 to `/_server/` with `Vary: Sec-Fetch-Mode`, and without it Qdrant's version, also with `Accept: application/json` and with Java's default `Accept` header, which names `text/html`; the server page's login (below); logged in, `/_server/` shows the key in force once, the REST address and examples that read `$QDRANT_API_KEY`; "Make a new API key" asks to confirm (a form from another `Origin` answers 403), then the page shows the new key in force, the old key answers 401 and the new one 200, and the credentials file holds the new one; 6333, 6334 and 8080 are closed from outside and nothing listens on 6333 or 6334 beyond loopback (qdrant only) |
 | 23 | postgresql | `GET /` is a 302 to `/_server/`; the server page's login (below); logged in, `/_server/` shows the host (the server's own name), port 5432, database `app`, user `admin` and a generated password (64 hex characters, not the install password, the same as in `/root/vps-apps-credentials.txt`, compared by its SHA-256), twice (on its own and in the connection string) and in no example; the connection string has `sslmode=verify-full&sslrootcert=system`, no TLS mode that skips the check is offered, and the Node.js example reads `process.env.PGPASSWORD`. Then psql (below): `admin` with that password over TLS with `sslmode=verify-full` is `admin`, over TLS 1.2 or newer, on PostgreSQL 18, `SELECT extname FROM pg_extension` lists `vector` and a pgvector distance is right; `sslmode=disable` is refused with the hba rules' "no encryption" before any password; `postgres` over TLS is refused by the hba rules; a wrong password answers "password authentication failed". "Make a new password" asks to confirm (a form from another `Origin` answers 403), then the page shows the new password in force: it logs in the same way, the old one answers "password authentication failed", and the credentials file holds the new one. On the server, `rc status` shows `TLS certificate: valid until <date>`, 5432 is in `/etc/vps-apps/open-ports`, the credentials file is root 0600, and neither password is in the journals of the new-password, boot check and certificate units, the PostgreSQL and page containers' logs or the install log; 5432 answers from outside (postgresql only) |
+| 24 | coolify | `GET /login` on `https://<ip-dashed>.sslip.io` is Coolify's login form; `/register` is a 302 to `/login` and a `POST /register` (with an address that is not one, so it never makes an account) answers 403; a wrong password is sent back to `/login`; the owner email `e2e-owner@<ip-dashed>.sslip.io` with the install password (or the generated one from `/root/vps-apps-credentials.txt`, which the PASS line then names) logs in through HTTPS and the dashboard answers 200 (or, after the first login, sends the owner to Coolify's onboarding page, which answers 200); 22 answers and 8000, 6001, 6002 and 8080 are closed from outside, on IPv4 and on IPv6 when it can be tested; neither password is in the install log, the files under `/opt/vps-apps-data/coolify`, Coolify's `.env*`, `installation-*.log` and `upgrade-*.log` in `/data/coolify/source`, or `docker logs coolify`; a generated `/root/vps-apps-credentials.txt` is root 0600; every line in `/root/.ssh/authorized_keys` with Coolify's key (found by its key data, the localhost server's key as Coolify names it) carries the `from=` list and the no-forwarding options, and Coolify still runs a command on the server over SSH (`instant_remote_process`); `/etc/docker/daemon.json` has the two address pools, Coolify's network is inside them, and `DOCKER-USER` has its drop rule (in `ip6tables` too when `/etc/vps-apps/docker-user.v6` exists); `coolify-proxy` and the status server run and the base proxy does not; `rc status` names Coolify's version and containers; then `rc restart` and `rc update` each run, and after each `coolify-proxy` and the status server still run, the base proxy stays stopped and the owner's HTTPS login opens the dashboard (coolify only) |
 
 Check 23's psql runs in a one-off container of the PostgreSQL image the server's `.env` pins (it has no CA
 bundle of its own, so one is mounted). When Docker answers on the machine that runs the script, it runs
@@ -115,12 +116,13 @@ The health page of check 3 and check 7: Nextcloud `/status.php` with `installed`
 `/api/healthz` with `status` pass, WordPress `/?rest_route=/` with `home` `https://<ip-dashed>.sslip.io`,
 Uptime Kuma `/api/entry-page` with `type` entryPage (its `/` only redirects), Grafana `/api/health` with `database` ok,
 Open WebUI `/health` with `status` true, Qdrant `/healthz` answering "healthz check passed" (it needs no key),
-ghrunner and glrunner `/healthz` and PostgreSQL `/_server/healthz` answering `ok`, without a login.
+ghrunner and glrunner `/healthz` and PostgreSQL `/_server/healthz` answering `ok`, without a login, and
+Coolify's `/api/health` answering `OK`.
 
 Default checks: docker `1 2 3 5 7 8 9 10 11 12 13`, n8n `1 2 3 4 7 8 9 10 11 12 13`, and for nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner and glrunner `1 2 3`, the app's own check (14 to 23), then
-`7 8 9 10 11 12 13`. Check 6 installs by itself, so it is never a default and cannot be combined with check 1.
-Checks run in this order whatever the order of `--checks`: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 7 8 10 12 13 9 11.
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner, glrunner and coolify `1 2 3`, the app's own check
+(14 to 24), then `7 8 9 10 11 12 13`. Check 6 installs by itself, so it is never a default and cannot be combined with check 1.
+Checks run in this order whatever the order of `--checks`: 1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 7 8 10 12 13 9 11.
 
 Checks 19 and 20 register the runner with GitHub or GitLab only when both `E2E_RUNNER_URL` (the repository
 or organization address, or the GitLab address) and `E2E_RUNNER_TOKEN_FILE` (a file holding a fresh
@@ -133,7 +135,8 @@ major when `stable` moves to a new one is covered by the bats tests only.
 
 Check 13 derives the expected `PasswordAuthentication` from the VPS: `no` when `authorized_keys` holds a
 usable plain key (the installer's rule), else `yes`. A VPS that carries only the test key therefore expects
-`no`. Pass `--expect-pw-auth yes|no` to override.
+`no`. Pass `--expect-pw-auth yes|no` to override. On Coolify, the key Coolify's installer adds carries
+`from=` and other options, so it is not a plain key and does not change what check 13 expects.
 
 ## The four runs
 
@@ -161,7 +164,10 @@ tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app qdrant --version $V --passwo
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app postgresql --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app ghrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
 tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app glrunner --version $V --password-file <pwfile> --root-password-file <rootpwfile>
+tests/e2e/vps-smoke.sh --ssh-key $K --ip <ip> --app coolify --version $V --password-file <pwfile>
 ```
+
+Coolify needs a server with at least 2 vCPU, 2 GB of RAM and 30 GB of disk.
 
 To register the runner as well, set `E2E_RUNNER_URL` and `E2E_RUNNER_TOKEN_FILE` for those two runs.
 

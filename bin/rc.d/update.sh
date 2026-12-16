@@ -19,12 +19,17 @@
 #      start, once the new images are pulled and before the containers start again (Grafana's data
 #      sources). A pull that fails (a Docker Hub limit) stops rc update before them, so no file ever
 #      names a container that is not there yet; a failure of the hook stops it before any restart.
+#   5. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
+#      ports from the base proxy) leaves the base proxy alone: its image is not resolved, pulled or
+#      started, so it never comes back up against the app's proxy. An app with an app_self_update
+#      hook updates itself the way it is made to (Coolify's own upgrade), once its containers are up
+#      and before app_update_check; a failure makes rc update fail.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
 # Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
 
 rc_update() {
-  local proxy app_env tmp resolve_app=resolve_env_images
+  local proxy app_env tmp resolve_app=resolve_env_images own_proxy=no
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
@@ -42,20 +47,24 @@ rc_update() {
   if declare -F app_update_env >/dev/null; then
     resolve_app=app_update_env
   fi
+  if declare -F app_own_proxy >/dev/null && app_own_proxy; then
+    own_proxy=yes
+  fi
 
   tmp="$(mktemp -d)"
   # What the hook says (on stdout) is held back until every image resolved and both files are
   # written, so it never announces a change that did not happen. What it says on stderr (why it
   # refused, for the apps that refuse a move) is held back too, so on a failure it comes last,
   # after the line that says nothing changed, where the customer reads it.
-  if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" 2>"$tmp/why" && resolve_env_images "$proxy/.env" "$tmp/proxy"; }; then
+  if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" 2>"$tmp/why" &&
+    { [ "$own_proxy" = yes ] || resolve_env_images "$proxy/.env" "$tmp/proxy"; }; }; then
     echo "rc update: could not resolve every image digest, or the app refused the update; no image changed" >&2
     cat "$tmp/why" >&2
     rm -rf "$tmp"
     exit 1
   fi
   apply_env_images "$app_env" "$tmp/app"
-  apply_env_images "$proxy/.env" "$tmp/proxy"
+  [ "$own_proxy" = yes ] || apply_env_images "$proxy/.env" "$tmp/proxy"
   cat "$tmp/why" >&2
   cat "$tmp/said"
   rm -rf "$tmp"
@@ -66,9 +75,15 @@ rc_update() {
     exit 1
   fi
   rc_compose up -d
-  docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" pull
-  docker compose -f "$proxy/compose.yml" --env-file "$proxy/.env" up -d
+  if [ "$own_proxy" = no ]; then
+    proxy_compose pull
+    proxy_compose up -d
+  fi
   rc_update_base
+  if declare -F app_self_update >/dev/null && ! app_self_update; then
+    echo "rc update: $VA_APP could not update itself; see the lines above and $(p /var/log/vps-apps-install.log)" >&2
+    exit 1
+  fi
   if declare -F app_update_check >/dev/null && ! app_update_check; then
     echo "rc update: $VA_APP did not pass its check after the update and was left closed; see $(p /var/log/vps-apps-install.log)" >&2
     exit 1

@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant or PostgreSQL, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
@@ -52,6 +52,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`postgresql`](#postgresql) | PostgreSQL 18 with pgvector, open on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
+| [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
 
 "Your password" is the one in `--password-file`, the password chosen for the server when it installs at first boot. Your `--admin-email` is `admin@<your host>` when it is not given. When an app does not accept your password, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. The server page logs in with the server's root password. [The apps](#the-apps) has the details of each.
 
@@ -81,12 +82,12 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `ghrunner` or `glrunner` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner and the Open WebUI admin (both your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant and PostgreSQL have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and PostgreSQL's password are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant and PostgreSQL have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and PostgreSQL's password are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
-| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
+| `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
 It exits 0 when the app is ready, 1 when a step failed (run it again, finished steps are skipped), 2 for bad arguments and 3 on any other OS than Ubuntu 24.04.
 
@@ -535,6 +536,22 @@ Jobs can use Docker, which gives them full control of the server. Register the r
 
 GitLab Runner runs from the newest release at install, pinned to that version. `rc update` moves it to the newest release of the same major version, never to the next one, whose changed defaults need a look first. `rc logs gitlab-runner` shows the runner's log, and each registration's is `journalctl -u vps-apps-glrunner-register`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login. A runner server installed when the page asked for the user `admin` moves to the root password with `rc update`. Back up the `vps-apps-glrunner_gitlab_runner_config` volume, which holds the runner's registration.
 
+### coolify
+
+Coolify 4, a self-hosted platform that builds and runs your apps, databases and services from a Git repository, a Dockerfile, a Compose file or an image, with HTTPS for each. It is installed with Coolify's own installer, the one of the release 4.7.10, checked against that release's SHA-256 before it runs. The installer sets up the version Coolify's stable channel names that day, never one older than 4.7.10. Only the installer is checked that way: the files it then downloads (Coolify's Compose files, its settings template and its upgrade script, from Coolify's CDN) and the images they name (from Docker Hub and GitHub's registry) come as Coolify publishes them, the same way Coolify's own daily update fetches them.
+
+Your login is your `--admin-email` and your password. The account is created before the dashboard is reachable from the internet, and sign-up is turned off, so nobody else can claim the server; the install does not finish until a login with your password works and a sign-up is refused. Coolify's rule for the password is at least 8 characters, with lowercase and capital letters, a digit and a symbol, and not one found in a known data breach. If yours does not meet it, a strong one is generated and saved to `/root/vps-apps-credentials.txt`.
+
+Coolify brings its own proxy, Traefik, which takes ports 80 and 443 at the end of the install, and serves the dashboard at `https://<your host>` with a Let's Encrypt certificate (Traefik requests it without an account email). Coolify's own ports, 8000 for the dashboard and 6001 and 6002 for its realtime service, and Traefik's 8080 stay closed to the outside: do not open 8000 with `rc port`, since it serves the dashboard without HTTPS. The apps you deploy are reached through Traefik on 80 and 443. A database you make public in Coolify publishes a port, which stays closed until you open it with `rc port open <port>`.
+
+Give each app its domain in Coolify: point the domain's A record at the server, then set it on the app's page in the dashboard. The dashboard's own domain is under **Settings**. `rc domain add` refuses on a Coolify server, since Coolify's proxy, not the installer's, serves every name.
+
+Coolify manages the server it runs on over SSH, as root: its installer adds its own key to `/root/.ssh/authorized_keys`, and Coolify connects from its container to the server's port 22. The install limits that key to loopback and private addresses, the ones Coolify's containers connect from, with no forwarding, so a copy of it cannot log in from the internet; `rc update` limits it again if Coolify's installer added it anew. Your own keys stay as they are, one whose comment is `coolify` too (Coolify's installer deletes such lines; the install puts them back), and your SSH login stays as the install set it before Coolify (password login stays on when you had no key). Before Coolify is installed, Docker gets its address pools in `/etc/docker/daemon.json` (`172.16.0.0/12` and `192.168.0.0/16`, in networks of 256 addresses), so Coolify's installer does not put every network in `10.0.0.0/8`, which private networks between servers often use.
+
+Coolify needs a server with at least 2 vCPU, 2 GB of memory and 30 GB of disk. Building apps on the server takes more, so give it 4 GB or more if you build there.
+
+Coolify updates itself once a day when a new release is out. `rc update` runs Coolify's own upgrade at once when a newer stable release is out, waits until the new version answers, and checks again that sign-up is off. `rc status` shows the Coolify version that runs, the dashboard's address (the domain set in Coolify's settings) and Coolify's containers, `rc logs` follows Coolify's app, with its realtime server (`rc logs coolify-db`, `coolify-redis`, `coolify-proxy` or `coolify-sentinel`, Coolify's metrics agent when it is on, follows the others), and `rc restart` restarts Coolify's app container only: its database, its proxy and the apps you deployed keep running. It waits until the dashboard answers on its address, also after you changed its domain in Coolify. Coolify keeps its files in `/data/coolify` and its database in the `coolify-db` volume: back up both. Coolify can also back up its own database from its **Settings**.
+
 ## The server page
 
 Qdrant, PostgreSQL and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, PostgreSQL's password and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
@@ -565,7 +582,7 @@ rc domain add <domain>          serve the app on one more domain
 
 `rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL server it waits for the server page and for PostgreSQL to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
-On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there.
+On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there, and so does Coolify, whose domains are set in its dashboard.
 
 ## How it works
 

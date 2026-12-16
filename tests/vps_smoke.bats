@@ -27,21 +27,29 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 23 and refuses 24" {
-  run_smoke --app postgresql --checks 23
+@test "vps-smoke takes --app coolify and runs its own check 24 by default" {
+  run_smoke --app coolify
   [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,24,7,8,9,10,11,12,13"* ]]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app postgresql --checks 24
-  [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 23"* ]]
 }
 
-@test "vps-smoke names postgresql in its usage and its --app error" {
+@test "vps-smoke takes check numbers up to 24 and refuses 25" {
+  run_smoke --app coolify --checks 24
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"codeload answers"* ]]
+  run_smoke --app postgresql --checks 25
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"--checks takes numbers from 1 to 24"* ]]
+}
+
+@test "vps-smoke names postgresql and coolify in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, ghrunner or glrunner"* ]]
-  [[ "$output" == *"|qdrant|postgresql|ghrunner|glrunner>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"|qdrant|postgresql|ghrunner|glrunner|coolify>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
+  [[ "$output" == *"24 coolify"* ]]
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,
@@ -162,7 +170,47 @@ logs_of vps-apps-qdrant page'
   [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no answer over ssh' ]
 }
 
-@test "the smoke script's three leak checks go through leak_scan, and none pipes into grep on its own" {
-  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 3 ]
+@test "the smoke script's four leak checks (Coolify's is the fourth) go through leak_scan, and none pipes into grep on its own" {
+  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 4 ]
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
+}
+
+@test "check 24 runs rc restart and rc update, then checks the proxies and the HTTPS login again, and the IPv6 drop rule" {
+  body="$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
+  grep -qF "vcmd_t 600 'rc restart'" <<<"$body"
+  grep -qF "vcmd_t 1800 'rc update'" <<<"$body"
+  [ "$(grep -c 'cl_proxies_ok ||' <<<"$body")" -eq 3 ]
+  [ "$(grep -c 'retry [0-9]* 5 cl_login_works' <<<"$body")" -eq 2 ]
+  grep -qF 'ip6tables -w -S DOCKER-USER' <<<"$body"
+  grep -qF '[ -e /etc/vps-apps/docker-user.v6 ]' <<<"$body"
+}
+
+@test "check 24 counts Coolify's dashboard as open on 200, and on the onboarding page Coolify shows after the first login" {
+  eval "$(sed -n '/^cl_dashboard_opens() {/,/^}/p' "$SMOKE")"
+  declare -F cl_dashboard_opens
+  HOST=h.example
+  cl_req() {
+    case "$2" in
+      /) printf '%s' "$ROOT_ANSWER" ;;
+      /onboarding) printf '%s' "$ONBOARDING_ANSWER" ;;
+      *) printf 000 ;;
+    esac
+  }
+  ROOT_ANSWER='200 '
+  cl_dashboard_opens
+  ROOT_ANSWER='302 https://h.example/onboarding'
+  ONBOARDING_ANSWER='200 '
+  cl_dashboard_opens
+  # The onboarding page itself sends the visitor back to the login page: not logged in.
+  ONBOARDING_ANSWER='302 https://h.example/login'
+  run cl_dashboard_opens
+  [ "$status" -ne 0 ]
+  ONBOARDING_ANSWER='200 '
+  for ROOT_ANSWER in '302 https://h.example/login' '302 https://other.example/onboarding' '500 ' '000'; do
+    run cl_dashboard_opens
+    [ "$status" -ne 0 ]
+  done
+  # Both places that open the dashboard after a login use it.
+  grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
+  grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^cl_login_works() {/,/^}/p' "$SMOKE")"
 }

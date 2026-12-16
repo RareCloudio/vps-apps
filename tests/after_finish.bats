@@ -43,6 +43,23 @@ x' 'failed:' 'failed:a b' '../x'; do
   [ "$(stat -c %a "$VPS_APPS_ROOT$FINISHED")" = 644 ]
 }
 
+@test "the password and session files an interrupted app hook left in an app's data dir are removed" {
+  d="$VPS_APPS_ROOT/opt/vps-apps-data/coolify"
+  mkdir -p "$d" "$VPS_APPS_ROOT/opt/vps-apps-data/nextcloud"
+  : >"$d/.admin-pw.AbC123"
+  : >"$d/.jar.XyZ789"
+  : >"$VPS_APPS_ROOT/opt/vps-apps-data/nextcloud/.admin-pw.Q1"
+  : >"$d/.env"
+  run run_hook ready
+  [ "$status" -eq 0 ]
+  [ -z "$(find "$VPS_APPS_ROOT/opt/vps-apps-data" -name '.admin-pw.*' -o -name '.jar.*')" ]
+  [ -e "$d/.env" ]
+  # No data dir at all is fine too.
+  rm -rf "$VPS_APPS_ROOT/opt"
+  run run_hook ready
+  [ "$status" -eq 0 ]
+}
+
 @test "the hook uses no network command" {
   refute_grep -qE '\b(curl|wget|nc|ssh|ip)\b' <(grep -v '^ *#' "$HOOK")
 }

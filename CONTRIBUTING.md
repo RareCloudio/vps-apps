@@ -97,7 +97,11 @@ The contract is described at the top of `apps/docker/app.sh` and in `rc_load_app
 | `app_update_host` | `rc update`, optional, first | Brings what the app keeps on the host (users, systemd units) up to what this code needs, on a server installed by an earlier release (the server page's apps). A failure stops `rc update` before anything else changes |
 | `app_update_config` | `rc update`, optional, once the new images are pulled | Writes the config files the app's containers read when they start (`grafana`: Tempo's settings and Grafana's data sources), before they start again. A failed pull stops `rc update` before it, so no file names a container that is not there yet; a failure of the hook stops `rc update` before any restart |
 | `app_update_check` | `rc update`, optional, last | Proves, once everything is up, that the app is still safe to face the internet (the server page's login). On a failure it leaves the app closed (the page stopped), and `rc update` fails |
-| `app_status` | `rc status`, optional, last | Prints the app's own lines after its containers, for what the customer must see on the server (`postgresql`: when its TLS certificate expires, with a warning under 14 days). Its failure does not fail `rc status` |
+| `app_status` | `rc status`, optional, last | Prints the app's own lines after its containers, for what the customer must see on the server (`postgresql`: when its TLS certificate expires, with a warning under 14 days; `coolify`: its version and its own containers). Its failure does not fail `rc status` |
+| `app_own_proxy` | `rc update`, optional | Returns 0 when the app brings its own proxy on 80 and 443 and has taken them from the base proxy in `app_expose` (`coolify`, with `proxy_compose down`). `rc update` then leaves the base proxy alone: it never resolves, pulls or starts it |
+| `app_self_update` | `rc update`, optional, before `app_update_check` | Updates an app that has its own update path (`coolify`: Coolify's own upgrade), once its containers are up. A failure makes `rc update` fail |
+| `app_restart` | `rc restart`, optional | Restarts an app whose containers are not in its compose stack (`coolify`) instead of `docker compose stop` and `start`; `rc restart` then waits for its check as usual |
+| `app_logs [name]` | `rc logs`, optional | Follows the logs of an app whose containers are not in its compose stack (`coolify`), instead of `docker compose logs` |
 
 Use the shared helpers instead of your own: `p <path>` around every path (the tests run in a temp
 root through `VPS_APPS_ROOT`), `log` (it writes `/var/log/vps-apps-install.log`),
@@ -233,7 +237,11 @@ These are what the existing apps do, and what review checks first.
    labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
    terminates TLS itself on the web. The one exception is a protocol the proxy does not carry: PostgreSQL
    serves TLS itself on 5432, with the certificate Caddy obtained for the server's name, copied to
-   it by a timer (`apps/postgresql/`).
+   it by a timer (`apps/postgresql/`). An app that is itself a platform with its own proxy, which
+   must route the apps deployed in it (Coolify and its Traefik), defines `app_own_proxy`: its proxy
+   takes 80 and 443 from the base proxy in `app_expose`, only after the checks of items 1 and 2
+   passed, and keeps serving the status file on port 80 (`apps/coolify/`). A failed handover
+   brings the base proxy back.
 4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
    `rc port open`. A database or other service that an app uses internally publishes nothing, or only
    on `127.0.0.1`. An app that really needs a public port opens it in `app_expose` through the
