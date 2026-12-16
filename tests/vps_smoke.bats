@@ -132,6 +132,16 @@ run_smoke() {
   grep -qF 'after rc restart the PM2 daemon is not the one in pm2-node.service' <<<"$body"
 }
 
+@test "the usage text describes check 27 as it runs: the guide's commands, rc status reporting, rc restart moving PM2" {
+  local usage
+  usage="$(sed -n '/^  27 nodejs /,/^Default checks:/p' "$SMOKE")"
+  [ -n "$usage" ]
+  grep -qF 'pm2 startOrReload' <<<"$usage"
+  grep -qF 'pm2 reload ~/ecosystem.config.cjs' <<<"$usage"
+  refute_grep -qE 'pm2 start,|pm2 reload ecosystem' <<<"$usage"
+  grep -qF 'rc restart moving it into its unit' <<<"$usage"
+}
+
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,
 # with docker and journalctl stubs first on PATH. LEAK holds what the stubs print or how they fail:
 # LEAK/journal (journalctl's output; LEAK/journal_rc its exit code), LEAK/ps_<service> (docker ps's

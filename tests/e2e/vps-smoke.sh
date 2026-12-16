@@ -88,9 +88,11 @@ checks:
                    network and open to the web network only, Node.js on its major from NodeSource,
                    PM2 at its version run by node in its own unit, the user node locked and without
                    sudo, root's keys copied; the deploy guide as node over SSH (git clone, npm ci,
-                   pm2 start, then git pull, npm ci, pm2 reload ecosystem.config.cjs), rc status,
-                   rc logs, rc restart, rc update (the app untouched), then a Docker restart and a
-                   reboot with the app still served (nodejs only)
+                   npm run build, pm2 startOrReload ~/ecosystem.config.cjs, pm2 save, then git pull,
+                   npm ci, pm2 reload ~/ecosystem.config.cjs), rc status, rc logs, rc restart; PM2
+                   started by node outside its unit, rc status reporting it and leaving it,
+                   rc restart moving it into its unit; rc update (the app untouched), then a Docker
+                   restart and a reboot with the app still served (nodejs only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner
 and coolify 1 2 3, their own check (14 to 27), then 7 8 9 10 11 12 13. Check 6 is never a default (it

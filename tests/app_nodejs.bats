@@ -57,7 +57,8 @@ setup() {
 #   useradd                      makes the user: those files, and its home under the test root
 #   id -nG node                  $STUB_TMP/groups_node, else "node"
 #   sudo -n -l -U node           not allowed, unless $STUB_TMP/sudo_allowed exists
-#   runuser                      logs its argv; a pm2 command exits with $STUB_TMP/pm2_rc
+#   runuser                      logs its argv; a pm2 command exits with $STUB_TMP/pm2_rc, and
+#                                its environment (env and all) is recorded in $STUB_TMP/pm2_env
 #   npm root --global, npm install --global ... pm2@<v>   the global modules under the test root
 #   node --version               $STUB_TMP/node_version, else v26.15.0
 stubs() {
@@ -103,6 +104,13 @@ printf 'runuser %s\n' "\$*" >>"$STUB_TMP/calls.log"
 case " \$* " in
   *" pm2 "*)
     printf '%s\n' "\$(readlink /proc/\$\$/fd/0)" >>"$STUB_TMP/pm2_stdin.log"
+    # What follows -- runs with pm2 swapped for pm2env, which records the environment pm2 gets.
+    a=() s=0
+    for x in "\$@"; do
+      if [ "\$s" = 0 ]; then [ "\$x" != -- ] || s=1; continue; fi
+      if [ "\$s" = 1 ] && [ "\$x" = pm2 ]; then a+=("$STUB_TMP/pm2env"); s=2; else a+=("\$x"); fi
+    done
+    "\${a[@]}" </dev/null >/dev/null 2>&1 || true
     [ ! -f "$STUB_TMP/pm2_rc" ] || exit "\$(cat "$STUB_TMP/pm2_rc")"
     case " \$* " in *" pm2 kill "*) rm -f "$STUB_TMP/pm2_stray" ;; esac
     case " \$* " in *" pm2 list "* | *" pm2 ls "*) echo "app  online" ;; esac
@@ -131,6 +139,9 @@ if [ "\$*" = "--version" ]; then cat "$STUB_TMP/node_version" 2>/dev/null || ech
 exit 0
 SH
   chmod +x "$BIN"/*
+  # pm2env: in pm2's place, the environment pm2 would get, one variable a line, in pm2_env.
+  printf '#!/bin/sh\nenv >"%s/pm2_env"\n' "$STUB_TMP" >"$STUB_TMP/pm2env"
+  chmod +x "$STUB_TMP/pm2env"
 }
 
 # root_keys <text>: root's authorized_keys.
@@ -267,6 +278,26 @@ tree_sum() {
   [ "$(pm2_lines | cut -d' ' -f1 | sort -u)" = node ]
   grep -E '(^| )pm2 ' "$CALLS" | refute_grep -v '^runuser -u node -- '
   grep -E '^runuser .* pm2 ' "$CALLS" | refute_grep -v ' HOME=/home/node .* PM2_HOME=/home/node/.pm2 PM2_DISABLE_VERSION_CHECK=true '
+}
+
+@test "pm2 gets node's own environment only: nothing root exported reaches it, or the list pm2 save keeps" {
+  installed
+  printf 'active\n' >"$STUB_TMP/systemctl_is-active"
+  export VA_ROOT_SECRET=from-root
+  rm -f "$STUB_TMP/pm2_env"
+  app_restart >/dev/null
+  [ -s "$STUB_TMP/pm2_env" ]
+  refute_grep -q 'VA_ROOT_SECRET\|from-root' "$STUB_TMP/pm2_env"
+  # The shell that records it may add its own PWD, SHLVL and _; nothing else is there.
+  [ "$(grep -vE '^(PWD|OLDPWD|SHLVL|_)=' "$STUB_TMP/pm2_env" | cut -d= -f1 | sort | tr '\n' ' ')" = \
+    'HOME LANG LOGNAME PATH PM2_DISABLE_VERSION_CHECK PM2_HOME USER ' ]
+  grep -qxF 'HOME=/home/node' "$STUB_TMP/pm2_env"
+  grep -qxF 'USER=node' "$STUB_TMP/pm2_env"
+  grep -qxF 'LOGNAME=node' "$STUB_TMP/pm2_env"
+  grep -qxF 'LANG=C.UTF-8' "$STUB_TMP/pm2_env"
+  grep -qxF 'PM2_HOME=/home/node/.pm2' "$STUB_TMP/pm2_env"
+  grep -qxF 'PM2_DISABLE_VERSION_CHECK=true' "$STUB_TMP/pm2_env"
+  grep -qxF "PATH=$VA_NODEJS_PATH" "$STUB_TMP/pm2_env"
 }
 
 @test "PM2's first-run report and daily version check are off for the node user's shells and its unit" {
@@ -617,6 +648,8 @@ SH
   [ "$(jq -r '.apps[0].script' <<<"$cfg")" = npm ]
   [ "$(jq -r '.apps[0].args' <<<"$cfg")" = start ]
   [ "$(jq -r '.apps[0].env.PORT' <<<"$cfg")" = 3000 ]
+  # Frameworks that read HOST (Nuxt, Astro) listen on every address, where the proxy reaches them.
+  [ "$(jq -r '.apps[0].env.HOST' <<<"$cfg")" = 0.0.0.0 ]
   [ "$(jq -r '.apps[0].env.NODE_ENV' <<<"$cfg")" = production ]
   # The starter's own npm start runs its server, so the same file runs it and any app after it.
   [ "$(jq -r '.scripts.start' "$APP_DIR/starter/package.json")" = 'node server.js' ]
@@ -669,7 +702,9 @@ UPDATE='cd ~/app && git pull && npm ci && npm run build --if-present && pm2 relo
 guide_has() {
   local s text
   text="$(sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' "$1")"
+  # The app listens on every address: the proxy reaches it from its container, never on 127.0.0.1.
   for s in "$DEPLOY" "$UPDATE" '/home/node/app' 'su - node' 'listen on PORT (3000)' \
+    'on all interfaces (0.0.0.0), not only on 127.0.0.1' "listen({ port: process.env.PORT, host: '0.0.0.0' })" \
     'ssh-keygen -t ed25519' '~/.ssh/id_ed25519.pub' 'read-only deploy key' 'rc domain add' 'pm2 logs'; do
     grep -qF -- "$s" <<<"$text" || { echo "missing in $1: $s"; return 1; }
   done
@@ -903,6 +938,21 @@ SH
   refute_grep -q 'restart pm2-node' "$CALLS"
   [ -z "$(pm2_lines)" ]
   [[ "$output" == *"up to date"* ]]
+}
+
+@test "app_self_update with Node.js and PM2 current still moves a stray PM2 daemon into the unit" {
+  installed
+  : >"$STUB_TMP/pm2_stray"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"up to date"* ]]
+  [ "$(pm2_lines)" = "$(printf 'node save\nnode kill')" ]
+  grep -qxF 'systemctl start pm2-node.service' "$CALLS"
+  [ "$(grep -n 'pm2 kill' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'systemctl start pm2-node' "$CALLS" | cut -d: -f1)" ]
+  refute_grep -q 'restart pm2-node' "$CALLS"
+  [ ! -e "$STUB_TMP/pm2_stray" ]
 }
 
 @test "app_self_update fails when apt leaves another major in place" {

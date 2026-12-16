@@ -153,6 +153,40 @@ docker() {
   cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
 }
 
+@test "host_app_sync renders the site again when its names line is stale: a domain not in it, or another server name" {
+  printf app >"$(p /var/lib/vps-apps/site-mode)"
+  host_app_sync 3000
+  cp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  # A domain recorded without the site rendered again (an interrupted rc domain add).
+  printf 'app.example.com\n' >"$ETC/domains"
+  host_app_sync
+  grep -qxF 'node.example.com, app.example.com {' "$CADDYFILE"
+  # The server renamed.
+  VA_HOST=renamed.example.com
+  host_app_sync
+  grep -qxF 'renamed.example.com, app.example.com {' "$CADDYFILE"
+  refute_grep -qF 'node.example.com' "$CADDYFILE"
+  cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  # As rendered now, nothing is written again.
+  cp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
+  : >"$FWLOG"
+  host_app_sync
+  cmp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
+  [ ! -s "$FWLOG" ]
+}
+
+@test "host_app_sync reads the site mode once it holds the firewall lock, not before" {
+  printf installing >"$(p /var/lib/vps-apps/site-mode)"
+  # The site mode turns to app while the sync waits for the lock (app_expose holds it meanwhile).
+  flock() {
+    printf app >"$(p /var/lib/vps-apps/site-mode)"
+    command flock "$@"
+  }
+  host_app_sync 3000
+  grep -qxF 'node.example.com {' "$CADDYFILE"
+  grep -qxF $'\treverse_proxy 172.18.0.1:3000' "$CADDYFILE"
+}
+
 @test "host_app_sync loads the rule again when the kernel lost it or the boot file lacks it" {
   host_app_sync 3000
   # The ruleset flushed (nft flush ruleset, another tool's reload): the rule is loaded again.

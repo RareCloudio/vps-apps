@@ -48,13 +48,18 @@ host_app_web_net() {
 
 # host_app_applied <port> <bridge> <subnet> <gateway> <site mode>: what the record says is in force:
 # the rule in the boot file and in the rules the kernel has loaded, and, in app mode, the proxy's site
-# sending the app's visitors to the gateway.
+# as host_app_site renders it from the record now: its names line (VA_HOST and every domain) and the
+# gateway and port it sends the app's visitors to.
 host_app_applied() {
-  local rule="iifname \"$2\" ip saddr $3 tcp dport $1 accept" chain
+  local rule="iifname \"$2\" ip saddr $3 tcp dport $1 accept" chain site caddy
   grep -qxF "    $rule" "$(p /etc/vps-apps/vps-apps.nft)" 2>/dev/null || return 1
   chain="$(nft list chain inet vps_apps input 2>/dev/null)" || return 1
   grep -qF "$rule" <<<"$chain" || return 1
-  [ "$5" != app ] || grep -qxF "	reverse_proxy $4:$1" "$(p /etc/vps-apps/caddy/Caddyfile)" 2>/dev/null
+  [ "$5" = app ] || return 0
+  grep -qxF "	reverse_proxy $4:$1" "$(p /etc/vps-apps/caddy/Caddyfile)" 2>/dev/null || return 1
+  site="$(host_app_site 2>/dev/null)" || return 1
+  caddy="$(cat "$(p /etc/vps-apps/caddy/Caddyfile)" 2>/dev/null)" || return 1
+  [[ "$caddy" == *"$site"* ]]
 }
 
 # host_app_sync [port]: record the port (or the one already recorded) with the web network as it is
@@ -82,10 +87,11 @@ host_app_sync() (
   fi
   port="$((10#$port))"
   content="$(printf 'PORT=%s\nBRIDGE=%s\nSUBNET=%s\nGATEWAY=%s' "$port" "$bridge" "$subnet" "$gateway")"
-  [ ! -r "$(p /var/lib/vps-apps/site-mode)" ] || mode="$(cat "$(p /var/lib/vps-apps/site-mode)")"
 
-  # rc port and every other sync wait here, so the record and the loaded rules always match.
+  # rc port and every other sync wait here, so the record and the loaded rules always match. The site
+  # mode is read once the lock is held: app_expose may change it while this waits.
   fw_lock
+  [ ! -r "$(p /var/lib/vps-apps/site-mode)" ] || mode="$(cat "$(p /var/lib/vps-apps/site-mode)")"
   if [ -e "$file" ] && [ "$(cat "$file")" = "$content" ]; then
     host_app_applied "$port" "$bridge" "$subnet" "$gateway" "$mode" && exit 0
     log "host app: the rule or the proxy's site for port $port is not in force, applied again"

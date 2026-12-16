@@ -22,9 +22,10 @@
 # (PM2 and its dependencies have none). It runs only as node, never as root: the daemon in its systemd
 # unit pm2-node.service (written here in the shape `pm2 startup` writes, with the version check off,
 # NoNewPrivileges and bounded limits), which brings the saved list back at boot (pm2 save), and every
-# pm2 command through runuser -u node (nodejs_pm2), its input /dev/null. A daemon node started itself
-# over SSH, outside the unit, is saved, stopped and started again in the unit before rc starts or
-# restarts PM2 and when rc status looks (nodejs_pm2_start). PM2's daily version check, which reports
+# pm2 command through runuser -u node (nodejs_pm2), with node's own environment only, its input
+# /dev/null. A daemon node started itself over SSH, outside the unit, is saved, stopped and started
+# again in the unit by the install, rc restart and rc update (nodejs_pm2_start); rc status and rc logs
+# only read, and report it. PM2's daily version check, which reports
 # the server's OS, Node.js version and uptime to PM2's makers, is off for the daemon and for node's
 # login shells, and its first-run report is off through the touch file it looks for. logrotate turns
 # PM2's log files over daily, as node (/etc/logrotate.d/vps-apps-pm2).
@@ -138,13 +139,14 @@ nodejs_install_pm2() {
   fi
 }
 
-# nodejs_pm2 <args...>: pm2 as node, never as root, with node's environment and the version check
-# off, from node's home. Its input is /dev/null, never root's terminal. The firewall lock (fd 9) is
-# closed for it: a daemon PM2 started would hold it for ever.
+# nodejs_pm2 <args...>: pm2 as node, never as root, from node's home, with node's own environment
+# only (env -i): nothing root exported reaches pm2, the daemon it may start, or the list pm2 save
+# keeps for the next boot. The version check is off. Its input is /dev/null, never root's terminal.
+# The firewall lock (fd 9) is closed for it: a daemon PM2 started would hold it for ever.
 nodejs_pm2() {
   (
     cd "$(p /home/node)" 2>/dev/null || cd /
-    runuser -u node -- env HOME=/home/node USER=node LOGNAME=node PATH="$VA_NODEJS_PATH" \
+    runuser -u node -- env -i HOME=/home/node USER=node LOGNAME=node PATH="$VA_NODEJS_PATH" LANG=C.UTF-8 \
       PM2_HOME=/home/node/.pm2 PM2_DISABLE_VERSION_CHECK=true pm2 "$@" </dev/null 9>&-
   )
 }
@@ -518,7 +520,8 @@ app_update_host() {
 # app_self_update: rc update's update: Node.js to the newest version of its major, PM2 to
 # VA_NODEJS_PM2_VERSION, and PM2's unit restarted on the new versions when one moved, the app list
 # saved first (when PM2 runs; a daemon outside the unit is saved and stopped, then starts in it) so
-# it comes back as it was. /home/node/app is never touched.
+# it comes back as it was. With nothing to update, a daemon outside the unit still moves into it.
+# /home/node/app is never touched.
 app_self_update() {
   local major node_before node_after pm2_before pm2_after
   major="$(nodejs_major)" || return 1
@@ -531,6 +534,9 @@ app_self_update() {
   nodejs_install_pm2 || return 1
   pm2_after="$(nodejs_pm2_version)"
   if [ "$node_before" = "$node_after" ] && [ "$pm2_before" = "$pm2_after" ]; then
+    if nodejs_pm2_stray; then
+      nodejs_pm2_start || return 1
+    fi
     echo "Node.js $node_after and PM2 $pm2_after are up to date"
     return 0
   fi
