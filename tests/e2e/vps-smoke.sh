@@ -3624,7 +3624,7 @@ py_served() {
 }
 
 check_28_python() {
-  local r out uvv line before after
+  local r out uvv line before after fw client subnet
   [ "$APP" = python ] || { fail "needs --app python"; return 1; }
   ensure_ready || return 1
   detect_targets || { fail "$REASON"; return 1; }
@@ -3647,7 +3647,10 @@ command -v git >/dev/null || { echo "git is not installed"; exit 1; }
 uid="$(id -u python)"
 [ "$uid" -ge 1000 ] || { echo "python has the system uid $uid"; exit 1; }
 [ "$(passwd -S python | awk '{print $2}')" = L ] || { echo "the user python's password is not locked"; exit 1; }
-for g in $(id -nG python); do case "$g" in root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | kvm | libvirt | systemd-journal) echo "python is in $g"; exit 1 ;; esac; done
+for g in $(id -nG python); do case "$g" in root | sudo | admin | wheel | docker | lxd | incus-admin | shadow | disk | adm | kvm | libvirt | systemd-journal) echo "python is in $g"; exit 1 ;; esac; done
+[ "$(awk -F: '$1 == "python" {print $2}' /etc/passwd)" = x ] || { echo "python has a password field in /etc/passwd"; exit 1; }
+h="$(stat -c '%u %a' /home/python)"
+[ "${h%% *}" = "$uid" ] && [ ! -L /home/python ] && (((8#${h#* } & 8#022) == 0)) || { echo "/home/python is $h, not python's own"; exit 1; }
 LC_ALL=C sudo -n -l -U python 2>&1 | grep -q 'is not allowed to run sudo' || { echo "python may run sudo"; exit 1; }
 k=/home/python/.ssh/authorized_keys
 cmp -s "$k" /root/.ssh/authorized_keys || { echo "python's keys are not root's"; exit 1; }
@@ -3671,6 +3674,13 @@ if nsenter -t "$pid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/
 rule=/etc/polkit-1/rules.d/50-vps-apps-python.rules
 [ "$(stat -c '%a %U' "$rule")" = "644 root" ] || { echo "$rule is $(stat -c '%a %U' "$rule" 2>&1)"; exit 1; }
 grep -qF 'subject.user === "python"' "$rule" || { echo "$rule is not the app's rule"; exit 1; }
+# uv takes only its own Pythons, never Ubuntu's, for python too.
+[ "$(stat -c '%a %U' /etc/uv/uv.toml)" = "644 root" ] || { echo "/etc/uv/uv.toml is $(stat -c '%a %U' /etc/uv/uv.toml 2>&1)"; exit 1; }
+[ "$(cat /etc/uv/uv.toml)" = 'python-preference = "only-managed"' ] || { echo "/etc/uv/uv.toml says $(cat /etc/uv/uv.toml)"; exit 1; }
+f="$(cd / && runuser -u python -- env -i HOME=/home/python PATH=/usr/local/bin:/usr/bin:/bin uv python find 3.12 2>/dev/null)" || f=""
+case "$f" in /usr/*) echo "uv takes Ubuntu's $f for python"; exit 1 ;; esac
+systemctl show -p Environment --value app.service | tr ' ' '\n' | grep -qxF PYTHONUNBUFFERED=1 ||
+  { echo "app.service runs without PYTHONUNBUFFERED=1"; exit 1; }
 ls /var/log/journal/*/"user-$uid.journal" >/dev/null 2>&1 || { echo "journald keeps no journal file for python"; exit 1; }
 curl -fsS -o /dev/null --max-time 10 http://127.0.0.1:8000/ || { echo "nothing answers on 127.0.0.1:8000"; exit 1; }
 l="$(nft list chain inet vps_apps input | grep 'dport' | grep -w 8000)"
@@ -3702,7 +3712,7 @@ mkdir ~/e2e-src
 cp ~/app/pyproject.toml ~/app/uv.lock ~/app/.python-version ~/e2e-src/
 cd ~/e2e-src
 cat >main.py <<'PY'
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 
 app = FastAPI()
@@ -3711,6 +3721,11 @@ app = FastAPI()
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
     return "<h1>Your Python server is ready</h1><p>e2e-deploy-1</p>"
+
+
+@app.get("/forwarded")
+def forwarded(request: Request) -> dict:
+    return {"scheme": request.url.scheme, "client": request.client.host}
 PY
 git init -q -b main
 git config user.email e2e@example.com
@@ -3725,6 +3740,15 @@ EOF
   )" || { fail "the first deploy as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
   py_served e2e-deploy-1 || { fail "after the first deploy: $REASON"; return 1; }
 
+  say "python: through the proxy the app sees https and the visitor's address, not the proxy's"
+  fw="$(curl_t -fsS --max-time 15 "https://$HOST/forwarded" 2>/dev/null | tr -d ' ')" || fw=""
+  grep -qF '"scheme":"https"' <<<"$fw" || { fail "the app sees the scheme of $fw, not https"; return 1; }
+  client="$(sed -n 's/.*"client":"\([0-9a-fA-F:.]*\)".*/\1/p' <<<"$fw")"
+  [ -n "$client" ] || { fail "the app sees no client address: $fw"; return 1; }
+  subnet="$(vcmd "sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app" 2>/dev/null | tr -d '\r')"
+  vcmd "python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]))' $client $subnet" >/dev/null 2>&1 ||
+    { fail "the app sees the proxy's address $client (in $subnet), not the visitor's"; return 1; }
+
   say "python: the deploy guide's update as python, word for word"
   r="$(pscript <<'EOF' 2>&1
 set -e
@@ -3737,6 +3761,36 @@ echo updated
 EOF
   )" || { fail "the update as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
   py_served e2e-deploy-2 || { fail "after systemctl restart app as python: $REASON"; return 1; }
+
+  say "python: the guide's requirements.txt deploy as python, its commands run twice, then its update"
+  r="$(pscript <<'EOF' 2>&1
+set -e
+cd ~/e2e-src
+git rm -q pyproject.toml uv.lock
+printf 'fastapi==0.168.1\nuvicorn==0.58.0\n' >requirements.txt
+sed -i 's/e2e-deploy-2/e2e-deploy-3/' main.py
+git add -A
+git commit -qm three
+git push -q ~/e2e.git main
+cd
+rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt && systemctl restart app
+# The same commands again, on the .venv they made: they must work every time.
+cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt
+echo deployed
+EOF
+  )" || { fail "the requirements.txt deploy as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  py_served e2e-deploy-3 || { fail "after the requirements.txt deploy: $REASON"; return 1; }
+  r="$(pscript <<'EOF' 2>&1
+set -e
+cd ~/e2e-src
+sed -i 's/e2e-deploy-3/e2e-deploy-4/' main.py
+git commit -qam four
+git push -q ~/e2e.git main
+cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app
+echo updated
+EOF
+  )" || { fail "the requirements.txt update as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  py_served e2e-deploy-4 || { fail "after the requirements.txt update: $REASON"; return 1; }
 
   say "python: the app's logs as python, and a restart of another unit refused to python"
   r="$(pscript <<'EOF' 2>&1
@@ -3753,25 +3807,25 @@ EOF
 
   say "python: rc status, rc logs, rc restart"
   out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed: $out"; return 1; }
-  { grep -q "^Python $line\..* (/home/python/app/.venv), uv $uvv" <<<"$out" && grep -q 'active (running)' <<<"$out"; } ||
+  { grep -q "^Python $line\(\.[0-9][^ ]*\)\? (/home/python/app/.venv), uv $uvv" <<<"$out" && grep -q 'active (running)' <<<"$out"; } ||
     { fail "rc status does not show the app's Python, uv and app.service running"; return 1; }
   out="$(vcmd 'timeout 20 rc logs </dev/null' 2>&1 | tr -d '\r' || true)"
   grep -q 'Uvicorn running on' <<<"$out" || { fail "rc logs does not show the app's output"; return 1; }
   out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
-  py_served e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
+  py_served e2e-deploy-4 || { fail "after rc restart: $REASON"; return 1; }
 
   say "python: rc update leaves /home/python/app, its .venv and ~/start.sh as they are"
   before="$(py_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(py_app_sum)"
   { [ -n "$before" ] && [ "$before" = "$after" ]; } || { fail "rc update changed /home/python/app or ~/start.sh"; return 1; }
-  py_served e2e-deploy-2 || { fail "after rc update: $REASON"; return 1; }
+  py_served e2e-deploy-4 || { fail "after rc update: $REASON"; return 1; }
 
   say "python: a Docker restart, then a reboot: the app still served, 8000 still closed"
   vcmd_t 300 'systemctl restart docker' >/dev/null 2>&1 || { fail "systemctl restart docker failed"; return 1; }
-  py_served e2e-deploy-2 || { fail "after a Docker restart: $REASON"; return 1; }
+  py_served e2e-deploy-4 || { fail "after a Docker restart: $REASON"; return 1; }
   reboot_vps || { fail "${REASON:-the VPS did not come back after the reboot}"; return 1; }
-  py_served e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
+  py_served e2e-deploy-4 || { fail "after the reboot: $REASON"; return 1; }
   vcmd 'systemctl is-active --quiet app.service && [ "$(ps -o user= -p "$(systemctl show -p MainPID --value app.service)" | tr -d " ")" = python ]' >/dev/null 2>&1 ||
     { fail "after the reboot app.service does not run as python"; return 1; }
   NOTE="$(grep -m1 '^Python ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and restarted as python"

@@ -189,6 +189,29 @@ run_smoke() {
   grep -qF 'find /home/python' <<<"$body"
 }
 
+@test "check 28 proves the review's fixes on the server: uv's own Pythons only, unbuffered output, the forwarded scheme and address, the requirements.txt path twice, rc status from pyvenv.cfg" {
+  local body
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  grep -qF '/etc/uv/uv.toml' <<<"$body"
+  grep -qF 'python-preference = "only-managed"' <<<"$body"
+  grep -qF 'uv python find 3.12' <<<"$body"
+  grep -qF 'PYTHONUNBUFFERED=1' <<<"$body"
+  grep -qF 'lxd | incus-admin |' <<<"$body"
+  # The home: python's own, written by no one else.
+  grep -qF "stat -c '%u %a' /home/python" <<<"$body"
+  # The deployed app answers with the scheme and the client address it sees through the proxy.
+  grep -qF 'request.url.scheme' <<<"$body"
+  grep -qF '"scheme":"https"' <<<"$body"
+  grep -qF 'ipaddress.ip_network' <<<"$body"
+  # The requirements.txt deploy, its commands run a second time, and its update.
+  grep -qF 'rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt && systemctl restart app' <<<"$body"
+  grep -qF 'cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt' <<<"$body"
+  grep -qF 'cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app' <<<"$body"
+  grep -qF 'py_served e2e-deploy-4' <<<"$body"
+  # rc status prints the line uv writes (3.15) or a full version (3.15.3).
+  grep -qF '"^Python $line\(\.[0-9][^ ]*\)\? (/home/python/app/.venv), uv $uvv"' <<<"$body"
+}
+
 @test "check 28 proves app.service's hardening in force, the polkit rule's refusals and the app's logs read by python" {
   local body
   body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"

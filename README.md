@@ -627,18 +627,24 @@ PM2 runs only as `node`, from its systemd unit `pm2-node.service`, with its dail
 
 ### python
 
-A Python server for your own app (FastAPI, Flask, Django, or anything else that serves HTTP), run the way Python apps are run in production: your code in a folder, its dependencies in a virtual environment made by [uv](https://docs.astral.sh/uv/), systemd keeping it running and starting it again after a reboot, and `git pull` to update. Python itself is managed by uv for your app, on the current stable line, Python 3.15; Ubuntu's own `python3` is left as it is. The proxy serves your app over HTTPS on the server's name and on every domain you add. A server with 1 vCPU, 1 GB of memory and 25 GB of disk is enough to start.
+A Python server for your own app (FastAPI, Flask, Django, or anything else that serves HTTP), run the way Python apps are run in production: your code in a folder, its dependencies in a virtual environment made by [uv](https://docs.astral.sh/uv/), systemd keeping it running and starting it again after a reboot, and `git pull` to update. Python itself is managed by uv for your app, on the current stable line, Python 3.15; Ubuntu's own `python3` is left as it is, and uv never uses it (`/etc/uv/uv.toml` sets `python-preference = "only-managed"`), so a repository pinned to another line, 3.12 say, gets uv's own build of it, with the headers native packages compile against. The proxy serves your app over HTTPS on the server's name and on every domain you add. A server with 1 vCPU, 1 GB of memory and 25 GB of disk is enough to start.
 
-Your app runs as the user `python`, from `/home/python/app`, as the systemd service `app`. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. The service starts it with `~/start.sh`, which runs `uvicorn main:app` from `~/app/.venv`; the file is yours, so put your own command there (it carries the gunicorn line for Django and Flask) and your environment variables. `python` has no password and no sudo. The install copies root's SSH keys to it, so `ssh python@<your host>` works with the key root logs in with, and root can `su - python`. Until you deploy, a starter app (FastAPI and Uvicorn) answers on your name with this guide. As `python`, the first deploy:
+Your app runs as the user `python`, from `/home/python/app`, as the systemd service `app`. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. Through the proxy, your app sees https and the visitor's IP address: the proxy sends them in `X-Forwarded-Proto` and `X-Forwarded-For`, and `~/start.sh` lets uvicorn trust them. The service starts it with `~/start.sh`, which runs `uvicorn main:app` from `~/app/.venv`; the file is yours, so put your own command there (it carries the gunicorn line for Django and Flask) and your environment variables. `python` has no password and no sudo. The install copies root's SSH keys to it, so `ssh python@<your host>` works with the key root logs in with, and root can `su - python`. Until you deploy, a starter app (FastAPI and Uvicorn) answers on your name with this guide. As `python`, the first deploy:
 
 ```sh
 rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen
 ```
 
-A repository with a `requirements.txt` instead of `uv.lock` uses `uv venv && uv pip install -r requirements.txt` in place of `uv sync --frozen`. Change `~/start.sh` if your app starts another way, then start it with `systemctl restart app`. Every update is:
+A repository with a `requirements.txt` instead of `uv.lock` uses `uv venv --allow-existing && uv pip install -r requirements.txt` in place of `uv sync --frozen`. Change `~/start.sh` if your app starts another way, then start it with `systemctl restart app`. Every update is:
 
 ```sh
 cd ~/app && git pull && uv sync --frozen && systemctl restart app
+```
+
+With a `requirements.txt`, an update is:
+
+```sh
+cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app
 ```
 
 `systemctl restart app` stops your app and starts it on the new code, so it is away while it starts again. `python` may start, stop and restart its own service, and no other, without sudo (a polkit rule in `/etc/polkit-1/rules.d/50-vps-apps-python.rules`). For a private repository, run `ssh-keygen -t ed25519` as `python` and add `~/.ssh/id_ed25519.pub` to the repository as a read-only deploy key. `journalctl -u app -f` follows your app's output as `python`, as does `rc logs` for root. A package that compiles native code needs build tools: `apt install build-essential` as root.

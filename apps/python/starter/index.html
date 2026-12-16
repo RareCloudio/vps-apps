@@ -19,7 +19,7 @@
   <p>Python (the current stable line) and uv are installed, systemd keeps your app running and starts it again after a reboot, a reverse proxy serves this name over HTTPS, and the firewall is on. This page is a small starter app (FastAPI and Uvicorn); deploy your own in its place.</p>
 
   <h2>Where your app lives</h2>
-  <p>Your app runs as the user <code>python</code>, from <code>/home/python/app</code>, as the service <code>app</code>. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. The proxy sends this name's visitors there. Port 8000 is not open to the internet, only to the proxy.</p>
+  <p>Your app runs as the user <code>python</code>, from <code>/home/python/app</code>, as the service <code>app</code>. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. The proxy sends this name's visitors there. Port 8000 is not open to the internet, only to the proxy. Through the proxy, your app sees https and the visitor's IP address: the proxy sends them in X-Forwarded-Proto and X-Forwarded-For, and <code>~/start.sh</code> lets uvicorn trust them.</p>
   <p>The service starts your app with <code>~/start.sh</code>, which runs <code>uvicorn main:app</code> from <code>~/app/.venv</code>. The file is yours: for Django or Flask, put your own command there (it shows the gunicorn line), and add your environment variables.</p>
   <p>Log in as <code>python</code> with the same SSH key as root:</p>
 <pre><code>ssh python@your-server-name</code></pre>
@@ -29,12 +29,14 @@
   <h2>Deploy your app</h2>
   <p>As <code>python</code>, put your repository where the starter is and install its dependencies with uv:</p>
 <pre><code>rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; uv sync --frozen</code></pre>
-  <p>A repository with a <code>requirements.txt</code> instead of <code>uv.lock</code>: <code>uv venv &amp;&amp; uv pip install -r requirements.txt</code> in place of <code>uv sync --frozen</code>. Change <code>~/start.sh</code> if your app starts another way, then start it:</p>
+  <p>A repository with a <code>requirements.txt</code> instead of <code>uv.lock</code>: <code>uv venv --allow-existing &amp;&amp; uv pip install -r requirements.txt</code> in place of <code>uv sync --frozen</code>. Change <code>~/start.sh</code> if your app starts another way, then start it:</p>
 <pre><code>systemctl restart app</code></pre>
   <p>A private repository: as <code>python</code>, make a key with <code>ssh-keygen -t ed25519</code>, then add <code>~/.ssh/id_ed25519.pub</code> to the repository as a read-only deploy key (on GitHub: Settings, Deploy keys; on GitLab: Settings, Repository, Deploy keys), and clone it with its SSH address.</p>
 
   <h2>Update it</h2>
 <pre><code>cd ~/app &amp;&amp; git pull &amp;&amp; uv sync --frozen &amp;&amp; systemctl restart app</code></pre>
+  <p>With a <code>requirements.txt</code>:</p>
+<pre><code>cd ~/app &amp;&amp; git pull &amp;&amp; uv pip install -r requirements.txt &amp;&amp; systemctl restart app</code></pre>
   <p><code>systemctl restart app</code> stops your app and starts it on the new code: it is away while it starts again.</p>
 
   <h2>Your own domain</h2>

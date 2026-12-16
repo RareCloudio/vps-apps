@@ -15,13 +15,15 @@ HOST_USER_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # host_user_as <user> <command...>: the command as <user>, from /, with only that user's HOME, USER,
 # LOGNAME, PATH and the C locale (env -i: nothing root exported reaches it), and the firewall lock
-# (fd 9) closed. The paths in the user's home are the command's arguments, so the tests run it under
+# (fd 9) closed. It runs in a session of its own (setsid -w, which waits for it and returns its
+# status): root's terminal is never its controlling terminal, so nothing the user runs can type into
+# root's shell. The paths in the user's home are the command's arguments, so the tests run it under
 # their root.
 host_user_as() {
   local user="$1"
   shift
   (
-    cd / && runuser -u "$user" -- env -i HOME="/home/$user" USER="$user" LOGNAME="$user" PATH="$HOST_USER_PATH" \
+    cd / && setsid -w runuser -u "$user" -- env -i HOME="/home/$user" USER="$user" LOGNAME="$user" PATH="$HOST_USER_PATH" \
       LC_ALL=C "$@" 9>&-
   )
 }
@@ -35,32 +37,44 @@ host_user_make() {
 
 # host_user_safe <user>: the user exists as host_user_make makes it: a regular user's uid, from 1000
 # to 60000 (journald keeps the logs of a regular user's processes in a journal file that user may
-# read; a system uid's go to the system journal), its home /home/<user>, no password anyone could log
-# in with (the shadow field locked with "!", or "*"; an empty field is a password anyone can use), no
-# group with rights over the server and no sudo rule.
+# read; a system uid's go to the system journal), its home /home/<user>, a real directory (not a
+# link) of that uid that no group and no other user may write to, no password anyone could log in
+# with (x in /etc/passwd, so the shadow file holds it; there the field locked with "!", or "*"; an
+# empty field is a password anyone can use), no group with rights over the server and no sudo rule.
 host_user_safe() {
-  local user="$1" entry uid home shadow pw group out
+  local user="$1" entry pwfield uid home dir mode shadow pw group out
   entry="$(getent passwd "$user")" || entry=""
   if [ -z "$entry" ]; then
     echo "$user: there is no user $user" >&2
     return 1
   fi
-  IFS=: read -r _ _ uid _ _ home _ <<<"$entry"
+  IFS=: read -r _ pwfield uid _ _ home _ <<<"$entry"
   if ! [[ "$uid" =~ ^[0-9]+$ ]] || [ "$uid" -lt 1000 ] || [ "$uid" -gt 60000 ] || [ "$home" != "/home/$user" ]; then
     echo "$user: the user $user has uid '$uid' and home '$home', not a regular user's uid (1000 to 60000) and /home/$user" >&2
     return 1
   fi
+  dir="$(p "/home/$user")"
+  if [ -L "$dir" ] || [ ! -d "$dir" ] || [ "$(stat -c %u "$dir")" != "$uid" ]; then
+    echo "$user: the home of the user $user, /home/$user, is not a directory of its own (a link, missing, or another owner's)" >&2
+    return 1
+  fi
+  mode="$(stat -c %a "$dir")" || return 1
+  if (((8#$mode & 8#022) != 0)); then
+    echo "$user: the home of the user $user, /home/$user, may be written by others (mode $mode)" >&2
+    return 1
+  fi
   shadow="$(getent shadow "$user")" || shadow=""
   IFS=: read -r _ pw _ <<<"$shadow"
-  if [ -z "$shadow" ] || { [[ "$pw" != '!'* ]] && [ "$pw" != '*' ]; }; then
+  if [ "$pwfield" != x ] || [ -z "$shadow" ] || { [[ "$pw" != '!'* ]] && [ "$pw" != '*' ]; }; then
     echo "$user: the user $user has a password, or none at all: its login must stay key only" >&2
     return 1
   fi
-  # Groups that are root in all but name: sudo and its kin, Docker and LXD, the password hashes
-  # (shadow), raw disks (disk), every log (adm, systemd-journal) and virtual machines (kvm, libvirt).
+  # Groups that are root in all but name: sudo and its kin, Docker, LXD and Incus, the password
+  # hashes (shadow), raw disks (disk), every log (adm, systemd-journal) and virtual machines (kvm,
+  # libvirt).
   for group in $(id -nG "$user"); do
     case "$group" in
-      root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | systemd-journal | kvm | libvirt)
+      root | sudo | admin | wheel | docker | lxd | incus-admin | shadow | disk | adm | systemd-journal | kvm | libvirt)
         echo "$user: the user $user is in the group $group, which has rights over the server" >&2
         return 1
         ;;

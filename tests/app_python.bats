@@ -36,6 +36,10 @@ setup() {
   UNIT="$(p /etc/systemd/system/app.service)"
   RULE="$(p /etc/polkit-1/rules.d/50-vps-apps-python.rules)"
   PINNED_AMD64="$VA_PYTHON_UV_SHA256_AMD64"
+  # The user python is the test's own user: its home under the test root is owned by that uid, which
+  # host_user_safe checks against python's passwd entry.
+  TEST_UID="$(/usr/bin/id -u)"
+  umask 022
   mkdir -p "$ETC" "$(p /var/lib/vps-apps)" "$(p /root/.ssh)" "$(p /var/log/journal)"
   : >"$ETC/open-ports"
   printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$(p /etc/os-release)"
@@ -74,13 +78,14 @@ setup() {
   }
 }
 
-# uv_fixture <target> <version> [answer]: a uv release tarball for <target>, as Astral packs it (one
-# directory, uv and uvx in it), whose uv says <answer> (else "uv <version> (<target>)") to --version.
+# uv_fixture <target> <version> [uv answer] [uvx answer]: a uv release tarball for <target>, as Astral
+# packs it (one directory, uv and uvx in it), whose uv says <uv answer> (else "uv <version>
+# (<target>)") to --version, and its uvx <uvx answer> (else "uvx <version> (<target>)").
 uv_fixture() {
   local d="$STUB_TMP/fixture/src/uv-$1"
   mkdir -p "$d"
   printf '#!/bin/sh\n[ "$1" = --version ] && echo "%s"\nexit 0\n' "${3:-uv $2 ($1)}" >"$d/uv"
-  printf '#!/bin/sh\necho uvx\n' >"$d/uvx"
+  printf '#!/bin/sh\n[ "$1" = --version ] && echo "%s"\nexit 0\n' "${4:-uvx $2 ($1)}" >"$d/uvx"
   chmod 0755 "$d/uv" "$d/uvx"
   tar -C "$STUB_TMP/fixture/src" -czf "$STUB_TMP/fixture/uv-$1.tar.gz" "uv-$1"
 }
@@ -91,13 +96,15 @@ fixture_sha() {
 
 # stubs: the system commands the app runs, as stand-ins in $BIN that log to calls.log.
 #   getent passwd|shadow python  from $STUB_TMP/passwd_python and shadow_python
-#   useradd                      makes the user (uid 1001): those files, and its home under the test root
+#   useradd                      makes the user (the test's own uid): those files, and its home (0755)
+#                                under the test root
 #   id -nG python                $STUB_TMP/groups_python, else "python"
 #   sudo -n -l -U python         not allowed, unless $STUB_TMP/sudo_allowed exists
 #   runuser                      logs its argv; a /usr/local/bin/uv command exits with $STUB_TMP/uv_rc,
 #                                records its environment in $STUB_TMP/uv_env, and its sync makes a
 #                                .venv in ~/app; anything else runs as the test's own user
 #   journalctl, systemd-tmpfiles log their argv
+#   setsid                       logs its argv, then runs the command after -w
 stubs() {
   local root="$VPS_APPS_ROOT"
   cat >"$BIN/getent" <<SH
@@ -110,9 +117,15 @@ SH
 #!/usr/bin/env bash
 printf 'useradd %s\n' "\$*" >>"$STUB_TMP/calls.log"
 [ ! -e "$STUB_TMP/useradd_fail" ] || exit 1
-printf 'python:x:1001:1001:Python apps:/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python"
+printf 'python:x:$TEST_UID:$TEST_UID:Python apps:/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python"
 printf 'python:!:20000::::::\n' >"$STUB_TMP/shadow_python"
-mkdir -p "$root/home/python"
+mkdir -p "$root/home/python" && chmod 0755 "$root/home/python"
+SH
+  cat >"$BIN/setsid" <<SH
+#!/usr/bin/env bash
+printf 'setsid %s\n' "\$*" >>"$STUB_TMP/calls.log"
+[ "\$1" != -w ] || shift
+exec "\$@"
 SH
   cat >"$BIN/id" <<SH
 #!/usr/bin/env bash
@@ -157,9 +170,11 @@ case " \$* " in
       *" sync "*)
         v="$root/home/python/app/.venv/bin"
         mkdir -p "\$v"
-        printf '#!/bin/sh\necho "Python 3.15.3"\n' >"\$v/python"
+        # A python that leaves a mark when anything runs it, and uv's own pyvenv.cfg.
+        printf '#!/bin/sh\n: >"%s/venv_python_ran"\necho "Python 3.15.3"\n' "$STUB_TMP" >"\$v/python"
         printf '#!/bin/sh\nexit 0\n' >"\$v/uvicorn"
         chmod 0755 "\$v/python" "\$v/uvicorn"
+        printf 'home = /home/python/.local/share/uv/python/cpython-3.15-linux-x86_64-gnu/bin\nimplementation = CPython\nuv = 0.13.15\nversion_info = 3.15\ninclude-system-site-packages = false\nprompt = app\n' >"\$v/../pyvenv.cfg"
         ;;
     esac
     exit 0
@@ -252,6 +267,31 @@ real_tool() {
   [ ! -e "$(p /usr/local/bin/uv)" ]
 }
 
+@test "a uvx that does not say the pinned version is refused, even with the right checksum, and nothing is installed" {
+  uv_fixture x86_64-unknown-linux-gnu "$VA_PYTHON_UV_VERSION" '' 'uvx 0.0.1 (x86_64-unknown-linux-gnu)'
+  VA_PYTHON_UV_SHA256_AMD64="$(fixture_sha x86_64-unknown-linux-gnu)"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not hold uv $VA_PYTHON_UV_VERSION"* ]]
+  [ ! -e "$(p /usr/local/bin/uv)" ] && [ ! -e "$(p /usr/local/bin/uvx)" ]
+}
+
+@test "uv at the pinned version with uvx gone or older is installed again, uvx with it" {
+  local uvx
+  app_prepare
+  uvx="$(p /usr/local/bin/uvx)"
+  printf '#!/bin/sh\necho "uvx 0.13.1 (x86_64-unknown-linux-gnu)"\n' >"$uvx"
+  : >"$STUB_TMP/curl.log"
+  app_prepare
+  grep -qF "$VA_PYTHON_UV_URL/" "$STUB_TMP/curl.log"
+  cmp "$uvx" "$STUB_TMP/fixture/src/uv-x86_64-unknown-linux-gnu/uvx"
+  rm "$uvx"
+  : >"$STUB_TMP/curl.log"
+  app_prepare
+  grep -qF "$VA_PYTHON_UV_URL/" "$STUB_TMP/curl.log"
+  cmp "$uvx" "$STUB_TMP/fixture/src/uv-x86_64-unknown-linux-gnu/uvx"
+}
+
 @test "a failed uv download fails app_prepare and installs nothing" {
   : >"$STUB_TMP/download_fail"
   run app_prepare
@@ -293,6 +333,24 @@ real_tool() {
   refute_grep -qE '^apt-get .*(python3|pip)' "$CALLS"
 }
 
+@test "uv takes only the Pythons it manages, never Ubuntu's: /etc/uv/uv.toml, 0644, at install and from rc update" {
+  # Ubuntu's python3 has no headers: a repository pinned to 3.12 would build its native packages
+  # against it and fail. uv reads /etc/uv/uv.toml as its system-wide settings, for python too.
+  local conf
+  conf="$(p /etc/uv/uv.toml)"
+  app_prepare
+  [ "$(cat "$conf")" = 'python-preference = "only-managed"' ]
+  [ "$(stat -c %a "$conf")" = 644 ]
+  app_up_setup
+  app_expose
+  printf 'python-preference = "system"\n' >"$conf"
+  app_update_host
+  [ "$(cat "$conf")" = 'python-preference = "only-managed"' ]
+  rm "$conf"
+  app_update_host
+  [ "$(cat "$conf")" = 'python-preference = "only-managed"' ]
+}
+
 # --- the user python ----------------------------------------------------------------------------
 
 @test "the user python is a regular user with its own group, a home in /home/python and bash, made once" {
@@ -305,29 +363,52 @@ real_tool() {
 }
 
 @test "app_prepare refuses a python user with a password, a root or system uid, another home, or rights over the server" {
-  local case
-  for case in password uid0 system-uid nobody home sudo-group docker-group adm-sudo sudoers shadow disk adm systemd-journal kvm libvirt; do
-    rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/sudo_allowed" "$STUB_TMP/groups_python"
+  local case u="$TEST_UID"
+  # ok first: the user as host_user_make leaves it passes, so every refusal below is for its own reason.
+  for case in ok password passwd-hash passwd-empty uid0 system-uid nobody home home-link home-file home-owner \
+    home-group-write home-world-write sudo-group docker-group adm-sudo sudoers shadow disk adm systemd-journal \
+    kvm libvirt incus-admin; do
+    rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/sudo_allowed" "$STUB_TMP/groups_python" "$BATS_TEST_TMPDIR/elsewhere"
     mkdir -p "$VPS_APPS_ROOT/root/.ssh" "$VPS_APPS_ROOT/etc"
     printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$(p /etc/os-release)"
-    printf 'python:x:1001:1001::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python"
+    printf 'python:x:%s:%s::/home/python:/bin/bash\n' "$u" "$u" >"$STUB_TMP/passwd_python"
     printf 'python:!:20000::::::\n' >"$STUB_TMP/shadow_python"
     mkdir -p "$(p /home/python)"
+    chmod 0750 "$(p /home/python)"
     case "$case" in
+      ok) ;;
       password) printf 'python:$6$salt$hash:20000::::::\n' >"$STUB_TMP/shadow_python" ;;
+      # A password in /etc/passwd itself, where the shadow file is never read.
+      passwd-hash) printf 'python:$6$salt$hash:%s:%s::/home/python:/bin/bash\n' "$u" "$u" >"$STUB_TMP/passwd_python" ;;
+      passwd-empty) printf 'python::%s:%s::/home/python:/bin/bash\n' "$u" "$u" >"$STUB_TMP/passwd_python" ;;
       uid0) printf 'python:x:0:0::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python" ;;
       # A system uid keeps the app's logs in the system journal, where python cannot read them.
       system-uid) printf 'python:x:998:998::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python" ;;
       nobody) printf 'python:x:65534:65534::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python" ;;
-      home) printf 'python:x:1001:1001::/srv/python:/bin/bash\n' >"$STUB_TMP/passwd_python" ;;
+      home) printf 'python:x:%s:%s::/srv/python:/bin/bash\n' "$u" "$u" >"$STUB_TMP/passwd_python" ;;
+      home-link)
+        rm -rf "$(p /home/python)"
+        mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+        ln -s "$BATS_TEST_TMPDIR/elsewhere" "$(p /home/python)"
+        ;;
+      home-file) rm -rf "$(p /home/python)" && : >"$(p /home/python)" ;;
+      # The home belongs to another uid than python's.
+      home-owner) printf 'python:x:%s:%s::/home/python:/bin/bash\n' "$((u + 1))" "$((u + 1))" >"$STUB_TMP/passwd_python" ;;
+      home-group-write) chmod 0770 "$(p /home/python)" ;;
+      home-world-write) chmod 0757 "$(p /home/python)" ;;
       sudo-group) echo 'python sudo' >"$STUB_TMP/groups_python" ;;
       docker-group) echo 'python docker' >"$STUB_TMP/groups_python" ;;
       adm-sudo) echo 'python admin' >"$STUB_TMP/groups_python" ;;
       sudoers) : >"$STUB_TMP/sudo_allowed" ;;
-      shadow | disk | adm | systemd-journal | kvm | libvirt) echo "python $case" >"$STUB_TMP/groups_python" ;;
+      shadow | disk | adm | systemd-journal | kvm | libvirt | incus-admin) echo "python $case" >"$STUB_TMP/groups_python" ;;
     esac
     run app_prepare
+    if [ "$case" = ok ]; then
+      [ "$status" -eq 0 ] || { echo "refused the user as it is made: $output"; return 1; }
+      continue
+    fi
     [ "$status" -ne 0 ] || { echo "accepted: $case"; return 1; }
+    [[ "$output" == *"the user python"* ]] || { echo "$case refused for another reason: $output"; return 1; }
   done
 }
 
@@ -338,7 +419,7 @@ real_tool() {
 }
 
 @test "an empty password field is a password anyone can use: refused" {
-  printf 'python:x:1001:1001::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python"
+  printf 'python:x:%s:%s::/home/python:/bin/bash\n' "$TEST_UID" "$TEST_UID" >"$STUB_TMP/passwd_python"
   printf 'python::20000::::::\n' >"$STUB_TMP/shadow_python"
   mkdir -p "$(p /home/python)"
   run app_prepare
@@ -404,9 +485,15 @@ real_tool() {
   local s="$APP_DIR/start.sh"
   sh -n "$s"
   [ "$(head -n 1 "$s")" = '#!/bin/sh' ]
-  [ "$(grep -v '^#' "$s" | grep -v '^$')" = 'exec /home/python/app/.venv/bin/uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}"' ]
-  grep -qF '#   exec /home/python/app/.venv/bin/gunicorn' "$s"
-  grep -qF -- '--bind "0.0.0.0:${PORT:-8000}"' "$s"
+  # The proxy reaches the app from its container, so the app trusts the X-Forwarded-Proto and
+  # X-Forwarded-For it sets from any address: only the proxy's network reaches port 8000, and the
+  # proxy replaces those headers a visitor sends.
+  [ "$(grep -v '^#' "$s" | grep -v '^$')" = "exec /home/python/app/.venv/bin/uvicorn main:app --host 0.0.0.0 --port \"\${PORT:-8000}\" --forwarded-allow-ips '*'" ]
+  grep -qxF "#   exec /home/python/app/.venv/bin/gunicorn myproject.wsgi --bind \"0.0.0.0:\${PORT:-8000}\" --workers 2 --forwarded-allow-ips '*' --forwarder-headers ''" "$s"
+  # gunicorn comes from the repository's own dependencies, never from a uv add on the server.
+  grep -qF 'uv add gunicorn' "$s"
+  grep -qiF 'never' "$s"
+  refute_grep -qF 'cd ~/app && uv add gunicorn' "$s"
 }
 
 @test "root writes nothing through a link planted in python's home" {
@@ -416,9 +503,10 @@ real_tool() {
     mkdir -p "$VPS_APPS_ROOT/root/.ssh" "$VPS_APPS_ROOT/etc" "$VPS_APPS_ROOT/var/log/journal" "$BATS_TEST_TMPDIR/elsewhere"
     printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$(p /etc/os-release)"
     root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
-    printf 'python:x:1001:1001::/home/python:/bin/bash\n' >"$STUB_TMP/passwd_python"
+    printf 'python:x:%s:%s::/home/python:/bin/bash\n' "$TEST_UID" "$TEST_UID" >"$STUB_TMP/passwd_python"
     printf 'python:!:20000::::::\n' >"$STUB_TMP/shadow_python"
     mkdir -p "$HOME_DIR/$(dirname "$link")"
+    chmod 0755 "$HOME_DIR"
     case "$link" in
       .ssh | app) target="$BATS_TEST_TMPDIR/elsewhere" ;;
       *) target="$BATS_TEST_TMPDIR/elsewhere/planted" ;;
@@ -484,9 +572,12 @@ PY
   local real_uv real_curl port pid body i work
   real_uv="$(real_tool uv)" || skip "uv is not installed"
   real_curl="$(real_tool curl)" || skip "curl is not installed"
+  # Only no network skips: a uv sync --frozen that fails with the network there is a failure.
+  "$real_curl" -fsS --max-time 10 -o /dev/null https://pypi.org/simple/uvicorn/ 2>/dev/null &&
+    "$real_curl" -fsSI --max-time 10 -o /dev/null https://github.com/ 2>/dev/null || skip "no network to PyPI and GitHub"
   work="$BATS_TEST_TMPDIR/starter"
   cp -r "$APP_DIR/starter" "$work"
-  (cd "$work" && "$real_uv" sync --frozen -q) || skip "uv sync needs the network"
+  (cd "$work" && "$real_uv" sync --frozen -q)
   port=$((20000 + RANDOM % 20000))
   (cd "$work" && exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port "$port") >"$BATS_TEST_TMPDIR/server.log" 2>&1 &
   pid=$!
@@ -495,6 +586,7 @@ PY
     sleep 0.1
   done
   kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
   grep -q 'Your Python server is ready' <<<"$body"
   [ "$("$work/.venv/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = 3.15 ]
 }
@@ -506,7 +598,7 @@ PY
   local d
   [ "$(stat -c %a "$UNIT")" = 644 ]
   for d in 'Type=exec' 'User=python' 'Group=python' 'WorkingDirectory=/home/python/app' \
-    'Environment=PORT=8000' 'ExecStart=/home/python/start.sh' 'Restart=on-failure' 'RestartSec=2' \
+    'Environment=PORT=8000' 'Environment=PYTHONUNBUFFERED=1' 'ExecStart=/home/python/start.sh' 'Restart=on-failure' 'RestartSec=2' \
     'NoNewPrivileges=yes' 'PrivateTmp=yes' 'ProtectSystem=strict' 'ReadWritePaths=/home/python' \
     'ProtectHome=tmpfs' 'BindPaths=/home/python' 'ProtectKernelTunables=yes' 'ProtectKernelModules=yes' \
     'ProtectControlGroups=yes' 'RestrictSUIDSGID=yes' 'LockPersonality=yes' 'RestrictRealtime=yes' \
@@ -524,7 +616,7 @@ PY
   [ "$(uv_lines)" = 'python --directory /home/python/app sync --frozen' ]
   grep -qxF 'enable app.service' "$STUB_TMP/systemctl.log"
   grep -qxF 'start app.service' "$STUB_TMP/systemctl.log"
-  [ "$(grep -n '/usr/local/bin/uv .* sync' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'systemctl start app.service' "$CALLS" | cut -d: -f1)" ]
+  [ "$(grep -n '^runuser .*/usr/local/bin/uv .* sync' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'systemctl start app.service' "$CALLS" | cut -d: -f1)" ]
   grep -qF 'http://127.0.0.1:8000/' "$STUB_TMP/curl.log"
   [ -f "$(p /etc/systemd/system/vps-apps-host-app.service)" ]
   [ -f "$(p /etc/systemd/system/vps-apps-host-app.timer)" ]
@@ -559,9 +651,23 @@ PY
 }
 
 @test "app_prepare keeps the journal on disk, as Ubuntu does, so python can read its app's logs" {
+  # journald splits the journal by user only once it writes to /var/log/journal, which it does after
+  # its flush (and then marks /run/systemd/journal/flushed): the directory alone is not enough.
+  local flushed
+  flushed="$(p /run/systemd/journal/flushed)"
+  mkdir -p "$(dirname "$flushed")"
+  : >"$flushed"
   app_prepare
-  refute_grep -q '^systemd-tmpfiles' "$CALLS"
+  refute_grep -qE '^(systemd-tmpfiles|journalctl)' "$CALLS"
+  # The directory is there but journald has not moved to it: set it up and flush.
+  rm "$flushed"
+  : >"$CALLS"
+  app_prepare
+  grep -qxF 'systemd-tmpfiles --create --prefix /var/log/journal' "$CALLS"
+  grep -qxF 'journalctl --flush' "$CALLS"
+  # No directory at all.
   rmdir "$(p /var/log/journal)"
+  : >"$CALLS"
   app_prepare
   [ -d "$(p /var/log/journal)" ]
   grep -qxF 'systemd-tmpfiles --create --prefix /var/log/journal' "$CALLS"
@@ -634,21 +740,25 @@ JS
 # The deploy guide's commands, word for word in the page, the login message, the README and the
 # smoke test (there with its own repository).
 DEPLOY='rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen'
-REQS='uv venv && uv pip install -r requirements.txt'
+# uv venv refuses an existing .venv without --allow-existing: the same command works every time.
+REQS='uv venv --allow-existing && uv pip install -r requirements.txt'
 RESTART='systemctl restart app'
 UPDATE='cd ~/app && git pull && uv sync --frozen && systemctl restart app'
+REQS_UPDATE='cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app'
+FORWARDED="Through the proxy, your app sees https and the visitor's IP address"
 
 # guide_has <file>: the short deploy guide, in the page, the login message and the README alike.
 guide_has() {
   local s text
   text="$(sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' "$1")"
-  for s in "$DEPLOY" "$REQS" "$RESTART" "$UPDATE" '/home/python/app' '~/start.sh' 'su - python' \
+  for s in "$DEPLOY" "$REQS" "$RESTART" "$UPDATE" "$REQS_UPDATE" "$FORWARDED" '/home/python/app' '~/start.sh' 'su - python' \
     'listen on PORT (8000)' 'on all interfaces (0.0.0.0), not only on 127.0.0.1' 'gunicorn' \
     'ssh-keygen -t ed25519' '~/.ssh/id_ed25519.pub' 'read-only deploy key' 'rc domain add' \
     'journalctl -u app' 'rc logs' 'while it starts again'; do
     grep -qF -- "$s" <<<"$text" || { echo "missing in $1: $s"; return 1; }
   done
-  for s in 'sudo systemctl' 'zero downtime' 'zero-downtime' 'pip install --user' 'EnvironmentFile'; do
+  for s in 'sudo systemctl' 'zero downtime' 'zero-downtime' 'pip install --user' 'EnvironmentFile' \
+    'uv venv &&'; do
     refute_grep -qiF -- "$s" <<<"$text" || { echo "$1 says: $s"; return 1; }
   done
 }
@@ -683,8 +793,12 @@ guide_has() {
   local smoke="$ROOT_DIR/tests/e2e/vps-smoke.sh"
   # shellcheck disable=SC2088 # the literal ~ of the command python runs
   local repo='~/e2e.git'
-  grep -qF -- "${DEPLOY//<your repository>/$repo} && $RESTART" "$smoke"
+  local deploy="${DEPLOY//<your repository>/$repo}"
+  grep -qF -- "$deploy && $RESTART" "$smoke"
   grep -qF -- "$UPDATE" "$smoke"
+  # The requirements.txt path: its commands in place of uv sync --frozen, and its own update.
+  grep -qF -- "${deploy//uv sync --frozen/"$REQS"} && $RESTART" "$smoke"
+  grep -qF -- "$REQS_UPDATE" "$smoke"
 }
 
 # --- exposure -----------------------------------------------------------------------------------
@@ -814,18 +928,62 @@ loaded_rules() {
   [[ "$output" == *"takes no name"* ]]
 }
 
-@test "app_status prints the venv's Python, read as python, uv's version and app.service's state" {
+@test "app_status prints the venv's Python from its pyvenv.cfg, read as python, runs nothing of python's, and shows uv and app.service" {
   installed
   : >"$CALLS"
+  rm -f "$STUB_TMP/venv_python_ran"
   run app_status
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Python 3.15.3 (/home/python/app/.venv), uv $VA_PYTHON_UV_VERSION"* ]]
-  grep -qE '^runuser -u python -- env -i .*\.venv/bin/python' "$CALLS"
+  [[ "$output" == *"Python 3.15 (/home/python/app/.venv), uv $VA_PYTHON_UV_VERSION"* ]]
+  # The file is read by python, and no program from python's home runs, as root or as python.
+  grep -qE '^runuser -u python -- env -i .*pyvenv\.cfg' "$CALLS"
+  refute_grep -q '\.venv/bin/' "$CALLS"
+  [ ! -e "$STUB_TMP/venv_python_ran" ]
   grep -qxF 'systemctl --no-pager --lines=0 status app.service' "$CALLS"
+  # A venv made by Python's own venv module has version, not version_info.
+  printf 'home = /usr/bin\nversion = 3.12.3\n' >"$HOME_DIR/app/.venv/pyvenv.cfg"
+  run app_status
+  [[ "$output" == *"Python 3.12.3 (/home/python/app/.venv)"* ]]
   rm -rf "$HOME_DIR/app/.venv"
   run app_status
   [ "$status" -eq 0 ]
   [[ "$output" == *"No virtual environment in /home/python/app/.venv yet (uv sync makes it), uv $VA_PYTHON_UV_VERSION"* ]]
+}
+
+@test "app_status prints only a version made of digits and dots from pyvenv.cfg, never what else python wrote there" {
+  installed
+  local bad
+  for bad in $'version_info = 3.15\e]0;owned\a' $'version_info = 3.15\nversion_info = $(id)' 'version_info = 3.15 && rm' \
+    $'version_info = \e[2J3.15' 'version_info = ../../etc' 'version_info ='; do
+    printf '%s\n' "$bad" >"$HOME_DIR/app/.venv/pyvenv.cfg"
+    run app_status
+    [ "$status" -eq 0 ]
+    [[ "$output" != *$'\e'* ]] && [[ "$output" != *'$(id)'* ]] && [[ "$output" != *'rm'* ]] && [[ "$output" != *'../'* ]] ||
+      { echo "printed: $output"; return 1; }
+    [[ "$output" == *"No virtual environment in /home/python/app/.venv yet"* ]] || [[ "$output" == *"Python 3.15 ("* ]] ||
+      { echo "unexpected: $output"; return 1; }
+  done
+  # A pre-release or local build stays readable.
+  printf 'version_info = 3.16.0a2\n' >"$HOME_DIR/app/.venv/pyvenv.cfg"
+  run app_status
+  [[ "$output" == *"Python 3.16.0a2 ("* ]]
+}
+
+@test "every command python runs for root is in a session of its own (setsid -w), away from root's terminal" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  installed
+  app_status >/dev/null
+  local runs sessions
+  runs="$(grep -c '^runuser ' "$CALLS")"
+  sessions="$(grep -c '^setsid -w runuser -u python ' "$CALLS")"
+  [ "$runs" -ge 5 ]
+  [ "$runs" = "$sessions" ] || { echo "runuser $runs, under setsid $sessions"; return 1; }
+  # And in the code: no runuser without setsid -w right before it.
+  local f
+  for f in "$ROOT_DIR/lib/host-user.sh" "$APP_DIR/app.sh"; do
+    grep -v '^[[:space:]]*#' "$f" | grep -E '(^|[^-])runuser ' | refute_grep -vE 'setsid -w runuser ' ||
+      { echo "a runuser without setsid in $f"; return 1; }
+  done
 }
 
 @test "app_self_update moves uv to the pinned version and leaves /home/python, the app and its venv, alone" {

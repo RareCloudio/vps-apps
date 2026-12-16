@@ -16,7 +16,9 @@
 # here and the binary says that version. rc update moves uv to the version this code pins, and never
 # touches the app, its .venv or the Pythons uv installed for python. uv sends no telemetry and checks
 # for no update by itself; like pip, it tells the package index its version and platform in its
-# User-Agent. Ubuntu's own python3 stays as it is.
+# User-Agent. Ubuntu's own python3 stays as it is, and uv never uses it: /etc/uv/uv.toml (uv's
+# settings for every user) says python-preference = "only-managed", so a repository pinned to 3.12
+# gets uv's own 3.12, with its headers, not Ubuntu's, which has none to build native packages with.
 #
 # Python: the starter's .python-version and pyproject.toml pin the current stable line (3.15), and
 # `uv sync --frozen`, run as python, installs it into python's home (~/.local/share/uv/python, from
@@ -25,7 +27,8 @@
 #
 # app.service: a system unit with User=python, so it starts at boot without anyone logged in. It runs
 # /home/python/start.sh (the customer's file: how Django, Flask or gunicorn users change the command)
-# from /home/python/app, with PORT=8000. PID 1 reads nothing of python's as root: no
+# from /home/python/app, with PORT=8000 and PYTHONUNBUFFERED=1 (what the app prints reaches the
+# journal at once, not when a buffer fills). PID 1 reads nothing of python's as root: no
 # EnvironmentFile (it would be read by root from a path python controls) and no log file (the output
 # goes to the journal). Hardened: no new privileges, a private /tmp, the whole file system read-only
 # but /home/python, the other homes and /root hidden, kernel tunables, modules and cgroups out of
@@ -80,13 +83,23 @@ python_uv_version() {
   return 0
 }
 
-# python_install_uv: uv and uvx at VA_PYTHON_UV_VERSION, unless uv is that already. The release
+# python_uvx_version: the version of the installed uvx, empty when there is none.
+python_uvx_version() {
+  local out
+  out="$("$(p /usr/local/bin/uvx)" --version 2>/dev/null)" || return 0
+  [[ "$out" =~ ^uvx\ ([0-9]+\.[0-9]+\.[0-9]+)( |$) ]] && printf '%s\n' "${BASH_REMATCH[1]}"
+  return 0
+}
+
+# python_install_uv: uv and uvx at VA_PYTHON_UV_VERSION, unless both are that already. The release
 # tarball for the server's architecture is downloaded over HTTPS only, and refused unless its sha256
-# is the pinned one and its uv says the pinned version; only then are the two files replaced. The
-# firewall lock (fd 9) is never handed to curl.
+# is the pinned one and its uv and its uvx both say the pinned version; only then are the two files
+# replaced. The firewall lock (fd 9) is never handed to curl.
 python_install_uv() {
   local arch target sha tmp dir
-  [ "$(python_uv_version)" != "$VA_PYTHON_UV_VERSION" ] || return 0
+  if [ "$(python_uv_version)" = "$VA_PYTHON_UV_VERSION" ] && [ "$(python_uvx_version)" = "$VA_PYTHON_UV_VERSION" ]; then
+    return 0
+  fi
   arch="$(dpkg --print-architecture)" || return 1
   case "$arch" in
     amd64) target=x86_64-unknown-linux-gnu sha="$VA_PYTHON_UV_SHA256_AMD64" ;;
@@ -109,7 +122,8 @@ python_install_uv() {
     return 1
   fi
   if ! tar -xzf "$tmp/uv.tar.gz" -C "$tmp" --no-same-owner "uv-$target/uv" "uv-$target/uvx" ||
-    [ "$("$tmp/uv-$target/uv" --version 2>/dev/null | cut -d' ' -f2)" != "$VA_PYTHON_UV_VERSION" ]; then
+    [ "$("$tmp/uv-$target/uv" --version 2>/dev/null | cut -d' ' -f2)" != "$VA_PYTHON_UV_VERSION" ] ||
+    [ "$("$tmp/uv-$target/uvx" --version 2>/dev/null | cut -d' ' -f1,2)" != "uvx $VA_PYTHON_UV_VERSION" ]; then
     echo "python: the uv $VA_PYTHON_UV_VERSION download does not hold uv $VA_PYTHON_UV_VERSION, not installed" >&2
     rm -rf "$tmp"
     return 1
@@ -125,27 +139,46 @@ python_install_uv() {
 }
 
 # python_uv <args...>: uv as python, never as root, with python's own environment only (env -i):
-# nothing root exported reaches it. Its input is /dev/null, and the firewall lock (fd 9) is closed.
+# nothing root exported reaches it. Its input is /dev/null, the firewall lock (fd 9) is closed, and
+# it runs in a session of its own, away from root's terminal (setsid -w, as host_user_as).
 python_uv() {
   (
-    cd / && runuser -u python -- env -i HOME=/home/python USER=python LOGNAME=python PATH="$HOST_USER_PATH" \
+    cd / && setsid -w runuser -u python -- env -i HOME=/home/python USER=python LOGNAME=python PATH="$HOST_USER_PATH" \
       LANG=C.UTF-8 /usr/local/bin/uv "$@" </dev/null 9>&-
   )
 }
 
-# python_venv_version: the Python of the app's .venv ("Python 3.15.3"), asked by python itself (root
-# runs nothing from python's home), empty when there is none.
+# python_venv_version: the Python of the app's .venv ("3.15", as uv writes it, or "3.15.3"), from
+# its pyvenv.cfg, read by python itself: nothing from python's home runs, as root or as python. The
+# file is python's, so only a version_info (uv) or version (Python's venv) made of digits and dots
+# is printed, never anything else the file holds. Empty when there is none.
 python_venv_version() {
+  local cfg line key value info="" version=""
   # shellcheck disable=SC2016 # expanded by python's shell
-  host_user_as python timeout 10 /bin/sh -c 'cd "$1" 2>/dev/null && [ -x .venv/bin/python ] && exec .venv/bin/python --version' \
-    sh "$(p /home/python/app)" </dev/null 2>/dev/null || true
+  cfg="$(host_user_as python timeout 10 /bin/sh -c 'cd "$1" 2>/dev/null && [ -f .venv/pyvenv.cfg ] && head -c 4096 .venv/pyvenv.cfg' \
+    sh "$(p /home/python/app)" </dev/null 2>/dev/null)" || cfg=""
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[[:space:]]*(version_info|version)[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]] || continue
+    key="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}"
+    [[ "$value" =~ ^[0-9]+\.[0-9]+(\.[0-9]+[A-Za-z0-9.+-]*)?$ ]] || continue
+    if [ "$key" = version_info ]; then
+      [ -n "$info" ] || info="$value"
+    else
+      [ -n "$version" ] || version="$value"
+    fi
+  done <<<"$cfg"
+  [ -z "${info:-$version}" ] || printf '%s\n' "${info:-$version}"
 }
 
 # python_journal_persistent: the journal kept on disk, as Ubuntu's own systemd package sets it up, so
 # journald writes the app's output to python's own journal file (it splits the journal by user only
-# on disk). Nothing when /var/log/journal is there.
+# on disk, once it has flushed to it, which it marks in /run/systemd/journal/flushed). Nothing when
+# /var/log/journal is there and journald has flushed to it; else the directory is set up and
+# journald told to flush.
 python_journal_persistent() {
-  [ ! -d "$(p /var/log/journal)" ] || return 0
+  if [ -d "$(p /var/log/journal)" ] && [ -e "$(p /run/systemd/journal/flushed)" ]; then
+    return 0
+  fi
   mkdir -p "$(p /var/log/journal)" || return 1
   systemd-tmpfiles --create --prefix /var/log/journal || return 1
   journalctl --flush || true
@@ -170,6 +203,7 @@ User=python
 Group=python
 WorkingDirectory=/home/python/app
 Environment=PORT=8000
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/python/start.sh
 Restart=on-failure
 RestartSec=2
@@ -193,6 +227,13 @@ WantedBy=multi-user.target
 EOF
 }
 
+# python_write_uv_config: uv's settings for every user, /etc/uv/uv.toml (root's, 0644): only the
+# Pythons uv manages, never Ubuntu's (see the top of this file).
+python_write_uv_config() {
+  mkdir -p "$(p /etc/uv)" || return 1
+  printf 'python-preference = "only-managed"\n' | write_atomic "$(p /etc/uv/uv.toml)" 0644
+}
+
 # python_write_polkit: the rule that lets python start, stop and restart app.service and nothing else.
 python_write_polkit() {
   mkdir -p "$(p /etc/polkit-1/rules.d)" || return 1
@@ -214,6 +255,7 @@ app_prepare() {
   apt_safe update || return 1
   apt_safe install git polkitd || return 1
   python_install_uv || return 1
+  python_write_uv_config || return 1
   python_journal_persistent || return 1
   host_user_make python Python-apps || return 1
   host_user_safe python || return 1
@@ -317,28 +359,31 @@ app_logs() {
   journalctl -u app.service -n 200 -f
 }
 
-# app_status: the Python of the app's .venv (asked by python), uv's version, then app.service's state.
+# app_status: the Python of the app's .venv (from its pyvenv.cfg, read by python), uv's version, then
+# app.service's state.
 app_status() {
   local py uv
   py="$(python_venv_version)"
   uv="$(python_uv_version)"
-  if [[ "$py" =~ ^Python\ [0-9] ]]; then
-    echo "$py (/home/python/app/.venv), uv ${uv:-not installed}"
+  if [ -n "$py" ]; then
+    echo "Python $py (/home/python/app/.venv), uv ${uv:-not installed}"
   else
     echo "No virtual environment in /home/python/app/.venv yet (uv sync makes it), uv ${uv:-not installed}"
   fi
   systemctl --no-pager --lines=0 status app.service || true
 }
 
-# app_update_host: what this code keeps on the host, written again: app.service, the polkit rule, the
-# sync unit and its timer; then the host app synced with the web network. A running app.service is
-# restarted when its unit changed, so the new settings apply. python's home is left alone.
+# app_update_host: what this code keeps on the host, written again: app.service, uv's settings, the
+# polkit rule, the sync unit and its timer; then the host app synced with the web network. A running
+# app.service is restarted when its unit changed, so the new settings apply. python's home is left
+# alone.
 app_update_host() {
   local unit before="" after=""
   unit="$(p /etc/systemd/system/app.service)"
   [ ! -f "$unit" ] || before="$(sha256sum <"$unit")"
   python_write_unit || return 1
   after="$(sha256sum <"$unit")"
+  python_write_uv_config || return 1
   python_write_polkit || return 1
   systemctl daemon-reload || return 1
   if [ "$before" != "$after" ]; then
