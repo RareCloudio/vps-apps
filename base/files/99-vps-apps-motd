@@ -99,6 +99,20 @@ elif [ "$app" = nodejs ]; then
   echo "    A private repository: ssh-keygen -t ed25519 as node, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
   echo "    Logs: pm2 logs (as node), rc logs (as root), files in /home/node/.pm2/logs"
   echo "  Your own domain, as root: rc domain add <domain>"
+# A Python server is the same: no login of its own, and the starter page's guide here too.
+elif [ "$app" = python ]; then
+  echo "  Your app runs as the user python from /home/python/app, as the service app, started by ~/start.sh"
+  echo "  (uvicorn main:app from ~/app/.venv; put your own command there, the gunicorn line for Django or Flask is in it)."
+  echo "  Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container."
+  echo "  Log in as python with root's SSH key (ssh python@<this server>), or su - python as root. Then:"
+  echo "    First deploy:"
+  echo "      rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen"
+  echo "      (with a requirements.txt: uv venv && uv pip install -r requirements.txt), then: systemctl restart app"
+  echo "    Update (systemctl restart app restarts your app: it is away while it starts again):"
+  echo "      cd ~/app && git pull && uv sync --frozen && systemctl restart app"
+  echo "    A private repository: ssh-keygen -t ed25519 as python, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
+  echo "    Logs: journalctl -u app -f (as python), rc logs (as root)"
+  echo "  Your own domain, as root: rc domain add <domain>"
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
 elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
   echo "  Login: the server's root password, the one root uses over SSH."

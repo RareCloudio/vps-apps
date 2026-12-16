@@ -1,0 +1,11 @@
+// Managed by vps-apps: the user python may start, stop, restart, reload and try-restart its own app,
+// the unit app.service, without sudo (systemctl restart app), and nothing else. Every other unit,
+// verb (enable, kill, set-property...), action and user is left to polkit's defaults, which ask for
+// an administrator. polkitd runs rules in its ES5 engine: no let, const or arrow functions.
+polkit.addRule(function (action, subject) {
+  var verbs = ["start", "stop", "restart", "reload", "try-restart"];
+  if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "python" &&
+      action.lookup("unit") === "app.service" && verbs.indexOf(action.lookup("verb")) >= 0) {
+    return polkit.Result.YES;
+  }
+});

@@ -67,6 +67,8 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # patched libcrypt or Python, and a restart only forgets the locks on wrong passwords.
 # pm2-node.service, PM2 for the nodejs app's user node, is restarted as usual too: it brings back
 # the apps saved with pm2 save, as a reboot does, and it is how Node.js picks up a patched C library.
+# app.service, the python app's own app run as the user python, is restarted as usual too: it comes
+# back in about a second, and it is how the app picks up a patched Python or C library.
 CONF
 }
 
@@ -104,6 +106,9 @@ UNITS=(
   # apps saved with pm2 save, which the guide ends every deploy with, and a restart is how Node.js
   # picks up a patched C library.
   "pm2-node.service 1"
+  # The python app's own app, run as the user python: restarted as usual, as a reboot would. It
+  # comes back in about a second, and a restart is how it picks up a patched Python or C library.
+  "app.service 1"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart

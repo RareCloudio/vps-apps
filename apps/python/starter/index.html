@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your Python server is ready</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #f4f6fb; color: #0b1120; margin: 0; }
+  main { max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+  h1 { color: #8b5cf6; }
+  h2 { margin-top: 2rem; }
+  pre { background: #fff; border: 1px solid #e2e5ee; border-radius: 8px; padding: 1rem; overflow-x: auto; }
+  code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Your Python server is ready</h1>
+  <p>Python (the current stable line) and uv are installed, systemd keeps your app running and starts it again after a reboot, a reverse proxy serves this name over HTTPS, and the firewall is on. This page is a small starter app (FastAPI and Uvicorn); deploy your own in its place.</p>
+
+  <h2>Where your app lives</h2>
+  <p>Your app runs as the user <code>python</code>, from <code>/home/python/app</code>, as the service <code>app</code>. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. The proxy sends this name's visitors there. Port 8000 is not open to the internet, only to the proxy.</p>
+  <p>The service starts your app with <code>~/start.sh</code>, which runs <code>uvicorn main:app</code> from <code>~/app/.venv</code>. The file is yours: for Django or Flask, put your own command there (it shows the gunicorn line), and add your environment variables.</p>
+  <p>Log in as <code>python</code> with the same SSH key as root:</p>
+<pre><code>ssh python@your-server-name</code></pre>
+  <p>or, logged in as root, switch to it:</p>
+<pre><code>su - python</code></pre>
+
+  <h2>Deploy your app</h2>
+  <p>As <code>python</code>, put your repository where the starter is and install its dependencies with uv:</p>
+<pre><code>rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; uv sync --frozen</code></pre>
+  <p>A repository with a <code>requirements.txt</code> instead of <code>uv.lock</code>: <code>uv venv &amp;&amp; uv pip install -r requirements.txt</code> in place of <code>uv sync --frozen</code>. Change <code>~/start.sh</code> if your app starts another way, then start it:</p>
+<pre><code>systemctl restart app</code></pre>
+  <p>A private repository: as <code>python</code>, make a key with <code>ssh-keygen -t ed25519</code>, then add <code>~/.ssh/id_ed25519.pub</code> to the repository as a read-only deploy key (on GitHub: Settings, Deploy keys; on GitLab: Settings, Repository, Deploy keys), and clone it with its SSH address.</p>
+
+  <h2>Update it</h2>
+<pre><code>cd ~/app &amp;&amp; git pull &amp;&amp; uv sync --frozen &amp;&amp; systemctl restart app</code></pre>
+  <p><code>systemctl restart app</code> stops your app and starts it on the new code: it is away while it starts again.</p>
+
+  <h2>Your own domain</h2>
+  <p>Point an A record for your domain to this server's IP address, then, as root:</p>
+<pre><code>rc domain add shop.example.com</code></pre>
+  <p>The proxy gets a certificate for it and sends its visitors to your app too.</p>
+
+  <h2>Logs</h2>
+  <p>As <code>python</code>, <code>journalctl -u app -f</code> follows your app's output; as root, <code>rc logs</code> does the same.</p>
+
+  <h2>Commands</h2>
+<pre><code>systemctl status app      your app's state (as python)
+systemctl restart app     restart your app (as python)
+journalctl -u app -f      follow your app's logs (as python)
+rc status                 this server, Python and your app (as root)
+rc restart                restart your app (as root)
+rc update                 update uv and this server's setup, never your app (as root)</code></pre>
+</main>
+</body>
+</html>
