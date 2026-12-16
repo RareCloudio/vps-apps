@@ -48,6 +48,13 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
+@test "vps-smoke takes --app python and runs its own check 28 by default" {
+  run_smoke --app python
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,28,7,8,9,10,11,12,13"* ]]
+  [[ "$output" == *"codeload answers"* ]]
+}
+
 @test "vps-smoke takes --app coolify and runs its own check 24 by default" {
   run_smoke --app coolify
   [ "$status" -eq 2 ]
@@ -55,29 +62,30 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 27 and refuses 28" {
-  run_smoke --app nodejs --checks 27
+@test "vps-smoke takes check numbers up to 28 and refuses 29" {
+  run_smoke --app python --checks 28
   [ "$status" -eq 2 ]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app nodejs --checks 28
+  run_smoke --app python --checks 29
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 27"* ]]
+  [[ "$output" == *"--checks takes numbers from 1 to 28"* ]]
 }
 
 @test "vps-smoke names postgresql, mariadb, valkey, nodejs and coolify in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
   [[ "$output" == *"24 coolify"* ]]
   [[ "$output" == *"25 mariadb"* ]]
   [[ "$output" == *"26 valkey"* ]]
   [[ "$output" == *"27 nodejs"* ]]
+  [[ "$output" == *"28 python"* ]]
 }
 
 @test "check 27 runs in the order after the other apps' checks, under its name and function" {
-  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 7 ' "$SMOKE"
+  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 ' "$SMOKE"
   grep -qE '27\) echo nodejs ;;' "$SMOKE"
   grep -qE '27\) echo check_27_nodejs ;;' "$SMOKE"
   grep -qE '^check_27_nodejs\(\) \{' "$SMOKE"
@@ -159,6 +167,139 @@ run_smoke() {
   grep -qF 'pm2 reload ~/ecosystem.config.cjs' <<<"$usage"
   refute_grep -qE 'pm2 start,|pm2 reload ecosystem' <<<"$usage"
   grep -qF 'rc restart moving it into its unit' <<<"$usage"
+}
+
+@test "check 28 runs after check 27, under its name and function" {
+  grep -qE '^ORDER=\(.* 27 28 7 ' "$SMOKE"
+  grep -qE '28\) echo python ;;' "$SMOKE"
+  grep -qE '28\) echo check_28_python ;;' "$SMOKE"
+  grep -qE '^check_28_python\(\) \{' "$SMOKE"
+}
+
+@test "check 28 proves 8000 closed from outside after every step, and runs the deploy flow as python with a second app" {
+  local body served
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  served="$(sed -n '/^py_served() {/,/^}/p' "$SMOKE")"
+  [ -n "$body" ] && [ -n "$served" ]
+  grep -qF 'detect_targets' <<<"$body"
+  grep -qxF '  unreachable 8000' <<<"$served"
+  # The page and the closed port at the start, after the deploy, the update, rc restart, rc update, a
+  # Docker restart and a reboot.
+  [ "$(grep -c 'py_served ' <<<"$body")" -ge 7 ]
+  grep -qF -- '--network bridge' <<<"$body"
+  grep -qF -- '--network web' <<<"$body"
+  # The customer's flow, as python over SSH with root's key, in a login shell, with an app of its own.
+  grep -qF '"python@$IP" "bash -l -s' "$SMOKE"
+  grep -qF 'cat >main.py' <<<"$body"
+  grep -qF 'git clone ~/e2e.git ~/app && cd ~/app && uv sync --frozen && systemctl restart app' <<<"$body"
+  grep -qF 'cd ~/app && git pull && uv sync --frozen && systemctl restart app' <<<"$body"
+  grep -qF "'rc restart'" <<<"$body"
+  grep -qF "'rc update'" <<<"$body"
+  grep -qF 'reboot_vps' <<<"$body"
+}
+
+@test "check 28 reads the host-app record as data, and checks python's user as the app does" {
+  local body
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  refute_grep -qE '(^|[;&|] *)(\.|source) +/etc/vps-apps/host-app' <<<"$body"
+  grep -qF "sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app" <<<"$body"
+  grep -qF 'LC_ALL=C sudo -n -l -U python' <<<"$body"
+  grep -qF 'shadow | disk | adm | kvm | libvirt | systemd-journal' <<<"$body"
+  grep -qF 'find /home/python' <<<"$body"
+}
+
+@test "check 28 proves the review's fixes on the server: uv's own Pythons only, unbuffered output, the forwarded scheme and address, the requirements.txt path twice, rc status from pyvenv.cfg" {
+  local body
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  grep -qF '/etc/uv/uv.toml' <<<"$body"
+  grep -qF 'python-preference = "only-managed"' <<<"$body"
+  grep -qF 'uv python find 3.12' <<<"$body"
+  grep -qF 'PYTHONUNBUFFERED=1' <<<"$body"
+  grep -qF 'lxd | incus-admin |' <<<"$body"
+  # The home: python's own, written by no one else.
+  grep -qF "stat -c '%u %a' /home/python" <<<"$body"
+  # The deployed app answers with the scheme and the client address it sees through the proxy.
+  grep -qF 'request.url.scheme' <<<"$body"
+  grep -qF '"scheme":"https"' <<<"$body"
+  grep -qF 'ipaddress.ip_network' <<<"$body"
+  # The requirements.txt deploy, its commands run a second time, and its update.
+  grep -qF 'rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt && systemctl restart app' <<<"$body"
+  grep -qF 'cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt' <<<"$body"
+  grep -qF 'cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app' <<<"$body"
+  grep -qF 'py_served e2e-deploy-4' <<<"$body"
+  # rc status prints the line uv writes (3.15) or a full version (3.15.3).
+  grep -qF '"^Python $line\(\.[0-9][^ ]*\)\? (/home/python/app/.venv), uv $uvv"' <<<"$body"
+}
+
+@test "check 28's deploy steps fail loudly: a repository whose HEAD is the pushed branch, each guide chain's status checked, and what it made" {
+  local body scripts chain
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/pscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  # Ubuntu's git names a new repository's branch master; the check pushes main.
+  grep -qF 'git init -q --bare -b main ~/e2e.git' <<<"$scripts"
+  refute_grep -qF 'git init -q --bare ~/e2e.git' <<<"$scripts"
+  grep -qF 'git -C ~/e2e.git rev-parse -q --verify HEAD' <<<"$scripts"
+  # set -e does not stop inside an && chain: every chain of the guide ends in its own check.
+  [ "$(grep -c '&& systemctl restart app' <<<"$scripts")" -eq 4 ]
+  while IFS= read -r chain; do
+    [[ "$chain" == *'&& systemctl restart app ||' ]] || { echo "unchecked: $chain"; return 1; }
+  done < <(grep '&& systemctl restart app' <<<"$scripts")
+  # The second run of the requirements.txt commands is checked too.
+  grep -qF 'cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt ||' <<<"$scripts"
+  # Then what each chain made: a checkout at the commit pushed.
+  local n
+  for n in 1 2 3 4; do
+    grep -qF "grep -q e2e-deploy-$n ~/app/main.py ||" <<<"$scripts" || { echo "deploy $n unchecked"; return 1; }
+  done
+  grep -qF '[ -f ~/app/uv.lock ] ||' <<<"$scripts"
+  grep -qF '[ -f ~/app/requirements.txt ] ||' <<<"$scripts"
+}
+
+@test "check 28 asks uv for Python 3.12 as python in its own login shell, not through root's runuser" {
+  local body scripts
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/pscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  grep -qF 'uv python find 3.12' <<<"$scripts"
+  refute_grep -qF 'runuser -u python -- env -i HOME=/home/python PATH=/usr/local/bin:/usr/bin:/bin uv python find' <<<"$body"
+}
+
+@test "check 28's row in the e2e README and its usage text name the review's additions" {
+  local usage row s
+  usage="$(sed -n '/^  28 python /,/^Default checks:/p' "$SMOKE" | tr -s ' \n' '  ')"
+  row="$(grep '^| 28 | python |' "$BATS_TEST_DIRNAME/e2e/README.md")"
+  [ -n "$usage" ] && [ -n "$row" ]
+  for s in '/etc/uv/uv.toml' 'PYTHONUNBUFFERED=1' 'requirements.txt' 'X-Forwarded'; do
+    grep -qF -- "$s" <<<"$usage" || { echo "usage lacks $s"; return 1; }
+    grep -qF -- "$s" <<<"$row" || { echo "README row lacks $s"; return 1; }
+  done
+  grep -qF 'uv python find 3.12' <<<"$row"
+  grep -qF 'incus-admin' <<<"$row"
+  grep -qF 'cd && rm -rf ~/app' <<<"$row"
+}
+
+@test "check 28 proves app.service's hardening in force, the polkit rule's refusals and the app's logs read by python" {
+  local body
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  grep -qF 'ProtectSystem=strict ProtectHome=tmpfs' <<<"$body"
+  grep -qF 'nsenter -t "$pid" -m ls -A /root' <<<"$body"
+  grep -qF 'nsenter -t "$pid" -m touch /etc/' <<<"$body"
+  grep -qF 'systemctl restart cron.service' <<<"$body"
+  grep -qF 'systemctl kill app.service' <<<"$body"
+  grep -qF 'journalctl -u app --no-pager' <<<"$body"
+  grep -qF 'user-$uid.journal' <<<"$body"
+  # rc update leaves the app, its .venv and start.sh as they are.
+  grep -qF 'py_app_sum' <<<"$body"
+  grep -qF '/home/python/start.sh' <<<"$(sed -n '/^py_app_sum() {/,/^}/p' "$SMOKE")"
+}
+
+@test "the usage text describes check 28 as it runs" {
+  local usage
+  usage="$(sed -n '/^  28 python /,/^Default checks:/p' "$SMOKE")"
+  [ -n "$usage" ]
+  grep -qF 'uv sync --frozen' <<<"$usage"
+  grep -qF 'systemctl restart app' <<<"$usage"
+  grep -qF 'journalctl -u app as python' <<<"$usage"
+  grep -qF 'a restart of another unit' <<<"$usage"
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,

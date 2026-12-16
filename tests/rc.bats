@@ -683,7 +683,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs ghrunner glrunner coolify; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs python ghrunner glrunner coolify; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -891,6 +891,10 @@ loads_app() {
 
 @test "rc takes APP=nodejs and loads its hooks" {
   loads_app nodejs
+}
+
+@test "rc takes APP=python and loads its hooks" {
+  loads_app python
 }
 
 @test "rc takes APP=ghrunner and loads its hooks" {

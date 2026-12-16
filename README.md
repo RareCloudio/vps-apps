@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js or Python server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
@@ -53,6 +53,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`mariadb`](#mariadb) | MariaDB 12.3, open on port 3306 over TLS only | User `admin` with a password generated on the server, shown on the server page |
 | [`valkey`](#valkey) | Valkey 9, for queues, caches and sessions, open on port 6379 over TLS only | User `app` with a password generated on the server, shown on the server page |
 | [`nodejs`](#nodejs) | Node.js 26 (the LTS line) and PM2, for your own app, deployed with `git pull` and served over HTTPS | No app login: SSH as `node`, with root's key |
+| [`python`](#python) | Python 3.15 (the current stable line) with uv, for your own app (FastAPI, Flask, Django or any other that serves HTTP), deployed with `git pull` and served over HTTPS | No app login: SSH as `python`, with root's key |
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
@@ -85,10 +86,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `ghrunner`, `glrunner` or `coolify` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `python`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker and Node.js apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker, Node.js and Python apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -624,6 +625,40 @@ Port 3000 is never open to the internet: the firewall lets in only the proxy's D
 
 PM2 runs only as `node`, from its systemd unit `pm2-node.service`, with its daily version check, which reports the server to PM2's makers, turned off. A PM2 that `node` started itself, outside the unit, keeps running: `rc status` says so, and `rc restart` or `rc update` moves it into the unit, with its list saved first. `rc status` and `rc logs` only read, and never stop or start PM2. `rc status` shows the Node.js and PM2 versions and PM2's list, and says when your app does not answer on port 3000, `rc restart` reloads every app PM2 runs, and `rc update` moves Node.js to the newest release of its major version and PM2 to the version this code pins, restarting PM2 on them when one changed (with the app list saved first). It never touches `/home/node/app` or `~/ecosystem.config.cjs`. The automatic security updates cover Ubuntu's own packages, so Node.js updates come with `rc update`. The server stays on the major version it was installed with: a new major version is a move of its own, as it can change how your app runs.
 
+### python
+
+A Python server for your own app (FastAPI, Flask, Django, or anything else that serves HTTP), run the way Python apps are run in production: your code in a folder, its dependencies in a virtual environment made by [uv](https://docs.astral.sh/uv/), systemd keeping it running and starting it again after a reboot, and `git pull` to update. Python itself is managed by uv for your app, on the current stable line, Python 3.15; Ubuntu's own `python3` is left as it is, and uv never uses it (`/etc/uv/uv.toml` sets `python-preference = "only-managed"`), so a repository pinned to another line, 3.12 say, gets uv's own build of it, with the headers native packages compile against. The proxy serves your app over HTTPS on the server's name and on every domain you add. A server with 1 vCPU, 1 GB of memory and 25 GB of disk is enough to start.
+
+Your app runs as the user `python`, from `/home/python/app`, as the systemd service `app`. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. Through the proxy, your app sees https and the visitor's IP address: the proxy sends them in `X-Forwarded-Proto` and `X-Forwarded-For`, and `~/start.sh` lets uvicorn trust them. The service starts it with `~/start.sh`, which runs `uvicorn main:app` from `~/app/.venv`; the file is yours, so put your own command there (it carries the gunicorn line for Django and Flask) and your environment variables. `python` has no password and no sudo. The install copies root's SSH keys to it, so `ssh python@<your host>` works with the key root logs in with, and root can `su - python`. Until you deploy, a starter app (FastAPI and Uvicorn) answers on your name with this guide. As `python`, the first deploy:
+
+```sh
+cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen
+```
+
+A repository with a `requirements.txt` instead of `uv.lock` uses `uv venv --allow-existing && uv pip install -r requirements.txt` in place of `uv sync --frozen`. Change `~/start.sh` if your app starts another way, then start it with `systemctl restart app`. Every update is:
+
+```sh
+cd ~/app && git pull && uv sync --frozen && systemctl restart app
+```
+
+With a `requirements.txt`, an update is:
+
+```sh
+cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app
+```
+
+`systemctl restart app` stops your app and starts it on the new code, so it is away while it starts again. `python` may start, stop and restart its own service, and no other, without sudo (a polkit rule in `/etc/polkit-1/rules.d/50-vps-apps-python.rules`). For a private repository, run `ssh-keygen -t ed25519` as `python` and add `~/.ssh/id_ed25519.pub` to the repository as a read-only deploy key. `journalctl -u app -f` follows your app's output as `python`, as does `rc logs` for root. A package that compiles native code needs build tools: `apt install build-essential` as root.
+
+The service is locked down: it runs as `python` with no way to gain privileges, sees the whole file system read-only except `/home/python` (and a `/tmp` of its own), does not see the other homes or `/root`, and leaves no core dumps. If your app crashes, systemd starts it again two seconds later. Settings of your own for the service go in a drop-in, `systemctl edit app` as root, which `rc update` leaves alone.
+
+Port 8000 is never open to the internet: the firewall lets in only the proxy's Docker network, on that network's own bridge, and the install checks it before it says ready. `rc port open 8000` is refused, as it would serve your app over plain HTTP. `rc domain add <domain>` serves your app on one more name, with a certificate of its own.
+
+uv comes from Astral's release on GitHub, at a version this code pins and checked against the checksum pinned beside it. `rc status` shows the Python of your app's `.venv`, uv's version and the service's state, `rc restart` restarts the service, and `rc update` moves uv to the version this code pins. It never touches `/home/python`: not your app, its `.venv`, `~/start.sh` or the Pythons uv installed. The automatic security updates cover Ubuntu's own packages, not the Python uv installed, so to move it to the newest release of its line, run this as `python`; the `.venv` and `rc status` follow it:
+
+```sh
+uv python upgrade 3.15 && cd ~/app && uv sync --frozen && systemctl restart app
+```
+
 ### ghrunner
 
 A GitHub Actions self-hosted runner. The runner is GitHub's own `actions/runner`, from its newest release, checked against the SHA-256 GitHub publishes for it, and runs on the server itself as the user `ghrunner`, which can use the server's Docker. Jobs that use `container:` and `services:` work as GitHub documents them.
@@ -698,6 +733,8 @@ rc domain add <domain>          serve the app on one more domain
 `rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL, MariaDB or Valkey server it waits for the server page and for the database to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
 On a Node.js server, `rc status` shows Node.js, PM2 and PM2's list, and whether your app answers on port 3000, `rc logs [app]` follows PM2's logs, `rc restart` reloads every app PM2 runs, and `rc update` updates Node.js within its major version and PM2, never your app.
+
+On a Python server, `rc status` shows the Python of your app's `.venv`, uv's version and the state of `app.service`, `rc logs` follows its journal, `rc restart` restarts it, and `rc update` moves uv to the version this code pins, never your app.
 
 On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there, and so does Coolify, whose domains are set in its dashboard.
 
