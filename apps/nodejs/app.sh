@@ -47,6 +47,10 @@
 # exposed marker.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# What this app calls that bin/rc does not load: apt_safe (lib/apt.sh), for rc update, and the host
+# app's plumbing. install.sh loads lib/apt.sh too; loading it again changes nothing.
+# shellcheck source=lib/apt.sh
+. "$VA_APP_DIR/../../lib/apt.sh"
 # shellcheck source=lib/host-app.sh
 . "$VA_APP_DIR/../../lib/host-app.sh"
 # The Node.js major version a new server gets: the Active LTS line (nodejs.org, December 2026).
@@ -486,20 +490,33 @@ app_logs() {
   fi
 }
 
+# nodejs_app_answers: something answers HTTP on 127.0.0.1:3000. Any code is an answer: the customer's
+# own app may answer / with a 404, or fail with a 500.
+nodejs_app_answers() {
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$VA_NODEJS_PORT/" 2>/dev/null)" || true
+  [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
+}
+
 # app_status: the Node.js and PM2 versions, then PM2's list from the daemon that runs. A read: it never
 # stops or starts PM2. A daemon outside PM2's unit (started over SSH) is named as such, with what it
 # means; rc restart moves it into the unit. With no daemon no pm2 command runs: it would start one.
+# Last, a line when nothing answers on the app's port, where the proxy sends visitors (the install's
+# "Status: ready" above stays the install's state).
 app_status() {
   local version
   version="$(node --version 2>/dev/null)" || version=unknown
   echo "Node.js $version (major $(nodejs_major)), PM2 $(nodejs_pm2_version)"
   if nodejs_pm2_stray; then
     echo "PM2 runs outside pm2-node.service (started over SSH): your app runs, but only what you saved with pm2 save comes back after a reboot. rc restart moves PM2 into its service."
-  elif ! nodejs_pm2_active; then
+    nodejs_pm2 list
+  elif nodejs_pm2_active; then
+    nodejs_pm2 list
+  else
     echo "PM2 is not running: systemctl status pm2-node.service says why, rc restart starts it"
-    return 0
   fi
-  nodejs_pm2 list
+  nodejs_app_answers || echo "Your app does not answer on 127.0.0.1:$VA_NODEJS_PORT, so visitors get an error: rc logs shows why"
+  return 0
 }
 
 # app_update_host: what this code keeps on the host, written again: the apt source and pin on the

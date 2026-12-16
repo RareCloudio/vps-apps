@@ -116,6 +116,25 @@ run_smoke() {
   grep -qF 'reboot_vps' <<<"$body"
 }
 
+@test "check 27's deploy steps fail loudly: a repository whose HEAD is the pushed branch, each guide chain's status checked, and what it made" {
+  local body scripts chain
+  body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/nscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  # Ubuntu's git names a new repository's branch master; the check pushes main.
+  grep -qF 'git init -q --bare -b main ~/e2e.git' <<<"$scripts"
+  refute_grep -qF 'git init -q --bare ~/e2e.git' <<<"$scripts"
+  grep -qF 'git -C ~/e2e.git rev-parse -q --verify HEAD' <<<"$scripts"
+  # set -e does not stop inside an && chain: every chain of the guide ends in its own check.
+  [ "$(grep -c 'pm2 save' <<<"$scripts")" -eq 2 ]
+  while IFS= read -r chain; do
+    [[ "$chain" == *'pm2 save ||' ]] || { echo "unchecked: $chain"; return 1; }
+  done < <(grep 'pm2 save' <<<"$scripts")
+  # Then what the chain made: a checkout with a package.json, at the commit pushed.
+  grep -qF '[ -f ~/app/package.json ] ||' <<<"$scripts"
+  grep -qF 'grep -q e2e-deploy-1 ~/app/index.html ||' <<<"$scripts"
+  grep -qF 'grep -q e2e-deploy-2 ~/app/index.html ||' <<<"$scripts"
+}
+
 @test "check 27 reads the host-app record as data, and checks node's sudo and groups as the app does" {
   local body
   body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
