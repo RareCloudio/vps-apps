@@ -30,6 +30,22 @@ for mode in http-only installing failed app; do
 done
 echo "all four Caddyfiles parse"
 
+# A host app (lib/host-app.sh): app mode serves the server's name and an added domain from the web
+# network's gateway.
+printf 'PORT=3000\nBRIDGE=br-0123456789ab\nSUBNET=172.18.0.0/16\nGATEWAY=172.18.0.1\n' >"$(p /etc/vps-apps/host-app)"
+printf 'shop.example.org\n' >"$(p /etc/vps-apps/domains)"
+set_site_mode app
+conf="$tmp/app-host"
+mkdir -p "$conf"
+cp "$(p /etc/vps-apps/caddy/Caddyfile)" "$conf/Caddyfile"
+chmod 0755 "$conf"
+grep -qxF $'\treverse_proxy 172.18.0.1:3000' "$conf/Caddyfile"
+echo "adapting the app mode Caddyfile of a host app"
+docker run --rm --entrypoint caddy -v "$conf:/etc/caddy:ro" "$VA_CADDY_IMAGE_REF" \
+  adapt --adapter caddyfile --config /etc/caddy/Caddyfile >/dev/null
+rm -f "$(p /etc/vps-apps/host-app)" "$(p /etc/vps-apps/domains)"
+echo "the host app's Caddyfile parses"
+
 well="$tmp/public/.well-known"
 mkdir -p "$well"
 chmod 0755 "$tmp/public" "$well"

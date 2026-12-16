@@ -16,7 +16,10 @@ rc_status() {
     command -v docker >/dev/null 2>&1; then
     echo
     rc_load_app
-    rc_compose ps
+    # An app that runs on the host has no containers of its own to list.
+    if rc_has_stack; then
+      rc_compose ps
+    fi
     # What the app itself has to say (app_status, optional): PostgreSQL's certificate. Its failure
     # does not fail rc status.
     if declare -F app_status >/dev/null; then

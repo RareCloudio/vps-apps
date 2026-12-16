@@ -65,6 +65,8 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # does not wait on apt, and it is how the runner picks up a patched library.
 # vps-apps-auth.service, the server page's password check, is restarted as usual too: it picks up a
 # patched libcrypt or Python, and a restart only forgets the locks on wrong passwords.
+# pm2-node.service, PM2 for the nodejs app's user node, is restarted as usual too: it brings back
+# the apps saved with pm2 save, as a reboot does, and it is how Node.js picks up a patched C library.
 CONF
 }
 
@@ -96,6 +98,12 @@ UNITS=(
   "vps-apps-docker-user.service 1"
   "vps-apps-nft.service 1"
   "vps-apps-ipv6-onlink.service 1"
+  # The host app's sync (lib/host-app.sh): a oneshot of the same kind, on a timer.
+  "vps-apps-host-app.service 1"
+  # PM2 for the nodejs app's user node: restarted as usual, as a reboot would. It brings back the
+  # apps saved with pm2 save, which the guide ends every deploy with, and a restart is how Node.js
+  # picks up a patched C library.
+  "pm2-node.service 1"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart
@@ -219,9 +227,11 @@ recipe_copy_ok() {
   for entry in "${UNITS[@]}"; do known+="${entry% *}"$'\n'; done
   # vps-apps-$app-register.service is written for both runner apps.
   # The unit files shipped in base/files count too, so a unit installed only through a loop over
-  # those files (base/50-firewall.sh) cannot be missed.
+  # those files (base/50-firewall.sh) cannot be missed. A unit of another name counts by the path the
+  # code writes it to (pm2-node.service).
   found="$(cd "$ROOT_DIR" && {
     grep -rhoE --exclude=needrestart-vps-apps.conf --exclude='*.md' 'vps-apps-[A-Za-z0-9$_-]+\.service' install.sh lib base apps bin recipe
+    grep -rhoE --exclude='*.md' '/etc/systemd/system/[A-Za-z0-9_-]+\.service' install.sh lib base apps bin recipe | sed 's#.*/##'
     for f in base/files/vps-apps-*.service; do basename "$f"; done
   } |
     sed 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' |

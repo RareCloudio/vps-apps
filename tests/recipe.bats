@@ -368,10 +368,10 @@ refs_body() {
 @test "render-recipe names every app when --app is unknown, and takes --mode with n8n only" {
   run "$RENDER" --app foo --version "$SHA"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"--app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"--app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|ghrunner|glrunner|coolify>"* ]]
   local app
-  for app in docker nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey ghrunner glrunner coolify; do
+  for app in docker nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs ghrunner glrunner coolify; do
     run "$RENDER" --app "$app" --mode pro --version "$SHA"
     [ "$status" -eq 2 ]
     [[ "$output" == *"--mode is only valid with --app n8n"* ]]
@@ -431,6 +431,10 @@ renders_and_installs() {
 
 @test "a valkey recipe renders and its bootstrap runs install.sh --app valkey" {
   renders_and_installs valkey
+}
+
+@test "a nodejs recipe renders and its bootstrap runs install.sh --app nodejs" {
+  renders_and_installs nodejs
 }
 
 @test "a ghrunner recipe renders and its bootstrap runs install.sh --app ghrunner" {

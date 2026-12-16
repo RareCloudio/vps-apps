@@ -85,6 +85,20 @@ elif [ "$app" = valkey ]; then
   else
     echo "  Valkey password: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   fi
+# A Node.js server has no login of its own: the customer deploys over SSH. The guide is the starter
+# page's, here too, so it stays once the customer's app replaces the starter.
+elif [ "$app" = nodejs ]; then
+  echo "  Your app runs as the user node from /home/node/app, kept running by PM2 with ~/ecosystem.config.cjs"
+  echo "  (npm start in ~/app). Your app must listen on PORT (3000) on all interfaces (0.0.0.0), not only on 127.0.0.1,"
+  echo "  because the proxy reaches it from its container; with Fastify: listen({ port: process.env.PORT, host: '0.0.0.0' })."
+  echo "  Log in as node with root's SSH key (ssh node@<this server>), or su - node as root. Then:"
+  echo "    First deploy:"
+  echo "      cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save"
+  echo "    Update (pm2 reload restarts your app: a second or so):"
+  echo "      cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save"
+  echo "    A private repository: ssh-keygen -t ed25519 as node, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
+  echo "    Logs: pm2 logs (as node), rc logs (as root), files in /home/node/.pm2/logs"
+  echo "  Your own domain, as root: rc domain add <domain>"
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
 elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
   echo "  Login: the server's root password, the one root uses over SSH."

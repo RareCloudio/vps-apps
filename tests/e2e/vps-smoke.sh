@@ -4,7 +4,7 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|ghrunner|glrunner|coolify> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
 #   For ghrunner, glrunner, qdrant, postgresql, mariadb and valkey, --root-password-file is the test server's
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|ghrunner|glrunner|coolify>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -84,11 +84,20 @@ checks:
                    take the server over refused, an EVAL, a key kept across rc restart; a new password
                    from the page (the old one refused), rc valkey, the passwords in no log, 6379 open
                    (valkey only)
+  27 nodejs         the starter over HTTPS, 3000 closed from the internet and from Docker's default
+                   network and open to the web network only, Node.js on its major from NodeSource,
+                   PM2 at its version run by node in its own unit, the user node locked and without
+                   sudo, root's keys copied; the deploy guide as node over SSH (git clone, npm ci,
+                   npm run build, pm2 startOrReload ~/ecosystem.config.cjs, pm2 save, then git pull,
+                   npm ci, pm2 reload ~/ecosystem.config.cjs), rc status, rc logs, rc restart; PM2
+                   started by node outside its unit, rc status reporting it and leaving it,
+                   rc restart moving it into its unit; rc update (the app untouched), then a Docker
+                   restart and a reboot with the app still served (nodejs only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, ghrunner, glrunner
-and coolify 1 2 3, their own check (14 to 26), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner
+and coolify 1 2 3, their own check (14 to 27), then 7 8 9 10 11 12 13. Check 6 is never a default (it
 installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
-15 16 17 18 19 20 21 22 23 24 25 26 7 8 10 12 13 9 11.
+15 16 17 18 19 20 21 22 23 24 25 26 27 7 8 10 12 13 9 11.
 Checks 19, 20, 22, 23, 25 and 26 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
@@ -129,10 +138,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | ghrunner | glrunner | coolify) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | ghrunner | glrunner | coolify) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, mariadb, valkey, ghrunner, glrunner or coolify" >&2
+      "qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner or coolify" >&2
     usage
     ;;
 esac
@@ -151,7 +160,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -166,6 +175,7 @@ if [ -z "$CHECKS" ]; then
     postgresql) CHECKS="1,2,3,23,7,8,9,10,11,12,13" ;;
     mariadb) CHECKS="1,2,3,25,7,8,9,10,11,12,13" ;;
     valkey) CHECKS="1,2,3,26,7,8,9,10,11,12,13" ;;
+    nodejs) CHECKS="1,2,3,27,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
     coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
@@ -174,7 +184,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-6])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 26" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-7])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 27" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -423,6 +433,7 @@ app_health_path() {
     qdrant | ghrunner | glrunner) echo /healthz ;;
     postgresql | mariadb | valkey) echo /_server/healthz ;;
     coolify) echo /api/health ;;
+    nodejs) echo / ;;
   esac
 }
 
@@ -446,6 +457,7 @@ app_health_ok() {
     openwebui) jq -e '.status == true' <<<"$out" ;;
     qdrant) grep -q 'healthz check passed' <<<"$out" ;;
     coolify) [ "$out" = OK ] ;;
+    nodejs) grep -q 'Your Node.js server is ready' <<<"$out" ;;
     *) false ;;
   esac >/dev/null 2>&1
 }
@@ -1283,6 +1295,17 @@ check_7_domain() {
     vcmd 'test ! -e /etc/vps-apps/domains' >/dev/null 2>&1 || { fail "/etc/vps-apps/domains was created although rc refused"; return 1; }
     retry 120 5 app_health_ok "$HOST" || { fail "the primary name https://$HOST/ stopped serving Coolify"; return 1; }
     NOTE="refusal as designed"
+    return 0
+  fi
+  if [ "$APP" = nodejs ]; then
+    # No container carries the site: the base Caddyfile's block names the server's name and every
+    # added domain (base/60-proxy.sh).
+    vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
+    vcmd "grep -qxF $domain /etc/vps-apps/domains" >/dev/null 2>&1 || { fail "$domain is not in /etc/vps-apps/domains"; return 1; }
+    retry 300 5 app_health_ok "$domain" || { fail "https://$domain/ does not show the Node.js app"; return 1; }
+    vcmd "grep -qxF '$HOST, $domain {' /etc/vps-apps/caddy/Caddyfile" >/dev/null 2>&1 ||
+      { fail "the proxy's site block does not name $HOST and $domain"; return 1; }
+    retry 120 5 app_health_ok "$HOST" || { fail "the primary name https://$HOST/ stopped serving the app"; return 1; }
     return 0
   fi
   if [ "$APP" != n8n ]; then
@@ -3401,6 +3424,182 @@ EOF
   NOTE="$(grep -m1 '^Coolify ' <<<"$out"), after rc restart and rc update"
 }
 
+# --- nodejs ------------------------------------------------------------------------------------
+
+# nscript: the script on stdin, run by bash as node in a login shell (as the customer's own
+# SSH session: /etc/profile.d applies), over SSH with the same key as root: the install copied root's
+# keys to node.
+nscript() { timeout 600 "$SSH_BIN" "${SSH_OPTS[@]}" "node@$IP" "bash -l -s"; }
+
+# nj_app_sum: a checksum of every file under /home/node/app (node_modules aside), from the server.
+nj_app_sum() {
+  vcmd 'cd /home/node/app && find . -path ./node_modules -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum' |
+    tr -d '\r\n'
+}
+
+# nj_served <text>: https://$HOST/ shows the text over a valid certificate, and 3000 stays closed to
+# every target.
+nj_served() {
+  retry 300 5 https_has "https://$HOST/" "$1" || { REASON="https://$HOST/ does not show '$1'"; return 1; }
+  unreachable 3000
+}
+
+check_27_nodejs() {
+  local r out major pm2v before after
+  [ "$APP" = nodejs ] || { fail "needs --app nodejs"; return 1; }
+  ensure_ready || return 1
+  detect_targets || { fail "$REASON"; return 1; }
+  major="$(sed -n 's/^VA_NODEJS_MAJOR=//p' "$ROOT/apps/nodejs/app.sh")"
+  pm2v="$(sed -n 's/^VA_NODEJS_PM2_VERSION=//p' "$ROOT/apps/nodejs/app.sh")"
+  say "nodejs: the starter over HTTPS, 3000 closed from outside"
+  nj_served 'Your Node.js server is ready' || { fail "$REASON"; return 1; }
+
+  say "nodejs: Node.js $major, PM2 $pm2v, the user node, PM2's unit and the firewall rule on the server"
+  r="$(vscript "$major" "$pm2v" <<'EOF' 2>&1
+major="$1" pm2v="$2"
+v="$(node --version)"
+[[ "$v" =~ ^v$major\. ]] || { echo "node is $v, not of the major $major"; exit 1; }
+grep -qxF "NODE_MAJOR=$major" /opt/vps-apps-data/nodejs/.env || { echo "the .env does not record the major"; exit 1; }
+grep -qxF 'Signed-By: /etc/apt/keyrings/nodesource.asc' /etc/apt/sources.list.d/nodesource.sources || { echo "the apt source is not signed-by"; exit 1; }
+apt-cache policy nodejs | grep -qF "deb.nodesource.com/node_$major.x" || { echo "nodejs does not come from NodeSource's node_$major.x"; exit 1; }
+[ "$(jq -r .version "$(npm root --global)/pm2/package.json")" = "$pm2v" ] || { echo "PM2 is not at $pm2v"; exit 1; }
+command -v git >/dev/null || { echo "git is not installed"; exit 1; }
+[ "$(passwd -S node | awk '{print $2}')" = L ] || { echo "the user node's password is not locked"; exit 1; }
+for g in $(id -nG node); do case "$g" in root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | kvm | libvirt) echo "node is in $g"; exit 1 ;; esac; done
+LC_ALL=C sudo -n -l -U node 2>&1 | grep -q 'is not allowed to run sudo' || { echo "node may run sudo"; exit 1; }
+k=/home/node/.ssh/authorized_keys
+cmp -s "$k" /root/.ssh/authorized_keys || { echo "node's keys are not root's"; exit 1; }
+[ "$(stat -c '%a %U' "$k")" = "600 node" ] || { echo "node's keys are $(stat -c '%a %U' "$k")"; exit 1; }
+# Everything in node's home is node's: root wrote nothing there itself.
+o="$(find /home/node -xdev ! -user node -printf '%p ' 2>/dev/null)"
+[ -z "$o" ] || { echo "not node's in /home/node: $o"; exit 1; }
+e=/home/node/ecosystem.config.cjs
+[ "$(stat -c '%a %U' "$e")" = "644 node" ] || { echo "$e is $(stat -c '%a %U' "$e" 2>&1)"; exit 1; }
+grep -qF "args: 'start'" "$e" || { echo "$e does not run npm start"; exit 1; }
+[ ! -e /home/node/app/ecosystem.config.cjs ] || { echo "the starter carries its own ecosystem file"; exit 1; }
+u=/etc/systemd/system/pm2-node.service
+grep -qx 'LimitNOFILE=65536' "$u" && grep -qx 'LimitCORE=0' "$u" && ! grep -q 'LimitNPROC' "$u" || { echo "PM2's unit limits are not the ones written"; exit 1; }
+[ "$(systemctl show -p LimitNOFILE --value pm2-node.service)" = 65536 ] || { echo "PM2's unit runs with another open-file limit"; exit 1; }
+grep -qx $'\tsu node node' /etc/logrotate.d/vps-apps-pm2 || { echo "PM2's logs are not rotated as node"; exit 1; }
+logrotate -d /etc/logrotate.d/vps-apps-pm2 >/dev/null 2>&1 || { echo "logrotate refuses /etc/logrotate.d/vps-apps-pm2"; exit 1; }
+apt-cache policy nodejs | awk '/Candidate:/ { print $2 }' | grep -q "^$major\." || { echo "apt's candidate nodejs is not of the major $major"; exit 1; }
+systemctl is-active --quiet pm2-node.service || { echo "pm2-node.service is not active"; exit 1; }
+systemctl is-enabled --quiet pm2-node.service || { echo "pm2-node.service is not enabled"; exit 1; }
+systemctl is-active --quiet vps-apps-host-app.timer || { echo "vps-apps-host-app.timer is not active"; exit 1; }
+pid="$(cat /home/node/.pm2/pm2.pid)"
+[ "$(ps -o user= -p "$pid" | tr -d ' ')" = node ] || { echo "the PM2 daemon does not run as node"; exit 1; }
+grep -q 'pm2-node.service' "/proc/$pid/cgroup" || { echo "the PM2 daemon is not in pm2-node.service"; exit 1; }
+tr '\0' '\n' <"/proc/$pid/environ" | grep -qx PM2_DISABLE_VERSION_CHECK=true || { echo "the PM2 daemon checks for new versions"; exit 1; }
+! pgrep -u root -f 'PM2 v' >/dev/null || { echo "a PM2 daemon runs as root"; exit 1; }
+[ -f /home/node/.pm2/touch ] || { echo "no PM2 touch file"; exit 1; }
+curl -fsS -o /dev/null --max-time 10 http://127.0.0.1:3000/ || { echo "nothing answers on 127.0.0.1:3000"; exit 1; }
+l="$(nft list chain inet vps_apps input | grep 'dport' | grep -w 3000)"
+[ "$(printf '%s\n' "$l" | grep -c .)" = 1 ] || { echo "the input chain has $(printf '%s\n' "$l" | grep -c .) rules on 3000"; exit 1; }
+# The record, read as data: never run.
+BRIDGE="$(sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app)"
+SUBNET="$(sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app)"
+GATEWAY="$(sed -n 's/^GATEWAY=//p' /etc/vps-apps/host-app)"
+printf '%s\n' "$l" | grep -qF "iifname \"$BRIDGE\" ip saddr $SUBNET tcp dport 3000 accept" || { echo "the rule on 3000 is: $l"; exit 1; }
+# The proxy's network reaches the app on its gateway; Docker's default network does not.
+img="$(sed -n 's/^CADDY_IMAGE=//p' /opt/vps-apps-data/proxy/.env)"
+docker run --rm --network web --entrypoint wget "$img" -q -T 10 -O /dev/null "http://$GATEWAY:3000/" ||
+  { echo "a container on the web network cannot reach $GATEWAY:3000"; exit 1; }
+d="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+if docker run --rm --network bridge --entrypoint wget "$img" -q -T 10 -O /dev/null "http://$d:3000/" 2>/dev/null; then
+  echo "a container on Docker's default network reaches $d:3000"; exit 1
+fi
+echo "ok $v"
+EOF
+  )" || { fail "on the server: $(printf '%s' "$r" | tail -n 2 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  case "$r" in *"ok v"*) ;; *) fail "unexpected answer from the server: $r"; return 1 ;; esac
+
+  say "nodejs: the deploy guide's first deploy as node, word for word, from a repository"
+  r="$(nscript <<'EOF' 2>&1
+set -e
+[ "${PM2_DISABLE_VERSION_CHECK:-}" = true ] || { echo "node's login shell has no PM2_DISABLE_VERSION_CHECK"; exit 1; }
+rm -rf ~/e2e-src ~/e2e.git
+# -b main: Ubuntu's git names a new repository's branch master, and the push below is main; a HEAD
+# on a branch that does not exist makes git clone check out nothing.
+git init -q --bare -b main ~/e2e.git
+cp -r ~/app ~/e2e-src
+cd ~/e2e-src
+git init -q -b main
+git config user.email e2e@example.com
+git config user.name e2e
+sed -i 's#</main>#<p>e2e-deploy-1</p></main>#' index.html
+git add -A
+git commit -qm one
+git push -q ~/e2e.git main
+git -C ~/e2e.git rev-parse -q --verify HEAD >/dev/null || { echo "~/e2e.git has no branch at HEAD"; exit 1; }
+# set -e does not stop inside an && chain: the chain's own status is checked, then what it made.
+cd && rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save ||
+  { echo "the guide's first deploy failed (exit $?)"; exit 1; }
+[ -f ~/app/package.json ] || { echo "~/app has no package.json after git clone"; exit 1; }
+grep -q e2e-deploy-1 ~/app/index.html || { echo "~/app is not the pushed commit"; exit 1; }
+echo deployed
+EOF
+  )" || { fail "the first deploy as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  nj_served e2e-deploy-1 || { fail "after the first deploy: $REASON"; return 1; }
+
+  say "nodejs: the deploy guide's update as node, word for word"
+  r="$(nscript <<'EOF' 2>&1
+set -e
+cd ~/e2e-src
+sed -i 's/e2e-deploy-1/e2e-deploy-2/' index.html
+git commit -qam two
+git push -q ~/e2e.git main
+cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save ||
+  { echo "the guide's update failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-2 ~/app/index.html || { echo "~/app did not pull the new commit"; exit 1; }
+echo updated
+EOF
+  )" || { fail "the update as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after pm2 reload: $REASON"; return 1; }
+
+  say "nodejs: rc status, rc logs, rc restart"
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed: $out"; return 1; }
+  { grep -q "^Node.js v$major\..* (major $major), PM2 $pm2v" <<<"$out" && grep -q 'online' <<<"$out"; } ||
+    { fail "rc status does not show Node.js, PM2 and the app online"; return 1; }
+  out="$(vcmd 'timeout 20 rc logs </dev/null' 2>&1 | tr -d '\r' || true)"
+  grep -q 'listening on port 3000' <<<"$out" || { fail "rc logs does not show the app's output"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
+
+  say "nodejs: PM2 started by node outside its unit: rc status reports it and leaves it, rc restart moves it into the unit"
+  vcmd 'systemctl stop pm2-node.service' >/dev/null 2>&1 || { fail "systemctl stop pm2-node.service failed"; return 1; }
+  r="$(nscript <<'EOF' 2>&1
+pm2 resurrect >/dev/null && echo resurrected
+EOF
+  )"
+  case "$r" in *resurrected*) ;; *) fail "pm2 resurrect as node failed: $(tail -n 2 <<<"$r" | tr -d '\r')"; return 1 ;; esac
+  before="$(vcmd 'cat /home/node/.pm2/pm2.pid' 2>/dev/null | tr -d '\r')"
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed with PM2 outside its unit: $out"; return 1; }
+  { grep -q 'outside pm2-node.service' <<<"$out" && grep -q 'online' <<<"$out"; } ||
+    { fail "rc status does not say PM2 runs outside its unit with the app online: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd "! systemctl is-active --quiet pm2-node.service && [ \"\$(cat /home/node/.pm2/pm2.pid)\" = '$before' ] && kill -0 '$before'" >/dev/null 2>&1 ||
+    { fail "rc status stopped or started PM2: it must only read"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed with PM2 outside its unit: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd 'systemctl is-active --quiet pm2-node.service && grep -q pm2-node.service "/proc/$(cat /home/node/.pm2/pm2.pid)/cgroup" && [ "$(pgrep -u node -fc "^PM2 v[0-9.]+: God Daemon")" = 1 ]' >/dev/null 2>&1 ||
+    { fail "after rc restart the PM2 daemon is not the one in pm2-node.service"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
+
+  say "nodejs: rc update leaves /home/node/app as it is"
+  before="$(nj_app_sum)"
+  out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
+  after="$(nj_app_sum)"
+  { [ -n "$before" ] && [ "$before" = "$after" ]; } || { fail "rc update changed /home/node/app"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after rc update: $REASON"; return 1; }
+
+  say "nodejs: a Docker restart, then a reboot: the app still served, 3000 still closed"
+  vcmd_t 300 'systemctl restart docker' >/dev/null 2>&1 || { fail "systemctl restart docker failed"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after a Docker restart: $REASON"; return 1; }
+  reboot_vps || { fail "${REASON:-the VPS did not come back after the reboot}"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
+  vcmd '[ "$(ps -o user= -p "$(cat /home/node/.pm2/pm2.pid)" | tr -d " ")" = node ]' >/dev/null 2>&1 ||
+    { fail "after the reboot the PM2 daemon does not run as node"; return 1; }
+  NOTE="$(grep -m1 '^Node.js ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and reloaded as node"
+}
+
 name_of() {
   case "$1" in
     1) echo install ;; 2) echo status ;; 3) echo https ;; 4) echo n8n ;; 5) echo docker ;;
@@ -3408,7 +3607,7 @@ name_of() {
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
     21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
-    25) echo mariadb ;; 26) echo valkey ;;
+    25) echo mariadb ;; 26) echo valkey ;; 27) echo nodejs ;;
   esac
 }
 func_of() {
@@ -3421,6 +3620,7 @@ func_of() {
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
     24) echo check_24_coolify ;; 25) echo check_25_mariadb ;; 26) echo check_26_valkey ;;
+    27) echo check_27_nodejs ;;
   esac
 }
 

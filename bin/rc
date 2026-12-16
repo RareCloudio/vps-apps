@@ -51,7 +51,7 @@ rc_load_env() {
     echo "rc: $(p /etc/vps-apps/app.env) is missing, no app is installed on this server" >&2
     exit 1
   fi
-  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | ghrunner | glrunner | coolify) ;; *)
+  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | ghrunner | glrunner | coolify) ;; *)
     echo "rc: $VA_ENV_FILE has no valid APP" >&2
     exit 1
     ;;
@@ -92,6 +92,12 @@ rc_load_app() {
 # the app names and its .env under /opt/vps-apps-data/<app>/.
 rc_compose() {
   compose_run "$(p "/opt/vps-apps-data/$VA_APP/.env")" "$@" || exit 1
+}
+
+# rc_has_stack: the installed app names a compose file. An app that runs on the host (nodejs,
+# lib/host-app.sh) names none, and rc leaves compose out for it.
+rc_has_stack() {
+  [ -n "$(app_compose_files)" ]
 }
 
 # rc_require_serving: the app answers on its own domain (site mode app); before that there is

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your Node.js server is ready</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #f4f6fb; color: #0b1120; margin: 0; }
+  main { max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+  h1 { color: #8b5cf6; }
+  h2 { margin-top: 2rem; }
+  pre { background: #fff; border: 1px solid #e2e5ee; border-radius: 8px; padding: 1rem; overflow-x: auto; }
+  code { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Your Node.js server is ready</h1>
+  <p>Node.js (the current LTS line) and PM2 are installed, PM2 keeps your app running and starts it again after a reboot, a reverse proxy serves this name over HTTPS, and the firewall is on. This page is a small starter app; deploy your own in its place.</p>
+
+  <h2>Where your app lives</h2>
+  <p>Your app runs as the user <code>node</code>, from <code>/home/node/app</code>. Your app must listen on PORT (3000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container: read the port from <code>process.env.PORT</code>, and with Fastify, for example, <code>listen({ port: process.env.PORT, host: '0.0.0.0' })</code>. The proxy sends this name's visitors there. Port 3000 is not open to the internet, only to the proxy.</p>
+  <p>PM2 runs it with <code>~/ecosystem.config.cjs</code>, which starts <code>npm start</code> in <code>~/app</code>: any app whose <code>package.json</code> has a <code>start</code> script runs as it is. The file is yours: add your own environment variables there.</p>
+  <p>Log in as <code>node</code> with the same SSH key as root:</p>
+<pre><code>ssh node@your-server-name</code></pre>
+  <p>or, logged in as root, switch to it:</p>
+<pre><code>su - node</code></pre>
+
+  <h2>Deploy your app</h2>
+  <p>As <code>node</code>, put your repository where the starter is, install its dependencies, build it if it has a build script, and start it:</p>
+<pre><code>cd &amp;&amp; rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; npm ci &amp;&amp; npm run build --if-present &amp;&amp; pm2 startOrReload ~/ecosystem.config.cjs --update-env &amp;&amp; pm2 save</code></pre>
+  <p><code>pm2 save</code> keeps the list of apps for the next boot.</p>
+  <p>A private repository: as <code>node</code>, make a key with <code>ssh-keygen -t ed25519</code>, then add <code>~/.ssh/id_ed25519.pub</code> to the repository as a read-only deploy key (on GitHub: Settings, Deploy keys; on GitLab: Settings, Repository, Deploy keys), and clone it with its SSH address.</p>
+
+  <h2>Update it</h2>
+<pre><code>cd ~/app &amp;&amp; git pull &amp;&amp; npm ci &amp;&amp; npm run build --if-present &amp;&amp; pm2 reload ~/ecosystem.config.cjs --update-env &amp;&amp; pm2 save</code></pre>
+  <p><code>pm2 reload</code> restarts your app on the new code: it is away for a second or so while it starts again.</p>
+
+  <h2>Your own domain</h2>
+  <p>Point an A record for your domain to this server's IP address, then, as root:</p>
+<pre><code>rc domain add shop.example.com</code></pre>
+  <p>The proxy gets a certificate for it and sends its visitors to your app too.</p>
+
+  <h2>Logs</h2>
+  <p>As <code>node</code>, <code>pm2 logs</code> follows your app's output; as root, <code>rc logs</code> does the same. The files are in <code>/home/node/.pm2/logs</code>, turned over daily.</p>
+
+  <h2>Commands</h2>
+<pre><code>pm2 list                  your apps and their state (as node)
+pm2 logs                  follow your app's logs (as node)
+rc status                 this server, Node.js and your apps (as root)
+rc restart                restart every app (as root)
+rc update                 update Node.js within its LTS line, and PM2 (as root)</code></pre>
+</main>
+</body>
+</html>

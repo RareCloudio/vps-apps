@@ -79,12 +79,19 @@ fw_ssh_ports() {
   } | sort -un
 }
 
-# render_nft <open-ports-file>: print the nftables file. Fails when the template cannot be read.
+# render_nft <open-ports-file>: print the nftables file. Fails when the template cannot be read, or
+# when a host app is recorded (/etc/vps-apps/host-app, see lib/host-app.sh) and its record is not of
+# its shape. A host app's port is accepted only on the web network's bridge and from that network's
+# subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed source).
 render_nft() {
-  local line entry port rules="" ssh_rules="" tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
+  local line entry port rules="" ssh_rules="" host_rule="" tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
   if [ ! -r "$tmpl" ]; then
     echo "firewall: cannot read $tmpl" >&2
     return 1
+  fi
+  if [ -e "$(host_app_file)" ]; then
+    host_app_read || return 1
+    host_rule="    iifname \"$HOST_APP_BRIDGE\" ip saddr $HOST_APP_SUBNET tcp dport $HOST_APP_PORT accept"
   fi
   while IFS= read -r entry; do
     rules+="    ${entry#*/} dport ${entry%/*} accept"$'\n'
@@ -103,6 +110,10 @@ render_nft() {
     elif [ "$line" = "@OPEN_PORT_RULES@" ]; then
       if [ -n "$rules" ]; then
         printf '%s\n' "$rules"
+      fi
+    elif [ "$line" = "@HOST_APP_RULES@" ]; then
+      if [ -n "$host_rule" ]; then
+        printf '%s\n' "$host_rule"
       fi
     else
       printf '%s\n' "$line"

@@ -1,0 +1,9 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The starter app of a new Node.js server",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

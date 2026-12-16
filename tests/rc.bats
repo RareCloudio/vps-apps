@@ -178,6 +178,41 @@ APP
   [ ! -e "$STUB_TMP/hook.log" ]
 }
 
+# An app that runs on the host (nodejs, lib/host-app.sh) names no compose file: rc status and rc
+# update leave compose out for it, and still do the rest.
+host_app_stub() {
+  cat >"$APPDIR/app.sh" <<'APP'
+app_compose_files() { :; }
+app_domain_added() { :; }
+app_status() { echo "Node.js v26.15.0 (major 26), PM2 7.1.4"; }
+app_self_update() { echo self-update >>"$STUB_TMP/hook.log"; echo "Node.js v26.15.0 and PM2 7.1.4 are up to date"; }
+APP
+  printf 'NODE_MAJOR=26\n' >"$DATA/.env"
+}
+
+@test "rc status on an app with no compose file prints the app's own lines and runs no compose for it" {
+  host_app_stub
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Status: ready"* ]]
+  [[ "$output" == *"Node.js v26.15.0 (major 26), PM2 7.1.4"* ]]
+  [[ "$output" != *"names no compose file"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ] || refute_grep -q '^compose ' "$STUB_TMP/docker.log"
+}
+
+@test "rc update on an app with no compose file updates the proxy and runs the app's own update" {
+  host_app_stub
+  printf 'CADDY_IMAGE=x@%s\nCADDY_IMAGE_REF=lucaslorentz/caddy-docker-proxy:2.13.1-alpine\n' "$ZEROS" >"$PROXY/.env"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "${lines[-1]}" = updated ]
+  [[ "$output" == *"are up to date"* ]]
+  [ "$(cat "$STUB_TMP/hook.log")" = self-update ]
+  [ "$(cat "$DATA/.env")" = NODE_MAJOR=26 ]
+  grep -qE "^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$" "$STUB_TMP/docker.log"
+  [ "$(grep -c '^compose ' "$STUB_TMP/docker.log")" = "$(grep -c '^compose -f .*/proxy/compose\.yml ' "$STUB_TMP/docker.log")" ]
+}
+
 @test "rc update still brings the base proxy up for an app whose app_own_proxy says no" {
   cat >>"$APPDIR/app.sh" <<'APP'
 app_own_proxy() { return 1; }
@@ -648,7 +683,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey ghrunner glrunner coolify; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs ghrunner glrunner coolify; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -852,6 +887,10 @@ loads_app() {
 
 @test "rc takes APP=valkey and loads its hooks" {
   loads_app valkey
+}
+
+@test "rc takes APP=nodejs and loads its hooks" {
+  loads_app nodejs
 }
 
 @test "rc takes APP=ghrunner and loads its hooks" {

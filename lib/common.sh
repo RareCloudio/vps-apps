@@ -74,3 +74,49 @@ valid_ipv4() {
   local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
   [[ "$1" =~ ^${octet}(\.${octet}){3}$ ]]
 }
+
+# host_app_file: the path of the host app's record. A host app runs on the server itself, not in a
+# container (nodejs), and lib/host-app.sh writes this file: the app's port and the web network the
+# proxy reaches it from. base/50-firewall.sh renders its one firewall rule from it, base/60-proxy.sh
+# its site block.
+host_app_file() {
+  p /etc/vps-apps/host-app
+}
+
+# host_app_valid <port> <bridge> <subnet> <gateway>: each has its shape: a port from 1 to 65535, an
+# interface name (15 characters at most, as the kernel allows), an IPv4 subnet with its prefix, an
+# IPv4 address. IPv6 is refused: the web network's IPv4 side is the one the proxy uses.
+host_app_valid() {
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$((10#$1))" -ge 1 ] && [ "$((10#$1))" -le 65535 ] &&
+    [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$ ]] &&
+    [[ "$3" =~ ^${octet}(\.${octet}){3}/(3[0-2]|[12]?[0-9])$ ]] &&
+    valid_ipv4 "$4"
+}
+
+# host_app_read: the host app's record, read as data (never sourced), into HOST_APP_PORT,
+# HOST_APP_BRIDGE, HOST_APP_SUBNET and HOST_APP_GATEWAY. Every value must have its shape: a port
+# from 1 to 65535, an interface name, an IPv4 subnet with its prefix, an IPv4 address. They go into
+# firewall rules and the Caddyfile, so anything else fails with a message and nothing is used.
+# shellcheck disable=SC2034 # the variables are the result, read by the callers
+host_app_read() {
+  local file key value port="" bridge="" subnet="" gateway=""
+  file="$(host_app_file)"
+  if [ ! -r "$file" ]; then
+    echo "host app: cannot read $file" >&2
+    return 1
+  fi
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$key" in
+      PORT) port="$value" ;;
+      BRIDGE) bridge="$value" ;;
+      SUBNET) subnet="$value" ;;
+      GATEWAY) gateway="$value" ;;
+    esac
+  done <"$file"
+  if ! host_app_valid "$port" "$bridge" "$subnet" "$gateway"; then
+    echo "host app: $file does not hold a port, a bridge, an IPv4 subnet and a gateway of their shape" >&2
+    return 1
+  fi
+  HOST_APP_PORT="$((10#$port))" HOST_APP_BRIDGE="$bridge" HOST_APP_SUBNET="$subnet" HOST_APP_GATEWAY="$gateway"
+}
