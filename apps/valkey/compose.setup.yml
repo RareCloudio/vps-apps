@@ -1,0 +1,37 @@
+# Before exposure: Valkey listens on no TCP port at all (port 0, no tls-port), only on its unix
+# socket inside the container, and publishes nothing, so its accounts are proved over the socket
+# before anyone else can reach it. The page joins no network but its default one, so the proxy cannot
+# reach it either. The rest of the command line is the expose file's, without TLS (that file says
+# what each setting is for).
+services:
+  valkey:
+    command:
+      - valkey-server
+      - --port
+      - "0"
+      - --unixsocket
+      - /run/valkey/valkey.sock
+      - --unixsocketperm
+      - "700"
+      - --aclfile
+      - /etc/vps-apps/conf/users.acl
+      - --dir
+      - /data
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - 3600 1 300 100 60 10000
+      - --maxmemory
+      - ${VALKEY_MAXMEMORY:?VALKEY_MAXMEMORY is not set}
+      - --maxmemory-policy
+      - ${VALKEY_MAXMEMORY_POLICY:?VALKEY_MAXMEMORY_POLICY is not set}
+      - --sanitize-dump-payload
+      - "yes"
+      - --enable-protected-configs
+      - "no"
+      - --enable-debug-command
+      - "no"
+      - --enable-module-command
+      - "no"

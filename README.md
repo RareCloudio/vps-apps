@@ -2,13 +2,13 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
 You get:
 
-- **A firewall.** Only SSH, 80 and 443 accept connections from outside, plus the port an app opens for itself (2222 for Git over SSH on Forgejo, 5432 on PostgreSQL, 3306 on MariaDB) and any port you open with `rc port open <port>`. That holds for services on the server and for ports that containers publish alike. The firewall covers IPv6 too when the server has it.
+- **A firewall.** Only SSH, 80 and 443 accept connections from outside, plus the port an app opens for itself (2222 for Git over SSH on Forgejo, 5432 on PostgreSQL, 3306 on MariaDB, 6379 on Valkey) and any port you open with `rc port open <port>`. That holds for services on the server and for ports that containers publish alike. The firewall covers IPv6 too when the server has it.
 - **A locked-down base.** SSH password login is turned off at install only when root's `/root/.ssh/authorized_keys` holds a plain key that sshd accepts; otherwise password login is turned on, root included (see [One app per fresh server](#one-app-per-fresh-server)). A fail2ban jail watches SSH, security updates install themselves, container logs are rotated, and dangling images and old build cache are pruned every week.
 - **HTTPS with no setup.** A reverse proxy gets and renews Let's Encrypt certificates for the app, and for any container that carries two labels. It requests them with the account email abuse@rarecloud.io.
 - **A sensible machine.** Swap sized from your RAM, time sync on, kernel hardening applied.
@@ -51,6 +51,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`qdrant`](#qdrant) | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
 | [`postgresql`](#postgresql) | PostgreSQL 18 with pgvector, open on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
 | [`mariadb`](#mariadb) | MariaDB 12.3, open on port 3306 over TLS only | User `admin` with a password generated on the server, shown on the server page |
+| [`valkey`](#valkey) | Valkey 9, for queues, caches and sessions, open on port 6379 over TLS only | User `app` with a password generated on the server, shown on the server page |
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
@@ -83,10 +84,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `ghrunner`, `glrunner` or `coolify` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL and MariaDB have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and the PostgreSQL and MariaDB passwords are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -554,6 +555,52 @@ Add more domains with `rc domain add <domain>`: the server page answers on every
 
 MariaDB runs from the official `mariadb:12.3` image: MariaDB 12.3 on Ubuntu 24.04. `rc update` moves it to the newest build of 12.3, and never to another release line: if the tag ever points at one, `rc update` changes nothing and says why. A new release line can change the data files and MariaDB's own tables, and MariaDB documents the move as an upgrade of its own, with a backup first. Moving to a new release line is not automatic. The simple way is a dump with `mariadb-dump` and a restore on a new server that runs the new release.
 
+### valkey
+
+Valkey 9, the open-source key-value store that speaks the Redis protocol, open to your apps on port 6379 over TLS only. Use it for job queues (BullMQ, Laravel Horizon, Sidekiq, Celery), a cache, sessions, rate limits, and the short-term memory of AI agents. A server with 1 vCPU, 1 GB of memory and 25 GB of disk is enough to start.
+
+It comes with one account, `app`, whose password is always generated on the server, 64 random hex characters. The password you set when you ordered the server is never Valkey's password. It is on the [server page](#the-server-page) at `https://<your host>/_server/`, behind a login with the server's root password (opening `https://<your host>/` takes you there): the host, the port, the user, the password (hidden until you show it), a `rediss://` URL, and short examples for `valkey-cli` and `redis-cli`, Node.js (ioredis and BullMQ), Python (redis-py) and Laravel, which read the password from the `VALKEY_PASSWORD` environment variable. The same details are in `/root/vps-apps-credentials.txt`, which only root can read, for SSH.
+
+Log in with the user name `app` and its password: in a URL, `rediss://app:<password>@<your host>:6379`; in a client, the options `username` and `password`. Valkey's default user is off, so a client that sends only a password (`AUTH <password>`, without a user name) is refused, and so is one that does not log in at all: it can run nothing, not even `PING`.
+
+`app` can run every command except the ones that would let it take the server over or break it, which it is refused with `NOPERM`:
+
+- `CONFIG SET` and `CONFIG REWRITE`: they change Valkey's own settings, such as where it writes its files. `CONFIG GET` works.
+- every `ACL` subcommand but `ACL WHOAMI`: they make or change accounts, `app` itself included.
+- `MODULE` and `DEBUG`: they load code into Valkey or crash it on purpose. Valkey also refuses them to everyone, as it does changes to its protected settings.
+- `SHUTDOWN`, `FAILOVER`, `REPLICAOF` and `SLAVEOF`: they stop Valkey or make it copy another server, dropping your data.
+- `SYNC`, `PSYNC`, `REPLCONF` and `MIGRATE`: replication and the move of keys to another server.
+- `PFDEBUG` and `PFSELFTEST`: internal tests.
+- `SCRIPT DEBUG`: the Lua debugger, which can stop the whole server while you step through a script. `SCRIPT LOAD`, `EXISTS`, `FLUSH` and `KILL` work.
+- `CLIENT PAUSE` and `CLIENT UNPAUSE`: they stop every other client. The rest of `CLIENT` works.
+
+Lua scripts (`EVAL`, `EVALSHA`, `FUNCTION`), transactions, streams, pub/sub, `CLIENT SETNAME` and `CLIENT LIST`, `INFO` and `MONITOR` all work, which is what BullMQ, Horizon and session stores use.
+
+Every network connection uses TLS, version 1.2 or newer. A connection without it is closed by Valkey before anything is read. The certificate is the one the proxy gets for the server's own name from a public certificate authority, so your clients check it with the CA certificates their system already has, with no file from you. Ask your client to verify the certificate:
+
+- **`valkey-cli` and `redis-cli`:** `--tls --cacert /etc/ssl/certs/ca-certificates.crt --user app`, with the password in `REDISCLI_AUTH`. They check that a public authority issued the certificate, not that it is for the name you gave.
+- **ioredis and BullMQ (Node.js):** `tls: { servername: '<your host>' }`; Node checks the certificate and its name. BullMQ's workers also need `maxRetriesPerRequest: null`.
+- **redis-py:** `ssl=True, ssl_check_hostname=True`, or a `rediss://` URL.
+- **Laravel, with phpredis:** `REDIS_URL=tls://app:${VALKEY_PASSWORD}@<your host>:6379`, with the password after `VALKEY_PASSWORD=` in your `.env`.
+
+The certificate renews by itself: twice a day, and two minutes after every reboot, the server gives Valkey the newest one the proxy holds, and Valkey reads it again by itself within five minutes, without a restart, so open connections keep their session. `rc status` shows when the certificate expires, and warns when that is less than 14 days away.
+
+Over SSH, `rc valkey` opens `valkey-cli` on the server, logged in as `app` through Valkey's local socket, and `rc valkey <command>` runs one command, such as `rc valkey INFO memory`.
+
+**Make a new password** on the page replaces the password of `app`: the server makes a new one, puts it in force, and then shows it, since the page always shows the password Valkey takes. It also proves over TLS that the new one logs in and the old one no longer does, and the page says so when that check does not pass. If Valkey does not take the new password, `app` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. The accounts are in `/opt/vps-apps-data/valkey/conf/users.acl`. `rc update` rewrites that file with the newest rules for `app` and has Valkey load it. It keeps a password you set there by hand as a hash (`#` and its 64 hex SHA-256 digits, anywhere on the `user app` line); a password written in clear text (`>password`) is replaced by the one the page shows. When Valkey then refuses the page's password, the page says that the password it shows no longer works, until you make a new one.
+
+**Memory.** Valkey may use half of the server's memory less 128 MB (at least 64 MB), set at install: about 350 MB on a 1 GB server, 870 MB on 2 GB, 1.9 GB on 4 GB. The rest is for the system and for the copy Valkey makes of itself when it saves, which can need as much memory again while your apps write. By default the eviction policy is `noeviction`: Valkey never drops a key to make room, and once the limit is reached a write is refused until keys expire or are deleted. That is what a queue needs, so no job is lost: BullMQ and Laravel Horizon expect it. For a pure cache, `rc valkey policy allkeys-lru` lets Valkey drop the least recently used keys instead; `rc valkey policy` shows the policy in force and `rc valkey policy noeviction` goes back. Valkey restarts for a few seconds and keeps its data.
+
+**Persistence.** Valkey writes every change to its append-only file and syncs it to disk every second, and also saves a snapshot (RDB) every hour, every 5 minutes after 100 changes and every minute after 10,000. A crash loses at most about a second of writes. Both are in the `vps-apps-valkey_valkey_data` volume.
+
+The installer opens port 6379 in the firewall to every address, over IPv4 and IPv6, so anyone on the internet can reach Valkey's TLS handshake and try a password. When no client outside the server needs it, close the port with `rc port close 6379`; `rc port open 6379` opens it again, and `rc update` leaves your choice as it is.
+
+Back up with a snapshot: on the server, `rc valkey BGSAVE` writes one, and the files in the `vps-apps-valkey_valkey_data` volume (`dump.rdb` and the `appendonlydir` directory) are a consistent copy once it has finished (`rc valkey LASTSAVE` changes). `valkey-cli --rdb`, which copies a snapshot over the network, needs `SYNC`, which `app` is refused.
+
+Add more domains with `rc domain add <domain>`: the server page answers on every name. Valkey keeps the certificate of the server's own name, so clients connect with that name, the one the page shows.
+
+Valkey runs from the official `valkey/valkey:9` image. `rc update` moves it to the newest build of Valkey 9, and never to another major version: if the tag ever points at one, `rc update` changes nothing and says why, since a new major version can change the format of the data files. Moving to it is an upgrade of its own, with a backup first.
+
 ### ghrunner
 
 A GitHub Actions self-hosted runner. The runner is GitHub's own `actions/runner`, from its newest release, checked against the SHA-256 GitHub publishes for it, and runs on the server itself as the user `ghrunner`, which can use the server's Docker. Jobs that use `container:` and `services:` work as GitHub documents them.
@@ -596,7 +643,7 @@ Coolify updates itself once a day when a new release is out. `rc update` runs Co
 
 ## The server page
 
-Qdrant, PostgreSQL, MariaDB and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, the PostgreSQL and MariaDB passwords and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
+Qdrant, PostgreSQL, MariaDB, Valkey and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, the PostgreSQL, MariaDB and Valkey passwords and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
 
 - **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
 - **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
@@ -614,6 +661,8 @@ rc restart                      restart the app's containers and wait until the 
 rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc psql [args]                  PostgreSQL only: run psql on the server as the superuser, postgres
 rc mariadb [args]               MariaDB only: run the mariadb client on the server as root
+rc valkey [args]                Valkey only: run valkey-cli on the server as app
+rc valkey policy [<policy>]     Valkey only: show or change the eviction policy
 rc vectordb                     Open WebUI only: say where document vectors are kept
 rc vectordb qdrant <url>        Open WebUI only: keep them in a Qdrant (its API key on stdin)
 rc vectordb chroma              Open WebUI only: keep them in its built-in database again
@@ -623,7 +672,7 @@ rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL or MariaDB server it waits for the server page and for the database to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL, MariaDB or Valkey server it waits for the server page and for the database to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
 On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there, and so does Coolify, whose domains are set in its dashboard.
 

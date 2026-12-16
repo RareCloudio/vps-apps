@@ -1,0 +1,89 @@
+# After exposure: Valkey publishes 6379 on every address, TLS only, and the server page is served on
+# the server's own name and every extra domain (VA_SITE_ADDRS in the app .env).
+#   - port 0: the plain-text port never listens; tls-port 6379 is the only TCP port. A client that
+#     does not start TLS gets its connection closed before Valkey reads a command or a password.
+#     tls-cert-file and tls-key-file are the certificate and key for the server's name: Valkey does
+#     not start when it cannot load them, so it never answers with a certificate of its own making.
+#     tls-auth-clients no: clients log in with a user and a password, not with a certificate of
+#     their own. TLS 1.2 is the oldest version taken, and on TLS 1.2 only forward-secret AEAD
+#     ciphers (the TLS 1.2 list of Mozilla's "intermediate" profile without its DHE ciphers, as the
+#     MariaDB and PostgreSQL apps use); TLS 1.3's ciphers are all strong. tls-auto-reload-interval:
+#     every 5 minutes Valkey looks at the two files and loads a new pair in the background, so a
+#     renewed certificate needs no restart and open connections keep their session; a pair that
+#     does not load (a key that does not match its certificate) is logged and the old one stays.
+#   - The accounts (the ACL file, app.sh says which): default is off, so a client that does not log
+#     in can run nothing; app has the data and none of the server's own settings.
+#   - Persistence: the append-only file, fsynced every second, and RDB snapshots, both in the data
+#     volume. maxmemory is sized from the server's memory at install, and maxmemory-policy is
+#     noeviction unless the customer chose another one with rc valkey policy: a queue must not lose
+#     its jobs to an eviction.
+#   - sanitize-dump-payload yes: RESTORE checks a payload whole before it loads it. The three
+#     enable-* settings keep their safe defaults, pinned here so a new default cannot open them: no
+#     client can change protected settings (dir, dbfilename, ...) or run DEBUG or MODULE.
+#   - Valkey never joins web: the proxy has no reason to reach it.
+#   - The page has the name to itself: / is sent to /_server/ for every client, and every other path
+#     goes to the page, which answers 404 outside /_server. The proxy reads a request body for the
+#     page (up to 16 KiB; the page takes 4) whole before it passes the request on, as on MariaDB.
+services:
+  valkey:
+    command:
+      - valkey-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /etc/vps-apps/tls/server.crt
+      - --tls-key-file
+      - /etc/vps-apps/tls/server.key
+      - --tls-auth-clients
+      - "no"
+      - --tls-protocols
+      - TLSv1.2 TLSv1.3
+      - --tls-ciphers
+      - ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
+      - --tls-prefer-server-ciphers
+      - "yes"
+      - --tls-auto-reload-interval
+      - "300"
+      - --unixsocket
+      - /run/valkey/valkey.sock
+      - --unixsocketperm
+      - "700"
+      - --aclfile
+      - /etc/vps-apps/conf/users.acl
+      - --dir
+      - /data
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - 3600 1 300 100 60 10000
+      - --maxmemory
+      - ${VALKEY_MAXMEMORY:?VALKEY_MAXMEMORY is not set}
+      - --maxmemory-policy
+      - ${VALKEY_MAXMEMORY_POLICY:?VALKEY_MAXMEMORY_POLICY is not set}
+      - --sanitize-dump-payload
+      - "yes"
+      - --enable-protected-configs
+      - "no"
+      - --enable-debug-command
+      - "no"
+      - --enable-module-command
+      - "no"
+    ports:
+      - "6379:6379"
+
+  page:
+    networks:
+      - web
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.redir: "/ /_server/ 302"
+      caddy.reverse_proxy: "{{upstreams 8080}}"
+      caddy.reverse_proxy.request_buffers: 16KiB
+
+networks:
+  web:
+    external: true
