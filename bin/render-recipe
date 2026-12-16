@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the first-boot recipe for an app, the text that goes into the Virtualizor panel.
-# Usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner>
+# Usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>
 #          [--mode starter|pro] [--version stable|<40 hex chars>]
 # --version defaults to stable: the server installs the commit the stable branch points at when it
 # boots, so the recipe text stays the same across releases. A commit pins one release (for a test).
@@ -9,7 +9,7 @@ set -euo pipefail
 
 die() {
   echo "render-recipe: $1" >&2
-  echo "usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner>" \
+  echo "usage: render-recipe --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>" \
     "[--mode starter|pro] [--version stable|<sha40>]" >&2
   exit 2
 }
@@ -31,9 +31,9 @@ while [ $# -gt 0 ]; do
 done
 
 case "$app" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner | coolify) ;;
   "") die "--app is required" ;;
-  *) die "--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner or glrunner" ;;
+  *) die "--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner, glrunner or coolify" ;;
 esac
 if [ -n "$mode" ]; then
   [ "$app" = n8n ] || die "--mode is only valid with --app n8n"

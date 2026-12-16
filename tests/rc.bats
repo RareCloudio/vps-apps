@@ -97,6 +97,22 @@ APP
   grep -qE -- ' logs --tail 200 -f n8n$' "$STUB_TMP/docker.log"
 }
 
+@test "rc logs hands a name, or none, to the app's app_logs hook when it has one" {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_logs() { echo "app-logs ${1:-none}" >>"$STUB_TMP/hook.log"; }
+APP
+  run "$RC" logs
+  [ "$status" -eq 0 ]
+  run "$RC" logs coolify-db
+  [ "$status" -eq 0 ]
+  [ "$(paste -sd ' ' - <"$STUB_TMP/hook.log")" = "app-logs none app-logs coolify-db" ]
+  [ ! -e "$STUB_TMP/docker.log" ]
+  run "$RC" logs container:coolify
+  [ "$status" -eq 2 ]
+  run "$RC" logs --since=1s
+  [ "$status" -eq 2 ]
+}
+
 @test "rc logs refuses a service name that could be an option" {
   run "$RC" logs --since=1s
   [ "$status" -eq 2 ]
@@ -121,6 +137,55 @@ APP
   grep -qE "^compose -f .*/n8n/compose\.yml .* pull$" "$STUB_TMP/docker.log"
   grep -qE "^compose -f .*/n8n/compose\.yml .* up -d$" "$STUB_TMP/docker.log"
   grep -qE "^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env pull$" "$STUB_TMP/docker.log"
+  grep -qE "^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$" "$STUB_TMP/docker.log"
+}
+
+# An app with its own proxy on 80 and 443 (Coolify) keeps the base proxy down: rc update neither
+# resolves, pulls nor starts it. Its app_self_update runs once the app's containers are up, before
+# app_update_check.
+@test "rc update leaves the base proxy alone for an app with its own proxy, and runs the app's own update" {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_own_proxy() { return 0; }
+app_self_update() { echo self-update >>"$STUB_TMP/hook.log"; echo "Coolify 4.7.10 is up to date"; }
+app_update_check() { echo update-check >>"$STUB_TMP/hook.log"; }
+APP
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=x@%s\nCADDY_IMAGE_REF=lucaslorentz/caddy-docker-proxy:2.13.1-alpine\n' "$ZEROS" >"$PROXY/.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Coolify 4.7.10 is up to date"* ]]
+  [ "${lines[-1]}" = updated ]
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  refute_grep -q 'caddy-docker-proxy' "$STUB_TMP/docker.log"
+  refute_grep -q 'proxy/compose.yml' "$STUB_TMP/docker.log"
+  grep -qE "^compose -f .*/n8n/compose\.yml .* up -d$" "$STUB_TMP/docker.log"
+  [ "$(paste -sd ' ' - <"$STUB_TMP/hook.log")" = "self-update update-check" ]
+}
+
+@test "rc update fails when the app's own update fails, before its check" {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_own_proxy() { return 0; }
+app_self_update() { echo "Coolify's upgrade failed" >&2; return 1; }
+app_update_check() { echo update-check >>"$STUB_TMP/hook.log"; }
+APP
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Coolify's upgrade failed"* ]]
+  [[ "$output" == *"could not update itself"* ]]
+  [ ! -e "$STUB_TMP/hook.log" ]
+}
+
+@test "rc update still brings the base proxy up for an app whose app_own_proxy says no" {
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_own_proxy() { return 1; }
+APP
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  run "$RC" update
+  [ "$status" -eq 0 ]
   grep -qE "^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$" "$STUB_TMP/docker.log"
 }
 
@@ -583,7 +648,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb ghrunner glrunner; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb ghrunner glrunner coolify; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -761,6 +826,10 @@ loads_app() {
   loads_app uptimekuma
 }
 
+@test "rc takes APP=coolify and loads its hooks" {
+  loads_app coolify
+}
+
 @test "rc takes APP=grafana and loads its hooks" {
   loads_app grafana
 }
@@ -860,6 +929,11 @@ motd_for() {
   refute_grep -qF "$(printf 'b%.0s' $(seq 16))" <<<"$output"
 }
 
+@test "the motd names the Coolify login, the owner email" {
+  motd_for coolify
+  [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
+}
+
 @test "the motd names the Open WebUI login, the owner email" {
   motd_for openwebui
   [[ "$output" == *"  Login: owner@example.org, with the password you set when you ordered this server."* ]]
@@ -943,7 +1017,7 @@ motd_for() {
   local app
   mkdir -p "$(p /root)"
   : >"$(p /root/vps-apps-credentials.txt)"
-  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui; do
+  for app in n8n nextcloud forgejo wordpress uptimekuma openwebui coolify; do
     motd_for "$app"
     [[ "$output" == *"  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"* ]]
     refute_grep -q 'Login:' <<<"$output"
@@ -1165,6 +1239,30 @@ APP
   run "$RC" restart
   [ "$status" -eq 0 ]
   [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+}
+
+@test "rc restart lets an app with an app_restart hook restart itself, then waits for its check" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart() { echo app-restart >>"$STUB_TMP/ready.log"; echo "its database was not restarted"; }
+APP
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 0 ]
+  [ "$(paste -sd ' ' - <"$STUB_TMP/ready.log")" = "app-restart check app.example.com" ]
+  [[ "$output" == *"its database was not restarted"* ]]
+  refute_grep -qE ' (stop|start)$' "$STUB_TMP/docker.log"
+}
+
+@test "rc restart fails when the app's app_restart hook fails" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart() { return 1; }
+APP
+  : >"$DATA/.env"
+  run "$RC" restart
+  [ "$status" -eq 1 ]
+  [ ! -e "$STUB_TMP/ready.log" ]
 }
 
 # runner_server <ghrunner|glrunner>: rc on a runner server whose ready check could never pass after

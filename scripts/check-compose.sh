@@ -80,6 +80,9 @@ for rn in apps/ghrunner apps/glrunner; do
   check "$rn/compose.yml"
   check "$rn/compose.yml" "$rn/compose.expose.yml"
 done
+# Coolify: its installer runs Coolify itself; the stack here is the status server alone, from start to
+# end (no setup or expose overlay).
+check apps/coolify/compose.yml
 
 # Every compose file in the repo must be part of at least one combination above, so a new overlay
 # cannot ship unvalidated.

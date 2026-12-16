@@ -4,11 +4,11 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
 #   For ghrunner, glrunner, qdrant, postgresql and mariadb, --root-password-file is the test server's
-#   root password: their server page takes it (checks 19, 20, 22, 23 and 24 fail without it, and say
+#   root password: their server page takes it (checks 19, 20, 22, 23 and 25 fail without it, and say
 #   so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -66,25 +66,31 @@ checks:
                    internet: TLS verified as admin, pgvector in app, no TLS refused before a password,
                    postgres and a wrong password refused; a new password from the page (the old one
                    refused), the passwords in no log, 5432 open (postgresql only)
-  24 mariadb        the page's root password login and lockout, the password it shows; the mariadb client
+  24 coolify        the dashboard's login page over HTTPS, sign-up closed (the page and a post), a wrong
+                   password refused, the owner email logs in through HTTPS, 8000, 6001, 6002 and 8080
+                   closed on IPv4 and IPv6, the password in no file or log, Coolify's SSH key limited
+                   and still working, Docker's address pools, the DOCKER-USER drop rules, Coolify's proxy
+                   on 80 and 443 with the base proxy stopped, and both again with the HTTPS login after
+                   rc restart and after rc update (coolify only)
+  25 mariadb        the page's root password login and lockout, the password it shows; the mariadb client
                    over the internet: TLS verified as admin on 12.3, no TLS refused for its transport
                    with or without the password, root and a wrong password refused, CREATE USER,
                    grants on the wildcard and on mysql, and performance_schema refused to admin; a
                    new password from the page (the old one refused), root by the socket only, the
                    passwords in no log, 3306 open (mariadb only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner and glrunner
-1 2 3, their own check (14 to 24), then 7 8 9 10 11 12 13. Check 6 is never a default (it installs by
-itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14 15 16 17 18
-19 20 21 22 23 24 7 8 10 12 13 9 11.
-Checks 19, 20, 22, 23 and 24 log in to the server page with the server's root password, from
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner, glrunner
+and coolify 1 2 3, their own check (14 to 25), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
+15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11.
+Checks 19, 20, 22, 23 and 25 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
 token) are set.
 Check 23 runs psql in a container of the server's own PostgreSQL image: on this machine when Docker
 runs here (it verifies the certificate with this machine's CA bundle, or E2E_CA_BUNDLE), else on
 the server over ssh, from the server's own address. E2E_PSQL=runner or E2E_PSQL=server picks one.
-Check 24 runs the mariadb client the same way, from the server's own MariaDB image; E2E_MARIADB=runner
+Check 25 runs the mariadb client the same way, from the server's own MariaDB image; E2E_MARIADB=runner
 or E2E_MARIADB=server picks where.
 USAGE
   exit 2
@@ -116,10 +122,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner | coolify) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, mariadb, ghrunner or glrunner" >&2
+      "qdrant, postgresql, mariadb, ghrunner, glrunner or coolify" >&2
     usage
     ;;
 esac
@@ -138,7 +144,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -151,15 +157,16 @@ if [ -z "$CHECKS" ]; then
     openwebui) CHECKS="1,2,3,21,7,8,9,10,11,12,13" ;;
     qdrant) CHECKS="1,2,3,22,7,8,9,10,11,12,13" ;;
     postgresql) CHECKS="1,2,3,23,7,8,9,10,11,12,13" ;;
-    mariadb) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
+    mariadb) CHECKS="1,2,3,25,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
+    coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
   esac
 fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 24" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-5])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 25" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -392,8 +399,9 @@ curl_cred() {
   return "$rc"
 }
 
-# app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI and Qdrant
-# answer once they are up (the one their ready check reads); nothing for docker and n8n. Uptime
+# app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant
+# and Coolify answer once they are up (Coolify's health endpoint, on its dashboard's name); nothing
+# for docker and n8n. Uptime
 # Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok), and
 # so does PostgreSQL's server page, under /_server.
 app_health_path() {
@@ -406,6 +414,7 @@ app_health_path() {
     openwebui) echo /health ;;
     qdrant | ghrunner | glrunner) echo /healthz ;;
     postgresql | mariadb) echo /_server/healthz ;;
+    coolify) echo /api/health ;;
   esac
 }
 
@@ -428,6 +437,7 @@ app_health_ok() {
     grafana) jq -e '.database == "ok"' <<<"$out" ;;
     openwebui) jq -e '.status == true' <<<"$out" ;;
     qdrant) grep -q 'healthz check passed' <<<"$out" ;;
+    coolify) [ "$out" = OK ] ;;
     *) false ;;
   esac >/dev/null 2>&1
 }
@@ -1253,6 +1263,17 @@ check_7_domain() {
     grep -q 'serves one address' <<<"$out" || { fail "rc domain add did not say WordPress serves one address: $out"; return 1; }
     vcmd 'test ! -e /etc/vps-apps/domains' >/dev/null 2>&1 || { fail "/etc/vps-apps/domains was created although rc refused"; return 1; }
     retry 120 5 app_health_ok "$HOST" || { fail "the primary name https://$HOST/ stopped serving WordPress"; return 1; }
+    NOTE="refusal as designed"
+    return 0
+  fi
+  if [ "$APP" = coolify ]; then
+    # Designed refusal: on a Coolify server domains are set in Coolify's dashboard, which owns the
+    # proxy on 80 and 443.
+    out="$(vcmd_t 900 "rc domain add $domain" 2>&1)" || rc=$?
+    [ "$rc" -eq 1 ] || { fail "rc domain add exited $rc, expected the refusal (exit 1): $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ')"; return 1; }
+    grep -q "Coolify's dashboard" <<<"$out" || { fail "rc domain add did not send the customer to Coolify's dashboard: $out"; return 1; }
+    vcmd 'test ! -e /etc/vps-apps/domains' >/dev/null 2>&1 || { fail "/etc/vps-apps/domains was created although rc refused"; return 1; }
+    retry 120 5 app_health_ok "$HOST" || { fail "the primary name https://$HOST/ stopped serving Coolify"; return 1; }
     NOTE="refusal as designed"
     return 0
   fi
@@ -2513,10 +2534,10 @@ cat /var/log/vps-apps-install.log || unread "the install log"')"
 
 # --- mariadb ------------------------------------------------------------------------------------
 
-# Where check 24's mariadb client runs (my_setup), as check 23's psql does (pg_setup): "runner", in
+# Where check 25's mariadb client runs (my_setup), as check 23's psql does (pg_setup): "runner", in
 # a container on this machine, over the internet as a customer's client connects; or "server", in a
 # one-off container on the server over ssh, on the host network (the firewall is not on that path,
-# so check 24 also probes 3306 from here). Both run the client of the MariaDB image the server's
+# so check 25 also probes 3306 from here). Both run the client of the MariaDB image the server's
 # .env pins, with the CA bundle mounted: this machine's (PG_CA) or the server's. E2E_MARIADB=runner
 # or E2E_MARIADB=server picks one.
 MY_VIA="" MY_IMAGE="" MY_IN="$TMP/my.in"
@@ -2641,7 +2662,7 @@ my_refused() {
   [[ "$out" == $5 ]] || { fail "$6 was not refused by MariaDB as expected: $(pg_reason "$out")"; return 1; }
 }
 
-# check_24_mariadb: / sends every visitor to the server page; the page's login (check_page_login);
+# check_25_mariadb: / sends every visitor to the server page; the page's login (check_page_login);
 # logged in, the page shows the server's own name, 3306, app, admin and a generated password, the
 # same as the credentials file's, with a connection string and examples that verify the certificate
 # and its name and read MYSQL_PWD. Then the mariadb client (my_client, where my_setup put it): admin
@@ -2654,7 +2675,7 @@ my_refused() {
 # 3306 is listed in open-ports, root@localhost is the only root and logs in by unix_socket, and
 # neither password is in the units' journals, the containers' logs or the install log. 3306 answers
 # from outside.
-check_24_mariadb() {
+check_25_mariadb() {
   local pwf="$TMP/my.pw" oldf="$TMP/my-old.pw" badf="$TMP/my-bad.pw" code head csrf r leak n
   local denied="*ERROR 1045 (28000): Access denied for user 'admin'@*"
   local insecure="*ERROR 3159 (08004): Connections using insecure transport are prohibited while --require_secure_transport=ON.*"
@@ -2895,13 +2916,193 @@ EOF
 check_19_ghrunner() { check_runner ghrunner; }
 check_20_glrunner() { check_runner glrunner; }
 
+# --- coolify -------------------------------------------------------------------------------------
+
+# cl_req <method> <path> [curl args...]: a request to Coolify's dashboard on https://<host><path> with
+# the cookie jar, the answer in BODY. Prints "<HTTP code> <redirect URL>", 000 when nothing answered.
+cl_req() {
+  local method="$1" path="$2" out
+  shift 2
+  : >"$BODY"
+  out="$(curl_t -sS -o "$(winpath "$BODY")" -w '%{http_code} %{redirect_url}' --max-time 30 -X "$method" \
+    -b "$(winpath "$JAR")" -c "$(winpath "$JAR")" "$@" "https://$HOST$path" </dev/null 2>/dev/null)" || out=000
+  printf '%s' "${out:-000}"
+}
+
+# cl_token: the CSRF value of the form in BODY.
+cl_token() {
+  sed -n 's/.*name="_token" value="\([^"]*\)".*/\1/p' "$BODY" | head -n 1
+}
+
+# cl_login <password file>: a fresh session, then the login form posted with the owner email and the
+# password, read by curl from the file. Prints the answer as cl_req does.
+cl_login() {
+  local tok
+  rm -f "$JAR"
+  cl_req GET /login >/dev/null
+  tok="$(cl_token)"
+  cl_req POST /login --data-urlencode "_token=$tok" --data-urlencode "email=$OWNER_EMAIL" \
+    --data-urlencode "password@$(winpath "$1")"
+}
+
+# cl_proxies_ok: Coolify's proxy and the status server run and the base proxy does not; REASON says
+# what is wrong.
+cl_proxies_ok() {
+  local names
+  names="$(vcmd "docker ps --format '{{.Names}}'" 2>/dev/null | tr -d '\r')"
+  grep -qx coolify-proxy <<<"$names" || { REASON="coolify-proxy is not running"; return 1; }
+  grep -qx 'vps-apps-coolify-status-1' <<<"$names" || { REASON="the status server is not running"; return 1; }
+  [ -z "$(vcmd "docker ps -q --filter label=com.docker.compose.project=vps-apps-proxy" 2>/dev/null | tr -d '\r\n')" ] ||
+    { REASON="the base proxy runs next to Coolify's"; return 1; }
+}
+
+# cl_dashboard_opens: with the session in JAR, the dashboard answers 200, or sends the owner to the
+# onboarding page Coolify shows after the first login (on the same name) and that page answers 200;
+# REASON says what is wrong.
+cl_dashboard_opens() {
+  local out
+  out="$(cl_req GET /)"
+  case "$out" in
+    "200 "*) return 0 ;;
+    "302 https://$HOST/onboarding") ;;
+    *) REASON="the dashboard answered '$out' after the login"; return 1 ;;
+  esac
+  out="$(cl_req GET /onboarding)"
+  [ "${out%% *}" = 200 ] || { REASON="Coolify's onboarding page answered '$out' after the login"; return 1; }
+}
+
+# cl_login_works: the owner email still logs in through HTTPS and the dashboard opens.
+cl_login_works() {
+  local pwf="$TMP/app.pw" out
+  app_pw_file "$pwf"
+  out="$(cl_login "$pwf")"
+  rm -f "$pwf"
+  case "$out" in
+    "302 https://$HOST"*) ;;
+    *) REASON="the login as $OWNER_EMAIL answered '$out'"; return 1 ;;
+  esac
+  cl_dashboard_opens || { rm -f "$JAR"; return 1; }
+  rm -f "$JAR"
+}
+
+check_24_coolify() {
+  local pwf="$TMP/app.pw" bad="$TMP/bad.pw" pat="$TMP/cl-leak.pat" out tok p r leak
+  [ "$APP" = coolify ] || { fail "needs --app coolify"; return 1; }
+  ensure_ready || return 1
+  detect_targets || return 1
+  rm -f "$JAR"
+  say "coolify: the dashboard's login page answers over HTTPS on the server's name"
+  out="$(cl_req GET /login)"
+  { [ "${out%% *}" = 200 ] && grep -qF 'name="password"' "$BODY"; } ||
+    { fail "GET https://$HOST/login answered '$out' without the login form"; return 1; }
+  tok="$(cl_token)"
+  [ -n "$tok" ] || { fail "the login page has no CSRF value"; return 1; }
+  say "coolify: the registration page sends a visitor to the login page"
+  out="$(cl_req GET /register)"
+  case "$out" in
+    "302 "*/login) ;;
+    *) fail "GET /register answered '$out', expected a redirect to /login"; return 1 ;;
+  esac
+  say "coolify: a registration post is refused"
+  # The address is not one: an open sign-up would refuse it too, so this never makes an account.
+  out="$(cl_req POST /register --data-urlencode "_token=$tok" --data-urlencode "name=vps-smoke" \
+    --data-urlencode "email=vps-smoke-check" --data-urlencode "password=not-a-password" \
+    --data-urlencode "password_confirmation=not-a-password")"
+  [ "${out%% *}" = 403 ] || { fail "POST /register answered '$out', expected 403"; return 1; }
+  say "coolify: a wrong password is refused"
+  printf 'Wrong-%s!' "$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')" >"$bad"
+  out="$(cl_login "$bad")"
+  rm -f "$bad"
+  case "$out" in
+    "302 "*/login) ;;
+    *) fail "a login with a wrong password answered '$out', expected a redirect back to /login"; return 1 ;;
+  esac
+  say "coolify: the owner email logs in through HTTPS, and the dashboard opens"
+  app_pw_file "$pwf"
+  out="$(cl_login "$pwf")"
+  # The password that logs in and the one the install was given (they differ when the install had to
+  # generate one) are what the leak scan looks for, one per line.
+  { cat "$pwf"; echo; [ "$(cat "$pwf")" = "$PW" ] || printf '%s\n' "$PW"; } >"$pat"
+  rm -f "$pwf"
+  case "$out" in
+    "302 "*/login | "302 "*/login\?*) fail "the login as $OWNER_EMAIL was refused"; return 1 ;;
+    "302 https://$HOST"*) ;;
+    *) fail "the login as $OWNER_EMAIL answered '$out'"; return 1 ;;
+  esac
+  cl_dashboard_opens || { rm -f "$pat"; fail "$REASON"; return 1; }
+  rm -f "$JAR"
+  say "coolify: 8000, 6001, 6002 and 8080 are closed from outside, on ${TARGETS[*]}"
+  # Positive control: 22 answers on every target, so a closed answer means the firewall.
+  reachable 22 || { rm -f "$pat"; fail "control failed: $REASON"; return 1; }
+  for p in 8000 6001 6002 8080; do
+    unreachable "$p" || { rm -f "$pat"; fail "$REASON"; return 1; }
+  done
+  say "coolify: no password in the install log, the app's files, Coolify's .env, install and upgrade logs, or Coolify's log"
+  leak="$(leak_scan "$pat" 'cat /var/log/vps-apps-install.log || unread "the install log"
+find /opt/vps-apps-data/coolify -type f -exec cat {} + || unread /opt/vps-apps-data/coolify
+for f in /data/coolify/source/.env* /data/coolify/source/installation-*.log /data/coolify/source/upgrade-*.log; do
+  [ -e "$f" ] || continue
+  cat "$f" || unread "$f"
+done
+docker logs coolify || unread "docker logs coolify"')"
+  rm -f "$pat"
+  [ "$leak" != leak ] || { fail "a file or log on the server holds the admin password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the files on the server: $leak"; return 1; }
+  say "coolify: on the server, the credentials file, Coolify's SSH key, Docker's address pools and the firewall"
+  r="$(vscript <<'EOF'
+c=/root/vps-apps-credentials.txt
+[ ! -e "$c" ] || [ "$(stat -c '%U %a' "$c")" = "root 600" ] || { echo "$c is not root 0600"; exit 1; }
+pub="$(docker exec coolify php artisan tinker --execute 'echo "VA:".\App\Models\Server::find(0)?->privateKey?->getPublicKey().PHP_EOL;' 2>/dev/null | tr -d '\r' | sed -n 's/^VA://p' | tail -n 1 | awk 'NF >= 2 {print $1" "$2}')"
+[ -n "$pub" ] || { echo "cannot read Coolify's SSH key"; exit 1; }
+k="$(grep -F " $pub" /root/.ssh/authorized_keys)" || { echo "no Coolify key in authorized_keys"; exit 1; }
+o='from="127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",no-agent-forwarding,no-port-forwarding,no-X11-forwarding '
+while IFS= read -r l; do
+  [ "${l#"$o"}" != "$l" ] || { echo "Coolify's key is not limited: ${l%% *}"; exit 1; }
+done <<<"$k"
+s="$(docker exec coolify php artisan tinker --execute 'echo "VA:".trim(instant_remote_process(["echo vps-smoke-ssh"], \App\Models\Server::findOrFail(0))).PHP_EOL;' 2>&1 | tr -d '\r' | sed -n 's/^VA://p' | tail -n 1)"
+[ "$s" = vps-smoke-ssh ] || { echo "Coolify cannot run a command on this server over SSH with its limited key"; exit 1; }
+jq -e '."default-address-pools" == [{"base":"172.16.0.0/12","size":24},{"base":"192.168.0.0/16","size":24}]' /etc/docker/daemon.json >/dev/null ||
+  { echo "Docker's address pools are not the ones the install sets"; exit 1; }
+n="$(docker network inspect coolify -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}')" || { echo "no coolify network"; exit 1; }
+for sub in $n; do
+  case "$sub" in
+    172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 192.168.* | f[cd]*) ;;
+    *) echo "Coolify's network $sub is outside the ranges Coolify's key accepts"; exit 1 ;;
+  esac
+done
+iptables -w -S DOCKER-USER | grep -qE '^-A DOCKER-USER -i [^ ]+ -j DROP$' || { echo "DOCKER-USER has no drop rule"; exit 1; }
+if [ -e /etc/vps-apps/docker-user.v6 ]; then
+  ip6tables -w -S DOCKER-USER | grep -qE '^-A DOCKER-USER -i [^ ]+ -j DROP$' || { echo "the IPv6 DOCKER-USER has no drop rule"; exit 1; }
+fi
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
+  say "coolify: Coolify's proxy serves 80 and 443, the base proxy is stopped, rc status lists Coolify"
+  cl_proxies_ok || { fail "$REASON"; return 1; }
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed: $out"; return 1; }
+  { grep -q "^Coolify 4\." <<<"$out" && grep -q 'coolify-db' <<<"$out"; } ||
+    { fail "rc status does not name Coolify's version and containers"; return 1; }
+  NOTE="$(grep -m1 '^Coolify ' <<<"$out")"
+  say "coolify: rc restart, then Coolify's proxy still serves, the base proxy stays stopped, and the login works"
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 5 <<<"$out")"; return 1; }
+  cl_proxies_ok || { fail "after rc restart: $REASON"; return 1; }
+  retry 120 5 cl_login_works || { fail "after rc restart: $REASON"; return 1; }
+  say "coolify: rc update, then the same"
+  out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
+  cl_proxies_ok || { fail "after rc update: $REASON"; return 1; }
+  retry 300 5 cl_login_works || { fail "after rc update: $REASON"; return 1; }
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed after rc update: $out"; return 1; }
+  NOTE="$(grep -m1 '^Coolify ' <<<"$out"), after rc restart and rc update"
+}
+
 name_of() {
   case "$1" in
     1) echo install ;; 2) echo status ;; 3) echo https ;; 4) echo n8n ;; 5) echo docker ;;
     6) echo resume ;; 7) echo domain ;; 8) echo hub-64 ;; 9) echo timer ;; 10) echo docker-info ;;
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
-    21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo mariadb ;;
+    21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
+    25) echo mariadb ;;
   esac
 }
 func_of() {
@@ -2913,7 +3114,7 @@ func_of() {
     15) echo check_15_forgejo ;; 16) echo check_16_wordpress ;; 17) echo check_17_uptimekuma ;;
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
-    24) echo check_24_mariadb ;;
+    24) echo check_24_coolify ;; 25) echo check_25_mariadb ;;
   esac
 }
 

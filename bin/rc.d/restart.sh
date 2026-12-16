@@ -5,7 +5,9 @@
 # with the same settings, so nothing is pulled or recreated) and wait, bounded, until
 # rc_restart_check passes. Stop and start, not restart: stop takes the services down in dependency
 # order, the app before its database, so a running execution is not cut off by its database going
-# away first; restart stops them all at once. Refused while the install still runs, and before the app serves on its domain.
+# away first; restart stops them all at once. An app with an app_restart hook (Coolify, whose own
+# containers are outside its compose stack) restarts itself instead. Refused while the install still
+# runs, and before the app serves on its domain.
 # RC_RESTART_WAIT is the wait in seconds (default 300, digits only).
 rc_restart() {
   local status="" wait="${RC_RESTART_WAIT:-300}" deadline
@@ -21,8 +23,13 @@ rc_restart() {
     exit 1
   fi
   rc_require_serving
-  rc_compose stop
-  rc_compose start
+  if declare -F app_restart >/dev/null; then
+    # An app whose own containers are not in its compose stack (Coolify) restarts them itself.
+    app_restart || exit 1
+  else
+    rc_compose stop
+    rc_compose start
+  fi
   echo "restarted, waiting until the app answers on https://$VA_HOST"
   if [ "$VA_APP" = docker ]; then
     # On a Docker server the stack is only the installer's page.

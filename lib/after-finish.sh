@@ -11,6 +11,9 @@
 # A bootstrap that gives up before it has any code (failed:download, or failed:args before the
 # download) never runs this file, so a waiter also needs a limit of its own or a look at the timer.
 #
+# Then the temporary files an app hook keeps a password (.admin-pw.*) or a logged-in session (.jar.*)
+# in, in its data dir, are removed: a hook removes its own, but not when it was killed.
+#
 # Then, on a server whose bootstrap came from a recipe rendered before the status file got its
 # current name, the status moves to that name (status_migrate in lib/steps.sh), now that the
 # bootstrap made its last write. When it cannot yet, the old name keeps working and rc update moves it.
@@ -27,6 +30,8 @@ if ! { printf '%s\n' "$status" >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$st
   rm -f "$tmp"
   exit 1
 fi
+
+rm -f "${VPS_APPS_ROOT:-}"/opt/vps-apps-data/*/.admin-pw.* "${VPS_APPS_ROOT:-}"/opt/vps-apps-data/*/.jar.* || true
 
 # shellcheck source=lib/common.sh
 . "$lib/common.sh"
