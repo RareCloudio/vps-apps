@@ -4,11 +4,11 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
-#   For ghrunner, glrunner, qdrant, postgresql and mariadb, --root-password-file is the test server's
-#   root password: their server page takes it (checks 19, 20, 22, 23 and 25 fail without it, and say
+#   For ghrunner, glrunner, qdrant, postgresql, mariadb and valkey, --root-password-file is the test server's
+#   root password: their server page takes it (checks 19, 20, 22, 23, 25 and 26 fail without it, and say
 #   so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -78,12 +78,18 @@ checks:
                    grants on the wildcard and on mysql, and performance_schema refused to admin; a
                    new password from the page (the old one refused), root by the socket only, the
                    passwords in no log, 3306 open (mariadb only)
+  26 valkey         the page's root password login and lockout, the password it shows; valkey-cli over
+                   the internet: TLS verified as app on Valkey 9, the certificate for the name, no TLS
+                   closed, no login, the default user and a wrong password refused, the commands that
+                   take the server over refused, an EVAL, a key kept across rc restart; a new password
+                   from the page (the old one refused), rc valkey, the passwords in no log, 6379 open
+                   (valkey only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner, glrunner
-and coolify 1 2 3, their own check (14 to 25), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, ghrunner, glrunner
+and coolify 1 2 3, their own check (14 to 26), then 7 8 9 10 11 12 13. Check 6 is never a default (it
 installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
-15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11.
-Checks 19, 20, 22, 23 and 25 log in to the server page with the server's root password, from
+15 16 17 18 19 20 21 22 23 24 25 26 7 8 10 12 13 9 11.
+Checks 19, 20, 22, 23, 25 and 26 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
 token) are set.
@@ -91,7 +97,8 @@ Check 23 runs psql in a container of the server's own PostgreSQL image: on this 
 runs here (it verifies the certificate with this machine's CA bundle, or E2E_CA_BUNDLE), else on
 the server over ssh, from the server's own address. E2E_PSQL=runner or E2E_PSQL=server picks one.
 Check 25 runs the mariadb client the same way, from the server's own MariaDB image; E2E_MARIADB=runner
-or E2E_MARIADB=server picks where.
+or E2E_MARIADB=server picks where. Check 26 runs valkey-cli the same way, from the server's own Valkey
+image; E2E_VALKEY=runner or E2E_VALKEY=server picks where.
 USAGE
   exit 2
 }
@@ -122,10 +129,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner | coolify) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | ghrunner | glrunner | coolify) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, mariadb, ghrunner, glrunner or coolify" >&2
+      "qdrant, postgresql, mariadb, valkey, ghrunner, glrunner or coolify" >&2
     usage
     ;;
 esac
@@ -144,7 +151,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -158,6 +165,7 @@ if [ -z "$CHECKS" ]; then
     qdrant) CHECKS="1,2,3,22,7,8,9,10,11,12,13" ;;
     postgresql) CHECKS="1,2,3,23,7,8,9,10,11,12,13" ;;
     mariadb) CHECKS="1,2,3,25,7,8,9,10,11,12,13" ;;
+    valkey) CHECKS="1,2,3,26,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
     coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
@@ -166,7 +174,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-5])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 25" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-6])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 26" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -413,7 +421,7 @@ app_health_path() {
     grafana) echo /api/health ;;
     openwebui) echo /health ;;
     qdrant | ghrunner | glrunner) echo /healthz ;;
-    postgresql | mariadb) echo /_server/healthz ;;
+    postgresql | mariadb | valkey) echo /_server/healthz ;;
     coolify) echo /api/health ;;
   esac
 }
@@ -421,10 +429,10 @@ app_health_path() {
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
 # home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
-# runner app's page and the PostgreSQL and MariaDB server pages answer ok (page_health_ok).
+# runner app's page and the PostgreSQL, MariaDB and Valkey server pages answer ok (page_health_ok).
 app_health_ok() {
   local out
-  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; then
+  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ]; then
     page_health_ok "$1"
     return
   fi
@@ -457,15 +465,15 @@ app_pw_file() {
   gen=""
 }
 
-# --- the server page (ghrunner, glrunner, qdrant, postgresql, mariadb) -------------------------
+# --- the server page (ghrunner, glrunner, qdrant, postgresql, mariadb, valkey) -----------------
 
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
-is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; }
+is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ]; }
 
 # The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest)
-# and on PostgreSQL and MariaDB (where / sends every visitor to /_server/).
+# and on PostgreSQL, MariaDB and Valkey (where / sends every visitor to /_server/).
 PAGE_PREFIX=""
-case "$APP" in qdrant | postgresql | mariadb) PAGE_PREFIX=/_server ;; esac
+case "$APP" in qdrant | postgresql | mariadb | valkey) PAGE_PREFIX=/_server ;; esac
 # PAGE_JAR keeps the page's cookies (the session and the login form's CSRF value): they are Secure,
 # so curl sends them back over HTTPS only, which is what these checks use.
 PAGE_JAR="$TMP/page.jar"
@@ -814,7 +822,7 @@ check_3_https() {
   local body="$TMP/https.body" vr
   say "waiting for a valid certificate on https://$HOST/"
   ensure_ready || return 1
-  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; then
+  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ]; then
     # The page answers nothing but its login without a session: the gate closed is the reply to wait for.
     retry 300 5 page_gate_closed "$HOST" ||
       { fail "https://$HOST/ never sent a visitor to the page login over a valid certificate"; return 1; }
@@ -1316,12 +1324,13 @@ EOF
 }
 
 # check_7_app_domain <domain>: check 7 for Nextcloud, Forgejo, Uptime Kuma, Grafana, Open WebUI,
-# Qdrant, PostgreSQL and the runner apps. The new name serves the app (a runner app's page, and
-# PostgreSQL's, behind the same login), the .env and the recreated container's caddy label list both
-# names (Grafana's Loki container too), the app's own settings follow the newest name (Forgejo's URL
-# variables, Grafana's root URL, Nextcloud's overwrite.cli.url and trusted_domains) or list both
-# (Open WebUI's CORS origins), PostgreSQL keeps the certificate of the server's own name, and the
-# server's own name keeps serving.
+# Qdrant, PostgreSQL, MariaDB, Valkey and the runner apps. The new name serves the app (a runner
+# app's page, and the server page of PostgreSQL, MariaDB and Valkey, behind the same login), the .env
+# and the recreated container's caddy label list both names (Grafana's Loki container too), the app's
+# own settings follow the newest name (Forgejo's URL variables, Grafana's root URL, Nextcloud's
+# overwrite.cli.url and trusted_domains) or list both (Open WebUI's CORS origins), PostgreSQL,
+# MariaDB and Valkey keep the certificate of the server's own name, and the server's own name keeps
+# serving.
 check_7_app_domain() {
   local domain="$1" r
   vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
@@ -1335,7 +1344,7 @@ check_7_app_domain() {
 envf="/opt/vps-apps-data/$1/.env"
 case "$1" in
   uptimekuma) svc=uptime-kuma ;;
-  ghrunner | glrunner | postgresql | mariadb) svc=page ;;
+  ghrunner | glrunner | postgresql | mariadb | valkey) svc=page ;;
   *) svc="$1" ;;
 esac
 grep -qxF "VA_SITE_ADDRS=\"$2 $3\"" "$envf" || { echo "env VA_SITE_ADDRS"; exit 1; }
@@ -1380,6 +1389,12 @@ case "$1" in
     s="$(openssl x509 -in /opt/vps-apps-data/mariadb/tls/server.crt -noout -ext subjectAltName 2>/dev/null)"
     printf '%s\n' "$s" | grep -qF "DNS:$2" || { echo "MariaDB's certificate is not for $2"; exit 1; }
     printf '%s\n' "$s" | grep -qF "DNS:$3" && { echo "MariaDB's certificate names $3"; exit 1; }
+    ;;
+  valkey)
+    # The new name reaches the page only: Valkey keeps the certificate of the server's own name.
+    s="$(openssl x509 -in /opt/vps-apps-data/valkey/tls/server.crt -noout -ext subjectAltName 2>/dev/null)"
+    printf '%s\n' "$s" | grep -qF "DNS:$2" || { echo "Valkey's certificate is not for $2"; exit 1; }
+    printf '%s\n' "$s" | grep -qF "DNS:$3" && { echo "Valkey's certificate names $3"; exit 1; }
     ;;
 esac
 echo ok
@@ -1480,12 +1495,13 @@ EOF
 
 # check_12_rc_port: the port opened and closed again is 5432, except on a PostgreSQL server, where
 # 5432 is the app's own: there it is 5433, and 5432 must still be open at the end. On a MariaDB
-# server, 3306 must still be open at the end.
+# server, 3306 must still be open at the end, and on a Valkey server 6379.
 check_12_rc_port() {
   local out tp=5432 keep=""
   ensure_ready || return 1
   [ "$APP" != postgresql ] || { tp=5433 keep=5432; }
   [ "$APP" != mariadb ] || keep=3306
+  [ "$APP" != valkey ] || keep=6379
   out="$(vscript "$tp" "$keep" <<'EOF' 2>&1
 set -e
 tp="$1" keep="${2:-}"
@@ -2805,6 +2821,276 @@ cat /var/log/vps-apps-install.log || unread "the install log"')"
   fi
 }
 
+# --- valkey -------------------------------------------------------------------------------------
+
+# Where check 26's valkey-cli runs (vk_setup), as check 25's mariadb client does (my_setup):
+# "runner", in a container on this machine, over the internet as a customer's client connects; or
+# "server", in a one-off container on the server over ssh, on the host network (the firewall is not
+# on that path, so check 26 also probes 6379 from here). Both run valkey-cli from the Valkey image
+# the server's .env pins, under timeout, with the CA bundle mounted: this machine's (PG_CA) or the
+# server's. E2E_VALKEY=runner or E2E_VALKEY=server picks one.
+VK_VIA="" VK_IMAGE="" VK_IN="$TMP/vk.in"
+
+vk_setup() {
+  local want="${E2E_VALKEY:-}" ca
+  VK_IMAGE="$(vcmd "sed -n 's/^VALKEY_IMAGE=//p' /opt/vps-apps-data/valkey/.env | head -n 1" 2>/dev/null | tr -d '\r\n')" || VK_IMAGE=""
+  [[ "$VK_IMAGE" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]] ||
+    { fail "the server's .env pins no Valkey image by digest ('$VK_IMAGE')"; return 1; }
+  case "$want" in
+    "" | runner | server) ;;
+    *) fail "E2E_VALKEY must be runner or server"; return 1 ;;
+  esac
+  if [ -z "$want" ]; then
+    want=server
+    if command -v docker >/dev/null 2>&1 && timeout 30 docker info >/dev/null 2>&1; then want=runner; fi
+  fi
+  if [ "$want" = runner ]; then
+    if ! ca="$(pg_ca_bundle)"; then
+      [ -z "${E2E_VALKEY:-}" ] || { fail "no CA bundle on this machine for valkey-cli: set E2E_CA_BUNDLE"; return 1; }
+      want=server
+    elif ! { cp "$ca" "$PG_CA" && chmod 644 "$PG_CA"; }; then
+      fail "cannot copy the CA bundle $ca"
+      return 1
+    else
+      PG_CA_FROM="$ca"
+      say "valkey: pulling $VK_IMAGE here for valkey-cli"
+      if ! timeout 900 docker pull -q "$VK_IMAGE" >/dev/null 2>&1; then
+        [ -z "${E2E_VALKEY:-}" ] || { fail "docker pull $VK_IMAGE failed on this machine"; return 1; }
+        want=server
+      fi
+    fi
+  fi
+  VK_VIA="$want"
+}
+
+# vk_cli <tls|plain> <user, or - for none> <password file, or - for none> <command...>: valkey-cli to
+# <host>:6379 (--add-host points the name at the server's IP, so no DNS answer decides where it goes),
+# running the command, with -e so an (error) reply or a refused login exits non-zero, under timeout
+# in its container. tls: TLS with the certificate verified against the CA bundle (valkey-cli checks
+# the chain, not the name: vk_name_verified checks that); plain: no TLS at all. Prints the client's
+# output and errors; returns its exit code. The password reaches valkey-cli as REDISCLI_AUTH, passed
+# to docker by name only: here from a subshell's environment, on the server read from ssh stdin by
+# the read builtin. On the server each argument is quoted with printf %q.
+vk_cli() {
+  local mode="$1" user="$2" pwf="$3" remote a q="" rc=0
+  local -a opts=(-h "$HOST" -p 6379) env=()
+  shift 3
+  case "$mode" in
+    tls) opts+=(--tls --cacert /etc/vps-smoke/ca.crt --sni "$HOST") ;;
+    plain) ;;
+    *) return 2 ;;
+  esac
+  [ "$user" = - ] || opts+=(--user "$user")
+  opts+=(-e)
+  if [ "$VK_VIA" = runner ]; then
+    (
+      if [ "$pwf" != - ]; then
+        REDISCLI_AUTH="$(cat "$pwf")"
+        export REDISCLI_AUTH
+        env=(-e REDISCLI_AUTH)
+      fi
+      MSYS_NO_PATHCONV=1 timeout 120 docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 65534:65534 --add-host "$HOST:$IP" "${env[@]}" \
+        --mount "type=bind,source=$(winpath "$PG_CA"),target=/etc/vps-smoke/ca.crt,readonly" \
+        --entrypoint timeout "$VK_IMAGE" 60 valkey-cli "${opts[@]}" "$@" </dev/null 2>&1
+    ) || rc=$?
+  else
+    { [ "$pwf" = - ] || cat "$pwf"; printf '\n'; } >"$VK_IN"
+    for a in "${opts[@]}" "$@"; do q+=" $(printf '%q' "$a")"; done
+    remote='IFS= read -r p || true; e=(); if [ -n "$p" ]; then export REDISCLI_AUTH="$p"; e=(-e REDISCLI_AUTH); fi; p=""; '
+    remote+="docker run --rm --pull never --network host --read-only --cap-drop ALL --security-opt no-new-privileges"
+    remote+=" --user 65534:65534 --add-host $HOST:$IP \"\${e[@]}\""
+    remote+=" --mount type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/etc/vps-smoke/ca.crt,readonly"
+    remote+=" --entrypoint timeout $VK_IMAGE 60 valkey-cli$q </dev/null 2>&1"
+    timeout 180 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" "$remote" <"$VK_IN" || rc=$?
+  fi
+  rm -f "$VK_IN"
+  return "$rc"
+}
+
+# vk_name_verified: the certificate Valkey serves on the server's address verifies against a CA
+# bundle and is for HOST, checked by openssl (valkey-cli checks no name): here with this machine's
+# bundle when valkey-cli runs here and openssl is installed, else on the server with the server's.
+# Nothing secret is sent: the handshake alone.
+vk_name_verified() {
+  local out
+  if [ "$VK_VIA" = runner ] && command -v openssl >/dev/null 2>&1; then
+    out="$(timeout 30 openssl s_client -connect "$IP:6379" -servername "$HOST" -verify_hostname "$HOST" \
+      -verify_return_error -CAfile "$PG_CA" </dev/null 2>&1)" || true
+  else
+    out="$(vcmd "timeout 30 openssl s_client -connect $IP:6379 -servername $HOST -verify_hostname $HOST -verify_return_error -CAfile /etc/ssl/certs/ca-certificates.crt </dev/null 2>&1")" || true
+  fi
+  grep -q 'Verify return code: 0 (ok)' <<<"$out" ||
+    { fail "the certificate on $IP:6379 does not verify for $HOST: $(tr -d '\r' <<<"$out" | grep -m 1 -iE 'verify|error' | head -c 200)"; return 1; }
+}
+
+# vk_app_in <password file>: app logs in over TLS with that password and INFO server says Valkey 9.
+# VK_VERSION gets the version.
+VK_VERSION=""
+vk_app_in() {
+  local out rc=0
+  out="$(vk_cli tls app "$1" INFO server)" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  [ "$rc" -eq 0 ] || { fail "app over TLS failed: $(pg_reason "$out")"; return 1; }
+  VK_VERSION="$(sed -n 's/^valkey_version:\(9\.[0-9.]*\)$/\1/p' <<<"$out" | head -n 1)"
+  [ -n "$VK_VERSION" ] || { fail "the server is not Valkey 9: $(grep -m 1 '^valkey_version:' <<<"$out")"; return 1; }
+}
+
+# vk_ping <password file>: app over TLS gets PONG.
+vk_ping() {
+  [ "$(vk_cli tls app "$1" PING 2>/dev/null | tr -d '\r')" = PONG ]
+}
+
+# vk_refused <tls|plain> <user or -> <password file or -> <pattern> <what> <command...>: valkey-cli
+# fails, and its output has Valkey's own refusal (the glob pattern). A client that never reached
+# Valkey does not count.
+vk_refused() {
+  local mode="$1" user="$2" pwf="$3" pat="$4" what="$5" out rc=0
+  shift 5
+  out="$(vk_cli "$mode" "$user" "$pwf" "$@")" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  [ "$rc" -ne 0 ] || { fail "$what got an answer: $(head -c 200 <<<"$out")"; return 1; }
+  # shellcheck disable=SC2053 # the pattern is a glob on purpose
+  [[ "$out" == $pat ]] || { fail "$what was not refused by Valkey as expected: $(pg_reason "$out")"; return 1; }
+}
+
+# valkey_page_settled: the server page, logged in, shows the new password's outcome, done or failed
+# (the page is then in BODY).
+valkey_page_settled() {
+  [ "$(page_get /_server/)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
+# check_26_valkey: / sends every visitor to the server page; the page's login (check_page_login);
+# logged in, the page shows the server's own name, 6379, app and a generated password, the same as
+# the credentials file's, with a rediss:// URL and examples that verify the certificate and read
+# VALKEY_PASSWORD. Then valkey-cli (vk_cli, where vk_setup put it): the certificate on 6379 is for
+# the name; app with that password over TLS on Valkey 9; without TLS the connection is closed, with
+# and without the password; a client that does not log in, the default user and a wrong password are
+# refused; app is refused CONFIG SET, ACL, CLIENT PAUSE, SCRIPT DEBUG, REPLICAOF and MODULE; an EVAL
+# runs; a key survives rc restart. "Make a new password" asks to confirm (a form from another Origin
+# answers 403), then the page shows the new password in force: it logs in over TLS, the old one is
+# refused, and the credentials file holds it. On the server: rc status shows the certificate's date
+# and the memory limit with noeviction, 6379 is listed in open-ports, rc valkey answers PONG and
+# exits non-zero on a refused command, and neither password is in the units' journals, the
+# containers' logs or the install log. 6379 answers from outside.
+check_26_valkey() {
+  local pwf="$TMP/vk.pw" oldf="$TMP/vk-old.pw" badf="$TMP/vk-bad.pw" code head csrf r leak n c out val
+  local reset="*Connection reset by peer*"
+  [ "$APP" = valkey ] || { fail "needs --app valkey"; return 1; }
+  ensure_ready || return 1
+  vk_setup || return 1
+  say "valkey: valkey-cli runs $([ "$VK_VIA" = runner ] && echo "here, in a container" || echo "on the server, over ssh")"
+  say "valkey: / sends every visitor to the server page"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$HOST/" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /_server/'$'\r''\?$' <<<"$head"; } ||
+    { fail "GET / is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+  check_page_login || return 1
+  say "valkey: the server page shows the connection details and the password"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  pg_page_password "$pwf" || { fail "the server page shows no generated password (64 hex characters)"; return 1; }
+  [ "$(cat "$pwf")" != "$PW" ] || { fail "the Valkey password is the install password"; return 1; }
+  grep -qF "<code id=\"host\">$HOST</code>" "$BODY" || { fail "the server page does not show the host $HOST"; return 1; }
+  grep -qF '<code id="port">6379</code>' "$BODY" || { fail "the server page does not show the port 6379"; return 1; }
+  grep -qF '<code id="user">app</code>' "$BODY" || { fail "the server page does not show the user app"; return 1; }
+  { grep -qF 'rediss://app:' "$BODY" && grep -qF "@$HOST:6379</pre>" "$BODY"; } ||
+    { fail "the server page's URL is not rediss://app:...@$HOST:6379"; return 1; }
+  if grep -qF 'redis://' "$BODY"; then
+    fail "the server page offers a URL without TLS"
+    return 1
+  fi
+  grep -qF -- "--tls -h $HOST -p 6379 --user app" "$BODY" || { fail "the server page's valkey-cli example does not use TLS as app"; return 1; }
+  grep -qF "servername: '$HOST'" "$BODY" || { fail "the server page's Node.js examples do not check the name"; return 1; }
+  grep -qF 'ssl_check_hostname=True' "$BODY" || { fail "the server page's Python example does not check the name"; return 1; }
+  grep -qF 'process.env.VALKEY_PASSWORD' "$BODY" || { fail "the server page's Node.js examples do not read VALKEY_PASSWORD"; return 1; }
+  # The password shows twice: on its own and in the URL, in no example.
+  n="$(grep -oF -f "$pwf" "$BODY" | wc -l | tr -d ' ')" || n=0
+  [ "$n" = 2 ] || { fail "the server page shows the password $n times, expected 2 (on its own and in the URL)"; return 1; }
+  pg_cred_matches "$pwf" || { fail "the password on the page is not the one in /root/vps-apps-credentials.txt"; return 1; }
+  say "valkey: the certificate on 6379 is for $HOST; app over TLS with the page's password, on Valkey 9"
+  vk_name_verified || return 1
+  vk_app_in "$pwf" || return 1
+  say "valkey: without TLS closed, no login, the default user and a wrong password refused"
+  vk_refused plain - - "$reset" "a connection without TLS and without a password" PING || return 1
+  vk_refused plain app "$pwf" "$reset" "a connection without TLS with the right password" PING || return 1
+  vk_refused tls - - '*NOAUTH Authentication required*' "a client that does not log in" PING || return 1
+  vk_refused tls default "$pwf" '*WRONGPASS*' "the default user with app's password" PING || return 1
+  printf '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$badf"
+  vk_refused tls app "$badf" '*WRONGPASS*' "a wrong password" PING || return 1
+  rm -f "$badf"
+  say "valkey: app is refused the commands that take the server over"
+  for c in 'CONFIG SET maxmemory-policy allkeys-lru' 'ACL LIST' 'CLIENT PAUSE 1' 'SCRIPT DEBUG NO' 'REPLICAOF NO ONE' 'MODULE LIST'; do
+    # shellcheck disable=SC2086 # one word per argument
+    vk_refused tls app "$pwf" '*NOPERM*' "$c as app" $c || return 1
+  done
+  say "valkey: an EVAL runs (BullMQ's scripts), and a key survives rc restart"
+  val="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  out="$(vk_cli tls app "$pwf" EVAL "redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])" 1 vps-smoke:kept "$val" 2>&1 | tr -d '\r')" || true
+  [ "$out" = "$val" ] || { fail "EVAL as app did not set and read the key: $(pg_reason "$out")"; return 1; }
+  vcmd_t 900 'rc restart' >&2 2>&1 || { fail "rc restart failed"; return 1; }
+  retry 180 5 vk_ping "$pwf" || { fail "app does not get PONG over TLS after rc restart"; return 1; }
+  out="$(vk_cli tls app "$pwf" GET vps-smoke:kept 2>&1 | tr -d '\r')" || true
+  [ "$out" = "$val" ] || { fail "the key did not survive rc restart: $(pg_reason "$out")"; return 1; }
+  vk_cli tls app "$pwf" DEL vps-smoke:kept >/dev/null 2>&1 || true
+  say "valkey: Make a new password: the new one logs in over TLS, the old one is refused"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  csrf="$(page_csrf)"
+  code="$(page_post /_server/new-password "$csrf" "https://$HOST")"
+  { [ "$code" = 200 ] && grep -qF 'action="/_server/new-password/confirm"' "$BODY"; } ||
+    { fail "Make a new password answered HTTP $code without the confirmation"; return 1; }
+  code="$(page_post /_server/new-password "$csrf" "https://evil.example.com")"
+  [ "$code" = 403 ] || { fail "a new-password form from another origin answered HTTP $code, expected 403"; return 1; }
+  code="$(page_post /_server/new-password/confirm "$csrf" "https://$HOST")"
+  [ "$code" = 303 ] || { fail "the confirmation answered HTTP $code, expected 303"; return 1; }
+  if ! retry 300 5 valkey_page_settled || ! grep -qF 'class="state-done"' "$BODY" || grep -qF 'did not pass' "$BODY"; then
+    fail "the server page does not show the new password in force and proved: $(sed -n 's/.*class="state-[a-z]*"><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  mv -f "$pwf" "$oldf"
+  pg_page_password "$pwf" || { fail "the server page shows no password after the new one"; return 1; }
+  if cmp -s "$pwf" "$oldf"; then
+    fail "the password did not change"
+    return 1
+  fi
+  vk_refused tls app "$oldf" '*WRONGPASS*' "the old password" PING || return 1
+  vk_app_in "$pwf" || return 1
+  pg_cred_matches "$pwf" || { fail "the credentials file does not hold the new password"; return 1; }
+  say "valkey: on the server, rc status, 6379 open, rc valkey, no password in a log"
+  r="$(vscript <<'EOF'
+st="$(rc status 2>&1)"
+grep -qE '^TLS certificate: valid until [0-9]{4}-[0-9]{2}-[0-9]{2}$' <<<"$st" || { echo "rc status does not show the certificate's date"; exit 1; }
+grep -qE '^Memory limit: [0-9]+mb, eviction policy: noeviction ' <<<"$st" || { echo "rc status does not show the memory limit with noeviction"; exit 1; }
+grep -qx '6379/tcp' /etc/vps-apps/open-ports || { echo "6379/tcp is not in /etc/vps-apps/open-ports"; exit 1; }
+[ "$(stat -c '%U %a' /root/vps-apps-credentials.txt)" = "root 600" ] || { echo "the credentials file is not root 0600"; exit 1; }
+[ "$(rc valkey PING </dev/null 2>&1 | tr -d '\r')" = PONG ] || { echo "rc valkey PING does not answer PONG"; exit 1; }
+if rc valkey CONFIG SET maxmemory-policy allkeys-lru </dev/null >/dev/null 2>&1; then echo "rc valkey exits 0 on a refused command"; exit 1; fi
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
+  # Both passwords go to the server on ssh stdin, as grep's pattern file (one per line, no empty
+  # line, which would match everything): on no command line there.
+  { cat "$oldf"; echo; cat "$pwf"; echo; } >"$TMP/vk-leak.pat"
+  rm -f "$oldf" "$pwf"
+  leak="$(leak_scan "$TMP/vk-leak.pat" 'journalctl -u vps-apps-valkey-newpass -u vps-apps-valkey-recover -u vps-apps-valkey-cert --no-pager || unread journalctl
+logs_of vps-apps-valkey valkey
+logs_of vps-apps-valkey page
+cat /var/log/vps-apps-install.log || unread "the install log"')"
+  rm -f "$TMP/vk-leak.pat"
+  [ "$leak" != leak ] || { fail "a log on the server holds a Valkey password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the logs on the server: $leak"; return 1; }
+  if ! tcp_open "$IP" 6379; then
+    [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 6379 was not really tested"; return 1; }
+    fail "6379 does not answer from outside"
+    return 1
+  fi
+  if [ "$VK_VIA" = runner ]; then
+    NOTE="valkey-cli from this machine, in a container, over the internet, CA bundle $PG_CA_FROM, Valkey $VK_VERSION"
+  else
+    NOTE="valkey-cli on the server over ssh, from the server's own address (second best: no Docker client here, or E2E_VALKEY=server), Valkey $VK_VERSION; 6379 probed from outside"
+  fi
+}
+
 # --- ghrunner and glrunner -----------------------------------------------------------------------
 
 # check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page's login (check_page_login: the
@@ -3102,7 +3388,7 @@ name_of() {
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
     21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
-    25) echo mariadb ;;
+    25) echo mariadb ;; 26) echo valkey ;;
   esac
 }
 func_of() {
@@ -3114,7 +3400,7 @@ func_of() {
     15) echo check_15_forgejo ;; 16) echo check_16_wordpress ;; 17) echo check_17_uptimekuma ;;
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
-    24) echo check_24_coolify ;; 25) echo check_25_mariadb ;;
+    24) echo check_24_coolify ;; 25) echo check_25_mariadb ;; 26) echo check_26_valkey ;;
   esac
 }
 
