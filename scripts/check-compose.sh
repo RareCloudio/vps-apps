@@ -74,6 +74,12 @@ export MARIADB_BUFFER_POOL=128M
 mdb=apps/mariadb
 check $mdb/compose.yml $mdb/compose.setup.yml
 check $mdb/compose.yml $mdb/compose.expose.yml
+# Valkey: its memory limit and eviction policy and the uid and gid its image runs as, besides
+# VA_SITE_ADDRS and the page's user and group.
+export VALKEY_MAXMEMORY=256mb VALKEY_MAXMEMORY_POLICY=noeviction VALKEY_UID=999 VALKEY_GID=999
+vk=apps/valkey
+check $vk/compose.yml $vk/compose.setup.yml
+check $vk/compose.yml $vk/compose.expose.yml
 # The CI runner apps have no setup overlay: before exposure the stack is compose.yml alone. They need
 # the page's user and group, set above.
 for rn in apps/ghrunner apps/glrunner; do

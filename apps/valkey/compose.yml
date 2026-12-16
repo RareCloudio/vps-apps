@@ -1,0 +1,112 @@
+# Valkey, and the server page beside it. The image digests, the users, the memory limit and the
+# eviction policy come from the .env under /opt/vps-apps-data/valkey (compose reads it through
+# --env-file); the defaults only keep the file valid on their own. Reached through compose.setup.yml
+# before exposure and compose.expose.yml after: each of them carries Valkey's whole command line,
+# since the two differ in networking and TLS, and an override replaces a command whole.
+name: vps-apps-valkey
+
+services:
+  # Valkey runs as the image's own valkey user from the start (the .env's VALKEY_UID and VALKEY_GID,
+  # read from the image once), so its entrypoint changes no owner and drops no privilege: the
+  # container needs no capability at all. Its root file system is read-only; it writes only its data
+  # volume and its socket's tmpfs. Every setting is on its command line (compose.setup.yml,
+  # compose.expose.yml), and none of them is a secret: the accounts are in the ACL file, which holds
+  # SHA-256 hashes of their passwords, never a password.
+  valkey:
+    image: ${VALKEY_IMAGE:-valkey/valkey:9}
+    restart: unless-stopped
+    user: "${VALKEY_UID:?VALKEY_UID is not set}:${VALKEY_GID:?VALKEY_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Valkey saves on SIGTERM: it flushes the AOF and writes a last RDB snapshot. Give it time.
+    stop_grace_period: 60s
+    tmpfs:
+      # The unix socket the server's own tools use (rc valkey, the readiness check, ACL LOAD). It
+      # never leaves the container.
+      - /run/valkey:uid=${VALKEY_UID:?VALKEY_UID is not set},gid=${VALKEY_GID:?VALKEY_GID is not set},mode=0700
+    volumes:
+      # The data: the AOF directory and the RDB snapshot.
+      - valkey_data:/data
+      # The ACL file, written by app.sh. A directory, not the file, so a file replaced by rename is
+      # the one ACL LOAD reads.
+      - type: bind
+        source: /opt/vps-apps-data/valkey/conf
+        target: /etc/vps-apps/conf
+        read_only: true
+        bind:
+          create_host_path: false
+      # The certificate and key for the server's name, copied from the proxy's storage. A directory,
+      # so a pair replaced by rename is seen by Valkey's own reload (tls-auto-reload-interval).
+      - type: bind
+        source: /opt/vps-apps-data/valkey/tls
+        target: /etc/vps-apps/tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # The server page (apps/valkey/page.py, on the shared login of apps/_page-common): the host's
+  # unprivileged user vps-apps-page, a read-only root filesystem, no capabilities, no Docker socket,
+  # no published port. It reads the password's copy and the status read-only, asks the password check
+  # through its socket's directory (read-only too: connecting needs no write access to the mount),
+  # and its only writable path is the inbox on the host's /run, where it leaves a new-password
+  # request. Missing host paths fail the start instead of being created as root.
+  page:
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
+    command: ["python3", "-I", "/app/valkey/page.py"]
+    volumes:
+      - type: bind
+        source: ./page.py
+        target: /app/valkey/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-valkey/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/valkey/page-key
+        target: /key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/valkey/page-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_server/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  valkey_data:

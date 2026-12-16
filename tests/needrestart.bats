@@ -50,6 +50,15 @@ $nrconf{override_rc}->{qr(^vps-apps-mariadb-newpass\.service$)} = 0;
 # The check at boot that makes the MariaDB password files agree with the password in force: a
 # restart would cut it halfway, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-mariadb-recover\.service$)} = 0;
+# The Valkey certificate sync, twice a day: a restart only runs it again, and the upgrade waits for
+# it.
+$nrconf{override_rc}->{qr(^vps-apps-valkey-cert\.service$)} = 0;
+# A new Valkey password, asked for once from the server page: a restart would cut the change
+# halfway.
+$nrconf{override_rc}->{qr(^vps-apps-valkey-newpass\.service$)} = 0;
+# The check at boot that makes the Valkey password files agree with the password in force: a
+# restart would cut it halfway, and the upgrade waits for it.
+$nrconf{override_rc}->{qr(^vps-apps-valkey-recover\.service$)} = 0;
 # The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
@@ -73,6 +82,9 @@ UNITS=(
   "vps-apps-mariadb-cert.service 0"
   "vps-apps-mariadb-newpass.service 0"
   "vps-apps-mariadb-recover.service 0"
+  "vps-apps-valkey-cert.service 0"
+  "vps-apps-valkey-newpass.service 0"
+  "vps-apps-valkey-recover.service 0"
   "vps-apps-docker-prune.service 0"
   "vps-apps-ghrunner.service 1"
   # The server page's password check: a restart forgets its locks and waits on nothing.
@@ -190,11 +202,13 @@ recipe_copy_ok() {
   names+=(vps-apps-installXservice xvps-apps-install.service vps-apps-install.service.bak vps-apps-ghrunner-registerXservice
     vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice vps-apps-postgresql-newpassXservice
     vps-apps-postgresql-recoverXservice vps-apps-mariadb-certXservice vps-apps-mariadb-newpassXservice
-    vps-apps-mariadb-recoverXservice)
+    vps-apps-mariadb-recoverXservice vps-apps-valkey-certXservice vps-apps-valkey-newpassXservice
+    vps-apps-valkey-recoverXservice)
   want+=$'vps-apps-installXservice 1\nxvps-apps-install.service 1\nvps-apps-install.service.bak 1\nvps-apps-ghrunner-registerXservice 1\n'
   want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\nvps-apps-postgresql-newpassXservice 1\n'
   want+=$'vps-apps-postgresql-recoverXservice 1\n'
   want+=$'vps-apps-mariadb-certXservice 1\nvps-apps-mariadb-newpassXservice 1\nvps-apps-mariadb-recoverXservice 1\n'
+  want+=$'vps-apps-valkey-certXservice 1\nvps-apps-valkey-newpassXservice 1\nvps-apps-valkey-recoverXservice 1\n'
   run nr_decide "$NR_SRC" "${names[@]}"
   [ "$status" -eq 0 ]
   [ "$output" = "${want%$'\n'}" ]

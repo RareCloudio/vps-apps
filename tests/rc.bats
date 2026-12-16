@@ -648,7 +648,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb ghrunner glrunner coolify; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey ghrunner glrunner coolify; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -850,6 +850,10 @@ loads_app() {
   loads_app mariadb
 }
 
+@test "rc takes APP=valkey and loads its hooks" {
+  loads_app valkey
+}
+
 @test "rc takes APP=ghrunner and loads its hooks" {
   loads_app ghrunner
 }
@@ -984,6 +988,21 @@ motd_for() {
   mkdir -p "$(p /root)"
   printf 'MariaDB user: admin\nPassword: %s\n' "$(printf 'e%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
   motd_for mariadb
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'does not meet' <<<"$output"
+  refute_grep -qF "$(printf 'e%.0s' $(seq 64))" <<<"$output"
+}
+
+@test "the motd sends a Valkey customer to the server page for the Valkey password, and never prints it" {
+  local hint="  Log in to https://app.example.com/_server/ with the root password for the Valkey password."
+  motd_for valkey
+  [[ "$output" == *"$hint"* ]]
+  refute_grep -q 'Login:' <<<"$output"
+  refute_grep -q 'ordered' <<<"$output"
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  mkdir -p "$(p /root)"
+  printf 'User: app\nPassword: %s\n' "$(printf 'e%.0s' $(seq 64))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for valkey
   [[ "$output" == *"$hint"* ]]
   refute_grep -q 'does not meet' <<<"$output"
   refute_grep -qF "$(printf 'e%.0s' $(seq 64))" <<<"$output"
@@ -1586,6 +1605,112 @@ WANT
   grep -qE '^  rc mariadb \[args\.\.\.\] +MariaDB only' <<<"$output"
 }
 
+# valkey_server: rc on a Valkey server with the real app code installed, the generated password in
+# the credentials file, the policy in the .env, and nextcloud_server's docker stand-in (each argument
+# of every call on a line of its own in $STUB_TMP/docker.args, and its environment's REDISCLI_AUTH in
+# $STUB_TMP/docker.auth).
+VK_PW="$(printf 'a%.0s' $(seq 64))"
+valkey_server() {
+  local apps data
+  apps="$(p /opt/vps-apps/current/apps)"
+  data="$(p /opt/vps-apps-data/valkey)"
+  mkdir -p "$apps" "$data" "$(p /root)" "$BATS_TEST_TMPDIR/bin"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/valkey" "$apps/valkey"
+  ln -sfn "$BATS_TEST_DIRNAME/../apps/_page-common" "$apps/_page-common"
+  printf 'VALKEY_MAXMEMORY=350mb\nVALKEY_MAXMEMORY_POLICY=noeviction\n' >"$data/.env"
+  printf 'Host: db.example.com\nPort: 6379\nUser: app\nPassword: %s\n' "$VK_PW" >"$(p /root/vps-apps-credentials.txt)"
+  printf 'APP=valkey\nMODE=\nVA_HOST=db.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
+  cat >"$BATS_TEST_TMPDIR/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+{ printf '%s\n' "$@"; echo ---; } >>"$STUB_TMP/docker.args"
+printf '%s\n' "${REDISCLI_AUTH:-}" >>"$STUB_TMP/docker.auth"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/docker"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+@test "rc valkey runs valkey-cli as app over the socket, the password in its environment only, each argument as given" {
+  valkey_server
+  run "$RC" valkey SET greeting '$(id)'
+  [ "$status" -eq 0 ]
+  diff <(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args") - <<'WANT'
+exec
+-T
+-e
+REDISCLI_AUTH
+valkey
+valkey-cli
+-s
+/run/valkey/valkey.sock
+--user
+app
+SET
+greeting
+$(id)
+---
+WANT
+  grep -qE '^compose -f .*/valkey/compose\.(setup\.)?yml .*--env-file .*/opt/vps-apps-data/valkey/\.env exec ' "$STUB_TMP/docker.log"
+  # The password reached docker in its environment, and is on no command line.
+  grep -qxF "$VK_PW" "$STUB_TMP/docker.auth"
+  refute_grep -qF "$VK_PW" "$STUB_TMP/docker.log"
+}
+
+@test "rc valkey on any other app says it is Valkey's command and runs nothing" {
+  : >"$DATA/.env"
+  run "$RC" valkey PING
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"Valkey"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc valkey refuses while the install is still running" {
+  valkey_server
+  printf '%s' installing >"$STATE/public/.well-known/app-status"
+  run "$RC" valkey
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the install is still running"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc valkey refuses when the credentials file holds no generated password" {
+  valkey_server
+  printf 'User: app\nPassword: short\n' >"$(p /root/vps-apps-credentials.txt)"
+  run "$RC" valkey PING
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"holds no generated password"* ]]
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "rc valkey ends with valkey-cli's own exit code" {
+  valkey_server
+  printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
+  run "$RC" valkey PING
+  [ "$status" -eq 3 ]
+}
+
+@test "rc valkey policy prints the policy in force and refuses a name Valkey does not have, changing nothing" {
+  valkey_server
+  run "$RC" valkey policy
+  [ "$status" -eq 0 ]
+  [ "$output" = noeviction ]
+  cp "$(p /opt/vps-apps-data/valkey/.env)" "$BATS_TEST_TMPDIR/env.before"
+  run "$RC" valkey policy allkeys-everything
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"noeviction allkeys-lru"* ]]
+  run "$RC" valkey policy allkeys-lru extra
+  [ "$status" -eq 2 ]
+  cmp "$(p /opt/vps-apps-data/valkey/.env)" "$BATS_TEST_TMPDIR/env.before"
+  [ ! -e "$STUB_TMP/docker.log" ]
+}
+
+@test "the rc usage names rc valkey and rc valkey policy" {
+  run "$RC"
+  [ "$status" -eq 2 ]
+  grep -qE '^  rc valkey \[args\.\.\.\] +Valkey only' <<<"$output"
+  grep -qE '^  rc valkey policy \[<policy>\] +Valkey only' <<<"$output"
+}
+
 # mariadb_status_server <days>: a MariaDB server with the real app code installed and, for a number
 # of days, a certificate in tls/ that expires that many days from now (none for "none").
 mariadb_status_server() {
@@ -1623,6 +1748,23 @@ mariadb_status_server() {
   [ "$status" -eq 0 ]
   grep -qxF 'TLS certificate: not installed yet' <<<"$output"
   refute_grep -q '^Warning' <<<"$output"
+}
+
+@test "rc status on a Valkey server prints the memory limit, the policy and when the certificate expires" {
+  valkey_server
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF 'Memory limit: 350mb, eviction policy: noeviction (rc valkey policy changes it)' <<<"$output"
+  grep -qxF 'TLS certificate: not installed yet' <<<"$output"
+  mkdir -p "$(p /opt/vps-apps-data/valkey/tls)"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$(p /opt/vps-apps-data/valkey/tls/server.key)" -out "$(p /opt/vps-apps-data/valkey/tls/server.crt)" \
+    -subj /CN=db.example.com -days 13 2>/dev/null
+  run "$RC" status
+  [ "$status" -eq 0 ]
+  grep -qxF "TLS certificate: valid until $(date -u -d '+13 days' +%F)" <<<"$output"
+  grep -qxF "Warning: the certificate expires in 13 days; check that the server's name still points here." <<<"$output"
+  refute_grep -qF "$VK_PW" <<<"$output"
 }
 
 @test "rc status on an app without app_status prints nothing about a certificate" {
@@ -1677,7 +1819,7 @@ APP
 
 @test "every reader of the install status reads it in one go through status_read" {
   local f root="$BATS_TEST_DIRNAME/.."
-  for f in install.sh bin/rc.d/status.sh bin/rc.d/occ.sh bin/rc.d/psql.sh bin/rc.d/mariadb.sh bin/rc.d/restart.sh \
+  for f in install.sh bin/rc.d/status.sh bin/rc.d/occ.sh bin/rc.d/psql.sh bin/rc.d/mariadb.sh bin/rc.d/valkey.sh bin/rc.d/restart.sh \
     bin/rc.d/vectordb.sh base/60-proxy.sh; do
     grep -qw 'status_read' "$root/$f"
   done
