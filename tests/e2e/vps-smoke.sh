@@ -2954,6 +2954,23 @@ vk_refused() {
   [[ "$out" == $pat ]] || { fail "$what was not refused by Valkey as expected: $(pg_reason "$out")"; return 1; }
 }
 
+# vk_plain_closed <user or -> <password file or -> <what>: a valkey-cli PING without TLS reaches
+# Valkey's TLS port and is closed by it: the connection reset, closed by the server, or an I/O error
+# on it, as a client sees it, which depends on the network path between them (through Docker Desktop
+# on a PC it was a close, and once an I/O error). A connection that never reached a listener
+# (refused, timed out) proves nothing and fails, and so does any answer.
+vk_plain_closed() {
+  local out rc=0
+  out="$(vk_cli plain "$1" "$2" PING)" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  [ "$rc" -ne 0 ] || { fail "$3 got an answer: $(head -c 200 <<<"$out")"; return 1; }
+  if [[ "$out" == *"Connection refused"* || "$out" == *"timed out"* ]] ||
+    [[ "$out" != *"Connection reset by peer"* && "$out" != *"Server closed the connection"* && "$out" != *"I/O error"* ]]; then
+    fail "$3 was not closed by Valkey: $(pg_reason "$out")"
+    return 1
+  fi
+}
+
 # valkey_page_settled: the server page, logged in, shows the new password's outcome, done or failed
 # (the page is then in BODY).
 valkey_page_settled() {
@@ -2965,17 +2982,17 @@ valkey_page_settled() {
 # the credentials file's, with a rediss:// URL and examples that verify the certificate and read
 # VALKEY_PASSWORD. Then valkey-cli (vk_cli, where vk_setup put it): the certificate on 6379 is for
 # the name; app with that password over TLS on Valkey 9; without TLS the connection is closed, with
-# and without the password; a client that does not log in, the default user and a wrong password are
-# refused; app is refused CONFIG SET, ACL, CLIENT PAUSE, SCRIPT DEBUG, REPLICAOF and MODULE; an EVAL
-# runs; a key survives rc restart. "Make a new password" asks to confirm (a form from another Origin
-# answers 403), then the page shows the new password in force: it logs in over TLS, the old one is
+# no password and with a throwaway one (never a real password in clear text); a client that does not
+# log in, the default user and a wrong password are refused; app is refused CONFIG SET, ACL, CLIENT
+# PAUSE, SCRIPT DEBUG, REPLICAOF and MODULE; an EVAL runs; a key survives rc restart, after which the
+# page is logged in to again (rc restart ends its sessions). "Make a new password" asks to confirm (a
+# form from another Origin answers 403), then the page shows the new password in force: it logs in over TLS, the old one is
 # refused, and the credentials file holds it. On the server: rc status shows the certificate's date
 # and the memory limit with noeviction, 6379 is listed in open-ports, rc valkey answers PONG and
 # exits non-zero on a refused command, and neither password is in the units' journals, the
 # containers' logs or the install log. 6379 answers from outside.
 check_26_valkey() {
   local pwf="$TMP/vk.pw" oldf="$TMP/vk-old.pw" badf="$TMP/vk-bad.pw" code head csrf r leak n c out val
-  local reset="*Connection reset by peer*"
   [ "$APP" = valkey ] || { fail "needs --app valkey"; return 1; }
   ensure_ready || return 1
   vk_setup || return 1
@@ -3011,11 +3028,12 @@ check_26_valkey() {
   vk_name_verified || return 1
   vk_app_in "$pwf" || return 1
   say "valkey: without TLS closed, no login, the default user and a wrong password refused"
-  vk_refused plain - - "$reset" "a connection without TLS and without a password" PING || return 1
-  vk_refused plain app "$pwf" "$reset" "a connection without TLS with the right password" PING || return 1
+  # The plain probes send no real password: a client without TLS speaks first, in clear text.
+  printf '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$badf"
+  vk_plain_closed - - "a connection without TLS and without a password" || return 1
+  vk_plain_closed app "$badf" "a connection without TLS with a throwaway password" || return 1
   vk_refused tls - - '*NOAUTH Authentication required*' "a client that does not log in" PING || return 1
   vk_refused tls default "$pwf" '*WRONGPASS*' "the default user with app's password" PING || return 1
-  printf '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$badf"
   vk_refused tls app "$badf" '*WRONGPASS*' "a wrong password" PING || return 1
   rm -f "$badf"
   say "valkey: app is refused the commands that take the server over"
@@ -3032,6 +3050,8 @@ check_26_valkey() {
   out="$(vk_cli tls app "$pwf" GET vps-smoke:kept 2>&1 | tr -d '\r')" || true
   [ "$out" = "$val" ] || { fail "the key did not survive rc restart: $(pg_reason "$out")"; return 1; }
   vk_cli tls app "$pwf" DEL vps-smoke:kept >/dev/null 2>&1 || true
+  # The page keeps its sessions in memory, so rc restart ended the one from before: log in again.
+  retry 30 2 page_logged_in || { fail "the root password does not log in to the server page again after rc restart"; return 1; }
   say "valkey: Make a new password: the new one logs in over TLS, the old one is refused"
   code="$(page_get /_server/)"
   [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }

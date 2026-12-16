@@ -398,9 +398,17 @@ valkey_write_acl() {
   valkey_install_acl "$text"
 }
 
-# valkey_acl_app_hash: the hash of app's password in the ACL file, as it is on disk.
+# valkey_acl_app_hash: the hash of app's password in the ACL file, as it is on disk: the first
+# #<64 hex> on app's line, wherever it stands and in either case, given in lowercase (the form this
+# app writes). Nothing when app's line has none, or there is no file.
 valkey_acl_app_hash() {
-  sed -n "s/^user $VA_VALKEY_USER on #\([0-9a-f]\{64\}\) .*/\1/p" "$(valkey_acl_file)" 2>/dev/null | head -n 1
+  awk -v u="$VA_VALKEY_USER" '
+    $1 == "user" && $2 == u {
+      for (i = 3; i <= NF; i++) {
+        if (length($i) == 65 && $i ~ /^#[0-9A-Fa-f]+$/) { print tolower(substr($i, 2)); exit }
+      }
+      exit
+    }' "$(valkey_acl_file)" 2>/dev/null || true
 }
 
 # valkey_prepare_credentials: the credentials file and the page's copy with the recorded password,
@@ -1820,38 +1828,41 @@ app_update_env() {
 }
 
 # valkey_refresh_acl: the ACL file written again with this release's rules (VA_VALKEY_APP_DENIED),
-# under the new-password lock, so they reach a server installed earlier, and loaded when the file
-# changed and Valkey runs. app keeps the password hash the file holds when it is in the form this
-# app writes (#<64 hex>): a password the customer set in the file by hand lasts, and only the rules
-# change. Without one, app gets the recorded password's hash. Unless a change is pending (the next
-# run or the check at boot settles that), the page's "changed outside this page" notice then says
-# what is true: shown when the hash in force is not the recorded password's, cleared when it is.
+# under the new-password lock, so they reach a server installed earlier. app keeps the password hash
+# the file holds (valkey_acl_app_hash: a #<64 hex> anywhere on its line), written in the app's own
+# form: a password the customer set in the file by hand lasts, and only the rules change. A line
+# without one (a >plaintext password, say) gets the recorded password's hash. When Valkey runs it
+# loads the file every time, changed or not, since what it holds in memory may differ from the file
+# (edited by hand and never loaded). Unless a change is pending (the next run or the check at boot
+# settles that), the page's "changed outside this page" notice then says what Valkey enforces, asked
+# over its socket: cleared when the recorded password logs in, shown when Valkey refuses it, left as
+# it is when Valkey does not answer. When Valkey is not running, the file decides: it is what Valkey
+# loads when it starts.
 valkey_refresh_acl() {
-  local pw rec_hash hash text state before after msg
+  local pw rec_hash hash text state msg rc=0
   pw="$(valkey_password)" || return 1
   rec_hash="$(valkey_hash "$pw")" || return 1
   hash="$(valkey_acl_app_hash)"
   [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || hash="$rec_hash"
   text="$(valkey_acl_text_for_hash "$hash")" || return 1
-  # The file's text before and after: page_install_file runs at the end of a pipe, in a subshell,
-  # so a flag it sets is not seen here.
-  before="$(cat "$(valkey_acl_file)" 2>/dev/null)" || before=""
   valkey_install_acl "$text" || return 1
-  after="$(cat "$(valkey_acl_file)")" || return 1
-  if [ "$before" != "$after" ]; then
-    state="$(valkey_container_state)" || return 1
-    if [ "$state" = running ]; then
-      valkey_wait_ready || return 1
-      valkey_acl_load || return 1
-    fi
+  state="$(valkey_container_state)" || return 1
+  if [ "$state" = running ]; then
+    valkey_wait_ready || return 1
+    valkey_acl_load || return 1
   fi
   [ ! -e "$(valkey_pending_file)" ] || return 0
-  msg="$(jq -r '.message // ""' "$(valkey_status_file)" 2>/dev/null)" || msg=""
-  if [ "$hash" = "$rec_hash" ]; then
-    [ "$msg" != "$VA_VALKEY_CHANGED_OUTSIDE" ] || valkey_write_status none ""
-  elif [ "$msg" != "$VA_VALKEY_CHANGED_OUTSIDE" ]; then
-    valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE"
+  if [ "$state" = running ]; then
+    valkey_socket_check "$pw" 2>/dev/null || rc=$?
+  elif [ "$hash" != "$rec_hash" ]; then
+    rc=1
   fi
+  msg="$(jq -r '.message // ""' "$(valkey_status_file)" 2>/dev/null)" || msg=""
+  case "$rc" in
+    0) [ "$msg" != "$VA_VALKEY_CHANGED_OUTSIDE" ] || valkey_write_status none "" ;;
+    1) [ "$msg" = "$VA_VALKEY_CHANGED_OUTSIDE" ] || valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE" ;;
+    *) log "valkey: rc update: Valkey did not answer app's check, so the page's notice is left as it is" ;;
+  esac
 }
 
 # app_update_host: rc update's first hook. What the host keeps for this code: the data directory

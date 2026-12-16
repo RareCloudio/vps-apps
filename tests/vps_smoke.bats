@@ -191,6 +191,44 @@ logs_of vps-apps-qdrant page'
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
 }
 
+@test "check 26 counts a connection without TLS as closed on a reset, a close or an I/O error, never on refused or a timeout, and sends it no real password" {
+  eval "$(sed -n '/^vk_plain_closed() {/,/^}/p' "$SMOKE")"
+  fail() { printf 'FAIL %s\n' "$*"; }
+  pg_reason() { printf '%s' "$1"; }
+  vk_cli() { printf '%s\n' "$*" >>"$BATS_TEST_TMPDIR/calls"; printf '%s\n' "$VK_OUT"; return "$VK_RC"; }
+  VK_RC=1
+  for VK_OUT in 'Error: Connection reset by peer' 'Error: Server closed the connection' 'Error: I/O error'; do
+    run vk_plain_closed - - "a connection without TLS"
+    [ "$status" -eq 0 ]
+  done
+  for VK_OUT in 'Could not connect to Valkey at h:6379: Connection refused' \
+    'Could not connect to Valkey at h:6379: Connection timed out' '(error) NOAUTH Authentication required.'; do
+    run vk_plain_closed - - "a connection without TLS"
+    [ "$status" -ne 0 ]
+  done
+  VK_OUT=PONG VK_RC=0
+  run vk_plain_closed - - "a connection without TLS"
+  [ "$status" -ne 0 ]
+  # Each probe is a plain valkey-cli PING.
+  grep -qx 'plain - - PING' "$BATS_TEST_TMPDIR/calls"
+  body="$(sed -n '/^check_26_valkey() {/,/^}/p' "$SMOKE")"
+  # The plain probes carry no password, or a throwaway wrong one, never the page's.
+  grep -qF 'vk_plain_closed - - ' <<<"$body"
+  grep -qF 'vk_plain_closed app "$badf" ' <<<"$body"
+  refute_grep -qE 'plain [a-z-]+ "\$(pwf|oldf)"' <<<"$body"
+  refute_grep -qF 'Connection reset by peer' <<<"$body"
+}
+
+@test "check 26 logs in to the server page again after rc restart, before Make a new password" {
+  body="$(sed -n '/^check_26_valkey() {/,/^}/p' "$SMOKE")"
+  restart="$(grep -n "vcmd_t 900 'rc restart'" <<<"$body" | cut -d: -f1)"
+  login="$(grep -n 'retry [0-9]* [0-9]* page_logged_in ||' <<<"$body" | cut -d: -f1)"
+  newpw="$(grep -n 'page_post /_server/new-password "' <<<"$body" | head -n 1 | cut -d: -f1)"
+  [ -n "$restart" ] && [ -n "$login" ] && [ -n "$newpw" ]
+  [ "$restart" -lt "$login" ]
+  [ "$login" -lt "$newpw" ]
+}
+
 @test "check 24 runs rc restart and rc update, then checks the proxies and the HTTPS login again, and the IPv6 drop rule" {
   body="$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
   grep -qF "vcmd_t 600 'rc restart'" <<<"$body"

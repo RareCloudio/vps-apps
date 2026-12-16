@@ -1486,10 +1486,84 @@ update_server() {
   grep -qF ' -debug ' "$V/acl"
   [ "$(line_is acl-load)" -gt 0 ]
   cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
-  # A second run finds nothing to change and loads nothing.
+  # A second run finds nothing to change in the file, and still has Valkey load it: what Valkey
+  # holds in memory may differ from the file.
+  cp "$DATA/conf/users.acl" "$BATS_TEST_TMPDIR/acl"
   : >"$STUB_TMP/docker.log"
   app_update_host
-  [ "$(line_is acl-load)" -eq 0 ]
+  cmp "$DATA/conf/users.acl" "$BATS_TEST_TMPDIR/acl"
+  [ "$(line_is acl-load)" -gt 0 ]
+}
+
+@test "app_update_host has Valkey load a hash set by hand in the file but not loaded, and the banner says what Valkey enforces" {
+  exposed_valkey
+  other="$(hash_of "$(printf 'd%.0s' $(seq 64))")"
+  # Edited by hand on this release's rules, never loaded: Valkey still takes the shown password.
+  sed -i "s/^user app on #[0-9a-f]\{64\} /user app on #$other /" "$DATA/conf/users.acl"
+  [ "$(loaded_hash app)" = "$(hash_of "$OLD")" ]
+  app_update_host
+  [ "$(line_is acl-load)" -gt 0 ]
+  [ "$(loaded_hash app)" = "$other" ]
+  [ "$(status_state)" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$VA_VALKEY_CHANGED_OUTSIDE" ]
+}
+
+@test "app_update_host clears the banner once Valkey, having loaded the file, takes the shown password, even when it ran with another one" {
+  exposed_valkey
+  other="$(hash_of "$(printf 'd%.0s' $(seq 64))")"
+  # Valkey runs with a hash loaded earlier; the file holds the shown password's again.
+  sed -i "s/^user app on #[0-9a-f]\{64\} /user app on #$other /" "$V/acl"
+  valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE"
+  app_update_host
+  [ "$(line_is acl-load)" -gt 0 ]
+  [ "$(loaded_hash app)" = "$(hash_of "$OLD")" ]
+  [ "$(status_state)" = none ]
+}
+
+@test "app_update_host leaves the banner as it is when Valkey does not answer app's check: the file says nothing about what Valkey takes" {
+  exposed_valkey
+  valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE"
+  : >"$V/sock_hang_app"
+  app_update_host
+  [ "$(status_state)" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$VA_VALKEY_CHANGED_OUTSIDE" ]
+  rm "$V/sock_hang_app"
+  # And the other way: no banner is set on a check that got no answer.
+  valkey_write_status none ""
+  other="$(hash_of "$(printf 'd%.0s' $(seq 64))")"
+  sed -i "s/^user app on #[0-9a-f]\{64\} /user app on #$other /" "$DATA/conf/users.acl"
+  : >"$V/sock_hang_app"
+  app_update_host
+  [ "$(status_state)" = none ]
+}
+
+@test "valkey_acl_app_hash finds app's hash anywhere on its line, in either case, in lowercase; a plaintext password or another user's line is no hash" {
+  exposed_valkey
+  acl="$DATA/conf/users.acl"
+  h="$(hash_of x)"
+  printf 'user default off\nuser app on >plain ~* &* #%s +@all\n' "$(tr a-f A-F <<<"$h")" >"$acl"
+  [ "$(valkey_acl_app_hash)" = "$h" ]
+  printf '  user   app on resetpass #%s ~*\n' "$h" >"$acl"
+  [ "$(valkey_acl_app_hash)" = "$h" ]
+  printf 'user app on >plain ~* +@all\n' >"$acl"
+  [ -z "$(valkey_acl_app_hash)" ]
+  printf 'user apple on #%s ~*\nuser app on #%s0 ~*\n' "$h" "$h" >"$acl"
+  [ -z "$(valkey_acl_app_hash)" ]
+  rm "$acl"
+  run valkey_acl_app_hash
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "app_update_host keeps a hand-set hash written in uppercase or after other rules, in the app's own form, and loads it" {
+  exposed_valkey
+  h="$(hash_of x)"
+  sed -i "s/^user app on #[0-9a-f]\{64\} /user app on >plain ~* #$(tr a-f A-F <<<"$h") /" "$DATA/conf/users.acl"
+  app_update_host
+  grep -q "^user app on #$h " "$DATA/conf/users.acl"
+  refute_grep -qF '>plain' "$DATA/conf/users.acl"
+  [ "$(loaded_hash app)" = "$h" ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$VA_VALKEY_CHANGED_OUTSIDE" ]
 }
 
 @test "app_update_host keeps a password changed outside the page in the ACL file, takes the newer rules, and the page keeps saying so" {
