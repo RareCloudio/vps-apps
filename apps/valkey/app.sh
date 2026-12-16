@@ -23,9 +23,12 @@
 #     outside rc), MODULE and DEBUG (also off server-wide), SHUTDOWN, replication (REPLICAOF and
 #     SLAVEOF, which would replace every key with another server's, and SYNC, PSYNC and REPLCONF,
 #     the replication protocol, which this server does not offer), FAILOVER, MIGRATE (it makes the
-#     server connect to any address a client names), and PFDEBUG and PFSELFTEST (HyperLogLog
-#     internals, not for applications). Everything a queue, a cache or a session store uses stays:
-#     EVAL, EVALSHA, SCRIPT and FUNCTION (BullMQ, Laravel's queue and Horizon, Sidekiq), MULTI,
+#     server connect to any address a client names), PFDEBUG and PFSELFTEST (HyperLogLog
+#     internals, not for applications), SCRIPT DEBUG (the Lua debugger: in its SYNC mode it blocks
+#     the whole server while a client steps through a script) and CLIENT PAUSE and CLIENT UNPAUSE
+#     (they stop every other client). No queue, cache or session framework runs any of them.
+#     Everything a queue, a cache or a session store uses stays: EVAL, EVALSHA, SCRIPT LOAD, EXISTS,
+#     FLUSH and KILL, and FUNCTION (BullMQ, Laravel's queue and Horizon, Sidekiq), MULTI,
 #     CLIENT SETNAME and CLIENT LIST (BullMQ's worker list), INFO and CONFIG GET (BullMQ reads the
 #     eviction policy, ioredis's ready check runs INFO), KEYS, SCAN, FLUSHDB and FLUSHALL (Laravel's
 #     cache:clear), pub/sub, streams, blocking pops and BGSAVE.
@@ -65,7 +68,12 @@ VA_VALKEY_INTERNAL_USER="vps-apps"
 # The socket inside the container (compose.yml's tmpfs).
 VA_VALKEY_SOCKET=/run/valkey/valkey.sock
 # What app may not run (the header of this file says why), in ACL syntax, after +@all.
-VA_VALKEY_APP_DENIED="-acl +acl|whoami -config|set -config|rewrite -module -debug -shutdown -replicaof -slaveof -sync -psync -replconf -failover -migrate -pfdebug -pfselftest"
+VA_VALKEY_APP_DENIED="-acl +acl|whoami -config|set -config|rewrite -module -debug -shutdown -replicaof -slaveof -sync -psync -replconf -failover -migrate -pfdebug -pfselftest -script|debug -client|pause -client|unpause"
+# Every valkey-cli this app runs (a probe, ACL LOAD, the readiness check) runs under timeout in its
+# own container, for at most this many seconds: a client that gets no answer ends, so no install
+# step, rc restart, rc update or new password waits for ever, and a one-off container's --rm
+# removes it.
+VA_VALKEY_CLI_TIMEOUT=15
 # The eviction policies Valkey 9 takes (maxmemory-policy), noeviction first: the default.
 VA_VALKEY_POLICIES="noeviction allkeys-lru allkeys-lfu allkeys-random volatile-lru volatile-lfu volatile-random volatile-ttl"
 
@@ -357,24 +365,37 @@ valkey_prepare_dirs() {
 # valkey_acl_text <password>: the ACL file for this app password, with the vps-apps account's
 # password from internal-password: hashes only. Fails without a password of the generated shape.
 valkey_acl_text() {
-  local h ih ipw
+  local h
+  [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  h="$(valkey_hash "$1")" || return 1
+  valkey_acl_text_for_hash "$h"
+}
+
+# valkey_acl_text_for_hash <hash>: the same, with app's password given by its SHA-256 hash (64 hex).
+valkey_acl_text_for_hash() {
+  local ih ipw
   [[ "${1:-}" =~ ^[0-9a-f]{64}$ ]] || return 1
   ipw="$(valkey_internal_password)" || return 1
-  h="$(valkey_hash "$1")" || return 1
   ih="$(valkey_hash "$ipw")" || return 1
   printf 'user default off resetpass resetkeys resetchannels -@all\n'
-  printf 'user %s on #%s ~* &* +@all %s\n' "$VA_VALKEY_USER" "$h" "$VA_VALKEY_APP_DENIED"
+  printf 'user %s on #%s ~* &* +@all %s\n' "$VA_VALKEY_USER" "$1" "$VA_VALKEY_APP_DENIED"
   printf 'user %s on #%s resetkeys resetchannels -@all +acl|load +info\n' "$VA_VALKEY_INTERNAL_USER" "$ih"
 }
 
-# valkey_write_acl <password>: the ACL file for this password (valkey_acl_text), owned by the valkey
-# user, 0600, replaced by rename (page_install_file gives the temp file its owner and mode first), and
-# left alone when it already holds exactly that. Valkey reads it at start and at ACL LOAD.
-valkey_write_acl() {
-  local text ids
-  text="$(valkey_acl_text "$1")" || return 1
+# valkey_install_acl <text>: the ACL file with this text, owned by the valkey user, 0600, replaced by
+# rename (page_install_file gives the temp file its owner and mode first), and left alone when it
+# already holds exactly that. Valkey reads it at start and at ACL LOAD.
+valkey_install_acl() {
+  local ids
   ids="$(valkey_ids)" || return 1
-  printf '%s\n' "$text" | page_install_file "$(valkey_acl_file)" 0600 "${ids% *}:${ids#* }"
+  printf '%s\n' "$1" | page_install_file "$(valkey_acl_file)" 0600 "${ids% *}:${ids#* }"
+}
+
+# valkey_write_acl <password>: the ACL file for this password (valkey_acl_text).
+valkey_write_acl() {
+  local text
+  text="$(valkey_acl_text "$1")" || return 1
+  valkey_install_acl "$text"
 }
 
 # valkey_acl_app_hash: the hash of app's password in the ACL file, as it is on disk.
@@ -423,7 +444,8 @@ app_up_setup() {
 # logged in as <user>. The password is exported only in the subshell that runs the exec, as
 # REDISCLI_AUTH, which valkey-cli reads, and named on docker compose's command line without a value,
 # so it is on no command line, here or in the container. -e: valkey-cli exits 1 when the command
-# fails (an AUTH that fails included); without it, it exits 0.
+# fails (an AUTH that fails included); without it, it exits 0. Bounded by VA_VALKEY_CLI_TIMEOUT: a
+# client that gets no answer exits 124, with no output.
 valkey_cli_socket() {
   local user="$1" pw="$2"
   shift 2
@@ -431,7 +453,8 @@ valkey_cli_socket() {
   (
     # shellcheck disable=SC2030 # local to this subshell on purpose: it must not outlive the client
     export REDISCLI_AUTH="$pw"
-    app_compose exec -T -e REDISCLI_AUTH valkey valkey-cli -s "$VA_VALKEY_SOCKET" --user "$user" -e "$@"
+    app_compose exec -T -e REDISCLI_AUTH valkey timeout "$VA_VALKEY_CLI_TIMEOUT" valkey-cli -s "$VA_VALKEY_SOCKET" \
+      --user "$user" -e "$@"
   )
 }
 
@@ -511,7 +534,7 @@ valkey_socket_check() {
 # NOAUTH, so the default account takes no command.
 valkey_default_refused() {
   local out rc=0
-  out="$(app_compose exec -T valkey valkey-cli -s "$VA_VALKEY_SOCKET" -e PING 2>&1)" || rc=$?
+  out="$(app_compose exec -T valkey timeout "$VA_VALKEY_CLI_TIMEOUT" valkey-cli -s "$VA_VALKEY_SOCKET" -e PING 2>&1)" || rc=$?
   [ "$rc" -ne 0 ] && [[ "$out" == *"NOAUTH Authentication required."* ]]
 }
 
@@ -577,25 +600,31 @@ valkey_write_page_policy() {
 
 # valkey_set_policy <policy>: the policy in the .env (every other line kept), then Valkey recreated
 # with it (a restart of a few seconds: clients reconnect; the data comes back from the AOF) and
-# waited for. Refuses a name that is not one of VA_VALKEY_POLICIES.
+# waited for; the page shows the new policy only once Valkey was recreated with it. Refuses a name
+# that is not one of VA_VALKEY_POLICIES (2), and fails (1) without a readable .env, writing none: a
+# .env holding only the policy would not start Valkey.
 valkey_set_policy() {
-  local env_file line out="" found=""
+  local env_file text line out="" found=""
   if ! valkey_policy_ok "${1:-}"; then
     echo "rc valkey policy: the policy is one of: $VA_VALKEY_POLICIES" >&2
     return 2
   fi
   env_file="$(app_data_dir)/.env"
+  if [ ! -f "$env_file" ] || ! text="$(cat "$env_file")" || [ -z "$text" ]; then
+    echo "rc valkey policy: $env_file is missing or cannot be read: nothing changed" >&2
+    return 1
+  fi
   while IFS= read -r line || [ -n "$line" ]; do
     if [[ "$line" == VALKEY_MAXMEMORY_POLICY=* ]]; then
       line="VALKEY_MAXMEMORY_POLICY=$1"
       found=yes
     fi
     out+="$line"$'\n'
-  done <"$env_file"
+  done <<<"$text"
   [ -n "$found" ] || out+="VALKEY_MAXMEMORY_POLICY=$1"$'\n'
   printf '%s' "$out" | write_atomic "$env_file" 0600 || return 1
-  valkey_write_page_policy || return 1
   app_compose up -d valkey || return 1
+  valkey_write_page_policy || return 1
   valkey_wait_ready
 }
 
@@ -1011,7 +1040,9 @@ valkey_page_exec() {
 #     password in REDISCLI_AUTH (-e REDISCLI_AUTH, passed by name only).
 #   - tls-noauth: the same TLS, logged in as nobody.
 #   - plain: no TLS at all, logged in as nobody.
-# valkey-cli checks the chain, not the name: valkey_name_verified checks the name.
+# valkey-cli checks the chain, not the name: valkey_name_verified checks the name. valkey-cli runs
+# under timeout in the container (VA_VALKEY_CLI_TIMEOUT): a client that gets no answer ends, and the
+# container with it, which --rm then removes.
 valkey_net_client() {
   local mode="$1" image uid ca
   local -a env=() args=()
@@ -1047,8 +1078,8 @@ valkey_net_client() {
   fi
   docker run --rm --pull never --network host --add-host "$VA_HOST:$VA_IP" --read-only --cap-drop ALL \
     --security-opt no-new-privileges --user "$uid" "${env[@]}" \
-    --mount "type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly" --entrypoint valkey-cli "$image" \
-    -h "$VA_HOST" -p "$VA_VALKEY_PORT" "${args[@]}" -e PING 2>&1
+    --mount "type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly" --entrypoint timeout "$image" \
+    "$VA_VALKEY_CLI_TIMEOUT" valkey-cli -h "$VA_HOST" -p "$VA_VALKEY_PORT" "${args[@]}" -e PING 2>&1
 }
 
 # valkey_name_verified: the certificate Valkey serves on the server's address verifies against the
@@ -1573,14 +1604,21 @@ valkey_recover_locked() {
 #   1. The pending file with a new password (openssl rand, made here as root) before anything
 #      changes.
 #   2. The ACL file with its hash, and ACL LOAD.
-#   3. The new password proved over TLS on the server's address (valkey_tls_login), then the old one
-#      proved refused there for its password (valkey_tls_refused).
-#   4. The credentials file and the page's copy with the new password; then the pending file goes.
-# A new password that is not proved: the ACL file gets the old one back and is loaded, and once the
-# old one is proved over the socket the pending file goes. When that fails too, the pending file
-# stays, so the next run or boot settles it (valkey_recover_locked).
+#   3. Valkey asked, over its socket, which password app has now (valkey_socket_check): whatever ACL
+#      LOAD answered, since a client that timed out may have left the load done. The page always
+#      shows the password Valkey takes:
+#        - the new one: the credentials file and the page's copy get it, and the pending file goes.
+#          Then the new password is proved over TLS on the server's address (valkey_tls_login) and
+#          the old one refused there (valkey_tls_refused). When that check does not pass (the
+#          network, the certificate), the new password stays: it is the one in force, and the page
+#          says the check over TLS did not pass.
+#        - Valkey refuses the new one (WRONGPASS): it still runs the old rules. The ACL file gets the
+#          old one back, and once the old one is proved over the socket the pending file goes.
+#        - no answer (after a bounded wait): nothing more changes. The pending file and the ACL file
+#          with the new password stay, and the next run or the check at boot settles the files from
+#          the ACL file (valkey_recover_locked).
 valkey_newpass_change() {
-  local old new err=""
+  local old new err="" rc
   VALKEY_RESULT="$VA_VALKEY_NEWPASS_FAILED"
   if [ ! -f "$(app_data_dir)/exposed" ]; then
     valkey_say "Valkey is not open to the network yet: no new password"
@@ -1600,23 +1638,47 @@ valkey_newpass_change() {
     valkey_say "the pending password could not be written: nothing changed"
     return 1
   fi
-  if valkey_write_acl "$new" && valkey_acl_load && err="$(valkey_tls_login "$new" 2>&1)" &&
-    err="$(valkey_tls_refused "$old" 2>&1)"; then
-    if valkey_write_credentials "$new" && rm -f -- "$(valkey_pending_file)"; then
+  if ! valkey_write_acl "$new"; then
+    valkey_say "the ACL file could not be written: nothing changed"
+    rm -f -- "$(valkey_pending_file)"
+    return 1
+  fi
+  valkey_acl_load >/dev/null || valkey_say "ACL LOAD did not answer OK: asking Valkey which password app has"
+  rc=0
+  valkey_socket_check "$new" 2>/dev/null || rc=$?
+  if [ "$rc" -eq 2 ] && valkey_wait_ready; then
+    rc=0
+    valkey_socket_check "$new" 2>/dev/null || rc=$?
+  fi
+  case "$rc" in
+    0)
+      if ! valkey_write_credentials "$new" || ! rm -f -- "$(valkey_pending_file)"; then
+        valkey_say "the new password is in force, but the credentials file or the page's copy could not be written"
+        VALKEY_RESULT="The new password is in force, but this page could not be updated yet. Make a new password again. $VA_VALKEY_NEWPASS_DETAILS"
+        return 1
+      fi
       VALKEY_RESULT="$VA_VALKEY_NEWPASS_DONE"
+      if err="$(valkey_tls_login "$new" 2>&1)" && err="$(valkey_tls_refused "$old" 2>&1)"; then
+        return 0
+      fi
+      valkey_say "the new password is in force, but the check over TLS on the server's address did not pass${err:+ ($err)}"
+      VALKEY_RESULT="$VA_VALKEY_NEWPASS_DONE But the check over TLS on the server's address did not pass: rc status on the server says more. $VA_VALKEY_NEWPASS_DETAILS"
       return 0
-    fi
-    valkey_say "the new password is in force, but the credentials file or the page's copy could not be written"
-    VALKEY_RESULT="The new password is in force, but this page could not be updated yet. Make a new password again. $VA_VALKEY_NEWPASS_DETAILS"
-    return 1
-  fi
-  valkey_say "the new password could not be proved${err:+ ($err)}; putting the old one back"
-  if valkey_write_acl "$old" && valkey_acl_load && valkey_socket_check "$old" 2>/dev/null &&
-    rm -f -- "$(valkey_pending_file)"; then
-    return 1
-  fi
-  valkey_say "the old password could not be put back and proved: the pending file stays for the next run"
-  VALKEY_RESULT="The password was not changed, and the old one could not be put back yet. Make a new password again. $VA_VALKEY_NEWPASS_DETAILS"
+      ;;
+    1)
+      valkey_say "Valkey did not take the new password; the ACL file gets the old one back"
+      # Valkey still runs the old rules: a failed ACL LOAD of the old file changes nothing.
+      if valkey_write_acl "$old" && { valkey_acl_load >/dev/null || true; } &&
+        valkey_socket_check "$old" 2>/dev/null && rm -f -- "$(valkey_pending_file)"; then
+        return 1
+      fi
+      valkey_say "the old password could not be put back and proved: the pending file stays for the next run"
+      VALKEY_RESULT="The password was not changed, and the old one could not be checked yet. Make a new password again in a minute. $VA_VALKEY_NEWPASS_DETAILS"
+      return 1
+      ;;
+  esac
+  valkey_say "Valkey did not answer after ACL LOAD: the pending file stays, and the next run or the next boot settles the password from the ACL file"
+  VALKEY_RESULT="Valkey did not answer while the new password was checked. Make a new password again in a minute: the change is settled first. $VA_VALKEY_NEWPASS_DETAILS"
   return 1
 }
 
@@ -1757,29 +1819,46 @@ app_update_env() {
   echo "rc update: Valkey moves to the newest $ref image, still Valkey $have"
 }
 
-# valkey_refresh_acl: the ACL file written again from the recorded password, under the new-password
-# lock, so a newer release's rules (VA_VALKEY_APP_DENIED) reach a server installed earlier, and
-# loaded when it changed and Valkey runs. The file belongs to the app, as the credentials file says:
-# a change made in it by hand does not last.
+# valkey_refresh_acl: the ACL file written again with this release's rules (VA_VALKEY_APP_DENIED),
+# under the new-password lock, so they reach a server installed earlier, and loaded when the file
+# changed and Valkey runs. app keeps the password hash the file holds when it is in the form this
+# app writes (#<64 hex>): a password the customer set in the file by hand lasts, and only the rules
+# change. Without one, app gets the recorded password's hash. Unless a change is pending (the next
+# run or the check at boot settles that), the page's "changed outside this page" notice then says
+# what is true: shown when the hash in force is not the recorded password's, cleared when it is.
 valkey_refresh_acl() {
-  local pw state before after
+  local pw rec_hash hash text state before after msg
   pw="$(valkey_password)" || return 1
+  rec_hash="$(valkey_hash "$pw")" || return 1
+  hash="$(valkey_acl_app_hash)"
+  [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || hash="$rec_hash"
+  text="$(valkey_acl_text_for_hash "$hash")" || return 1
   # The file's text before and after: page_install_file runs at the end of a pipe, in a subshell,
   # so a flag it sets is not seen here.
   before="$(cat "$(valkey_acl_file)" 2>/dev/null)" || before=""
-  valkey_write_acl "$pw" || return 1
+  valkey_install_acl "$text" || return 1
   after="$(cat "$(valkey_acl_file)")" || return 1
-  [ "$before" != "$after" ] || return 0
-  state="$(valkey_container_state)" || return 1
-  [ "$state" = running ] || return 0
-  valkey_wait_ready && valkey_acl_load
+  if [ "$before" != "$after" ]; then
+    state="$(valkey_container_state)" || return 1
+    if [ "$state" = running ]; then
+      valkey_wait_ready || return 1
+      valkey_acl_load || return 1
+    fi
+  fi
+  [ ! -e "$(valkey_pending_file)" ] || return 0
+  msg="$(jq -r '.message // ""' "$(valkey_status_file)" 2>/dev/null)" || msg=""
+  if [ "$hash" = "$rec_hash" ]; then
+    [ "$msg" != "$VA_VALKEY_CHANGED_OUTSIDE" ] || valkey_write_status none ""
+  elif [ "$msg" != "$VA_VALKEY_CHANGED_OUTSIDE" ]; then
+    valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE"
+  fi
 }
 
 # app_update_host: rc update's first hook. What the host keeps for this code: the data directory
 # closed to all but root, the page's files, conf/ and tls/, the ACL file (valkey_refresh_acl), the
 # policy for the page, and the certificate's and the new password's units, written and enabled only
 # where they are missing or differ. The credentials and the page's copy of the password are never
-# touched.
+# touched, and app's password hash in the ACL file is kept (valkey_refresh_acl).
 app_update_host() {
   valkey_prepare_data_dir || return 1
   valkey_write_internal_password || return 1

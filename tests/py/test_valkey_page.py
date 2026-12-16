@@ -220,6 +220,10 @@ class WhatItShows(ValkeyPageTest):
         # Laravel maps the tls:// scheme to a TLS connection; phpredis checks the certificate.
         self.assertIn(f"REDIS_URL=tls://app:${{VALKEY_PASSWORD}}@{HOST}:6379", laravel)
         self.assertIn("REDIS_CLIENT=phpredis", laravel)
+        # The .env defines VALKEY_PASSWORD before REDIS_URL uses it, empty: the customer pastes it.
+        self.assertTrue(laravel.startswith("VALKEY_PASSWORD=\n"))
+        self.assertLess(laravel.index("VALKEY_PASSWORD=\n"), laravel.index("REDIS_URL="))
+        self.assertIn("Paste the password after VALKEY_PASSWORD=", self.text(html))
         for i in range(5):
             self.assertIn(f'<button type="button" data-copy="example-{i}"', html)
         self.assertIn("<code>sudo apt install valkey-tools</code>", html)

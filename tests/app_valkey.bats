@@ -105,12 +105,15 @@ NOAUTH='(error) NOAUTH Authentication required.'
 #     setup or the expose file sets each service it names, all of them when it names none; "down"
 #     sets both down). A compose call that is exactly the line in V/up_fail fails and changes nothing.
 #   - V/acl: the rules Valkey runs with, read from the ACL file when Valkey starts and at ACL LOAD.
+#   - Every valkey-cli runs under timeout 15 in its container; a call without it gets no answer.
 #   - Over the socket (exec ... valkey-cli -s ... --user <u> -e <cmd>): the password (REDISCLI_AUTH)
 #     must match <u>'s hash in V/acl, else Valkey's WRONGPASS. vps-apps runs INFO persistence and
 #     ACL LOAD only (V/not_ready: that many readiness checks fail first; V/acl_load_fail fails ACL
 #     LOAD); app runs anything but CONFIG SET and ACL DELUSER, NOPERM unless V/unfenced exists. A
-#     client that does not log in gets NOAUTH, PONG with V/default_open.
-#   - On the server's address (run ... --entrypoint valkey-cli): Valkey answers only while it runs
+#     client that does not log in gets NOAUTH, PONG with V/default_open. V/sock_hang_<u>: <u>'s
+#     client gets no answer, and its timeout ends it (124).
+#   - On the server's address (run ... --entrypoint timeout <image> 15 valkey-cli): V/tls_hang, no
+#     answer, and the client's timeout ends it (124). Otherwise Valkey answers only while it runs
 #     with the expose file. Over TLS (--tls), with tls/server.crt in place: app with its password
 #     gets PONG, a wrong one WRONGPASS (V/tls_any: any password gets in; V/tls_down: no answer); a
 #     client that does not log in gets NOAUTH (PONG with V/noauth_open). Without TLS the connection
@@ -179,17 +182,19 @@ fake_valkey() {
         fi
         return 0
       fi
-      if [[ " $* " == *" exec -T valkey valkey-cli -s $VA_VALKEY_SOCKET -e PING " ]]; then
+      if [[ " $* " == *" exec -T valkey timeout 15 valkey-cli -s $VA_VALKEY_SOCKET -e PING " ]]; then
         [ "$(cat "$V/valkey")" != down ] || { echo 'service "valkey" is not running' >&2; return 1; }
         if [ -e "$V/default_open" ]; then echo PONG; return 0; fi
         echo "$NOAUTH"
         return 1
       fi
-      if [[ "$*" =~ exec\ -T\ -e\ REDISCLI_AUTH\ valkey\ valkey-cli\ -s\ [^\ ]+\ --user\ ([^\ ]+)\ -e\ (.*)$ ]]; then
+      if [[ "$*" =~ exec\ -T\ -e\ REDISCLI_AUTH\ valkey\ timeout\ 15\ valkey-cli\ -s\ [^\ ]+\ --user\ ([^\ ]+)\ -e\ (.*)$ ]]; then
         user="${BASH_REMATCH[1]}"
         cmd="${BASH_REMATCH[2]}"
         printf '%s %s\n' "$user" "${REDISCLI_AUTH:-}" >>"$V/sock_pw"
         [ "$(cat "$V/valkey")" != down ] || { echo 'service "valkey" is not running' >&2; return 1; }
+        # The client's timeout ended it: no answer at all.
+        [ ! -e "$V/sock_hang_$user" ] || return 124
         want="$(loaded_hash "$user")"
         if [ -z "${REDISCLI_AUTH:-}" ] || [ -z "$want" ] || [ "$(hash_of "$REDISCLI_AUTH")" != "$want" ]; then
           echo "$WRONGPASS"
@@ -236,8 +241,9 @@ fake_valkey() {
       command docker "$@"
       return
     fi
-    if [ "${1:-}" = run ] && [[ " $* " == *" --entrypoint valkey-cli "* ]]; then
+    if [ "${1:-}" = run ] && [[ " $* " == *" --entrypoint timeout "*" 15 valkey-cli "* ]]; then
       printf '%s\n' "${REDISCLI_AUTH:-}" >>"$V/run_pw"
+      [ ! -e "$V/tls_hang" ] || return 124
       if [ "$(cat "$V/valkey")" != expose ]; then
         echo "Could not connect to Valkey at $VA_HOST:6379: Connection refused"
         return 1
@@ -602,7 +608,7 @@ status_state() {
   [ "$(stat -c %a "$acl")" = 600 ]
   grep -qxF "chown $IMAGE_UID:$IMAGE_GID $DATA/conf" "$STUB_TMP/calls.log"
   [ "$(cat "$acl")" = "user default off resetpass resetkeys resetchannels -@all
-user app on #$(hash_of "$pw") ~* &* +@all -acl +acl|whoami -config|set -config|rewrite -module -debug -shutdown -replicaof -slaveof -sync -psync -replconf -failover -migrate -pfdebug -pfselftest
+user app on #$(hash_of "$pw") ~* &* +@all -acl +acl|whoami -config|set -config|rewrite -module -debug -shutdown -replicaof -slaveof -sync -psync -replconf -failover -migrate -pfdebug -pfselftest -script|debug -client|pause -client|unpause
 user vps-apps on #$(hash_of "$ipw") resetkeys resetchannels -@all +acl|load +info" ]
   refute_grep -qF "$pw" "$acl"
   refute_grep -qF "$ipw" "$acl"
@@ -713,7 +719,7 @@ user vps-apps on #$(hash_of "$ipw") resetkeys resetchannels -@all +acl|load +inf
   ipw="$(valkey_internal_password)"
   load="$(line_is acl-load)"
   login="$(line_of '--user app -e PING')"
-  noauth="$(line_of "exec -T valkey valkey-cli -s $VA_VALKEY_SOCKET -e PING")"
+  noauth="$(line_of "exec -T valkey timeout 15 valkey-cli -s $VA_VALKEY_SOCKET -e PING")"
   [ "$load" -gt 0 ] && [ "$load" -lt "$login" ] && [ "$login" -lt "$noauth" ]
   # The passwords reach the client in its environment only, never on a command line.
   grep -qxF "app $pw" "$V/sock_pw"
@@ -721,7 +727,7 @@ user vps-apps on #$(hash_of "$ipw") resetkeys resetchannels -@all +acl|load +inf
   refute_grep -qF "$pw" "$STUB_TMP/docker.log"
   refute_grep -qF "$ipw" "$STUB_TMP/docker.log"
   # Every socket call names REDISCLI_AUTH without a value.
-  [ "$(grep -c -- ' --user ' "$STUB_TMP/docker.log")" -eq "$(grep -c -- 'exec -T -e REDISCLI_AUTH valkey valkey-cli ' "$STUB_TMP/docker.log")" ]
+  [ "$(grep -c -- ' --user ' "$STUB_TMP/docker.log")" -eq "$(grep -c -- 'exec -T -e REDISCLI_AUTH valkey timeout 15 valkey-cli ' "$STUB_TMP/docker.log")" ]
 }
 
 @test "app_create_admin fails when ACL LOAD fails, when app does not log in, when the default user answers, or without a password" {
@@ -811,7 +817,7 @@ user vps-apps on #$(hash_of "$ipw") resetkeys resetchannels -@all +acl|load +inf
   image="$(valkey_env_get VALKEY_IMAGE)"
   app_expose
   ca="$(p /etc/ssl/certs/ca-certificates.crt)"
-  want="run --rm --pull never --network host --add-host $VA_HOST:$VA_IP --read-only --cap-drop ALL --security-opt no-new-privileges --user $IMAGE_UID -e REDISCLI_AUTH --mount type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly --entrypoint valkey-cli $image -h $VA_HOST -p 6379 --tls --cacert /etc/vps-apps/ca.crt --sni $VA_HOST --user app -e PING"
+  want="run --rm --pull never --network host --add-host $VA_HOST:$VA_IP --read-only --cap-drop ALL --security-opt no-new-privileges --user $IMAGE_UID -e REDISCLI_AUTH --mount type=bind,source=$ca,target=/etc/vps-apps/ca.crt,readonly --entrypoint timeout $image 15 valkey-cli -h $VA_HOST -p 6379 --tls --cacert /etc/vps-apps/ca.crt --sni $VA_HOST --user app -e PING"
   grep -qxF "$want" "$STUB_TMP/docker.log"
   grep -qxF "$pw" "$V/run_pw"
   refute_grep -qF "$pw" "$STUB_TMP/docker.log"
@@ -943,6 +949,24 @@ proof_stops() {
   grep -qF 'does not answer over TLS' "$INSTALL_LOG"
 }
 
+@test "app_update_check: a page whose login cannot be proven over HTTPS is stopped, and Valkey is not checked; Valkey failing over TLS leaves the page up" {
+  exposed_valkey
+  page_retry() { "$@"; }
+  page_login_enforced_https() { [ ! -e "$V/https_open" ]; }
+  : >"$V/https_open"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  grep -qxF "$(compose_line expose 'stop page')" "$STUB_TMP/docker.log"
+  [ ! -s "$V/run_pw" ]
+  grep -qF 'the page is stopped' "$INSTALL_LOG"
+  rm "$V/https_open"
+  : >"$STUB_TMP/docker.log"
+  : >"$V/tls_down"
+  run app_update_check
+  [ "$status" -ne 0 ]
+  refute_grep -qE ' stop page$' "$STUB_TMP/docker.log"
+}
+
 @test "app_domain_added updates VA_SITE_ADDRS and recreates the page only" {
   exposed_valkey
   mkdir -p "$(p /etc/vps-apps)"
@@ -1055,43 +1079,110 @@ proof_stops() {
   done
 }
 
-@test "a new password that is not proved over TLS: the old one comes back, the files unchanged, pending removed, status failed" {
-  exposed_valkey
-  : >"$V/tls_down"
-  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
-  new_pass_request
-  run valkey_newpass_request
-  [ "$status" -ne 0 ]
+# new_in_force: the password Valkey takes is the one the page and the credentials file show, the new
+# one, and nothing is pending.
+new_in_force() {
+  new="$(valkey_password)"
+  [ "$new" != "$OLD" ]
+  [ "$(loaded_hash app)" = "$(hash_of "$new")" ]
+  [ "$(valkey_acl_app_hash)" = "$(hash_of "$new")" ]
+  [ "$(cat "$DATA/page-key/password")" = "$new" ]
+  [ ! -e "$PENDING" ]
+}
+
+# old_in_force: the old password is the one Valkey takes and the one shown, the credentials file
+# unchanged, and nothing is pending.
+old_in_force() {
   [ "$(valkey_password)" = "$OLD" ]
   cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
   [ "$(loaded_hash app)" = "$(hash_of "$OLD")" ]
   [ "$(valkey_acl_app_hash)" = "$(hash_of "$OLD")" ]
+  [ "$(cat "$DATA/page-key/password")" = "$OLD" ]
   [ ! -e "$PENDING" ]
-  [ "$(status_state)" = failed ]
 }
 
-@test "the old password failing by a network error does not count as refused" {
+@test "Valkey loaded the new password but does not answer over TLS: the new one stays in force and is shown, and the page says the network check failed" {
   exposed_valkey
-  # Any password gets in: the old one is not refused, so the new one is not proved.
+  : >"$V/tls_hang"
+  new_pass_request
+  run valkey_newpass_request
+  [ "$status" -eq 0 ]
+  new_in_force
+  [ "$(status_state)" = done ]
+  jq -r .message "$DATA/page-status/status.json" | grep -qF 'the check over TLS on the server'"'"'s address did not pass'
+}
+
+@test "the old password still answering over TLS does not roll back a new password Valkey enforces on its socket" {
+  exposed_valkey
+  # Any password gets in over TLS: the old one is not refused there.
   : >"$V/tls_any"
   new_pass_request
   run valkey_newpass_request
-  [ "$status" -ne 0 ]
-  [ "$(valkey_password)" = "$OLD" ]
-  [ "$(loaded_hash app)" = "$(hash_of "$OLD")" ]
+  [ "$status" -eq 0 ]
+  new_in_force
+  jq -r .message "$DATA/page-status/status.json" | grep -qF 'did not pass'
 }
 
-@test "the old password cannot be put back: the pending file stays for the next run" {
+@test "Valkey does not take the new password (ACL LOAD fails): the ACL file gets the old one back, the files unchanged, pending removed, status failed" {
   exposed_valkey
-  : >"$V/tls_down"
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
   new_pass_request
-  # ACL LOAD works once (the new password), then fails (the old one back).
+  # ACL LOAD fails once the change is pending (the check before it loads the file as it is).
+  eval "pend_$(declare -f docker)"
+  docker() {
+    [ ! -e "$PENDING" ] || : >"$V/acl_load_fail"
+    pend_docker "$@"
+  }
+  run valkey_newpass_request
+  [ "$status" -ne 0 ]
+  old_in_force
+  [ "$(status_state)" = failed ]
+  [[ "$output" == *"Valkey did not take the new password"* ]]
+}
+
+@test "Valkey does not answer after ACL LOAD: nothing is rolled back, the pending file stays, and the next run settles the new password from the ACL file" {
+  exposed_valkey
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  new_pass_request
+  # app's client gets no answer from the moment the change's ACL LOAD ran (once).
+  eval "hang_$(declare -f docker)"
+  docker() {
+    hang_docker "$@" || return
+    if [ -e "$PENDING" ] && [ ! -e "$V/hung_once" ] && [[ "$*" == *"--user vps-apps -e ACL LOAD"* ]]; then
+      : >"$V/sock_hang_app"
+      : >"$V/hung_once"
+    fi
+  }
+  run valkey_newpass_request
+  [ "$status" -ne 0 ]
+  [ "$(status_state)" = failed ]
+  # The ACL file keeps the new password, which Valkey loaded; the page still shows the old one
+  # until a run proves which one Valkey takes.
+  [ -f "$PENDING" ]
+  [ "$(valkey_acl_app_hash)" = "$(hash_of "$(cat "$PENDING")")" ]
+  [ "$(loaded_hash app)" = "$(hash_of "$(cat "$PENDING")")" ]
+  [ "$(valkey_password)" = "$OLD" ]
+  # Valkey answers again: the check at boot (or the next request) makes the files follow it.
+  rm "$V/sock_hang_app"
+  run valkey_newpass_recover
+  [ "$status" -eq 0 ]
+  new_in_force
+}
+
+@test "the old password cannot be put back and proved: the pending file stays for the next run" {
+  exposed_valkey
+  new_pass_request
+  # Once the change is pending: ACL LOAD fails, so app's check of the new password is answered
+  # WRONGPASS; then app's client gets no answer, so the old one cannot be proved.
   eval "once_$(declare -f docker)"
   docker() {
-    if [[ "$*" == *"--user vps-apps -e ACL LOAD"* ]] && [ -e "$V/loaded_once" ]; then
+    if [ -e "$PENDING" ]; then
       : >"$V/acl_load_fail"
+      if [[ "$*" == *"--user app -e PING"* ]] && [ -e "$V/checked_once" ]; then
+        : >"$V/sock_hang_app"
+      fi
+      [[ "$*" != *"--user app -e PING"* ]] || : >"$V/checked_once"
     fi
-    [[ "$*" != *"--user vps-apps -e ACL LOAD"* ]] || : >"$V/loaded_once"
     once_docker "$@"
   }
   run valkey_newpass_request
@@ -1099,6 +1190,26 @@ proof_stops() {
   [ -f "$PENDING" ]
   [ "$(valkey_password)" = "$OLD" ]
   [ "$(status_state)" = failed ]
+}
+
+@test "every valkey-cli this app runs is bounded by timeout in its container, so a client that gets no answer ends, and --rm removes it" {
+  app_prepare
+  app_up_setup
+  app_create_admin "$PWF"
+  fixture_ca >/dev/null
+  caddy_pair "$VA_HOST" 60
+  app_expose
+  OLD="$(valkey_password)"
+  new_pass_request
+  valkey_newpass_request
+  app_update_host
+  grep -q 'valkey-cli' "$STUB_TMP/docker.log"
+  grep -q -- '--entrypoint timeout ' "$STUB_TMP/docker.log"
+  refute_grep -vE ' valkey timeout 15 valkey-cli | --entrypoint timeout [^ ]+ 15 valkey-cli ' <(grep 'valkey-cli' "$STUB_TMP/docker.log")
+  # A client that gets no answer: the readiness wait ends, bounded, and app_create_admin fails.
+  : >"$V/sock_hang_vps-apps"
+  run app_create_admin "$PWF"
+  [ "$status" -ne 0 ]
 }
 
 @test "--recover: the ACL file holds the pending password, so the files follow it" {
@@ -1242,6 +1353,24 @@ proof_stops() {
   [ ! -s "$STUB_TMP/docker.log" ]
 }
 
+@test "valkey_set_policy without a .env (an install that failed before writing it) fails and writes none" {
+  exposed_valkey
+  rm "$DATA/.env"
+  run valkey_set_policy allkeys-lru
+  [ "$status" -eq 1 ]
+  [ ! -e "$DATA/.env" ]
+  [ "$(cat "$DATA/page-status/policy")" = noeviction ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+}
+
+@test "valkey_set_policy: the page shows the new policy only once Valkey was recreated with it" {
+  exposed_valkey
+  compose_line expose 'up -d valkey' >"$V/up_fail"
+  run valkey_set_policy allkeys-lru
+  [ "$status" -eq 1 ]
+  [ "$(cat "$DATA/page-status/policy")" = noeviction ]
+}
+
 # --- rc status and rc update ----------------------------------------------------------------------
 
 @test "app_status: the memory limit and the policy, the certificate's expiry, a warning under 14 days" {
@@ -1361,6 +1490,37 @@ update_server() {
   : >"$STUB_TMP/docker.log"
   app_update_host
   [ "$(line_is acl-load)" -eq 0 ]
+}
+
+@test "app_update_host keeps a password changed outside the page in the ACL file, takes the newer rules, and the page keeps saying so" {
+  exposed_valkey
+  other="$(hash_of "$(printf 'd%.0s' $(seq 64))")"
+  # The customer's own hash in the ACL file, on an older release's rules.
+  sed -i -e "s/^user app on #[0-9a-f]\{64\} /user app on #$other /" -e 's/ -debug//' "$DATA/conf/users.acl"
+  docker compose -f "$APP_DIR/compose.yml" -f "$APP_DIR/compose.expose.yml" --env-file "$DATA/.env" up -d valkey
+  cp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  app_update_host
+  [ "$(valkey_acl_app_hash)" = "$other" ]
+  [ "$(loaded_hash app)" = "$other" ]
+  grep -qF ' -debug ' "$DATA/conf/users.acl"
+  cmp "$CRED" "$BATS_TEST_TMPDIR/cred"
+  [ "$(status_state)" = failed ]
+  [ "$(jq -r .message "$DATA/page-status/status.json")" = "$VA_VALKEY_CHANGED_OUTSIDE" ]
+}
+
+@test "app_update_host with the shown password in force clears the changed-outside banner" {
+  exposed_valkey
+  valkey_write_status failed "$VA_VALKEY_CHANGED_OUTSIDE"
+  app_update_host
+  [ "$(valkey_acl_app_hash)" = "$(hash_of "$OLD")" ]
+  [ "$(status_state)" = none ]
+}
+
+@test "app_update_host on an ACL file whose app line is not the app's own shape writes the recorded password's hash" {
+  exposed_valkey
+  sed -i 's/^user app on #[0-9a-f]*/user app on >plaintext/' "$DATA/conf/users.acl"
+  app_update_host
+  [ "$(valkey_acl_app_hash)" = "$(hash_of "$OLD")" ]
 }
 
 # --- The server page ------------------------------------------------------------------------------
@@ -1483,13 +1643,18 @@ real_net() {
   [ "$output" = 1 ]
   for c in 'SET session:1 data EX 60' 'XADD bull:events 1-1 event added' 'ZADD bull:delayed 1 job' \
     'HSET bull:job:1 name x' 'CLIENT SETNAME worker' 'INFO server' 'CONFIG GET maxmemory-policy' \
-    'ACL WHOAMI' 'FUNCTION LIST' 'MULTI' 'BGSAVE' 'LASTSAVE' 'PUBLISH bull:chan msg'; do
+    'ACL WHOAMI' 'FUNCTION LIST' 'MULTI' 'BGSAVE' 'LASTSAVE' 'PUBLISH bull:chan msg' "SCRIPT EXISTS $sha" \
+    'SCRIPT FLUSH' 'CLIENT LIST'; do
     # shellcheck disable=SC2086 # one word per argument
     run real_net tls "$pw" $c
     [ "$status" -eq 0 ] || { echo "$c: $output"; return 1; }
   done
+  # SCRIPT KILL is allowed: with no script running Valkey answers NOTBUSY, not NOPERM.
+  run real_net tls "$pw" SCRIPT KILL
+  [[ "$output" == *NOTBUSY* ]]
   for c in 'CONFIG SET maxmemory 1' 'CONFIG REWRITE' 'ACL SETUSER x on' 'ACL LIST' 'ACL LOAD' 'SHUTDOWN NOSAVE' \
-    'MODULE LIST' 'REPLICAOF NO ONE' 'SLAVEOF NO ONE' 'FAILOVER ABORT' 'SYNC' 'PFDEBUG GETREG x'; do
+    'MODULE LIST' 'REPLICAOF NO ONE' 'SLAVEOF NO ONE' 'FAILOVER ABORT' 'SYNC' 'PFDEBUG GETREG x' \
+    'SCRIPT DEBUG SYNC' 'CLIENT PAUSE 1000' 'CLIENT UNPAUSE'; do
     # shellcheck disable=SC2086
     run real_net tls "$pw" $c
     [ "$status" -ne 0 ] || { echo "$c ran: $output"; return 1; }
@@ -1504,6 +1669,10 @@ real_net() {
   [ "$(real_sock vps-apps "$ipw" ACL LOAD)" = OK ]
   run real_sock vps-apps "$ipw" GET session:1
   [[ "$output" == *NOPERM* ]]
+  # The image has the timeout every probe of this app runs valkey-cli under.
+  run "$(real_docker)" run --rm --network none --entrypoint timeout valkey/valkey:9 5 valkey-cli --version
+  [ "$status" -eq 0 ]
+  [[ "$output" == "valkey-cli 9."* ]]
 }
 
 @test "real Valkey 9: data survives a restart, and a new password by ACL LOAD lets the new one in and the old one out" {

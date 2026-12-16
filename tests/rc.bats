@@ -1630,7 +1630,7 @@ STUB
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
 }
 
-@test "rc valkey runs valkey-cli as app over the socket, the password in its environment only, each argument as given" {
+@test "rc valkey runs valkey-cli as app over the socket, the password in its environment only, each argument as given, with -e so a refusal exits non-zero" {
   valkey_server
   run "$RC" valkey SET greeting '$(id)'
   [ "$status" -eq 0 ]
@@ -1645,6 +1645,7 @@ valkey-cli
 /run/valkey/valkey.sock
 --user
 app
+-e
 SET
 greeting
 $(id)
@@ -1687,6 +1688,32 @@ WANT
   printf 'exit 3\n' >>"$BATS_TEST_TMPDIR/bin/docker"
   run "$RC" valkey PING
   [ "$status" -eq 3 ]
+}
+
+@test "rc valkey with no argument and no terminal (a script's stdin) still passes -e" {
+  valkey_server
+  run "$RC" valkey </dev/null
+  [ "$status" -eq 0 ]
+  sed -n '/exec/,/---/p' "$STUB_TMP/docker.args" | grep -qxF -- '-e'
+  [ "$(sed -n '/exec/,/---/p' "$STUB_TMP/docker.args" | grep -cxF -- '-e')" -eq 2 ]
+}
+
+@test "rc valkey policy <policy> refuses before the app serves (a failed install, no .env) and writes no .env" {
+  valkey_server
+  rm "$(p /opt/vps-apps-data/valkey/.env)"
+  mkdir -p "$(p /var/lib/vps-apps)"
+  printf 'failed\n' >"$(p /var/lib/vps-apps/site-mode)"
+  run "$RC" valkey policy allkeys-lru
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"not serving yet"* ]]
+  [ ! -e "$(p /opt/vps-apps-data/valkey/.env)" ]
+  [ ! -e "$STUB_TMP/docker.log" ]
+  # Serving, but the .env is gone: valkey_set_policy refuses, and still writes none.
+  printf 'app\n' >"$(p /var/lib/vps-apps/site-mode)"
+  run "$RC" valkey policy allkeys-lru
+  [ "$status" -eq 1 ]
+  [ ! -e "$(p /opt/vps-apps-data/valkey/.env)" ]
+  [ ! -e "$STUB_TMP/docker.log" ]
 }
 
 @test "rc valkey policy prints the policy in force and refuses a name Valkey does not have, changing nothing" {

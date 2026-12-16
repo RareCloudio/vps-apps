@@ -9,10 +9,11 @@
 # command and rc valkey alone opens valkey-cli's prompt. A TTY is asked for only when rc runs in a
 # terminal, so a script gets plain output.
 # rc valkey policy: the eviction policy in force; rc valkey policy <policy>: Valkey restarted with
-# that one (valkey_set_policy). Only on a Valkey server, and not while the install still runs.
+# that one (valkey_set_policy), only once the app serves. Only on a Valkey server, and not while the
+# install still runs.
 rc_valkey() {
   local status="" pw
-  local -a tty=()
+  local -a tty=() exit_on_error=()
   rc_load_env
   if [ "$VA_APP" != valkey ]; then
     echo "rc valkey: this is Valkey's command line, and this server runs $VA_APP" >&2
@@ -37,6 +38,11 @@ rc_valkey() {
       echo "rc valkey policy: the policy is one of: $VA_VALKEY_POLICIES" >&2
       exit 2
     fi
+    rc_require_serving
+    if [ ! -r "$(app_data_dir)/.env" ]; then
+      echo "rc valkey policy: $(app_data_dir)/.env is missing: nothing changed" >&2
+      exit 1
+    fi
     if ! valkey_set_policy "$2"; then
       echo "rc valkey policy: Valkey did not come back with $2; rc status and rc logs valkey say more" >&2
       exit 1
@@ -49,10 +55,14 @@ rc_valkey() {
     exit 1
   fi
   [ -t 0 ] && [ -t 1 ] || tty=(-T)
+  # Not valkey-cli's own prompt (a command given, or no terminal: a script): -e, so a failed login or
+  # an (error) reply exits non-zero, which a script can test. The prompt runs without it.
+  [ "$#" -eq 0 ] && [ -t 0 ] || exit_on_error=(-e)
   # compose_run, not rc_compose: rc valkey ends with the client's own exit code.
   # shellcheck disable=SC2030,SC2031 # local to this subshell on purpose: it must not outlive the client
   (
     export REDISCLI_AUTH="$pw"
-    compose_run "$(p /opt/vps-apps-data/valkey/.env)" exec "${tty[@]}" -e REDISCLI_AUTH valkey valkey-cli -s "$VA_VALKEY_SOCKET" --user "$VA_VALKEY_USER" "$@"
+    compose_run "$(p /opt/vps-apps-data/valkey/.env)" exec "${tty[@]}" -e REDISCLI_AUTH valkey valkey-cli -s "$VA_VALKEY_SOCKET" \
+      --user "$VA_VALKEY_USER" "${exit_on_error[@]}" "$@"
   )
 }

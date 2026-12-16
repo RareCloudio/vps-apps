@@ -198,7 +198,9 @@ EXAMPLES = (
      "print(r.ping())"),
     ("Laravel (.env)", "Laravel's queue, cache and sessions on Valkey, with the phpredis extension. "
      "The <code>tls://</code> scheme turns TLS on; PHP checks the certificate and its name. Laravel "
-     "Horizon uses the same connection.",
+     "Horizon uses the same connection. Paste the password after <code>VALKEY_PASSWORD=</code> in "
+     "your .env.",
+     "VALKEY_PASSWORD=\n"
      "REDIS_CLIENT=phpredis\n"
      "REDIS_URL=tls://app:${{VALKEY_PASSWORD}}@{host}:6379\n"
      "QUEUE_CONNECTION=redis\n"

@@ -87,7 +87,7 @@ Arguments:
 | `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL and MariaDB have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and the PostgreSQL and MariaDB passwords are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -571,21 +571,23 @@ Log in with the user name `app` and its password: in a URL, `rediss://app:<passw
 - `SHUTDOWN`, `FAILOVER`, `REPLICAOF` and `SLAVEOF`: they stop Valkey or make it copy another server, dropping your data.
 - `SYNC`, `PSYNC`, `REPLCONF` and `MIGRATE`: replication and the move of keys to another server.
 - `PFDEBUG` and `PFSELFTEST`: internal tests.
+- `SCRIPT DEBUG`: the Lua debugger, which can stop the whole server while you step through a script. `SCRIPT LOAD`, `EXISTS`, `FLUSH` and `KILL` work.
+- `CLIENT PAUSE` and `CLIENT UNPAUSE`: they stop every other client. The rest of `CLIENT` works.
 
-Lua scripts (`EVAL`, `EVALSHA`, `FUNCTION`), transactions, streams, pub/sub, `CLIENT`, `INFO` and `MONITOR` all work, which is what BullMQ, Horizon and session stores use.
+Lua scripts (`EVAL`, `EVALSHA`, `FUNCTION`), transactions, streams, pub/sub, `CLIENT SETNAME` and `CLIENT LIST`, `INFO` and `MONITOR` all work, which is what BullMQ, Horizon and session stores use.
 
 Every network connection uses TLS, version 1.2 or newer. A connection without it is closed by Valkey before anything is read. The certificate is the one the proxy gets for the server's own name from a public certificate authority, so your clients check it with the CA certificates their system already has, with no file from you. Ask your client to verify the certificate:
 
 - **`valkey-cli` and `redis-cli`:** `--tls --cacert /etc/ssl/certs/ca-certificates.crt --user app`, with the password in `REDISCLI_AUTH`. They check that a public authority issued the certificate, not that it is for the name you gave.
 - **ioredis and BullMQ (Node.js):** `tls: { servername: '<your host>' }`; Node checks the certificate and its name. BullMQ's workers also need `maxRetriesPerRequest: null`.
 - **redis-py:** `ssl=True, ssl_check_hostname=True`, or a `rediss://` URL.
-- **Laravel, with phpredis:** `REDIS_URL=tls://app:<password>@<your host>:6379`.
+- **Laravel, with phpredis:** `REDIS_URL=tls://app:${VALKEY_PASSWORD}@<your host>:6379`, with the password after `VALKEY_PASSWORD=` in your `.env`.
 
 The certificate renews by itself: twice a day, and two minutes after every reboot, the server gives Valkey the newest one the proxy holds, and Valkey reads it again by itself within five minutes, without a restart, so open connections keep their session. `rc status` shows when the certificate expires, and warns when that is less than 14 days away.
 
 Over SSH, `rc valkey` opens `valkey-cli` on the server, logged in as `app` through Valkey's local socket, and `rc valkey <command>` runs one command, such as `rc valkey INFO memory`.
 
-**Make a new password** on the page replaces the password of `app`: the server makes a new one, puts it in force, and proves that it logs in over TLS and that the old one no longer does; if it cannot prove that, `app` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. The accounts are in `/opt/vps-apps-data/valkey/conf/users.acl`, which belongs to the app: a change you make there by hand does not last.
+**Make a new password** on the page replaces the password of `app`: the server makes a new one, puts it in force, and then shows it, since the page always shows the password Valkey takes. It also proves over TLS that the new one logs in and the old one no longer does, and the page says so when that check does not pass. If Valkey does not take the new password, `app` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. The accounts are in `/opt/vps-apps-data/valkey/conf/users.acl`. `rc update` rewrites that file with the newest rules for `app`, and keeps its password; if you set the password there by hand, the page says that the password it shows no longer works, until you make a new one.
 
 **Memory.** Valkey may use half of the server's memory less 128 MB (at least 64 MB), set at install: about 350 MB on a 1 GB server, 870 MB on 2 GB, 1.9 GB on 4 GB. The rest is for the system and for the copy Valkey makes of itself when it saves, which can need as much memory again while your apps write. By default the eviction policy is `noeviction`: Valkey never drops a key to make room, and once the limit is reached a write is refused until keys expire or are deleted. That is what a queue needs, so no job is lost: BullMQ and Laravel Horizon expect it. For a pure cache, `rc valkey policy allkeys-lru` lets Valkey drop the least recently used keys instead; `rc valkey policy` shows the policy in force and `rc valkey policy noeviction` goes back. Valkey restarts for a few seconds and keeps its data.
 
