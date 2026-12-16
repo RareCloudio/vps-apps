@@ -28,7 +28,7 @@
 
   <h2>Deploy your app</h2>
   <p>As <code>python</code>, put your repository where the starter is and install its dependencies with uv:</p>
-<pre><code>rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; uv sync --frozen</code></pre>
+<pre><code>cd &amp;&amp; rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; uv sync --frozen</code></pre>
   <p>A repository with a <code>requirements.txt</code> instead of <code>uv.lock</code>: <code>uv venv --allow-existing &amp;&amp; uv pip install -r requirements.txt</code> in place of <code>uv sync --frozen</code>. Change <code>~/start.sh</code> if your app starts another way, then start it:</p>
 <pre><code>systemctl restart app</code></pre>
   <p>A private repository: as <code>python</code>, make a key with <code>ssh-keygen -t ed25519</code>, then add <code>~/.ssh/id_ed25519.pub</code> to the repository as a read-only deploy key (on GitHub: Settings, Deploy keys; on GitLab: Settings, Repository, Deploy keys), and clone it with its SSH address.</p>
@@ -38,6 +38,8 @@
   <p>With a <code>requirements.txt</code>:</p>
 <pre><code>cd ~/app &amp;&amp; git pull &amp;&amp; uv pip install -r requirements.txt &amp;&amp; systemctl restart app</code></pre>
   <p><code>systemctl restart app</code> stops your app and starts it on the new code: it is away while it starts again.</p>
+  <p>A new patch release of Python 3.15 (the automatic security updates cover Ubuntu's own packages, not this Python):</p>
+<pre><code>uv python upgrade 3.15 &amp;&amp; cd ~/app &amp;&amp; uv sync --frozen &amp;&amp; systemctl restart app</code></pre>
 
   <h2>Your own domain</h2>
   <p>Point an A record for your domain to this server's IP address, then, as root:</p>

@@ -231,6 +231,52 @@ run_smoke() {
   grep -qF '"^Python $line\(\.[0-9][^ ]*\)\? (/home/python/app/.venv), uv $uvv"' <<<"$body"
 }
 
+@test "check 28's deploy steps fail loudly: a repository whose HEAD is the pushed branch, each guide chain's status checked, and what it made" {
+  local body scripts chain
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/pscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  # Ubuntu's git names a new repository's branch master; the check pushes main.
+  grep -qF 'git init -q --bare -b main ~/e2e.git' <<<"$scripts"
+  refute_grep -qF 'git init -q --bare ~/e2e.git' <<<"$scripts"
+  grep -qF 'git -C ~/e2e.git rev-parse -q --verify HEAD' <<<"$scripts"
+  # set -e does not stop inside an && chain: every chain of the guide ends in its own check.
+  [ "$(grep -c '&& systemctl restart app' <<<"$scripts")" -eq 4 ]
+  while IFS= read -r chain; do
+    [[ "$chain" == *'&& systemctl restart app ||' ]] || { echo "unchecked: $chain"; return 1; }
+  done < <(grep '&& systemctl restart app' <<<"$scripts")
+  # The second run of the requirements.txt commands is checked too.
+  grep -qF 'cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt ||' <<<"$scripts"
+  # Then what each chain made: a checkout at the commit pushed.
+  local n
+  for n in 1 2 3 4; do
+    grep -qF "grep -q e2e-deploy-$n ~/app/main.py ||" <<<"$scripts" || { echo "deploy $n unchecked"; return 1; }
+  done
+  grep -qF '[ -f ~/app/uv.lock ] ||' <<<"$scripts"
+  grep -qF '[ -f ~/app/requirements.txt ] ||' <<<"$scripts"
+}
+
+@test "check 28 asks uv for Python 3.12 as python in its own login shell, not through root's runuser" {
+  local body scripts
+  body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/pscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  grep -qF 'uv python find 3.12' <<<"$scripts"
+  refute_grep -qF 'runuser -u python -- env -i HOME=/home/python PATH=/usr/local/bin:/usr/bin:/bin uv python find' <<<"$body"
+}
+
+@test "check 28's row in the e2e README and its usage text name the review's additions" {
+  local usage row s
+  usage="$(sed -n '/^  28 python /,/^Default checks:/p' "$SMOKE" | tr -s ' \n' '  ')"
+  row="$(grep '^| 28 | python |' "$BATS_TEST_DIRNAME/e2e/README.md")"
+  [ -n "$usage" ] && [ -n "$row" ]
+  for s in '/etc/uv/uv.toml' 'PYTHONUNBUFFERED=1' 'requirements.txt' 'X-Forwarded'; do
+    grep -qF -- "$s" <<<"$usage" || { echo "usage lacks $s"; return 1; }
+    grep -qF -- "$s" <<<"$row" || { echo "README row lacks $s"; return 1; }
+  done
+  grep -qF 'uv python find 3.12' <<<"$row"
+  grep -qF 'incus-admin' <<<"$row"
+  grep -qF 'cd && rm -rf ~/app' <<<"$row"
+}
+
 @test "check 28 proves app.service's hardening in force, the polkit rule's refusals and the app's logs read by python" {
   local body
   body="$(sed -n '/^check_28_python() {/,/^}/p' "$SMOKE")"

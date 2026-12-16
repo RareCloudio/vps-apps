@@ -739,19 +739,23 @@ JS
 
 # The deploy guide's commands, word for word in the page, the login message, the README and the
 # smoke test (there with its own repository).
-DEPLOY='rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen'
+# cd first: rm -rf ~/app run from inside ~/app leaves the shell in a deleted directory, and the
+# clone fails there.
+DEPLOY='cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen'
 # uv venv refuses an existing .venv without --allow-existing: the same command works every time.
 REQS='uv venv --allow-existing && uv pip install -r requirements.txt'
 RESTART='systemctl restart app'
 UPDATE='cd ~/app && git pull && uv sync --frozen && systemctl restart app'
 REQS_UPDATE='cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app'
 FORWARDED="Through the proxy, your app sees https and the visitor's IP address"
+# A new Python patch release: the venv and rc status follow it once uv sync has run on it.
+UPGRADE='uv python upgrade 3.15 && cd ~/app && uv sync --frozen && systemctl restart app'
 
 # guide_has <file>: the short deploy guide, in the page, the login message and the README alike.
 guide_has() {
   local s text
   text="$(sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' "$1")"
-  for s in "$DEPLOY" "$REQS" "$RESTART" "$UPDATE" "$REQS_UPDATE" "$FORWARDED" '/home/python/app' '~/start.sh' 'su - python' \
+  for s in "$DEPLOY" "$REQS" "$RESTART" "$UPDATE" "$REQS_UPDATE" "$FORWARDED" "$UPGRADE" '/home/python/app' '~/start.sh' 'su - python' \
     'listen on PORT (8000)' 'on all interfaces (0.0.0.0), not only on 127.0.0.1' 'gunicorn' \
     'ssh-keygen -t ed25519' '~/.ssh/id_ed25519.pub' 'read-only deploy key' 'rc domain add' \
     'journalctl -u app' 'rc logs' 'while it starts again'; do

@@ -97,11 +97,15 @@ checks:
                    network and open to the web network only, uv at its pinned version, the app's
                    Python on the starter's line, app.service hardened and run by python, the user
                    python locked and without sudo, root's keys copied, the app's logs in python's
-                   own journal; the deploy guide as python over SSH (git clone, uv sync --frozen,
-                   systemctl restart app, then git pull, uv sync --frozen, systemctl restart app)
-                   with a second FastAPI app, journalctl -u app as python, a restart of another unit
-                   refused; rc status, rc logs, rc restart, rc update (the app untouched), then a
-                   Docker restart and a reboot with the app still served (python only)
+                   own journal, /etc/uv/uv.toml only-managed and uv python find 3.12 never Ubuntu's,
+                   PYTHONUNBUFFERED=1 in app.service, python's home its own; the deploy guide as
+                   python over SSH (git clone, uv sync --frozen, systemctl restart app, then git
+                   pull, uv sync --frozen, systemctl restart app), each step checked, with a second
+                   FastAPI app that sees https and the visitor's address (X-Forwarded-Proto and
+                   X-Forwarded-For), then the requirements.txt deploy run twice and its update;
+                   journalctl -u app as python, a restart of another unit refused; rc status, rc
+                   logs, rc restart, rc update (the app untouched), then a Docker restart and a
+                   reboot with the app still served (python only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner
 and coolify 1 2 3, their own check (14 to 28), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -3686,8 +3690,6 @@ grep -qF 'subject.user === "python"' "$rule" || { echo "$rule is not the app's r
 # uv takes only its own Pythons, never Ubuntu's, for python too.
 [ "$(stat -c '%a %U' /etc/uv/uv.toml)" = "644 root" ] || { echo "/etc/uv/uv.toml is $(stat -c '%a %U' /etc/uv/uv.toml 2>&1)"; exit 1; }
 [ "$(cat /etc/uv/uv.toml)" = 'python-preference = "only-managed"' ] || { echo "/etc/uv/uv.toml says $(cat /etc/uv/uv.toml)"; exit 1; }
-f="$(cd / && runuser -u python -- env -i HOME=/home/python PATH=/usr/local/bin:/usr/bin:/bin uv python find 3.12 2>/dev/null)" || f=""
-case "$f" in /usr/*) echo "uv takes Ubuntu's $f for python"; exit 1 ;; esac
 systemctl show -p Environment --value app.service | tr ' ' '\n' | grep -qxF PYTHONUNBUFFERED=1 ||
   { echo "app.service runs without PYTHONUNBUFFERED=1"; exit 1; }
 ls /var/log/journal/*/"user-$uid.journal" >/dev/null 2>&1 || { echo "journald keeps no journal file for python"; exit 1; }
@@ -3715,8 +3717,13 @@ EOF
   say "python: the deploy guide's first deploy as python, word for word, with a second FastAPI app from a repository"
   r="$(pscript <<'EOF' 2>&1
 set -e
+# uv in python's own login shell takes only its own Pythons, never Ubuntu's /usr/bin/python3.12.
+f="$(uv python find 3.12 2>/dev/null)" || f=""
+case "$f" in /usr/*) echo "uv takes Ubuntu's $f for python"; exit 1 ;; esac
 rm -rf ~/e2e-src ~/e2e.git
-git init -q --bare ~/e2e.git
+# -b main: Ubuntu's git names a new repository's branch master, and the push below is main; a HEAD
+# on a branch that does not exist makes git clone check out nothing.
+git init -q --bare -b main ~/e2e.git
 mkdir ~/e2e-src
 cp ~/app/pyproject.toml ~/app/uv.lock ~/app/.python-version ~/e2e-src/
 cd ~/e2e-src
@@ -3742,8 +3749,12 @@ git config user.name e2e
 git add -A
 git commit -qm one
 git push -q ~/e2e.git main
-cd
-rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv sync --frozen && systemctl restart app
+git -C ~/e2e.git rev-parse -q --verify HEAD >/dev/null || { echo "~/e2e.git has no branch at HEAD"; exit 1; }
+# set -e does not stop inside an && chain: the chain's own status is checked, then what it made.
+cd && rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv sync --frozen && systemctl restart app ||
+  { echo "the guide's first deploy failed (exit $?)"; exit 1; }
+[ -f ~/app/uv.lock ] || { echo "~/app has no uv.lock after git clone"; exit 1; }
+grep -q e2e-deploy-1 ~/app/main.py || { echo "~/app is not the pushed commit"; exit 1; }
 echo deployed
 EOF
   )" || { fail "the first deploy as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -3765,7 +3776,9 @@ cd ~/e2e-src
 sed -i 's/e2e-deploy-1/e2e-deploy-2/' main.py
 git commit -qam two
 git push -q ~/e2e.git main
-cd ~/app && git pull && uv sync --frozen && systemctl restart app
+cd ~/app && git pull && uv sync --frozen && systemctl restart app ||
+  { echo "the guide's update failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-2 ~/app/main.py || { echo "~/app did not pull the new commit"; exit 1; }
 echo updated
 EOF
   )" || { fail "the update as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -3781,10 +3794,13 @@ sed -i 's/e2e-deploy-2/e2e-deploy-3/' main.py
 git add -A
 git commit -qm three
 git push -q ~/e2e.git main
-cd
-rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt && systemctl restart app
+cd && rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt && systemctl restart app ||
+  { echo "the guide's requirements.txt deploy failed (exit $?)"; exit 1; }
+[ -f ~/app/requirements.txt ] || { echo "~/app has no requirements.txt after git clone"; exit 1; }
+grep -q e2e-deploy-3 ~/app/main.py || { echo "~/app is not the pushed commit"; exit 1; }
 # The same commands again, on the .venv they made: they must work every time.
-cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt
+cd ~/app && uv venv --allow-existing && uv pip install -r requirements.txt ||
+  { echo "the requirements.txt commands failed on their second run (exit $?)"; exit 1; }
 echo deployed
 EOF
   )" || { fail "the requirements.txt deploy as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -3795,7 +3811,9 @@ cd ~/e2e-src
 sed -i 's/e2e-deploy-3/e2e-deploy-4/' main.py
 git commit -qam four
 git push -q ~/e2e.git main
-cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app
+cd ~/app && git pull && uv pip install -r requirements.txt && systemctl restart app ||
+  { echo "the guide's requirements.txt update failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-4 ~/app/main.py || { echo "~/app did not pull the new commit"; exit 1; }
 echo updated
 EOF
   )" || { fail "the requirements.txt update as python failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }

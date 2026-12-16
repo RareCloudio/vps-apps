@@ -53,6 +53,10 @@
 # exposed marker.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# What this app calls that bin/rc does not load: apt_safe (lib/apt.sh), the host app's plumbing and
+# the user python's helpers. install.sh loads lib/apt.sh too; loading it again changes nothing.
+# shellcheck source=lib/apt.sh
+. "$VA_APP_DIR/../../lib/apt.sh"
 # shellcheck source=lib/host-app.sh
 . "$VA_APP_DIR/../../lib/host-app.sh"
 # shellcheck source=lib/host-user.sh

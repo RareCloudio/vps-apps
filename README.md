@@ -632,7 +632,7 @@ A Python server for your own app (FastAPI, Flask, Django, or anything else that 
 Your app runs as the user `python`, from `/home/python/app`, as the systemd service `app`. Your app must listen on PORT (8000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container. Through the proxy, your app sees https and the visitor's IP address: the proxy sends them in `X-Forwarded-Proto` and `X-Forwarded-For`, and `~/start.sh` lets uvicorn trust them. The service starts it with `~/start.sh`, which runs `uvicorn main:app` from `~/app/.venv`; the file is yours, so put your own command there (it carries the gunicorn line for Django and Flask) and your environment variables. `python` has no password and no sudo. The install copies root's SSH keys to it, so `ssh python@<your host>` works with the key root logs in with, and root can `su - python`. Until you deploy, a starter app (FastAPI and Uvicorn) answers on your name with this guide. As `python`, the first deploy:
 
 ```sh
-rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen
+cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && uv sync --frozen
 ```
 
 A repository with a `requirements.txt` instead of `uv.lock` uses `uv venv --allow-existing && uv pip install -r requirements.txt` in place of `uv sync --frozen`. Change `~/start.sh` if your app starts another way, then start it with `systemctl restart app`. Every update is:
@@ -653,7 +653,11 @@ The service is locked down: it runs as `python` with no way to gain privileges, 
 
 Port 8000 is never open to the internet: the firewall lets in only the proxy's Docker network, on that network's own bridge, and the install checks it before it says ready. `rc port open 8000` is refused, as it would serve your app over plain HTTP. `rc domain add <domain>` serves your app on one more name, with a certificate of its own.
 
-uv comes from Astral's release on GitHub, at a version this code pins and checked against the checksum pinned beside it. `rc status` shows the Python of your app's `.venv`, uv's version and the service's state, `rc restart` restarts the service, and `rc update` moves uv to the version this code pins. It never touches `/home/python`: not your app, its `.venv`, `~/start.sh` or the Pythons uv installed. The automatic security updates cover Ubuntu's own packages, not the Python uv installed, so to move it to the newest release of its line, run `uv python upgrade 3.15` as `python`, then `systemctl restart app`.
+uv comes from Astral's release on GitHub, at a version this code pins and checked against the checksum pinned beside it. `rc status` shows the Python of your app's `.venv`, uv's version and the service's state, `rc restart` restarts the service, and `rc update` moves uv to the version this code pins. It never touches `/home/python`: not your app, its `.venv`, `~/start.sh` or the Pythons uv installed. The automatic security updates cover Ubuntu's own packages, not the Python uv installed, so to move it to the newest release of its line, run this as `python`; the `.venv` and `rc status` follow it:
+
+```sh
+uv python upgrade 3.15 && cd ~/app && uv sync --frozen && systemctl restart app
+```
 
 ### ghrunner
 
