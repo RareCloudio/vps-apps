@@ -13,17 +13,25 @@ VA_SOCKET_PROXY_IMAGE_REF="tecnativa/docker-socket-proxy:latest"
 #   http-only   the installing page on http://<VA_HOST>, no HTTPS site (no certificate yet)
 #   installing  HTTPS site for VA_HOST with the installing page
 #   failed      HTTPS site for VA_HOST with the failed page
-#   app         no site for VA_HOST here: the app container's labels own it
+#   app         no site for VA_HOST here: the app container's labels own it. A host app (one that
+#               runs on the server itself, /etc/vps-apps/host-app, see lib/host-app.sh) has no
+#               container, so its site is here: VA_HOST and every domain in /etc/vps-apps/domains,
+#               proxied to the web network's gateway on the app's port.
 # The status on :80 is in every mode. Never reloads caddy: caddy-docker-proxy rebuilds its config
 # from this file and the labels on Docker events and every polling interval. An unreadable template
-# is refused before anything is written: an empty Caddyfile would take the status off port 80.
+# or host-app record is refused before anything is written: an empty Caddyfile would take the
+# status off port 80.
 set_site_mode() {
   local mode="$1" page="" addr="" dir sites="" line tmpl="$VA_BASE_DIR/proxy/Caddyfile.tmpl"
   case "$mode" in
     http-only) page=installing.html addr="http://${VA_HOST:-}" ;;
     installing) page=installing.html addr="${VA_HOST:-}" ;;
     failed) page=failed.html addr="${VA_HOST:-}" ;;
-    app) ;;
+    app)
+      if [ -e "$(host_app_file)" ]; then
+        sites="$(host_app_site)" || return 1
+      fi
+      ;;
     *)
       log "set_site_mode: unknown mode $mode"
       return 1
@@ -58,6 +66,28 @@ set_site_mode() {
   mkdir -p "$(p /var/lib/vps-apps)" || return 1
   printf '%s' "$mode" | write_atomic "$(p /var/lib/vps-apps/site-mode)" 0644 || return 1
   log "site mode: $mode"
+}
+
+# host_app_site: print the host app's site block: VA_HOST and every domain added with rc domain add
+# (a line of /etc/vps-apps/domains that is not a valid name is skipped), proxied to the web network's
+# gateway on the app's port. Fails with a message when VA_HOST is empty or the record is malformed.
+host_app_site() {
+  local names domain file
+  if [ -z "${VA_HOST:-}" ]; then
+    log "set_site_mode: a host app needs VA_HOST"
+    return 1
+  fi
+  host_app_read || return 1
+  names="$VA_HOST"
+  file="$(p /etc/vps-apps/domains)"
+  if [ -f "$file" ]; then
+    while IFS= read -r domain || [ -n "$domain" ]; do
+      if valid_hostname "$domain" && [ "$domain" != "$VA_HOST" ] && [[ ", $names, " != *", $domain, "* ]]; then
+        names+=", $domain"
+      fi
+    done <"$file"
+  fi
+  printf '\n%s {\n\treverse_proxy %s:%s\n}\n' "$names" "$HOST_APP_GATEWAY" "$HOST_APP_PORT"
 }
 
 # wait_for_name <host> <ip> <max_seconds>: 0 once the public resolver 1.1.1.1 (not the local one,

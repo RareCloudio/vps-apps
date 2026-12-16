@@ -85,6 +85,16 @@ elif [ "$app" = valkey ]; then
   else
     echo "  Valkey password: generated on this server, on the server page and in /root/vps-apps-credentials.txt"
   fi
+# A Node.js server has no login of its own: the customer deploys over SSH. The guide is the starter
+# page's, here too, so it stays once the customer's app replaces the starter.
+elif [ "$app" = nodejs ]; then
+  echo "  Your app runs as the user node from /home/node/app, on port 3000, kept running by PM2."
+  echo "  Log in as node with root's SSH key (ssh node@<this server>), or su - node as root. Then:"
+  echo "    First deploy: mv ~/app ~/app.starter && git clone <your repository> ~/app && cd ~/app"
+  echo "                  npm ci && pm2 delete app && pm2 start ecosystem.config.cjs && pm2 save"
+  echo "    Update:       cd ~/app && git pull && npm ci && pm2 reload ecosystem.config.cjs"
+  echo "    Logs:         pm2 logs (as node), rc logs (as root), files in /home/node/.pm2/logs"
+  echo "  Your own domain, as root: rc domain add <domain>"
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
 elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
   echo "  Login: the server's root password, the one root uses over SSH."

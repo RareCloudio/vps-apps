@@ -241,7 +241,11 @@ These are what the existing apps do, and what review checks first.
    platform with its own proxy, which must route the apps deployed in it (Coolify and its Traefik),
    defines `app_own_proxy`: its proxy takes 80 and 443 from the base proxy in `app_expose`, only
    after the checks of items 1 and 2 passed, and keeps serving the status file on port 80
-   (`apps/coolify/`). A failed handover brings the base proxy back.
+   (`apps/coolify/`). A failed handover brings the base proxy back. An app that runs on the host
+   itself, not in a container (`apps/nodejs/`), has no labels: `lib/host-app.sh` records its port and
+   the `web` network, the firewall accepts that port only from the network's subnet on its bridge,
+   and the base Caddyfile carries its site block in app mode. Its `app_ready_check` proves the port
+   closed from outside (`host_app_closed_outside`).
 4. **Published ports stay closed by the firewall.** Ports published by Docker stay closed until
    `rc port open`. A database or other service that an app uses internally publishes nothing, or only
    on `127.0.0.1`. An app that really needs a public port opens it in `app_expose` through the

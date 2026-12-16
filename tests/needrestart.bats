@@ -96,6 +96,8 @@ UNITS=(
   "vps-apps-docker-user.service 1"
   "vps-apps-nft.service 1"
   "vps-apps-ipv6-onlink.service 1"
+  # The host app's sync (lib/host-app.sh): a oneshot of the same kind, on a timer.
+  "vps-apps-host-app.service 1"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart

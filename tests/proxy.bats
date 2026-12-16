@@ -288,3 +288,64 @@ status_handle() {
   [ "$(grep -c '/.well-known/app-status' "$BATS_TEST_TMPDIR/curl_calls")" -eq 4 ]
   [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = installing ]
 }
+
+# A host app (lib/host-app.sh) runs on the server itself, so no container carries its labels: in
+# app mode the base Caddyfile has its site, proxied to the web network's gateway.
+host_app_at() {
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'PORT=%s\nBRIDGE=br-0123456789ab\nSUBNET=172.18.0.0/16\nGATEWAY=172.18.0.1\n' "$1" >"$(p /etc/vps-apps/host-app)"
+}
+
+# site_block <file>: the lines from the first site line that is not :80 to its closing brace.
+site_block() {
+  awk '/^[a-z0-9].* \{$/ && $1 != ":80" { on = 1 } on { print } on && /^}$/ { exit }' "$1"
+}
+
+@test "app mode with a host app serves the server's name from the gateway, and nothing else changes" {
+  host_app_at 3000
+  set_site_mode app
+  [ "$(site_block "$CADDYFILE")" = "$(printf '%s {\n\treverse_proxy 172.18.0.1:3000\n}' "$VA_HOST")" ]
+  grep -qxF ':80 {' "$CADDYFILE"
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+  # The installing and failed pages never reach the app.
+  set_site_mode installing
+  refute_grep -q 'reverse_proxy' "$CADDYFILE"
+  set_site_mode failed
+  refute_grep -q 'reverse_proxy' "$CADDYFILE"
+}
+
+@test "app mode with a host app serves every domain added with rc domain add, and skips a line that is not a name" {
+  host_app_at 3000
+  printf 'shop.example.org\nNot A Name\nwww.example.org\n' >"$(p /etc/vps-apps/domains)"
+  set_site_mode app
+  [ "$(site_block "$CADDYFILE" | head -n 1)" = "$VA_HOST, shop.example.org, www.example.org {" ]
+  refute_grep -qi 'not a name' "$CADDYFILE"
+}
+
+@test "app mode without a host app has no site, whatever the domains file says" {
+  printf 'shop.example.org\n' >"$(p /etc/vps-apps/domains)" 2>/dev/null || {
+    mkdir -p "$(p /etc/vps-apps)"
+    printf 'shop.example.org\n' >"$(p /etc/vps-apps/domains)"
+  }
+  set_site_mode app
+  refute_grep -q 'shop.example.org' "$CADDYFILE"
+  refute_grep -q 'reverse_proxy' "$CADDYFILE"
+}
+
+@test "a malformed host-app file is refused in app mode and leaves the Caddyfile and the site mode alone" {
+  set_site_mode installing
+  cp "$CADDYFILE" "$BATS_TEST_TMPDIR/before"
+  host_app_at 3000
+  printf 'GATEWAY=172.18.0.1 { }\n' >>"$(p /etc/vps-apps/host-app)"
+  run set_site_mode app
+  [ "$status" -ne 0 ]
+  cmp "$CADDYFILE" "$BATS_TEST_TMPDIR/before"
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = installing ]
+}
+
+@test "app mode with a host app needs the server's name" {
+  host_app_at 3000
+  VA_HOST=""
+  run set_site_mode app
+  [ "$status" -ne 0 ]
+}

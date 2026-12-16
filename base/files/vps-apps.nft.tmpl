@@ -1,4 +1,5 @@
-# Managed by vps-apps. Regenerated from /etc/vps-apps/open-ports by `rc port`.
+# Managed by vps-apps. Regenerated from /etc/vps-apps/open-ports by `rc port`, and from
+# /etc/vps-apps/host-app when the app runs on the server itself.
 # Only this table is replaced; every other nftables table stays untouched.
 table inet vps_apps {}
 delete table inet vps_apps
@@ -14,6 +15,7 @@ table inet vps_apps {
     tcp dport { 22, 80, 443 } accept
 @SSH_PORT_RULES@
 @OPEN_PORT_RULES@
+@HOST_APP_RULES@
   }
 }
 # End of the vps-apps rules.

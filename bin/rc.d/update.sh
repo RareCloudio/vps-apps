@@ -69,12 +69,17 @@ rc_update() {
   cat "$tmp/said"
   rm -rf "$tmp"
 
-  rc_compose pull
+  # An app that runs on the host (no compose file) has no image to pull: its app_self_update updates it.
+  if rc_has_stack; then
+    rc_compose pull
+  fi
   if declare -F app_update_config >/dev/null && ! app_update_config; then
     echo "rc update: could not write the new config files of $VA_APP; the new images are pulled and nothing was restarted, run rc update again" >&2
     exit 1
   fi
-  rc_compose up -d
+  if rc_has_stack; then
+    rc_compose up -d
+  fi
   if [ "$own_proxy" = no ]; then
     proxy_compose pull
     proxy_compose up -d

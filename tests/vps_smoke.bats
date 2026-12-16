@@ -41,6 +41,13 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
+@test "vps-smoke takes --app nodejs and runs its own check 27 by default" {
+  run_smoke --app nodejs
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,27,7,8,9,10,11,12,13"* ]]
+  [[ "$output" == *"codeload answers"* ]]
+}
+
 @test "vps-smoke takes --app coolify and runs its own check 24 by default" {
   run_smoke --app coolify
   [ "$status" -eq 2 ]
@@ -48,24 +55,56 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 26 and refuses 27" {
-  run_smoke --app valkey --checks 26
+@test "vps-smoke takes check numbers up to 27 and refuses 28" {
+  run_smoke --app nodejs --checks 27
   [ "$status" -eq 2 ]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app valkey --checks 27
+  run_smoke --app nodejs --checks 28
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 26"* ]]
+  [[ "$output" == *"--checks takes numbers from 1 to 27"* ]]
 }
 
-@test "vps-smoke names postgresql, mariadb, valkey and coolify in its usage and its --app error" {
+@test "vps-smoke names postgresql, mariadb, valkey, nodejs and coolify in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|ghrunner|glrunner|coolify>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
   [[ "$output" == *"24 coolify"* ]]
   [[ "$output" == *"25 mariadb"* ]]
   [[ "$output" == *"26 valkey"* ]]
+  [[ "$output" == *"27 nodejs"* ]]
+}
+
+@test "check 27 runs in the order after the other apps' checks, under its name and function" {
+  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 7 ' "$SMOKE"
+  grep -qE '27\) echo nodejs ;;' "$SMOKE"
+  grep -qE '27\) echo check_27_nodejs ;;' "$SMOKE"
+  grep -qE '^check_27_nodejs\(\) \{' "$SMOKE"
+}
+
+@test "check 27 proves 3000 closed from outside, on IPv4 and IPv6, after every step, and runs the deploy flow as node" {
+  local body served
+  body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
+  served="$(sed -n '/^nj_served() {/,/^}/p' "$SMOKE")"
+  [ -n "$body" ] && [ -n "$served" ]
+  # The targets are the server's IPv4 address and, when it can be reached, its IPv6 address.
+  grep -qF 'detect_targets' <<<"$body"
+  grep -qxF '  unreachable 3000' <<<"$served"
+  # The page and the closed port, at the start, after the deploy, the reload, rc restart, rc update,
+  # a Docker restart and a reboot.
+  [ "$(grep -c 'nj_served ' <<<"$body")" -ge 7 ]
+  # Docker's default network is refused, the web network is let in.
+  grep -qF -- '--network bridge' <<<"$body"
+  grep -qF -- '--network web' <<<"$body"
+  # The customer's flow, as node over SSH with root's key, in a login shell.
+  grep -qF '"node@$IP" "bash -l -s' "$SMOKE"
+  grep -qF 'git clone -q ~/e2e.git ~/app' <<<"$body"
+  grep -qF 'npm ci' <<<"$body"
+  grep -qF 'pm2 reload ecosystem.config.cjs' <<<"$body"
+  grep -qF "'rc restart'" <<<"$body"
+  grep -qF "'rc update'" <<<"$body"
+  grep -qF 'reboot_vps' <<<"$body"
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,

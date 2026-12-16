@@ -526,3 +526,51 @@ ssh_on_2222() {
   [ -d "$(p /run/sshd)" ]
   [ "$(stat -c %a "$(p /run/sshd)")" = 755 ]
 }
+
+# host_app_at <port>: a host app (lib/host-app.sh) recorded on the web network 172.18.0.0/16.
+host_app_at() {
+  printf 'PORT=%s\nBRIDGE=br-0123456789ab\nSUBNET=172.18.0.0/16\nGATEWAY=172.18.0.1\n' "$1" >"$DIR/host-app"
+}
+
+@test "a host app's port is accepted only from the web network's bridge and subnet, never from outside" {
+  host_app_at 3000
+  render_nft "$PORTS" >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft"
+  grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$f"
+  # The one line that names the port is that one: no rule opens it to every address, over IPv4 or
+  # IPv6, and the policy stays drop.
+  [ "$(grep -c '3000' "$f")" = 1 ]
+  refute_grep -q 'ip6 saddr.*3000' "$f"
+  grep -qF 'policy drop;' "$f"
+  # It comes after the fixed ports, inside the input chain, before the template's last line.
+  [ "$(line_of "$f" '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept')" -gt \
+    "$(line_of "$f" '    tcp dport { 22, 80, 443 } accept')" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  # Without a host app there is no such rule.
+  rm "$DIR/host-app"
+  render_nft "$PORTS" >"$f"
+  refute_grep -q 'iifname' "$f"
+}
+
+@test "a malformed host-app file refuses the apply and keeps the old rules" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  : >"$FWLOG"
+  printf 'PORT=3000\nBRIDGE=br-0123456789ab\nSUBNET=0.0.0.0/0 tcp dport 22\nGATEWAY=172.18.0.1\n' >"$DIR/host-app"
+  run firewall_apply
+  [ "$status" -ne 0 ]
+  run grep -c '^nft ' "$FWLOG"
+  [ "$output" = 0 ]
+  cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+}
+
+@test "rc port open and close keep a host app's rule" {
+  host_app_at 3000
+  run "$RC" port open 5432
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$DIR/vps-apps.nft"
+  run "$RC" port close 5432
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$DIR/vps-apps.nft"
+  grep -qxF 'iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' <(sed 's/^ *//' "$BATS_TEST_TMPDIR/nft.in")
+}
