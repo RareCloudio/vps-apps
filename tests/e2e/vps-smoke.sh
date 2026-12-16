@@ -3518,7 +3518,9 @@ EOF
 set -e
 [ "${PM2_DISABLE_VERSION_CHECK:-}" = true ] || { echo "node's login shell has no PM2_DISABLE_VERSION_CHECK"; exit 1; }
 rm -rf ~/e2e-src ~/e2e.git
-git init -q --bare ~/e2e.git
+# -b main: Ubuntu's git names a new repository's branch master, and the push below is main; a HEAD
+# on a branch that does not exist makes git clone check out nothing.
+git init -q --bare -b main ~/e2e.git
 cp -r ~/app ~/e2e-src
 cd ~/e2e-src
 git init -q -b main
@@ -3528,8 +3530,13 @@ sed -i 's#</main>#<p>e2e-deploy-1</p></main>#' index.html
 git add -A
 git commit -qm one
 git push -q ~/e2e.git main
+git -C ~/e2e.git rev-parse -q --verify HEAD >/dev/null || { echo "~/e2e.git has no branch at HEAD"; exit 1; }
 cd
-rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save
+# set -e does not stop inside an && chain: the chain's own status is checked, then what it made.
+rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save ||
+  { echo "the guide's first deploy failed (exit $?)"; exit 1; }
+[ -f ~/app/package.json ] || { echo "~/app has no package.json after git clone"; exit 1; }
+grep -q e2e-deploy-1 ~/app/index.html || { echo "~/app is not the pushed commit"; exit 1; }
 echo deployed
 EOF
   )" || { fail "the first deploy as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -3542,7 +3549,9 @@ cd ~/e2e-src
 sed -i 's/e2e-deploy-1/e2e-deploy-2/' index.html
 git commit -qam two
 git push -q ~/e2e.git main
-cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save
+cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save ||
+  { echo "the guide's update failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-2 ~/app/index.html || { echo "~/app did not pull the new commit"; exit 1; }
 echo updated
 EOF
   )" || { fail "the update as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }

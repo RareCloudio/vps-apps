@@ -45,9 +45,18 @@ setup() {
       jq -n '{Id: "0123456789abcdef", Options: {}, IPAM: {Config: [{Subnet: "172.18.0.0/16", Gateway: "172.18.0.1"}]}}'
     fi
   }
+  # curl: the page, or with -w '%{http_code}' its code ($STUB_TMP/code, else 200); with curl_fail no
+  # answer (code 000, as curl prints it, and exit 7).
   curl() {
     printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
-    [ ! -e "$STUB_TMP/curl_fail" ] || return 7
+    if [ -e "$STUB_TMP/curl_fail" ]; then
+      [[ "$*" != *'%{http_code}'* ]] || printf 000
+      return 7
+    fi
+    if [[ "$*" == *'%{http_code}'* ]]; then
+      printf '%s' "$(cat "$STUB_TMP/code" 2>/dev/null || echo 200)"
+      return 0
+    fi
     printf '%s' "$(cat "$STUB_TMP/page" 2>/dev/null || cat "$APP_DIR/starter/index.html")"
   }
 }
@@ -895,6 +904,32 @@ loaded_rules() {
   : >"$CALLS"
   run app_status
   [[ "$output" == *"PM2 is not running"* ]]
+  [ -z "$(pm2_lines)" ]
+}
+
+@test "rc status says when the app does not answer on 127.0.0.1:3000, and takes any HTTP answer as one" {
+  installed
+  printf 'active\n' >"$STUB_TMP/systemctl_is-active"
+  # Any code is an answer: the customer's own app may answer / with a 404, or fail with a 500.
+  for code in 200 404 500; do
+    printf '%s' "$code" >"$STUB_TMP/code"
+    : >"$STUB_TMP/curl.log"
+    run app_status
+    [ "$status" -eq 0 ]
+    refute_grep -q 'does not answer' <<<"$output"
+    grep -qF 'http://127.0.0.1:3000/' "$STUB_TMP/curl.log"
+  done
+  # No answer (a broken ~/app that PM2 stopped after its restarts): said, after PM2's list.
+  : >"$STUB_TMP/curl_fail"
+  run app_status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"app  online"*"Your app does not answer on 127.0.0.1:3000"* ]]
+  # With PM2 not running too, and still no pm2 command.
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  run app_status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PM2 is not running"*"Your app does not answer on 127.0.0.1:3000"* ]]
   [ -z "$(pm2_lines)" ]
 }
 
