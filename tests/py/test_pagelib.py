@@ -280,7 +280,11 @@ class TheCsrf(PageTest):
         _, html = self.request("GET", "/login")
         csrf = self.csrf_of(html)
         self.assertEqual(self.request("POST", "/login", self.form(password="Root-pass-1"))[0].status, 403)
-        self.assertEqual(self.request("POST", "/login", self.form(csrf="x" + csrf[1:], password="Root-pass-1"))[0].status, 403)
+        # A wrong value: the first character changed. It must differ from the real one, or the "wrong"
+        # value is the right one whenever the token happens to start with that character (1 in 64).
+        wrong = ("y" if csrf[0] == "x" else "x") + csrf[1:]
+        self.assertNotEqual(wrong, csrf)
+        self.assertEqual(self.request("POST", "/login", self.form(csrf=wrong, password="Root-pass-1"))[0].status, 403)
         self.assertEqual(self.request("POST", "/login", self.form(csrf=csrf, password="Root-pass-1"), cookies=False)[0].status, 403)
         for headers in ({"Origin": "https://evil.example.com"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"}):
             resp, _ = self.request("POST", "/login", self.form(csrf=csrf, password="Root-pass-1"), headers=headers)
