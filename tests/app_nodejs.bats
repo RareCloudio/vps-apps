@@ -259,6 +259,7 @@ tree_sum() {
 @test "PM2 never runs as root, and every PM2 command runs as node with the version check off" {
   installed
   app_expose
+  printf 'active\n' >"$STUB_TMP/systemctl_is-active"
   app_status >/dev/null
   app_restart >/dev/null
   app_logs >/dev/null
@@ -356,18 +357,33 @@ tree_sum() {
   [ "$(pm2_lines)" = 'node reload all' ]
 }
 
-@test "rc status moves a stray PM2 daemon into its unit, then shows the real list" {
+@test "rc status with PM2 outside its unit says so and lists the running apps, stopping and starting nothing" {
   installed
   : >"$STUB_TMP/pm2_stray"
   printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
   : >"$CALLS"
   run app_status
   [ "$status" -eq 0 ]
-  [[ "$output" == *"outside pm2-node.service"* ]]
+  [[ "$output" == *"PM2 runs outside pm2-node.service (started over SSH)"* ]]
+  [[ "$output" == *"only what you saved with pm2 save comes back after a reboot"* ]]
+  [[ "$output" == *"rc restart moves PM2 into its service"* ]]
   [[ "$output" != *"PM2 is not running"* ]]
   [[ "$output" == *"app  online"* ]]
-  [ "$(pm2_lines)" = "$(printf 'node save\nnode kill\nnode list')" ]
-  grep -qxF 'systemctl start pm2-node.service' "$CALLS"
+  # A read: the running daemon answers, nothing is saved, stopped or started.
+  [ "$(pm2_lines)" = 'node list' ]
+  refute_grep -qE '^systemctl (start|restart|stop) ' "$CALLS"
+  [ -e "$STUB_TMP/pm2_stray" ]
+}
+
+@test "rc status with PM2 not running says so and runs no pm2 command, which would start a daemon" {
+  installed
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  run app_status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PM2 is not running"*"rc restart starts it"* ]]
+  [ -z "$(pm2_lines)" ]
+  refute_grep -qE '^systemctl (start|restart|stop) ' "$CALLS"
 }
 
 @test "app_up_setup and rc update move a stray PM2 daemon into the unit before they start it" {
@@ -394,17 +410,46 @@ SH
   grep -qxF 'systemctl restart pm2-node.service' "$CALLS"
 }
 
-@test "app_logs starts PM2's unit first, so pm2 logs never starts a daemon outside it" {
+@test "rc logs with PM2 outside its unit follows that daemon's logs, stopping and starting nothing" {
   installed
+  : >"$STUB_TMP/pm2_stray"
   printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
   : >"$CALLS"
   app_logs
-  [ "$(grep -n 'systemctl start pm2-node' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'pm2 logs' "$CALLS" | cut -d: -f1)" ]
+  [ "$(pm2_lines)" = 'node logs --lines 200' ]
+  refute_grep -qE '^systemctl (start|restart|stop) ' "$CALLS"
+  [ -e "$STUB_TMP/pm2_stray" ]
+}
+
+@test "rc logs with PM2 not running starts nothing: it says so, shows the last 200 lines of each log file read as node, and fails" {
+  installed
+  mkdir -p "$HOME_DIR/.pm2/logs"
+  seq 1 300 | sed 's/^/out /' >"$HOME_DIR/.pm2/logs/app-out.log"
+  printf 'err 1\n' >"$HOME_DIR/.pm2/logs/app-error.log"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  run app_logs
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PM2 is not running; rc restart starts it"* ]]
+  grep -qxF 'out 300' <<<"$output"
+  grep -qxF 'out 101' <<<"$output"
+  refute_grep -qxF 'out 100' <<<"$output"
+  grep -qxF 'err 1' <<<"$output"
+  # No pm2 command (it would start a daemon), nothing started, and the files read by node, not root.
+  [ -z "$(pm2_lines)" ]
+  refute_grep -qE '^systemctl (start|restart|stop) ' "$CALLS"
+  grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*tail -n 200' "$CALLS"
+  # No log files yet: still the line, and still a failure.
+  rm -rf "$HOME_DIR/.pm2/logs"
+  run app_logs
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PM2 is not running; rc restart starts it"* ]]
 }
 
 @test "every pm2 command node runs for root reads its input from /dev/null, never root's terminal" {
   installed
   app_expose
+  printf 'active\n' >"$STUB_TMP/systemctl_is-active"
   app_status >/dev/null
   app_restart >/dev/null
   app_logs >/dev/null
@@ -797,6 +842,7 @@ loaded_rules() {
 
 @test "app_logs follows PM2's logs as node, the last 200 lines first, of one app when named" {
   installed
+  printf 'active\n' >"$STUB_TMP/systemctl_is-active"
   : >"$CALLS"
   app_logs
   app_logs app

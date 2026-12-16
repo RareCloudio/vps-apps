@@ -3555,18 +3555,22 @@ EOF
   out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
   nj_served e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
 
-  say "nodejs: PM2 started by node outside its unit moves into the unit when rc status looks"
+  say "nodejs: PM2 started by node outside its unit: rc status reports it and leaves it, rc restart moves it into the unit"
   vcmd 'systemctl stop pm2-node.service' >/dev/null 2>&1 || { fail "systemctl stop pm2-node.service failed"; return 1; }
   r="$(nscript <<'EOF' 2>&1
 pm2 resurrect >/dev/null && echo resurrected
 EOF
   )"
   case "$r" in *resurrected*) ;; *) fail "pm2 resurrect as node failed: $(tail -n 2 <<<"$r" | tr -d '\r')"; return 1 ;; esac
+  before="$(vcmd 'cat /home/node/.pm2/pm2.pid' 2>/dev/null | tr -d '\r')"
   out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed with PM2 outside its unit: $out"; return 1; }
   { grep -q 'outside pm2-node.service' <<<"$out" && grep -q 'online' <<<"$out"; } ||
-    { fail "rc status did not move PM2 into its unit: $(tail -n 3 <<<"$out")"; return 1; }
+    { fail "rc status does not say PM2 runs outside its unit with the app online: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd "! systemctl is-active --quiet pm2-node.service && [ \"\$(cat /home/node/.pm2/pm2.pid)\" = '$before' ] && kill -0 '$before'" >/dev/null 2>&1 ||
+    { fail "rc status stopped or started PM2: it must only read"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed with PM2 outside its unit: $(tail -n 3 <<<"$out")"; return 1; }
   vcmd 'systemctl is-active --quiet pm2-node.service && grep -q pm2-node.service "/proc/$(cat /home/node/.pm2/pm2.pid)/cgroup" && [ "$(pgrep -u node -fc "^PM2 v[0-9.]+: God Daemon")" = 1 ]' >/dev/null 2>&1 ||
-    { fail "after rc status the PM2 daemon is not the one in pm2-node.service"; return 1; }
+    { fail "after rc restart the PM2 daemon is not the one in pm2-node.service"; return 1; }
   nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"

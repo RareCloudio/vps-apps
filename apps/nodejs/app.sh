@@ -466,9 +466,17 @@ app_restart() {
 }
 
 # app_logs [name]: PM2's logs of every app, or of the one named, the last 200 lines first, then
-# followed. PM2's unit is started first: pm2 logs would otherwise start a daemon outside it.
+# followed, from the daemon that runs, in its unit or outside it. A read: it never stops or starts
+# PM2. When no daemon runs, a pm2 command would start one, so it says so, shows the last 200 lines of
+# each log file, read by node (root follows no link in node's home), and fails.
 app_logs() {
-  nodejs_pm2_start || return 1
+  if ! nodejs_pm2_active && ! nodejs_pm2_stray; then
+    echo "PM2 is not running; rc restart starts it"
+    # shellcheck disable=SC2016 # expanded by node's shell
+    nodejs_as_node /bin/sh -c 'cd "$1/.pm2/logs" 2>/dev/null || exit 0; for f in *.log; do [ -f "$f" ] || continue; echo "==> $f <=="; tail -n 200 -- "$f"; done; exit 0' \
+      sh "$(p /home/node)" </dev/null
+    return 1
+  fi
   if [ "$#" -gt 0 ]; then
     nodejs_pm2 logs "$1" --lines 200
   else
@@ -476,14 +484,15 @@ app_logs() {
   fi
 }
 
-# app_status: the Node.js and PM2 versions, then PM2's list, when PM2 runs. A daemon running outside
-# PM2's unit is moved into it first, so the list is the real one and the unit says so.
+# app_status: the Node.js and PM2 versions, then PM2's list from the daemon that runs. A read: it never
+# stops or starts PM2. A daemon outside PM2's unit (started over SSH) is named as such, with what it
+# means; rc restart moves it into the unit. With no daemon no pm2 command runs: it would start one.
 app_status() {
   local version
   version="$(node --version 2>/dev/null)" || version=unknown
   echo "Node.js $version (major $(nodejs_major)), PM2 $(nodejs_pm2_version)"
   if nodejs_pm2_stray; then
-    nodejs_pm2_start || return 0
+    echo "PM2 runs outside pm2-node.service (started over SSH): your app runs, but only what you saved with pm2 save comes back after a reboot. rc restart moves PM2 into its service."
   elif ! nodejs_pm2_active; then
     echo "PM2 is not running: systemctl status pm2-node.service says why, rc restart starts it"
     return 0

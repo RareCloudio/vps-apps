@@ -117,17 +117,19 @@ run_smoke() {
   grep -qF 'shadow | disk | adm | kvm | libvirt' <<<"$body"
 }
 
-@test "check 27 proves files in node's home are node's, PM2's limits and log rotation, and a stray daemon moved into the unit" {
+@test "check 27 proves files in node's home are node's, PM2's limits and log rotation, and a stray daemon left by rc status, moved into the unit by rc restart" {
   local body
   body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
   grep -qF '/home/node/ecosystem.config.cjs' <<<"$body"
   grep -qF 'find /home/node' <<<"$body"
   grep -qF '/etc/logrotate.d/vps-apps-pm2' <<<"$body"
   grep -qF 'LimitNOFILE' <<<"$body"
-  # The daemon started over SSH as node, outside the unit, ends in the unit after rc status.
+  # The daemon started over SSH as node, outside the unit: rc status only reports it, rc restart moves it.
   grep -qF 'systemctl stop pm2-node.service' <<<"$body"
   grep -qF 'pm2 resurrect' <<<"$body"
   grep -qF 'pm2-node.service' <<<"$body"
+  grep -qF 'rc status stopped or started PM2' <<<"$body"
+  grep -qF 'after rc restart the PM2 daemon is not the one in pm2-node.service' <<<"$body"
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,
