@@ -3546,9 +3546,8 @@ git add -A
 git commit -qm one
 git push -q ~/e2e.git main
 git -C ~/e2e.git rev-parse -q --verify HEAD >/dev/null || { echo "~/e2e.git has no branch at HEAD"; exit 1; }
-cd
 # set -e does not stop inside an && chain: the chain's own status is checked, then what it made.
-rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save ||
+cd && rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save ||
   { echo "the guide's first deploy failed (exit $?)"; exit 1; }
 [ -f ~/app/package.json ] || { echo "~/app has no package.json after git clone"; exit 1; }
 grep -q e2e-deploy-1 ~/app/index.html || { echo "~/app is not the pushed commit"; exit 1; }

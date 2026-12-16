@@ -93,7 +93,7 @@ elif [ "$app" = nodejs ]; then
   echo "  because the proxy reaches it from its container; with Fastify: listen({ port: process.env.PORT, host: '0.0.0.0' })."
   echo "  Log in as node with root's SSH key (ssh node@<this server>), or su - node as root. Then:"
   echo "    First deploy:"
-  echo "      rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save"
+  echo "      cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save"
   echo "    Update (pm2 reload restarts your app: a second or so):"
   echo "      cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save"
   echo "    A private repository: ssh-keygen -t ed25519 as node, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."

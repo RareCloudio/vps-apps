@@ -28,7 +28,7 @@
 
   <h2>Deploy your app</h2>
   <p>As <code>node</code>, put your repository where the starter is, install its dependencies, build it if it has a build script, and start it:</p>
-<pre><code>rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; npm ci &amp;&amp; npm run build --if-present &amp;&amp; pm2 startOrReload ~/ecosystem.config.cjs --update-env &amp;&amp; pm2 save</code></pre>
+<pre><code>cd &amp;&amp; rm -rf ~/app &amp;&amp; git clone &lt;your repository&gt; ~/app &amp;&amp; cd ~/app &amp;&amp; npm ci &amp;&amp; npm run build --if-present &amp;&amp; pm2 startOrReload ~/ecosystem.config.cjs --update-env &amp;&amp; pm2 save</code></pre>
   <p><code>pm2 save</code> keeps the list of apps for the next boot.</p>
   <p>A private repository: as <code>node</code>, make a key with <code>ssh-keygen -t ed25519</code>, then add <code>~/.ssh/id_ed25519.pub</code> to the repository as a read-only deploy key (on GitHub: Settings, Deploy keys; on GitLab: Settings, Repository, Deploy keys), and clone it with its SSH address.</p>
 
