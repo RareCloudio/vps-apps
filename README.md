@@ -609,7 +609,7 @@ A Node.js server for your own app, run the way Node.js apps are run everywhere: 
 Your app runs as the user `node`, from `/home/node/app`. Your app must listen on PORT (3000) on all interfaces (0.0.0.0), not only on 127.0.0.1, because the proxy reaches it from its container: read the port from `process.env.PORT`, and with Fastify, for example, `listen({ port: process.env.PORT, host: '0.0.0.0' })`. PM2 runs it with `~/ecosystem.config.cjs`, which starts `npm start` in `~/app`, so any app whose `package.json` has a `start` script deploys as it is; the file is yours, for your own environment variables. `node` has no password and no sudo. The install copies root's SSH keys to it, so `ssh node@<your host>` works with the key root logs in with, and root can `su - node`. Until you deploy, a starter app answers on your name with this guide. As `node`, the first deploy:
 
 ```sh
-rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save
+cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save
 ```
 
 `pm2 save` keeps the list of apps for the next boot. Then every update is:

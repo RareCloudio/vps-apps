@@ -702,8 +702,10 @@ real_tool() {
 }
 
 # The deploy guide's two commands, word for word in the page, the login message, the README and the
-# smoke test (there with its own repository).
-DEPLOY='rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save'
+# smoke test (there with its own repository). The first deploy starts with cd: run from inside ~/app
+# (a retry after a failed npm ci), rm -rf ~/app would take the shell's own directory, and git clone
+# would then fail with "Unable to read current working directory".
+DEPLOY='cd && rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save'
 UPDATE='cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save'
 
 # guide_has <file>: the short deploy guide, in the page, the login message and the README alike.
