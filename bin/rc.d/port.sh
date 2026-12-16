@@ -74,6 +74,13 @@ rc_port() {
       exit 2
       ;;
   esac
+  # The port of an app on the server itself (lib/host-app.sh) is the proxy's to reach: the app is
+  # already served over HTTPS, and opened to everyone it would answer plain HTTP.
+  if [ "$action" = open ] && [ -e "$(host_app_file)" ] && host_app_read 2>/dev/null &&
+    [ "$entry" = "$HOST_APP_PORT/tcp" ]; then
+    echo "rc port: $HOST_APP_PORT is the port of the app on this server: the proxy already serves it over HTTPS on this server's name (rc domain add serves it on another), and opened it would answer plain HTTP to everyone" >&2
+    exit 2
+  fi
 
   fw_lock
   fw_open_ports "$file" >/dev/null || exit 1

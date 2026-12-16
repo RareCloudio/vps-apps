@@ -39,6 +39,20 @@ web_net() {
   }' >"$STUB_TMP/web.json"
 }
 
+# nft: the stub on PATH, plus a kernel that keeps the last file loaded: nft list chain answers its
+# input chain (or fails, when nothing was loaded or a test flushed it).
+nft() {
+  if [ "$*" = "list chain inet vps_apps input" ]; then
+    [ -f "$STUB_TMP/loaded.nft" ] || return 1
+    sed -n '/chain input {/,/^  }/p' "$STUB_TMP/loaded.nft"
+    return 0
+  fi
+  command nft "$@" || return
+  if [ "$1" = -f ] && [[ " $* " != *" -c "* ]] && [[ "${!#}" == *vps-apps.nft ]]; then
+    cp "${!#}" "$STUB_TMP/loaded.nft"
+  fi
+}
+
 docker() {
   printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
   if [ "$1 $2 $3" = "network inspect web" ]; then
@@ -113,16 +127,74 @@ docker() {
   grep -qxF $'\treverse_proxy 172.18.0.1:3000' "$CADDYFILE"
 }
 
-@test "host_app_sync changes nothing and applies nothing when the web network is as recorded" {
+@test "host_app_sync changes nothing and applies nothing when the network, the rule and the site are as recorded" {
   printf app >"$(p /var/lib/vps-apps/site-mode)"
   host_app_sync 3000
   cp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  cp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
   : >"$FWLOG"
-  rm "$CADDYFILE"
   host_app_sync
   cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  cmp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
   [ ! -s "$FWLOG" ]
-  [ ! -e "$CADDYFILE" ]
+}
+
+@test "host_app_sync puts back a proxy site that is gone or stale, with the record as it was" {
+  printf app >"$(p /var/lib/vps-apps/site-mode)"
+  host_app_sync 3000
+  cp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  rm "$CADDYFILE"
+  host_app_sync
+  grep -qxF $'\treverse_proxy 172.18.0.1:3000' "$CADDYFILE"
+  # A site rendered for another gateway (an older record) is rendered again.
+  sed -i 's/172.18.0.1:3000/172.17.0.1:3000/' "$CADDYFILE"
+  host_app_sync
+  grep -qxF $'\treverse_proxy 172.18.0.1:3000' "$CADDYFILE"
+  cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "host_app_sync loads the rule again when the kernel lost it or the boot file lacks it" {
+  host_app_sync 3000
+  # The ruleset flushed (nft flush ruleset, another tool's reload): the rule is loaded again.
+  rm "$STUB_TMP/loaded.nft"
+  : >"$FWLOG"
+  host_app_sync
+  grep -q '^nft -f ' "$FWLOG"
+  grep -qF 'iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$STUB_TMP/loaded.nft"
+  # The boot file written without it: written and loaded again.
+  sed -i '/dport 3000/d' "$ETC/vps-apps.nft"
+  : >"$FWLOG"
+  host_app_sync
+  grep -q '^nft -f ' "$FWLOG"
+  grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$ETC/vps-apps.nft"
+}
+
+@test "host_app_sync puts the earlier record and rule back when the proxy's site cannot be written" {
+  printf app >"$(p /var/lib/vps-apps/site-mode)"
+  host_app_sync 3000
+  cp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  web_net fedcba9876543210fedcba9876543210 172.30.0.0/16 172.30.0.1
+  set_site_mode() { return 1; }
+  run host_app_sync
+  [ "$status" -ne 0 ]
+  cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$ETC/vps-apps.nft"
+  refute_grep -qF '172.30.0.0/16' "$ETC/vps-apps.nft"
+  grep -qF '172.18.0.0/16 tcp dport 3000' "$STUB_TMP/loaded.nft"
+  # On a first sync there was no record: none is left.
+  rm -f "$HOSTAPP" "$ETC/vps-apps.nft" "$STUB_TMP/loaded.nft"
+  run host_app_sync 3000
+  [ "$status" -ne 0 ]
+  [ ! -e "$HOSTAPP" ]
+}
+
+@test "host_app_sync and host_app_remove let the firewall lock go when they end" {
+  host_app_sync 3000
+  [ -z "${FW_LOCKED:-}" ]
+  [ ! -e "/proc/$BASHPID/fd/9" ]
+  host_app_remove
+  [ -z "${FW_LOCKED:-}" ]
+  [ ! -e "/proc/$BASHPID/fd/9" ]
 }
 
 @test "host_app_sync follows a new web subnet: the rule and the upstream move with it, the port stays" {
@@ -186,10 +258,7 @@ docker() {
   [ "$status" -eq 0 ]
   [ ! -e "$HOSTAPP" ]
   host_app_sync 3000
-  # The test's shell holds the firewall lock for the rest of its life (fw_lock); the sync unit is
-  # its own process and waits for it, so let it go first.
-  exec 9>&-
-  FW_LOCKED=""
+  # host_app_sync let the firewall lock go: the program, its own process, does not wait for it.
   # The program has no docker function: the stub on PATH answers, so the network is written there.
   mkdir -p "$BATS_TEST_TMPDIR/bin"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/docker.log"\ncat "%s/web2.json"\n' "$STUB_TMP" "$STUB_TMP" \
@@ -197,13 +266,28 @@ docker() {
   chmod +x "$BATS_TEST_TMPDIR/bin/docker"
   jq -n '{Id: "abcdefabcdef0000", Options: {}, IPAM: {Config: [{Subnet: "172.31.0.0/16", Gateway: "172.31.0.1"}]}}' \
     >"$STUB_TMP/web2.json"
-  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$LIB" sync
+  run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" timeout 60 bash "$LIB" sync
   [ "$status" -eq 0 ]
   grep -qxF 'SUBNET=172.31.0.0/16' "$HOSTAPP"
   grep -qxF 'node.example.com {' "$CADDYFILE"
   grep -qxF $'\treverse_proxy 172.31.0.1:3000' "$CADDYFILE"
   run bash "$LIB" bogus
   [ "$status" -eq 2 ]
+}
+
+@test "lib/host-app.sh run as a program refuses a server name that is not a host name, and changes nothing" {
+  printf app >"$(p /var/lib/vps-apps/site-mode)"
+  host_app_sync 3000
+  cp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+  cp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
+  local bad
+  for bad in 'bad host.example.com' 'x.example.com {' 'x.example.com,evil.example.org'; do
+    printf 'APP=nodejs\nMODE=\nVA_HOST=%s\nVA_IP=203.0.113.7\n' "$bad" >"$ETC/app.env"
+    run timeout 60 bash "$LIB" sync
+    [ "$status" -ne 0 ] || { echo "took: $bad"; return 1; }
+    cmp "$HOSTAPP" "$BATS_TEST_TMPDIR/before"
+    cmp "$CADDYFILE" "$BATS_TEST_TMPDIR/caddy.before"
+  done
 }
 
 @test "the sync unit runs after every start of Docker, and its timer every five minutes" {

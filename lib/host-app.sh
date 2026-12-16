@@ -46,69 +46,94 @@ host_app_web_net() {
   printf '%s %s %s\n' "$bridge" "$subnet" "$gateway"
 }
 
+# host_app_applied <port> <bridge> <subnet> <gateway> <site mode>: what the record says is in force:
+# the rule in the boot file and in the rules the kernel has loaded, and, in app mode, the proxy's site
+# sending the app's visitors to the gateway.
+host_app_applied() {
+  local rule="iifname \"$2\" ip saddr $3 tcp dport $1 accept" chain
+  grep -qxF "    $rule" "$(p /etc/vps-apps/vps-apps.nft)" 2>/dev/null || return 1
+  chain="$(nft list chain inet vps_apps input 2>/dev/null)" || return 1
+  grep -qF "$rule" <<<"$chain" || return 1
+  [ "$5" != app ] || grep -qxF "	reverse_proxy $4:$1" "$(p /etc/vps-apps/caddy/Caddyfile)" 2>/dev/null
+}
+
 # host_app_sync [port]: record the port (or the one already recorded) with the web network as it is
 # now, and apply it: the firewall, and the site block when the site mode is app. Without a port and
 # without a record there is no host app here: nothing is done and Docker is not asked. When the
-# record would not change, nothing is written or applied. When the firewall refuses the new rules,
-# the earlier record is put back (or none, on a first sync) and it fails.
+# record would not change and the rule and the site are in force, nothing is written or applied;
+# when one of them is gone or stale (a flushed ruleset, a Caddyfile written by hand), both are
+# applied again. When the firewall refuses the new rules, or the site cannot be written, the earlier
+# record and its rules are put back (or none, on a first sync) and it fails. It runs in a subshell
+# of its own, so the firewall lock it takes is let go when it ends.
 # shellcheck disable=SC2119,SC2120 # the port is passed by the app (apps/nodejs/app.sh)
-host_app_sync() {
-  local port="${1:-}" file net bridge subnet gateway content backup="" mode="" rc=0
+host_app_sync() (
+  port="${1:-}" backup="" mode="" same=no
   file="$(host_app_file)"
   if [ -z "$port" ]; then
-    [ -e "$file" ] || return 0
-    host_app_read || return 1
+    [ -e "$file" ] || exit 0
+    host_app_read || exit 1
     port="$HOST_APP_PORT"
   fi
-  net="$(host_app_web_net)" || return 1
+  net="$(host_app_web_net)" || exit 1
   read -r bridge subnet gateway <<<"$net"
   if ! host_app_valid "$port" "$bridge" "$subnet" "$gateway"; then
     echo "host app: '$port' is not a port from 1 to 65535" >&2
-    return 1
+    exit 1
   fi
-  content="$(printf 'PORT=%s\nBRIDGE=%s\nSUBNET=%s\nGATEWAY=%s' "$((10#$port))" "$bridge" "$subnet" "$gateway")"
+  port="$((10#$port))"
+  content="$(printf 'PORT=%s\nBRIDGE=%s\nSUBNET=%s\nGATEWAY=%s' "$port" "$bridge" "$subnet" "$gateway")"
+  [ ! -r "$(p /var/lib/vps-apps/site-mode)" ] || mode="$(cat "$(p /var/lib/vps-apps/site-mode)")"
 
   # rc port and every other sync wait here, so the record and the loaded rules always match.
   fw_lock
   if [ -e "$file" ] && [ "$(cat "$file")" = "$content" ]; then
-    return 0
+    host_app_applied "$port" "$bridge" "$subnet" "$gateway" "$mode" && exit 0
+    log "host app: the rule or the proxy's site for port $port is not in force, applied again"
+    same=yes
   fi
-  mkdir -p "$(dirname "$file")" || return 1
-  if [ -e "$file" ]; then
-    backup="$(mktemp "$(dirname "$file")/.host-app.XXXXXX")" || return 1
+  mkdir -p "$(dirname "$file")" || exit 1
+  if [ "$same" = no ] && [ -e "$file" ]; then
+    backup="$(mktemp "$(dirname "$file")/.host-app.XXXXXX")" || exit 1
     cp "$file" "$backup" || {
       rm -f "$backup"
-      return 1
+      exit 1
     }
   fi
-  printf '%s\n' "$content" | write_atomic "$file" 0644 || rc=1
-  if [ "$rc" -eq 0 ] && ! firewall_apply; then
-    rc=1
-  fi
-  if [ "$rc" -ne 0 ]; then
-    if [ -n "$backup" ]; then
-      mv -f "$backup" "$file"
-    else
-      rm -f "$file"
+  # host_app_undo <message>: the earlier record back (none on a first sync) and its rules loaded.
+  host_app_undo() {
+    if [ "$same" = no ]; then
+      if [ -n "$backup" ]; then
+        mv -f "$backup" "$file"
+      else
+        rm -f "$file"
+      fi
     fi
-    echo "host app: the firewall refused the rule for the web network $subnet, nothing changed" >&2
-    return 1
+    echo "host app: $1" >&2
+  }
+  if [ "$same" = no ] && ! printf '%s\n' "$content" | write_atomic "$file" 0644; then
+    host_app_undo "cannot write $file, nothing changed"
+    exit 1
+  fi
+  if ! firewall_apply; then
+    host_app_undo "the firewall refused the rule for the web network $subnet, nothing changed"
+    exit 1
+  fi
+  if [ "$mode" = app ] && ! set_site_mode app; then
+    host_app_undo "the proxy's site for the web network $subnet cannot be written, the earlier rule is put back"
+    firewall_apply || true
+    exit 1
   fi
   rm -f "$backup"
-  log "host app: port $((10#$port)) from the web network $subnet on $bridge, gateway $gateway"
+  [ "$same" = yes ] || log "host app: port $port from the web network $subnet on $bridge, gateway $gateway"
+)
 
-  [ ! -r "$(p /var/lib/vps-apps/site-mode)" ] || mode="$(cat "$(p /var/lib/vps-apps/site-mode)")"
-  if [ "$mode" = app ]; then
-    set_site_mode app || return 1
-  fi
-}
-
-# host_app_remove: no host app here any more: the record goes, and the firewall without its rule.
-host_app_remove() {
+# host_app_remove: no host app here any more: the record goes, and the firewall without its rule. In
+# a subshell of its own, like host_app_sync, so the firewall lock is let go when it ends.
+host_app_remove() (
   fw_lock
   rm -f "$(host_app_file)"
   firewall_apply
-}
+)
 
 # host_app_install_units: the sync unit, run after every start of Docker (WantedBy docker.service,
 # so a restart of Docker runs it again), and its timer, every five minutes. The unit is a oneshot
@@ -223,8 +248,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   case "${1:-}" in
     sync)
       [ -e "$(host_app_file)" ] || exit 0
-      if ! read_app_env; then
-        echo "host app: cannot read the app's settings in $(p /etc/vps-apps/app.env)" >&2
+      # The server's name goes into the proxy's site: checked as install.sh and rc check it.
+      if ! read_app_env || ! valid_hostname "$VA_HOST"; then
+        echo "host app: no valid server name in $(p /etc/vps-apps/app.env)" >&2
         exit 1
       fi
       # shellcheck disable=SC2119 # no port: the one recorded

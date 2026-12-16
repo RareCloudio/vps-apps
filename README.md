@@ -606,29 +606,23 @@ Valkey runs from the official `valkey/valkey:9` image. `rc update` moves it to t
 
 A Node.js server for your own app, run the way Node.js apps are run everywhere: your code in a folder, PM2 keeping it running and starting it again after a reboot, and `git pull` to update. Node.js comes from NodeSource's signed apt repository on the current LTS line, Node.js 26. The proxy serves your app over HTTPS on the server's name and on every domain you add. A server with 1 vCPU, 1 GB of memory and 25 GB of disk is enough to start.
 
-Your app runs as the user `node`, from `/home/node/app`, and listens on port 3000: read it from `process.env.PORT`. `node` has no password and no sudo. The install copies root's SSH keys to it, so `ssh node@<your host>` works with the key root logs in with, and root can `su - node`. Until you deploy, a starter app answers on your name with this guide. As `node`, the first deploy:
+Your app runs as the user `node`, from `/home/node/app`. Your app must listen on PORT (3000): read it from `process.env.PORT`. PM2 runs it with `~/ecosystem.config.cjs`, which starts `npm start` in `~/app`, so any app whose `package.json` has a `start` script deploys as it is; the file is yours, for your own environment variables. `node` has no password and no sudo. The install copies root's SSH keys to it, so `ssh node@<your host>` works with the key root logs in with, and root can `su - node`. Until you deploy, a starter app answers on your name with this guide. As `node`, the first deploy:
 
 ```sh
-mv ~/app ~/app.starter
-git clone https://github.com/you/your-app.git ~/app
-cd ~/app
-npm ci
-pm2 delete app
-pm2 start ecosystem.config.cjs
-pm2 save
+rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save
 ```
 
-`ecosystem.config.cjs` tells PM2 how to run the app (the name `app`, the folder, the script, `PORT=3000`). If your repository has none, copy the starter's with `cp ~/app.starter/ecosystem.config.cjs ~/app/` and set `script` to your entry file, or `script: 'npm'` with `args: 'start'`. `pm2 save` keeps the list of apps for the next boot. Then every update is:
+`pm2 save` keeps the list of apps for the next boot. Then every update is:
 
 ```sh
-cd ~/app && git pull && npm ci && pm2 reload ecosystem.config.cjs
+cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save
 ```
 
-`pm2 logs` follows your app's output, as does `rc logs` for root; the files are in `/home/node/.pm2/logs`. For a private repository, give `node` a deploy key (`ssh-keygen -t ed25519`, then add `~/.ssh/id_ed25519.pub` to the repository). An npm package that compiles native code needs build tools: `apt install build-essential` as root.
+`pm2 reload` restarts your app on the new code, so it is away for a second or so while it starts again. For a private repository, run `ssh-keygen -t ed25519` as `node` and add `~/.ssh/id_ed25519.pub` to the repository as a read-only deploy key. `pm2 logs` follows your app's output, as does `rc logs` for root; the files are in `/home/node/.pm2/logs`, turned over daily (seven days kept). An npm package that compiles native code needs build tools: `apt install build-essential` as root.
 
-Port 3000 is never open to the internet: the firewall lets in only the proxy's Docker network, on that network's own bridge, and the install checks it before it says ready. `rc domain add <domain>` serves your app on one more name, with a certificate of its own. Open another port your app listens on with `rc port open` only when it must be reached from outside.
+Port 3000 is never open to the internet: the firewall lets in only the proxy's Docker network, on that network's own bridge, and the install checks it before it says ready. `rc port open 3000` is refused, as it would serve your app over plain HTTP. `rc domain add <domain>` serves your app on one more name, with a certificate of its own. Open another port your app listens on with `rc port open` only when it must be reached from outside.
 
-PM2 runs only as `node`, from its systemd unit `pm2-node.service`, with its daily version check, which reports the server to PM2's makers, turned off. `rc status` shows the Node.js and PM2 versions and PM2's list, `rc restart` reloads every app PM2 runs, and `rc update` moves Node.js to the newest release of its major version and PM2 to the version this code pins, restarting PM2 on them when one changed (with the app list saved first). It never touches `/home/node/app`. The automatic security updates cover Ubuntu's own packages, so Node.js updates come with `rc update`. The server stays on the major version it was installed with: a new major version is a move of its own, as it can change how your app runs.
+PM2 runs only as `node`, from its systemd unit `pm2-node.service`, with its daily version check, which reports the server to PM2's makers, turned off. A PM2 that `node` started itself, outside the unit, moves into the unit the next time `rc status`, `rc restart`, `rc logs` or `rc update` runs, with its list saved first. `rc status` shows the Node.js and PM2 versions and PM2's list, `rc restart` reloads every app PM2 runs, and `rc update` moves Node.js to the newest release of its major version and PM2 to the version this code pins, restarting PM2 on them when one changed (with the app list saved first). It never touches `/home/node/app` or `~/ecosystem.config.cjs`. The automatic security updates cover Ubuntu's own packages, so Node.js updates come with `rc update`. The server stays on the major version it was installed with: a new major version is a move of its own, as it can change how your app runs.
 
 ### ghrunner
 

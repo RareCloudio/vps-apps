@@ -84,6 +84,7 @@ SH
   cat >"$BIN/sudo" <<SH
 #!/usr/bin/env bash
 printf 'sudo %s\n' "\$*" >>"$STUB_TMP/calls.log"
+printf 'LC_ALL=%s\n' "\${LC_ALL:-}" >>"$STUB_TMP/sudo_env.log"
 if [ -e "$STUB_TMP/sudo_allowed" ]; then echo "User node may run the following commands on h:"; echo "    (ALL) ALL"; exit 0; fi
 echo "User node is not allowed to run sudo on h."
 SH
@@ -91,12 +92,27 @@ SH
 #!/usr/bin/env bash
 printf 'chown %s\n' "\$*" >>"$STUB_TMP/calls.log"
 SH
+  cat >"$BIN/pgrep" <<SH
+#!/usr/bin/env bash
+printf 'pgrep %s\n' "\$*" >>"$STUB_TMP/calls.log"
+[ -e "$STUB_TMP/pm2_stray" ]
+SH
   cat >"$BIN/runuser" <<SH
 #!/usr/bin/env bash
 printf 'runuser %s\n' "\$*" >>"$STUB_TMP/calls.log"
-case " \$* " in *" pm2 "*) [ ! -f "$STUB_TMP/pm2_rc" ] || exit "\$(cat "$STUB_TMP/pm2_rc")" ;; esac
-case " \$* " in *" pm2 list "* | *" pm2 ls "*) echo "app  online" ;; esac
-exit 0
+case " \$* " in
+  *" pm2 "*)
+    printf '%s\n' "\$(readlink /proc/\$\$/fd/0)" >>"$STUB_TMP/pm2_stdin.log"
+    [ ! -f "$STUB_TMP/pm2_rc" ] || exit "\$(cat "$STUB_TMP/pm2_rc")"
+    case " \$* " in *" pm2 kill "*) rm -f "$STUB_TMP/pm2_stray" ;; esac
+    case " \$* " in *" pm2 list "* | *" pm2 ls "*) echo "app  online" ;; esac
+    exit 0
+    ;;
+esac
+# Anything else runs, as the test's own user: what node would do in its home.
+while [ "\$#" -gt 0 ] && [ "\$1" != -- ]; do shift; done
+shift
+exec "\$@"
 SH
   cat >"$BIN/npm" <<SH
 #!/usr/bin/env bash
@@ -156,11 +172,43 @@ tree_sum() {
   [ "$(stat -c %a "$keyring")" = 644 ]
   [ "$(cat "$src")" = "$(printf '%s\n' 'Types: deb' 'URIs: https://deb.nodesource.com/node_26.x' 'Suites: nodistro' \
     'Components: main' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/nodesource.asc')" ]
-  # Versions of the one major get 600, every other nodejs (Ubuntu's own included) is never installed.
+  # Versions of the one major get 600, every other nodejs (Ubuntu's own included) is never installed,
+  # and nothing else NodeSource's repository holds is ever installed from it.
   [ "$(cat "$pin")" = "$(printf '%s\n' 'Package: nodejs' 'Pin: version 26.*' 'Pin-Priority: 600' '' \
-    'Package: nodejs' 'Pin: version *' 'Pin-Priority: -1')" ]
+    'Package: nodejs' 'Pin: version *' 'Pin-Priority: -1' '' \
+    'Package: *' 'Pin: origin deb.nodesource.com' 'Pin-Priority: -1')" ]
   grep -qxF 'apt-get -o DPkg::Lock::Timeout=600 -y update' "$CALLS"
   grep -qxF 'apt-get -o DPkg::Lock::Timeout=600 -y install nodejs git' "$CALLS"
+}
+
+@test "with the pin apt picks nodejs of the major from NodeSource, and nothing else NodeSource holds" {
+  local aptc
+  aptc="$(real_tool apt-cache)" || skip "apt-cache is not installed"
+  app_prepare
+  # apt's own resolution, offline: NodeSource's and Ubuntu's package lists as apt keeps them, under
+  # the names apt gives their addresses, and the pin this code wrote.
+  local d="$BATS_TEST_TMPDIR/apt" lists
+  lists="$d/state/lists"
+  mkdir -p "$d/etc/sources.list.d" "$d/etc/preferences.d" "$lists/partial" "$d/cache/archives/partial"
+  : >"$d/state/status"
+  cp "$(p /etc/apt/preferences.d/nodesource)" "$d/etc/preferences.d/"
+  sed 's#^Signed-By: .*#Trusted: yes#' "$(p /etc/apt/sources.list.d/nodesource.sources)" >"$d/etc/sources.list.d/nodesource.sources"
+  printf '\nTypes: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: universe\nArchitectures: amd64\nTrusted: yes\n' \
+    >"$d/etc/sources.list.d/ubuntu.sources"
+  pk() { printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: x <x@x>\nFilename: pool/%s.deb\nSize: 1\nDescription: x\n\n' "$1" "$2" "$1"; }
+  { pk nodejs 26.15.0-1nodesource1; pk nodejs 28.0.0-1nodesource1; pk libtool 9.9-1nodesource1; } \
+    >"$lists/deb.nodesource.com_node%5f26.x_dists_nodistro_main_binary-amd64_Packages"
+  printf 'Origin: Node Source\nSuite: nodistro\nCodename: nodistro\nArchitectures: amd64\nComponents: main\n' \
+    >"$lists/deb.nodesource.com_node%5f26.x_dists_nodistro_Release"
+  { pk nodejs 18.19.1+dfsg-6ubuntu5; pk libtool 2.4.7-7build1; } >"$lists/archive.ubuntu.com_ubuntu_dists_noble_universe_binary-amd64_Packages"
+  printf 'Origin: Ubuntu\nSuite: noble\nCodename: noble\nArchitectures: amd64\nComponents: universe\n' \
+    >"$lists/archive.ubuntu.com_ubuntu_dists_noble_Release"
+  run "$aptc" -o Dir::Etc="$d/etc" -o Dir::Etc::sourcelist=/dev/null -o Dir::State="$d/state" \
+    -o Dir::State::status="$d/state/status" -o Dir::Cache="$d/cache" -o APT::Architecture=amd64 \
+    -o Debug::NoLocking=1 policy nodejs libtool
+  [ "$status" -eq 0 ]
+  [ "$(awk '/^nodejs:/ { p = 1 } p && /Candidate:/ { print $2; exit }' <<<"$output")" = 26.15.0-1nodesource1 ]
+  [ "$(awk '/^libtool:/ { p = 1 } p && /Candidate:/ { print $2; exit }' <<<"$output")" = 2.4.7-7build1 ]
 }
 
 @test "the key shipped for NodeSource is theirs, by its fingerprint" {
@@ -224,7 +272,8 @@ tree_sum() {
   installed
   local touch="$HOME_DIR/.pm2/touch" unit
   [ -f "$touch" ]
-  grep -qxF "chown node:node $HOME_DIR/.pm2 $touch" "$CALLS"
+  # Made by node itself, never by root.
+  grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*\.pm2/touch' "$CALLS"
   grep -qxF 'export PM2_DISABLE_VERSION_CHECK=true' "$(p /etc/profile.d/vps-apps-pm2.sh)"
   unit="$(p /etc/systemd/system/pm2-node.service)"
   grep -qxF 'Environment=PM2_DISABLE_VERSION_CHECK=true' "$unit"
@@ -243,13 +292,19 @@ tree_sum() {
   grep -qxF 'ExecStop=/usr/bin/pm2 kill' "$unit"
   grep -qxF 'NoNewPrivileges=yes' "$unit"
   grep -qxF 'WantedBy=multi-user.target' "$unit"
+  # Open files enough for a busy app, no core dumps of its memory, and the kernel's own process
+  # limit for the user.
+  grep -qxF 'LimitNOFILE=65536' "$unit"
+  grep -qxF 'LimitCORE=0' "$unit"
+  refute_grep -q 'LimitNPROC' "$unit"
+  refute_grep -q 'infinity' "$unit"
   [ "$(stat -c %a "$unit")" = 644 ]
   grep -qxF 'enable pm2-node.service' "$STUB_TMP/systemctl.log"
   grep -qxF 'start pm2-node.service' "$STUB_TMP/systemctl.log"
   # The daemon starts in its unit first, so the app runs under systemd, not under the installer.
   [ "$(grep -n 'start pm2-node.service' "$CALLS" | head -n1 | cut -d: -f1)" -lt \
     "$(grep -n 'pm2 startOrReload' "$CALLS" | head -n1 | cut -d: -f1)" ]
-  [ "$(pm2_lines)" = "$(printf 'node startOrReload /home/node/app/ecosystem.config.cjs\nnode save')" ]
+  [ "$(pm2_lines)" = "$(printf 'node startOrReload /home/node/ecosystem.config.cjs\nnode save')" ]
   # The starter answers on loopback before the step ends.
   grep -qF 'http://127.0.0.1:3000/' "$STUB_TMP/curl.log"
 }
@@ -268,6 +323,95 @@ tree_sum() {
   [ -f "$(p /etc/systemd/system/vps-apps-host-app.timer)" ]
 }
 
+@test "PM2's logs are rotated daily, as node, by logrotate: seven kept, compressed, cut at 10 MB" {
+  installed
+  local f
+  f="$(p /etc/logrotate.d/vps-apps-pm2)"
+  [ "$(stat -c %a "$f")" = 644 ]
+  grep -qxF '/home/node/.pm2/logs/*.log {' "$f"
+  local d
+  for d in 'su node node' daily 'rotate 7' 'maxsize 10M' missingok notifempty compress delaycompress copytruncate; do
+    grep -qxF "	$d" "$f" || { echo "missing: $d"; return 1; }
+  done
+  grep -qxF '}' "$f"
+  # rc update writes it again on a server installed before it existed.
+  rm "$f"
+  app_update_host
+  grep -qxF '	su node node' "$f"
+}
+
+@test "a PM2 daemon node started outside its unit is saved, stopped and started again in the unit" {
+  installed
+  : >"$CALLS"
+  : >"$STUB_TMP/pm2_stray"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  app_restart
+  # The daemon is found by its process title, for node only: pm2 ping would start one itself.
+  grep -qE "^pgrep -u node -f .*God Daemon" "$CALLS"
+  [ "$(pm2_lines)" = "$(printf 'node save\nnode kill\nnode reload all')" ]
+  [ "$(grep -n 'pm2 kill' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'systemctl start pm2-node' "$CALLS" | cut -d: -f1)" ]
+  # No stray daemon: nothing is saved or stopped.
+  : >"$CALLS"
+  app_restart
+  [ "$(pm2_lines)" = 'node reload all' ]
+}
+
+@test "rc status moves a stray PM2 daemon into its unit, then shows the real list" {
+  installed
+  : >"$STUB_TMP/pm2_stray"
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  run app_status
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"outside pm2-node.service"* ]]
+  [[ "$output" != *"PM2 is not running"* ]]
+  [[ "$output" == *"app  online"* ]]
+  [ "$(pm2_lines)" = "$(printf 'node save\nnode kill\nnode list')" ]
+  grep -qxF 'systemctl start pm2-node.service' "$CALLS"
+}
+
+@test "app_up_setup and rc update move a stray PM2 daemon into the unit before they start it" {
+  app_prepare
+  : >"$STUB_TMP/pm2_stray"
+  : >"$CALLS"
+  app_up_setup
+  [ "$(pm2_lines | head -n 2)" = "$(printf 'node save\nnode kill')" ]
+  [ "$(grep -n 'pm2 kill' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'systemctl start pm2-node' "$CALLS" | cut -d: -f1)" ]
+  # rc update with new versions and a stray daemon: saved and stopped, then the unit restarted.
+  : >"$STUB_TMP/pm2_stray"
+  echo v26.14.0 >"$STUB_TMP/node_version"
+  cat >"$BIN/apt-get" <<SH
+#!/usr/bin/env bash
+printf 'apt-get %s\n' "\$*" >>"$STUB_TMP/calls.log"
+case "\$*" in *install*) echo v26.15.0 >"$STUB_TMP/node_version" ;; esac
+SH
+  chmod +x "$BIN/apt-get"
+  hash -r
+  : >"$CALLS"
+  run app_self_update
+  [ "$status" -eq 0 ]
+  [ "$(pm2_lines)" = "$(printf 'node save\nnode kill')" ]
+  grep -qxF 'systemctl restart pm2-node.service' "$CALLS"
+}
+
+@test "app_logs starts PM2's unit first, so pm2 logs never starts a daemon outside it" {
+  installed
+  printf 'inactive\n' >"$STUB_TMP/systemctl_is-active"
+  : >"$CALLS"
+  app_logs
+  [ "$(grep -n 'systemctl start pm2-node' "$CALLS" | cut -d: -f1)" -lt "$(grep -n 'pm2 logs' "$CALLS" | cut -d: -f1)" ]
+}
+
+@test "every pm2 command node runs for root reads its input from /dev/null, never root's terminal" {
+  installed
+  app_expose
+  app_status >/dev/null
+  app_restart >/dev/null
+  app_logs >/dev/null
+  [ -s "$STUB_TMP/pm2_stdin.log" ]
+  [ "$(sort -u "$STUB_TMP/pm2_stdin.log")" = /dev/null ]
+}
+
 # --- the user node ------------------------------------------------------------------------------
 
 @test "the user node is a system user with its own group, a home in /home/node and bash, made once" {
@@ -280,7 +424,7 @@ tree_sum() {
 
 @test "app_prepare refuses a node user with a password, a root uid, another home, or rights over the server" {
   local case
-  for case in password uid0 home sudo-group docker-group adm-sudo sudoers; do
+  for case in password uid0 home sudo-group docker-group adm-sudo sudoers shadow disk adm kvm libvirt; do
     rm -rf "$VPS_APPS_ROOT" "$STUB_TMP/sudo_allowed" "$STUB_TMP/groups_node"
     mkdir -p "$VPS_APPS_ROOT/root/.ssh" "$VPS_APPS_ROOT/etc"
     printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$(p /etc/os-release)"
@@ -295,10 +439,18 @@ tree_sum() {
       docker-group) echo 'node docker' >"$STUB_TMP/groups_node" ;;
       adm-sudo) echo 'node admin' >"$STUB_TMP/groups_node" ;;
       sudoers) : >"$STUB_TMP/sudo_allowed" ;;
+      # Groups that read every password hash, write raw disks, read every log, or drive VMs.
+      shadow | disk | adm | kvm | libvirt) echo "node $case" >"$STUB_TMP/groups_node" ;;
     esac
     run app_prepare
     [ "$status" -ne 0 ] || { echo "accepted: $case"; return 1; }
   done
+}
+
+@test "the sudo check reads sudo's answer in the C locale, where its words are the ones it looks for" {
+  LC_ALL=de_DE.UTF-8 app_prepare
+  [ -s "$STUB_TMP/sudo_env.log" ]
+  [ "$(sort -u "$STUB_TMP/sudo_env.log")" = LC_ALL=C ]
 }
 
 @test "an empty password field is a password anyone can use: refused" {
@@ -317,7 +469,9 @@ tree_sum() {
   cmp "$keys" "$(p /root/.ssh/authorized_keys)"
   [ "$(stat -c %a "$keys")" = 600 ]
   [ "$(stat -c %a "$HOME_DIR/.ssh")" = 700 ]
-  grep -qxF "chown node:node $HOME_DIR/.ssh $keys" "$CALLS"
+  # node writes its own copy, fed on its input; root changes no owner in node's home.
+  grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*authorized_keys' "$CALLS"
+  refute_grep -q '^chown' "$CALLS"
   # A copy: root's file changing later does not change node's.
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
   refute_grep -q 'other@host' "$keys"
@@ -346,17 +500,57 @@ tree_sum() {
 
 # --- the starter app ----------------------------------------------------------------------------
 
-@test "the starter app goes to /home/node/app, owned by node, and an existing app is kept" {
+@test "the starter app goes to /home/node/app, written by node, and an existing app is kept" {
   app_prepare
   local f
-  for f in server.js index.html ecosystem.config.cjs package.json package-lock.json; do
+  [ "$(ls -A "$HOME_DIR/app" | sort | tr '\n' ' ')" = "index.html package-lock.json package.json server.js " ]
+  for f in server.js index.html package.json package-lock.json; do
     cmp "$HOME_DIR/app/$f" "$APP_DIR/starter/$f"
     [ "$(stat -c %a "$HOME_DIR/app/$f")" = 644 ]
   done
-  grep -qxF "chown -R node:node $HOME_DIR/app" "$CALLS"
+  [ "$(stat -c %a "$HOME_DIR/app")" = 755 ]
+  # node unpacks it from a tar stream root reads from this code; root changes no owner there.
+  grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*app-starter.*tar -x' "$CALLS"
+  refute_grep -q '^chown' "$CALLS"
+  # Nothing half-written is left beside it.
+  [ -z "$(find "$HOME_DIR" -maxdepth 1 -name '.app-starter.*')" ]
   printf 'my app\n' >"$HOME_DIR/app/server.js"
   app_prepare
   [ "$(cat "$HOME_DIR/app/server.js")" = 'my app' ]
+}
+
+@test "PM2's settings go to /home/node/ecosystem.config.cjs once, written by node: then they are the customer's" {
+  app_prepare
+  local eco="$HOME_DIR/ecosystem.config.cjs"
+  cmp "$eco" "$APP_DIR/ecosystem.config.cjs"
+  [ "$(stat -c %a "$eco")" = 644 ]
+  grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*ecosystem\.config\.cjs' "$CALLS"
+  [ ! -e "$HOME_DIR/app/ecosystem.config.cjs" ]
+  printf 'module.exports = { apps: [] };\n' >"$eco"
+  app_prepare
+  [ "$(cat "$eco")" = 'module.exports = { apps: [] };' ]
+}
+
+@test "root writes nothing through a link planted in node's home" {
+  local link target
+  for link in .ssh .ssh/authorized_keys app ecosystem.config.cjs .pm2 .pm2/touch; do
+    rm -rf "$VPS_APPS_ROOT" "$BATS_TEST_TMPDIR/elsewhere"
+    mkdir -p "$VPS_APPS_ROOT/root/.ssh" "$VPS_APPS_ROOT/etc" "$BATS_TEST_TMPDIR/elsewhere"
+    printf 'ID=ubuntu\nVERSION_ID="24.04"\n' >"$(p /etc/os-release)"
+    root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+    printf 'node:x:998:998::/home/node:/bin/bash\n' >"$STUB_TMP/passwd_node"
+    printf 'node:!:20000::::::\n' >"$STUB_TMP/shadow_node"
+    mkdir -p "$HOME_DIR/$(dirname "$link")"
+    # A link to a directory for a directory, to a file that does not exist yet for a file.
+    case "$link" in
+      .ssh | app | .pm2) target="$BATS_TEST_TMPDIR/elsewhere" ;;
+      *) target="$BATS_TEST_TMPDIR/elsewhere/planted" ;;
+    esac
+    ln -s "$target" "$HOME_DIR/$link"
+    run app_prepare
+    [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ] || { echo "written through $link"; ls -la "$BATS_TEST_TMPDIR/elsewhere"; return 1; }
+  done
+  refute_grep -q '^chown' "$CALLS"
 }
 
 @test "the starter has no dependency: its lock file names none and its code needs only Node's own modules" {
@@ -368,16 +562,20 @@ tree_sum() {
   [ "$(grep -oE "require\('[^']+'\)" "$s/server.js" | sort -u | tr '\n' ' ')" = "require('node:fs') require('node:http') require('node:path') " ]
 }
 
-@test "the ecosystem file runs the app named app from /home/node/app on port 3000" {
+@test "the ecosystem file runs npm start for the app named app in /home/node/app, on port 3000" {
   local real_node cfg
-  real_node="$(PATH="${PATH#"$BIN:"}" command -v node)" || skip "node is not installed"
-  cfg="$("$real_node" -e 'console.log(JSON.stringify(require(process.argv[1])))' "$APP_DIR/starter/ecosystem.config.cjs")"
+  real_node="$(real_tool node)" || skip "node is not installed"
+  cfg="$("$real_node" -e 'console.log(JSON.stringify(require(process.argv[1])))' "$APP_DIR/ecosystem.config.cjs")"
   [ "$(jq -r '.apps | length' <<<"$cfg")" = 1 ]
   [ "$(jq -r '.apps[0].name' <<<"$cfg")" = app ]
   [ "$(jq -r '.apps[0].cwd' <<<"$cfg")" = /home/node/app ]
-  [ "$(jq -r '.apps[0].script' <<<"$cfg")" = server.js ]
+  [ "$(jq -r '.apps[0].script' <<<"$cfg")" = npm ]
+  [ "$(jq -r '.apps[0].args' <<<"$cfg")" = start ]
   [ "$(jq -r '.apps[0].env.PORT' <<<"$cfg")" = 3000 ]
   [ "$(jq -r '.apps[0].env.NODE_ENV' <<<"$cfg")" = production ]
+  # The starter's own npm start runs its server, so the same file runs it and any app after it.
+  [ "$(jq -r '.scripts.start' "$APP_DIR/starter/package.json")" = 'node server.js' ]
+  [ ! -e "$APP_DIR/starter/ecosystem.config.cjs" ]
 }
 
 # real_tool <name>: the path of the machine's own <name>, past this file's stubs in $BIN and the shared
@@ -416,13 +614,39 @@ real_tool() {
   grep -qE "listen\(port\)|listen\(port," "$APP_DIR/starter/server.js"
 }
 
-# guide_has <file>: the short deploy guide, in the page and in the login message alike.
+# The deploy guide's two commands, word for word in the page, the login message, the README and the
+# smoke test (there with its own repository).
+DEPLOY='rm -rf ~/app && git clone <your repository> ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save'
+UPDATE='cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save'
+
+# guide_has <file>: the short deploy guide, in the page, the login message and the README alike.
+# <your repository> is &lt;your repository&gt; in the page.
 guide_has() {
-  local s
-  for s in '/home/node/app' 'su - node' 'cd ~/app' 'git clone' 'git pull' 'npm ci' \
-    'pm2 reload ecosystem.config.cjs' 'pm2 save' 'rc domain add' 'pm2 logs'; do
-    grep -qF -- "$s" "$1" || { echo "missing in $1: $s"; return 1; }
+  local s text
+  text="$(sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' "$1")"
+  for s in "$DEPLOY" "$UPDATE" '/home/node/app' 'su - node' 'listen on PORT (3000)' \
+    'ssh-keygen -t ed25519' '~/.ssh/id_ed25519.pub' 'read-only deploy key' 'rc domain add' 'pm2 logs'; do
+    grep -qF -- "$s" <<<"$text" || { echo "missing in $1: $s"; return 1; }
   done
+  # pm2 reload restarts the app: it is said plainly, and nothing promises zero downtime.
+  grep -qiF 'a second or so' <<<"$text" || { echo "$1 does not say a reload restarts the app"; return 1; }
+  for s in 'pm2 kill' 'pm2 delete' 'zero downtime' 'zero-downtime' 'not cut off' 'before it stops the old'; do
+    refute_grep -qiF -- "$s" <<<"$text" || { echo "$1 says: $s"; return 1; }
+  done
+}
+
+@test "the README's nodejs section carries the same guide" {
+  sed -n '/^### nodejs$/,/^### /p' "$ROOT_DIR/README.md" >"$BATS_TEST_TMPDIR/readme"
+  [ -s "$BATS_TEST_TMPDIR/readme" ]
+  guide_has "$BATS_TEST_TMPDIR/readme"
+}
+
+@test "the smoke test runs the guide's own commands as node, with its own repository" {
+  local smoke="$ROOT_DIR/tests/e2e/vps-smoke.sh"
+  # shellcheck disable=SC2088 # the literal ~ of the command node runs
+  local repo='~/e2e.git'
+  grep -qF -- "${DEPLOY//<your repository>/$repo}" "$smoke"
+  grep -qF -- "$UPDATE" "$smoke"
 }
 
 @test "the starter page says the server is ready and shows the deploy guide, in the Docker page's style" {
@@ -647,10 +871,16 @@ SH
   installed
   app_expose
   rm "$(p /etc/apt/sources.list.d/nodesource.sources)"
+  # A server installed with the pin of before, without the stanza for NodeSource's other packages.
+  printf 'Package: nodejs\nPin: version 26.*\nPin-Priority: 600\n' >"$(p /etc/apt/preferences.d/nodesource)"
   VA_NODEJS_MAJOR=28
   app_update_host
   grep -qxF 'URIs: https://deb.nodesource.com/node_26.x' "$(p /etc/apt/sources.list.d/nodesource.sources)"
+  grep -qxF 'Pin: origin deb.nodesource.com' "$(p /etc/apt/preferences.d/nodesource)"
   grep -q 'network inspect web' "$STUB_TMP/docker.log"
+  # The firewall lock the sync takes is let go when it ends: rc goes on without holding it.
+  [ -z "${FW_LOCKED:-}" ]
+  [ ! -e "/proc/$BASHPID/fd/9" ]
 }
 
 # --- the whole install, twice -------------------------------------------------------------------

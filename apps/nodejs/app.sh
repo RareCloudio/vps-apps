@@ -12,28 +12,38 @@
 # Node.js: the source /etc/apt/sources.list.d/nodesource.sources on node_<major>.x, signed by the key
 # shipped here (nodesource.asc, its fingerprint in VA_NODEJS_SIGNER_FPR, checked by the tests) in
 # /etc/apt/keyrings, and a pin in /etc/apt/preferences.d/nodesource that installs only versions of
-# that major (and never Ubuntu's own nodejs). The major is recorded once, in the app's .env
-# (NODE_MAJOR): rc update upgrades within it, and newer code with a newer VA_NODEJS_MAJOR never moves a
-# server to another major. Unattended upgrades do not cover NodeSource's origin, so Node.js updates
-# come with rc update. git comes from Ubuntu, for the deploy guide's git clone and git pull.
+# that major (never Ubuntu's own nodejs) and nothing else from NodeSource's repository. The major is
+# recorded once, in the app's .env (NODE_MAJOR): rc update upgrades within it, and newer code with a
+# newer VA_NODEJS_MAJOR never moves a server to another major. Unattended upgrades do not cover
+# NodeSource's origin, so Node.js updates come with rc update. git comes from Ubuntu, for the deploy
+# guide's git clone and git pull.
 #
 # PM2: installed globally with npm at the exact version VA_NODEJS_PM2_VERSION, without install scripts
 # (PM2 and its dependencies have none). It runs only as node, never as root: the daemon in its systemd
-# unit pm2-node.service (written here as `pm2 startup` writes it, with the version check off and
-# NoNewPrivileges), which brings the saved list back at boot (pm2 save), and every pm2 command through
-# runuser -u node (nodejs_pm2). PM2's daily version check, which reports the server's OS, Node.js
-# version and uptime to PM2's makers, is off for the daemon and for node's login shells, and its
-# first-run report is off through the touch file it looks for.
+# unit pm2-node.service (written here in the shape `pm2 startup` writes, with the version check off,
+# NoNewPrivileges and bounded limits), which brings the saved list back at boot (pm2 save), and every
+# pm2 command through runuser -u node (nodejs_pm2), its input /dev/null. A daemon node started itself
+# over SSH, outside the unit, is saved, stopped and started again in the unit before rc starts or
+# restarts PM2 and when rc status looks (nodejs_pm2_start). PM2's daily version check, which reports
+# the server's OS, Node.js version and uptime to PM2's makers, is off for the daemon and for node's
+# login shells, and its first-run report is off through the touch file it looks for. logrotate turns
+# PM2's log files over daily, as node (/etc/logrotate.d/vps-apps-pm2).
 #
 # The user node: a system user with its own group, a home in /home/node, bash, no password (the shadow
 # field "!", so no password login), no sudo and no group with rights over the server (docker, sudo,
-# lxd...); app_prepare and app_expose refuse a user that does not look like that. Root's SSH keys, when
-# there are any, are copied to node once (its own file, 0600), so `ssh node@<name>` works with the key
-# the customer ordered the server with.
+# lxd, shadow, disk...); app_prepare and app_expose refuse a user that does not look like that.
+#
+# Root never writes in node's home: node controls it, so a link node planted there would turn a write
+# of root's into one anywhere on the server. Everything that goes there is written by node itself
+# (nodejs_as_node), from what root reads on node's input: root's SSH keys, copied once to node's own
+# file (0600), so `ssh node@<name>` works with the key the customer ordered the server with; the
+# starter app in /home/node/app, from a tar stream of apps/nodejs/starter; PM2's settings,
+# /home/node/ecosystem.config.cjs, which run `npm start` in /home/node/app, so any app with a start
+# script deploys with them; and PM2's touch file. Each is written only when it is not there: from then
+# on it is the customer's, and rc update never touches it.
 #
 # What app_prepare keeps under /opt/vps-apps-data/nodejs: .env (NODE_MAJOR, made once, 0644) and the
-# exposed marker. /home/node/app is the customer's: the starter is written only when it is not there,
-# and rc update never touches it.
+# exposed marker.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/host-app.sh
@@ -88,9 +98,11 @@ nodejs_write_apt() {
   write_atomic "$keyrings/nodesource.asc" 0644 <"$VA_APP_DIR/nodesource.asc" || return 1
   printf 'Types: deb\nURIs: https://deb.nodesource.com/node_%s.x\nSuites: nodistro\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/nodesource.asc\n' \
     "$major" "$arch" | write_atomic "$sources/nodesource.sources" 0644 || return 1
-  # The first record that matches a version gives its priority: the major's versions 600, every
-  # other nodejs (another major, Ubuntu's own) -1, never installed.
-  printf 'Package: nodejs\nPin: version %s.*\nPin-Priority: 600\n\nPackage: nodejs\nPin: version *\nPin-Priority: -1\n' \
+  # For nodejs the first of its own records that matches a version gives the priority: the major's
+  # versions 600, every other nodejs (another major, Ubuntu's own) -1, never installed. A record
+  # for one package wins over the one for every package, which keeps anything else in NodeSource's
+  # repository from ever being installed (tests/app_nodejs.bats asks apt itself).
+  printf 'Package: nodejs\nPin: version %s.*\nPin-Priority: 600\n\nPackage: nodejs\nPin: version *\nPin-Priority: -1\n\nPackage: *\nPin: origin deb.nodesource.com\nPin-Priority: -1\n' \
     "$major" | write_atomic "$prefs/nodesource" 0644
 }
 
@@ -127,13 +139,24 @@ nodejs_install_pm2() {
 }
 
 # nodejs_pm2 <args...>: pm2 as node, never as root, with node's environment and the version check
-# off, from node's home. The firewall lock (fd 9) is closed for it: a daemon PM2 started would hold
-# it for ever.
+# off, from node's home. Its input is /dev/null, never root's terminal. The firewall lock (fd 9) is
+# closed for it: a daemon PM2 started would hold it for ever.
 nodejs_pm2() {
   (
     cd "$(p /home/node)" 2>/dev/null || cd /
     runuser -u node -- env HOME=/home/node USER=node LOGNAME=node PATH="$VA_NODEJS_PATH" \
-      PM2_HOME=/home/node/.pm2 PM2_DISABLE_VERSION_CHECK=true pm2 "$@" 9>&-
+      PM2_HOME=/home/node/.pm2 PM2_DISABLE_VERSION_CHECK=true pm2 "$@" </dev/null 9>&-
+  )
+}
+
+# nodejs_as_node <command...>: the command as node, from /, with only node's own HOME, PATH and the
+# C locale, and the firewall lock (fd 9) closed. Root's writes into node's home go through it, with
+# what to write on the command's input (the paths in node's home are its arguments, so the tests run
+# it under their root).
+nodejs_as_node() {
+  (
+    cd / && runuser -u node -- env -i HOME=/home/node USER=node LOGNAME=node PATH="$VA_NODEJS_PATH" \
+      LC_ALL=C "$@" 9>&-
   )
 }
 
@@ -158,16 +181,19 @@ nodejs_user_safe() {
     echo "nodejs: the user node has a password, or none at all: its login must stay key only" >&2
     return 1
   fi
+  # Groups that are root in all but name: sudo and its kin, Docker and LXD, the password hashes
+  # (shadow), raw disks (disk), every log (adm) and virtual machines (kvm, libvirt).
   for group in $(id -nG node); do
     case "$group" in
-      root | sudo | admin | wheel | docker | lxd)
+      root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | kvm | libvirt)
         echo "nodejs: the user node is in the group $group, which has rights over the server" >&2
         return 1
         ;;
     esac
   done
   if command -v sudo >/dev/null 2>&1; then
-    out="$(sudo -n -l -U node 2>&1)" || true
+    # The C locale: the answer is matched by its English words.
+    out="$(LC_ALL=C sudo -n -l -U node 2>&1)" || true
     if [[ "$out" != *"is not allowed to run sudo"* ]]; then
       echo "nodejs: the user node may run sudo" >&2
       return 1
@@ -183,60 +209,52 @@ nodejs_make_user() {
 }
 
 # nodejs_copy_keys: root's authorized_keys, when there is one, as node's own copy, once: keys node
-# already has are kept. A link where the copy would go is refused: root never writes through it.
+# already has are kept. node writes it, from root's file on its input (umask 077: .ssh 0700, the
+# file 0600); a link where it would go is refused.
 nodejs_copy_keys() {
-  local root_keys ssh keys
+  local root_keys
   root_keys="$(p /root/.ssh/authorized_keys)"
-  ssh="$(p /home/node)/.ssh"
-  keys="$ssh/authorized_keys"
-  if [ -L "$ssh" ] || [ -L "$keys" ]; then
-    echo "nodejs: $ssh or $keys is a link, the SSH keys are not copied" >&2
-    return 1
-  fi
   [ -f "$root_keys" ] || return 0
-  [ ! -e "$keys" ] || return 0
-  { mkdir -p "$ssh" && chmod 0700 "$ssh"; } || return 1
-  write_atomic "$keys" 0600 <"$root_keys" || return 1
-  chown node:node "$ssh" "$keys"
+  # shellcheck disable=SC2016 # expanded by node's shell
+  nodejs_as_node /bin/sh -c 'umask 077; cd "$1" || exit 1; k=.ssh/authorized_keys
+    if [ -L .ssh ] || [ -L "$k" ]; then echo "nodejs: ~node/.ssh or its authorized_keys is a link, the SSH keys are not copied" >&2; exit 1; fi
+    [ ! -e "$k" ] || exit 0
+    mkdir -p .ssh && chmod 0700 .ssh || exit 1
+    t="$(mktemp .ssh/.authorized_keys.XXXXXX)" || exit 1
+    if cat >"$t" && chmod 0600 "$t" && mv -fT "$t" "$k"; then exit 0; fi
+    rm -f "$t"; exit 1' sh "$(p /home/node)" <"$root_keys"
 }
 
-# nodejs_write_starter: the starter app in /home/node/app, owned by node, only when there is nothing
-# there: whatever is there is the customer's. Written in a directory of its own first, so a failure
-# leaves no half starter.
+# nodejs_write_starter: the starter app in /home/node/app, only when there is nothing there:
+# whatever is there is the customer's. node unpacks it from a tar stream of apps/nodejs/starter into
+# a directory of its own first, so a failure leaves no half starter.
 nodejs_write_starter() {
-  local home app tmp f
-  home="$(p /home/node)"
-  app="$home/app"
-  if [ -e "$app" ] || [ -L "$app" ]; then
-    return 0
-  fi
-  tmp="$(mktemp -d "$home/.app-starter.XXXXXX")" || return 1
-  for f in server.js index.html ecosystem.config.cjs package.json package-lock.json; do
-    if ! install -m 0644 "$VA_APP_DIR/starter/$f" "$tmp/$f"; then
-      rm -rf "$tmp"
-      return 1
-    fi
-  done
-  if ! { chmod 0755 "$tmp" && mv -T "$tmp" "$app"; }; then
-    rm -rf "$tmp"
-    return 1
-  fi
-  chown -R node:node "$app"
+  local -a rc
+  # shellcheck disable=SC2016 # expanded by node's shell
+  tar -C "$VA_APP_DIR/starter" -cf - server.js index.html package.json package-lock.json |
+    nodejs_as_node /bin/sh -c 'umask 022; cd "$1" || exit 1; t=""; if [ -e app ] || [ -L app ]; then cat >/dev/null; exit 0; fi; t="$(mktemp -d .app-starter.XXXXXX)" && tar -xf - -C "$t" --no-same-owner --no-same-permissions &&
+      chmod 0755 "$t" && chmod 0644 "$t"/* && mv -T "$t" app && exit 0
+      [ -z "$t" ] || rm -rf "$t"; exit 1' sh "$(p /home/node)"
+  rc=("${PIPESTATUS[@]}")
+  [ "${rc[0]}" -eq 0 ] && [ "${rc[1]}" -eq 0 ]
 }
 
-# nodejs_pm2_quiet: PM2's first-run report off (the touch file in node's PM2 home, which PM2 looks for),
-# and its version check off in node's login shells.
+# nodejs_write_ecosystem: PM2's settings, /home/node/ecosystem.config.cjs, written by node from
+# apps/nodejs/ecosystem.config.cjs, only when there is nothing there: then they are the customer's.
+nodejs_write_ecosystem() {
+  # shellcheck disable=SC2016 # expanded by node's shell
+  nodejs_as_node /bin/sh -c 'umask 022; cd "$1" || exit 1; e=ecosystem.config.cjs; if [ -e "$e" ] || [ -L "$e" ]; then exit 0; fi
+    t="$(mktemp .ecosystem.XXXXXX)" || exit 1
+    if cat >"$t" && chmod 0644 "$t" && mv -fT "$t" "$e"; then exit 0; fi
+    rm -f "$t"; exit 1' sh "$(p /home/node)" <"$VA_APP_DIR/ecosystem.config.cjs"
+}
+
+# nodejs_pm2_quiet: PM2's first-run report off (the touch file in node's PM2 home, which PM2 looks
+# for, made by node), and its version check off in node's login shells.
 nodejs_pm2_quiet() {
-  local dir touch
-  dir="$(p /home/node)/.pm2"
-  touch="$dir/touch"
-  if [ -L "$dir" ] || [ -L "$touch" ]; then
-    echo "nodejs: $dir or $touch is a link" >&2
-    return 1
-  fi
-  mkdir -p "$dir" || return 1
-  [ -e "$touch" ] || : >"$touch" || return 1
-  chown node:node "$dir" "$touch" || return 1
+  # shellcheck disable=SC2016 # expanded by node's shell
+  nodejs_as_node /bin/sh -c 'umask 077; cd "$1" || exit 1; t=.pm2/touch; if [ -L .pm2 ] || [ -L "$t" ]; then echo "nodejs: ~node/.pm2 or its touch file is a link" >&2; exit 1; fi
+    mkdir -p .pm2 && { [ -e "$t" ] || : >"$t"; }' sh "$(p /home/node)" </dev/null || return 1
   nodejs_write_profile
 }
 
@@ -247,13 +265,15 @@ nodejs_write_profile() {
     write_atomic "$(p /etc/profile.d/vps-apps-pm2.sh)" 0644
 }
 
-# nodejs_write_pm2_unit: PM2's systemd unit for node, as `pm2 startup` writes it, with the version
-# check off and NoNewPrivileges.
+# nodejs_write_pm2_unit: PM2's systemd unit for node, in the shape `pm2 startup` writes, with the
+# version check off, NoNewPrivileges, open files enough for a busy app, no core dumps (they would
+# hold the app's memory, its secrets with it) and the kernel's own process limit.
 nodejs_write_pm2_unit() {
   mkdir -p "$(p /etc/systemd/system)" || return 1
   write_atomic "$(p /etc/systemd/system/pm2-node.service)" 0644 <<EOF
 # Managed by vps-apps: PM2 for the user node. It keeps the apps in /home/node running and brings the
-# list saved with pm2 save back at boot. As \`pm2 startup\` writes it, with PM2's version check off.
+# list saved with pm2 save back at boot. In the shape \`pm2 startup\` writes, with PM2's version check
+# off.
 [Unit]
 Description=PM2 process manager for the user node
 Documentation=https://pm2.keymetrics.io/
@@ -262,9 +282,8 @@ After=network.target
 [Service]
 Type=forking
 User=node
-LimitNOFILE=infinity
-LimitNPROC=infinity
-LimitCORE=infinity
+LimitNOFILE=65536
+LimitCORE=0
 Environment=PATH=$VA_NODEJS_PATH
 Environment=PM2_HOME=/home/node/.pm2
 Environment=PM2_DISABLE_VERSION_CHECK=true
@@ -281,9 +300,59 @@ WantedBy=multi-user.target
 EOF
 }
 
+# nodejs_write_logrotate: PM2's log files turned over daily, as node (su node node: logrotate does not
+# act as root in node's home), seven kept, compressed a day later, and cut at 10 MB in between.
+# copytruncate, as PM2 keeps its files open.
+nodejs_write_logrotate() {
+  mkdir -p "$(p /etc/logrotate.d)" || return 1
+  write_atomic "$(p /etc/logrotate.d/vps-apps-pm2)" 0644 <<'EOF'
+# Managed by vps-apps: the logs of the apps PM2 runs for the user node.
+/home/node/.pm2/logs/*.log {
+	su node node
+	daily
+	rotate 7
+	maxsize 10M
+	missingok
+	notifempty
+	compress
+	delaycompress
+	copytruncate
+}
+EOF
+}
+
 # nodejs_pm2_active: PM2's unit is running.
 nodejs_pm2_active() {
   [ "$(systemctl is-active pm2-node.service 2>/dev/null)" = active ]
+}
+
+# nodejs_pm2_stray: PM2's unit is not running, but a PM2 daemon of node's is: one node started over
+# SSH (pm2 start, pm2 resurrect). It is found by its process title, not with pm2 ping, which would
+# start a daemon itself.
+nodejs_pm2_stray() {
+  ! nodejs_pm2_active && pgrep -u node -f '^PM2 v[0-9.]+: God Daemon \(/home/node/\.pm2\)' >/dev/null 2>&1
+}
+
+# nodejs_pm2_adopt: a stray daemon's list saved and the daemon stopped, so the unit can start PM2
+# again in its own cgroup; nothing when there is none. The unit would otherwise take the stray
+# daemon's PID file for its own while the daemon ran outside it.
+nodejs_pm2_adopt() {
+  nodejs_pm2_stray || return 0
+  echo "nodejs: PM2 ran outside pm2-node.service; its list is saved and it starts again in the unit"
+  if ! nodejs_pm2 save || ! nodejs_pm2 kill; then
+    echo "nodejs: PM2 outside pm2-node.service did not save its list or stop" >&2
+    return 1
+  fi
+}
+
+# nodejs_pm2_start: PM2's unit running, with the daemon in it (nodejs_pm2_adopt first).
+nodejs_pm2_start() {
+  nodejs_pm2_adopt || return 1
+  nodejs_pm2_active && return 0
+  if ! systemctl start pm2-node.service; then
+    echo "nodejs: PM2's unit pm2-node.service does not start (systemctl status pm2-node.service says why)" >&2
+    return 1
+  fi
 }
 
 # nodejs_answers_loopback: the app answers on its port on this server.
@@ -308,19 +377,21 @@ app_prepare() {
   nodejs_user_safe || return 1
   nodejs_copy_keys || return 1
   nodejs_write_starter || return 1
-  nodejs_pm2_quiet
+  nodejs_write_ecosystem || return 1
+  nodejs_pm2_quiet || return 1
+  nodejs_write_logrotate
 }
 
-# app_up_setup: PM2's unit, started by systemd first, so the daemon and the app run in that unit and
-# not under the installer; then the starter in it, saved for the next boot, answering on loopback
+# app_up_setup: PM2's unit, started by systemd first (a stray daemon moved into it), so the daemon
+# and the app run in that unit and not under the installer; then the starter in it, saved for the next boot, answering on loopback
 # within VA_NODEJS_WAIT seconds (60). Then the unit that keeps the host app on the web network.
 app_up_setup() {
   local deadline
   nodejs_write_pm2_unit || return 1
   systemctl daemon-reload || return 1
   systemctl enable pm2-node.service || return 1
-  systemctl start pm2-node.service || return 1
-  nodejs_pm2 startOrReload /home/node/app/ecosystem.config.cjs || return 1
+  nodejs_pm2_start || return 1
+  nodejs_pm2 startOrReload /home/node/ecosystem.config.cjs || return 1
   nodejs_pm2 save || return 1
   deadline=$((SECONDS + ${VA_NODEJS_WAIT:-60}))
   until nodejs_answers_loopback; do
@@ -384,22 +455,20 @@ app_domain_added() {
   set_site_mode app
 }
 
-# app_restart: rc restart reloads every app PM2 runs (a new process before the old one stops), and
-# starts PM2's unit first when it is not running.
+# app_restart: rc restart reloads every app PM2 runs (in fork mode a reload restarts each app: a
+# second or so without it), after PM2's unit is running with the daemon in it.
 app_restart() {
-  if ! nodejs_pm2_active && ! systemctl start pm2-node.service; then
-    echo "rc restart: PM2's unit pm2-node.service does not start (systemctl status pm2-node.service says why)" >&2
-    return 1
-  fi
+  nodejs_pm2_start || return 1
   if ! nodejs_pm2 reload all; then
-    echo "rc restart: PM2 runs no app to reload; as node, pm2 start ecosystem.config.cjs in ~/app starts yours" >&2
+    echo "rc restart: PM2 runs no app to reload; as node, pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save starts yours" >&2
     return 1
   fi
 }
 
 # app_logs [name]: PM2's logs of every app, or of the one named, the last 200 lines first, then
-# followed.
+# followed. PM2's unit is started first: pm2 logs would otherwise start a daemon outside it.
 app_logs() {
+  nodejs_pm2_start || return 1
   if [ "$#" -gt 0 ]; then
     nodejs_pm2 logs "$1" --lines 200
   else
@@ -407,26 +476,30 @@ app_logs() {
   fi
 }
 
-# app_status: the Node.js and PM2 versions, then PM2's list, when PM2 runs.
+# app_status: the Node.js and PM2 versions, then PM2's list, when PM2 runs. A daemon running outside
+# PM2's unit is moved into it first, so the list is the real one and the unit says so.
 app_status() {
   local version
   version="$(node --version 2>/dev/null)" || version=unknown
   echo "Node.js $version (major $(nodejs_major)), PM2 $(nodejs_pm2_version)"
-  if ! nodejs_pm2_active; then
+  if nodejs_pm2_stray; then
+    nodejs_pm2_start || return 0
+  elif ! nodejs_pm2_active; then
     echo "PM2 is not running: systemctl status pm2-node.service says why, rc restart starts it"
     return 0
   fi
   nodejs_pm2 list
 }
 
-# app_update_host: what this code keeps on the host, written again: the apt source on the recorded
-# major, PM2's unit, the sync unit and its timer, the login shells' setting; then the host app synced
-# with the web network. node's home is left alone.
+# app_update_host: what this code keeps on the host, written again: the apt source and pin on the
+# recorded major, PM2's unit, its log rotation, the sync unit and its timer, the login shells'
+# setting; then the host app synced with the web network. node's home is left alone.
 app_update_host() {
   local major
   major="$(nodejs_major)" || return 1
   nodejs_write_apt "$major" || return 1
   nodejs_write_pm2_unit || return 1
+  nodejs_write_logrotate || return 1
   nodejs_write_profile || return 1
   systemctl daemon-reload || return 1
   host_app_install_units || return 1
@@ -435,7 +508,8 @@ app_update_host() {
 
 # app_self_update: rc update's update: Node.js to the newest version of its major, PM2 to
 # VA_NODEJS_PM2_VERSION, and PM2's unit restarted on the new versions when one moved, the app list
-# saved first (when PM2 runs) so it comes back as it was. /home/node/app is never touched.
+# saved first (when PM2 runs; a daemon outside the unit is saved and stopped, then starts in it) so
+# it comes back as it was. /home/node/app is never touched.
 app_self_update() {
   local major node_before node_after pm2_before pm2_after
   major="$(nodejs_major)" || return 1
@@ -453,7 +527,9 @@ app_self_update() {
   fi
   [ "$node_before" = "$node_after" ] || echo "Node.js $node_before -> $node_after"
   [ "$pm2_before" = "$pm2_after" ] || echo "PM2 ${pm2_before:-none} -> $pm2_after"
-  if nodejs_pm2_active && ! nodejs_pm2 save; then
+  if nodejs_pm2_stray; then
+    nodejs_pm2_adopt || return 1
+  elif nodejs_pm2_active && ! nodejs_pm2 save; then
     echo "nodejs: pm2 save failed, PM2 was not restarted" >&2
     return 1
   fi

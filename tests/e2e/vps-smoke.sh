@@ -3463,11 +3463,24 @@ apt-cache policy nodejs | grep -qF "deb.nodesource.com/node_$major.x" || { echo 
 [ "$(jq -r .version "$(npm root --global)/pm2/package.json")" = "$pm2v" ] || { echo "PM2 is not at $pm2v"; exit 1; }
 command -v git >/dev/null || { echo "git is not installed"; exit 1; }
 [ "$(passwd -S node | awk '{print $2}')" = L ] || { echo "the user node's password is not locked"; exit 1; }
-for g in $(id -nG node); do case "$g" in root | sudo | admin | wheel | docker | lxd) echo "node is in $g"; exit 1 ;; esac; done
-sudo -l -U node 2>&1 | grep -q 'is not allowed to run sudo' || { echo "node may run sudo"; exit 1; }
+for g in $(id -nG node); do case "$g" in root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | kvm | libvirt) echo "node is in $g"; exit 1 ;; esac; done
+LC_ALL=C sudo -n -l -U node 2>&1 | grep -q 'is not allowed to run sudo' || { echo "node may run sudo"; exit 1; }
 k=/home/node/.ssh/authorized_keys
 cmp -s "$k" /root/.ssh/authorized_keys || { echo "node's keys are not root's"; exit 1; }
 [ "$(stat -c '%a %U' "$k")" = "600 node" ] || { echo "node's keys are $(stat -c '%a %U' "$k")"; exit 1; }
+# Everything in node's home is node's: root wrote nothing there itself.
+o="$(find /home/node -xdev ! -user node -printf '%p ' 2>/dev/null)"
+[ -z "$o" ] || { echo "not node's in /home/node: $o"; exit 1; }
+e=/home/node/ecosystem.config.cjs
+[ "$(stat -c '%a %U' "$e")" = "644 node" ] || { echo "$e is $(stat -c '%a %U' "$e" 2>&1)"; exit 1; }
+grep -qF "args: 'start'" "$e" || { echo "$e does not run npm start"; exit 1; }
+[ ! -e /home/node/app/ecosystem.config.cjs ] || { echo "the starter carries its own ecosystem file"; exit 1; }
+u=/etc/systemd/system/pm2-node.service
+grep -qx 'LimitNOFILE=65536' "$u" && grep -qx 'LimitCORE=0' "$u" && ! grep -q 'LimitNPROC' "$u" || { echo "PM2's unit limits are not the ones written"; exit 1; }
+[ "$(systemctl show -p LimitNOFILE --value pm2-node.service)" = 65536 ] || { echo "PM2's unit runs with another open-file limit"; exit 1; }
+grep -qx $'\tsu node node' /etc/logrotate.d/vps-apps-pm2 || { echo "PM2's logs are not rotated as node"; exit 1; }
+logrotate -d /etc/logrotate.d/vps-apps-pm2 >/dev/null 2>&1 || { echo "logrotate refuses /etc/logrotate.d/vps-apps-pm2"; exit 1; }
+apt-cache policy nodejs | awk '/Candidate:/ { print $2 }' | grep -q "^$major\." || { echo "apt's candidate nodejs is not of the major $major"; exit 1; }
 systemctl is-active --quiet pm2-node.service || { echo "pm2-node.service is not active"; exit 1; }
 systemctl is-enabled --quiet pm2-node.service || { echo "pm2-node.service is not enabled"; exit 1; }
 systemctl is-active --quiet vps-apps-host-app.timer || { echo "vps-apps-host-app.timer is not active"; exit 1; }
@@ -3480,7 +3493,10 @@ tr '\0' '\n' <"/proc/$pid/environ" | grep -qx PM2_DISABLE_VERSION_CHECK=true || 
 curl -fsS -o /dev/null --max-time 10 http://127.0.0.1:3000/ || { echo "nothing answers on 127.0.0.1:3000"; exit 1; }
 l="$(nft list chain inet vps_apps input | grep 'dport' | grep -w 3000)"
 [ "$(printf '%s\n' "$l" | grep -c .)" = 1 ] || { echo "the input chain has $(printf '%s\n' "$l" | grep -c .) rules on 3000"; exit 1; }
-. /etc/vps-apps/host-app
+# The record, read as data: never run.
+BRIDGE="$(sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app)"
+SUBNET="$(sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app)"
+GATEWAY="$(sed -n 's/^GATEWAY=//p' /etc/vps-apps/host-app)"
 printf '%s\n' "$l" | grep -qF "iifname \"$BRIDGE\" ip saddr $SUBNET tcp dport 3000 accept" || { echo "the rule on 3000 is: $l"; exit 1; }
 # The proxy's network reaches the app on its gateway; Docker's default network does not.
 img="$(sed -n 's/^CADDY_IMAGE=//p' /opt/vps-apps-data/proxy/.env)"
@@ -3495,11 +3511,11 @@ EOF
   )" || { fail "on the server: $(printf '%s' "$r" | tail -n 2 | tr -d '\r' | tr '\n' ' ')"; return 1; }
   case "$r" in *"ok v"*) ;; *) fail "unexpected answer from the server: $r"; return 1 ;; esac
 
-  say "nodejs: the deploy guide as node: a repository, git clone, npm ci, pm2 start, pm2 save"
+  say "nodejs: the deploy guide's first deploy as node, word for word, from a repository"
   r="$(nscript <<'EOF' 2>&1
 set -e
 [ "${PM2_DISABLE_VERSION_CHECK:-}" = true ] || { echo "node's login shell has no PM2_DISABLE_VERSION_CHECK"; exit 1; }
-rm -rf ~/e2e-src ~/e2e.git ~/app.starter
+rm -rf ~/e2e-src ~/e2e.git
 git init -q --bare ~/e2e.git
 cp -r ~/app ~/e2e-src
 cd ~/e2e-src
@@ -3510,26 +3526,21 @@ sed -i 's#</main>#<p>e2e-deploy-1</p></main>#' index.html
 git add -A
 git commit -qm one
 git push -q ~/e2e.git main
-mv ~/app ~/app.starter
-git clone -q ~/e2e.git ~/app
-cd ~/app
-npm ci
-pm2 delete app
-pm2 start ecosystem.config.cjs
-pm2 save
+cd
+rm -rf ~/app && git clone ~/e2e.git ~/app && cd ~/app && npm ci && npm run build --if-present && pm2 startOrReload ~/ecosystem.config.cjs --update-env && pm2 save
 echo deployed
 EOF
   )" || { fail "the first deploy as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
   nj_served e2e-deploy-1 || { fail "after the first deploy: $REASON"; return 1; }
 
-  say "nodejs: an update as node: git pull, npm ci, pm2 reload ecosystem.config.cjs"
+  say "nodejs: the deploy guide's update as node, word for word"
   r="$(nscript <<'EOF' 2>&1
 set -e
 cd ~/e2e-src
 sed -i 's/e2e-deploy-1/e2e-deploy-2/' index.html
 git commit -qam two
 git push -q ~/e2e.git main
-cd ~/app && git pull -q && npm ci && pm2 reload ecosystem.config.cjs
+cd ~/app && git pull && npm ci && npm run build --if-present && pm2 reload ~/ecosystem.config.cjs --update-env && pm2 save
 echo updated
 EOF
   )" || { fail "the update as node failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -3543,6 +3554,20 @@ EOF
   grep -q 'listening on port 3000' <<<"$out" || { fail "rc logs does not show the app's output"; return 1; }
   out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
   nj_served e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
+
+  say "nodejs: PM2 started by node outside its unit moves into the unit when rc status looks"
+  vcmd 'systemctl stop pm2-node.service' >/dev/null 2>&1 || { fail "systemctl stop pm2-node.service failed"; return 1; }
+  r="$(nscript <<'EOF' 2>&1
+pm2 resurrect >/dev/null && echo resurrected
+EOF
+  )"
+  case "$r" in *resurrected*) ;; *) fail "pm2 resurrect as node failed: $(tail -n 2 <<<"$r" | tr -d '\r')"; return 1 ;; esac
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed with PM2 outside its unit: $out"; return 1; }
+  { grep -q 'outside pm2-node.service' <<<"$out" && grep -q 'online' <<<"$out"; } ||
+    { fail "rc status did not move PM2 into its unit: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd 'systemctl is-active --quiet pm2-node.service && grep -q pm2-node.service "/proc/$(cat /home/node/.pm2/pm2.pid)/cgroup" && [ "$(pgrep -u node -fc "^PM2 v[0-9.]+: God Daemon")" = 1 ]' >/dev/null 2>&1 ||
+    { fail "after rc status the PM2 daemon is not the one in pm2-node.service"; return 1; }
+  nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"
   before="$(nj_app_sum)"

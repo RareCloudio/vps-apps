@@ -99,12 +99,35 @@ run_smoke() {
   grep -qF -- '--network web' <<<"$body"
   # The customer's flow, as node over SSH with root's key, in a login shell.
   grep -qF '"node@$IP" "bash -l -s' "$SMOKE"
-  grep -qF 'git clone -q ~/e2e.git ~/app' <<<"$body"
-  grep -qF 'npm ci' <<<"$body"
-  grep -qF 'pm2 reload ecosystem.config.cjs' <<<"$body"
+  grep -qF 'git clone ~/e2e.git ~/app' <<<"$body"
+  grep -qF 'pm2 startOrReload ~/ecosystem.config.cjs --update-env' <<<"$body"
+  grep -qF 'pm2 reload ~/ecosystem.config.cjs --update-env' <<<"$body"
+  refute_grep -qE 'pm2 (delete|kill)' <<<"$(grep -v '^#' <<<"$body" | sed -n '/nscript <</,/^EOF/p')"
   grep -qF "'rc restart'" <<<"$body"
   grep -qF "'rc update'" <<<"$body"
   grep -qF 'reboot_vps' <<<"$body"
+}
+
+@test "check 27 reads the host-app record as data, and checks node's sudo and groups as the app does" {
+  local body
+  body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
+  refute_grep -qE '(^|[;&|] *)(\.|source) +/etc/vps-apps/host-app' <<<"$body"
+  grep -qF "sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app" <<<"$body"
+  grep -qF 'LC_ALL=C sudo -n -l -U node' <<<"$body"
+  grep -qF 'shadow | disk | adm | kvm | libvirt' <<<"$body"
+}
+
+@test "check 27 proves files in node's home are node's, PM2's limits and log rotation, and a stray daemon moved into the unit" {
+  local body
+  body="$(sed -n '/^check_27_nodejs() {/,/^}/p' "$SMOKE")"
+  grep -qF '/home/node/ecosystem.config.cjs' <<<"$body"
+  grep -qF 'find /home/node' <<<"$body"
+  grep -qF '/etc/logrotate.d/vps-apps-pm2' <<<"$body"
+  grep -qF 'LimitNOFILE' <<<"$body"
+  # The daemon started over SSH as node, outside the unit, ends in the unit after rc status.
+  grep -qF 'systemctl stop pm2-node.service' <<<"$body"
+  grep -qF 'pm2 resurrect' <<<"$body"
+  grep -qF 'pm2-node.service' <<<"$body"
 }
 
 # The leak check's script for the server, run here: leak_scan_script, taken from the smoke script,

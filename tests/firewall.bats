@@ -574,3 +574,24 @@ host_app_at() {
   grep -qxF '    iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' "$DIR/vps-apps.nft"
   grep -qxF 'iifname "br-0123456789ab" ip saddr 172.18.0.0/16 tcp dport 3000 accept' <(sed 's/^ *//' "$BATS_TEST_TMPDIR/nft.in")
 }
+
+@test "rc port open refuses the host app's own port: the app is served over HTTPS, plain HTTP stays closed" {
+  host_app_at 3000
+  run firewall_apply
+  [ "$status" -eq 0 ]
+  cp "$PORTS" "$BATS_TEST_TMPDIR/ports.before"
+  run "$RC" port open 3000
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"3000 is the port of the app on this server"* ]]
+  [[ "$output" == *"HTTPS"* ]]
+  run "$RC" port open 3000/tcp
+  [ "$status" -eq 2 ]
+  cmp "$PORTS" "$BATS_TEST_TMPDIR/ports.before"
+  refute_grep -q '^    tcp dport 3000 accept' "$DIR/vps-apps.nft"
+  # Another port, or 3000 without a host app, opens as before.
+  run "$RC" port open 5432
+  [ "$status" -eq 0 ]
+  rm "$DIR/host-app"
+  run "$RC" port open 3000
+  [ "$status" -eq 0 ]
+}
