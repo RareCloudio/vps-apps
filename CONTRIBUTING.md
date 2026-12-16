@@ -236,8 +236,8 @@ These are what the existing apps do, and what review checks first.
 3. **HTTPS through the proxy labels.** The app joins the `web` network and carries the `caddy`
    labels. Caddy gets and renews the certificate. The app never publishes 80 or 443, and never
    terminates TLS itself on the web. The one exception is a protocol the proxy does not carry: PostgreSQL
-   serves TLS itself on 5432 and MariaDB on 3306, with the certificate Caddy obtained for the server's
-   name, copied to it by a timer (`apps/postgresql/`, `apps/mariadb/`). An app that is itself a
+   serves TLS itself on 5432, MariaDB on 3306 and Valkey on 6379, with the certificate Caddy obtained
+   for the server's name, copied to it by a timer (`apps/postgresql/`, `apps/mariadb/`, `apps/valkey/`). An app that is itself a
    platform with its own proxy, which must route the apps deployed in it (Coolify and its Traefik),
    defines `app_own_proxy`: its proxy takes 80 and 443 from the base proxy in `app_expose`, only
    after the checks of items 1 and 2 passed, and keeps serving the status file on port 80
@@ -246,8 +246,8 @@ These are what the existing apps do, and what review checks first.
    `rc port open`. A database or other service that an app uses internally publishes nothing, or only
    on `127.0.0.1`. An app that really needs a public port opens it in `app_expose` through the
    firewall's own apply, as Forgejo does with 2222 (`forgejo_open_ssh_port`), PostgreSQL with
-   5432 (`postgresql_open_port`) and MariaDB with 3306 (`mariadb_open_port`), and its README section
-   says so.
+   5432 (`postgresql_open_port`), MariaDB with 3306 (`mariadb_open_port`) and Valkey with 6379
+   (`valkey_open_port`), and its README section says so.
 5. **No secret in the repo or in a log.** Secrets are generated on the server in `app_prepare`
    (`openssl rand`) and kept in the 0600 `.env`. The admin password is read from the password file
    and reaches the app on stdin, from a 0600 file or in the environment of one `docker compose
