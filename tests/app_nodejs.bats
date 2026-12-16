@@ -380,14 +380,34 @@ tree_sum() {
   [ "$(jq -r '.apps[0].env.NODE_ENV' <<<"$cfg")" = production ]
 }
 
+# real_tool <name>: the path of the machine's own <name>, past this file's stubs in $BIN and the shared
+# ones in tests/stubs (curl is stubbed in both).
+real_tool() {
+  local d
+  while IFS= read -r d; do
+    [ "$d" = "$BIN" ] || [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
+    [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }
+  done < <(tr ':' '\n' <<<"$PATH")
+  return 1
+}
+
+@test "real_tool finds the machine's curl, never a stub" {
+  local c
+  c="$(real_tool curl)" || skip "curl is not installed"
+  [ "$c" != "$BIN/curl" ]
+  [ "$c" != "$BATS_TEST_DIRNAME/stubs/curl" ]
+  "$c" --version | grep -q '^curl '
+}
+
 @test "the starter server answers on PORT with its page, on every address" {
-  local real_node port pid body i
-  real_node="$(PATH="${PATH#"$BIN:"}" command -v node)" || skip "node is not installed"
+  local real_node real_curl port pid body i
+  real_node="$(real_tool node)" || skip "node is not installed"
+  real_curl="$(real_tool curl)" || skip "curl is not installed"
   port=$((20000 + RANDOM % 20000))
   PORT="$port" "$real_node" "$APP_DIR/starter/server.js" >"$BATS_TEST_TMPDIR/server.log" 2>&1 &
   pid=$!
   for i in $(seq 50); do
-    body="$(command curl -fsS --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null)" && break
+    body="$("$real_curl" -fsS --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null)" && break
     sleep 0.1
   done
   kill "$pid" 2>/dev/null || true
