@@ -279,7 +279,7 @@ class Page(pagelib.Handler):
                    f'<p>Eviction policy: <code id="policy">{esc(policy)}</code></p>'
                    '<p class="hint">With <code>noeviction</code>, Valkey never drops a key to make room: once its '
                    "memory is full, a write is refused until keys expire or are deleted. That is what a queue "
-                   "needs, so no job is lost. For a pure cache, over SSH, <code>rc valkey policy "
+                   "needs, so no job is lost: BullMQ and Laravel Horizon expect it. For a pure cache, over SSH, <code>rc valkey policy "
                    "allkeys-lru</code> lets Valkey drop the least recently used keys instead; "
                    "<code>rc valkey policy noeviction</code> goes back. Valkey restarts for a few seconds "
                    "and keeps its data.</p></section>")

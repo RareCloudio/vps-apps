@@ -629,10 +629,10 @@ APP
   run "$MOTD_SRC"
   [ "$status" -eq 0 ]
   refute_grep -qF 'S3cretMarker' <<<"$output"
-  # The text may name the password you set, the server's root password and where PostgreSQL's
-  # generated password is, never read one.
+  # The text may name the password you set, the server's root password and where the generated
+  # database and Valkey passwords are, never read one.
   refute_grep -q 'password' <(grep -v '^#' "$MOTD_SRC" |
-    grep -v "password you set\|server's root password\|with the root password for the database password\.\"$\|\"  Database password: generated on this server")
+    grep -v "password you set\|server's root password\|with the root password for the \(database\|Valkey\) password\.\"$\|\"  \(Database\|Valkey\) password: generated on this server")
 }
 
 @test "the motd prints nothing odd for a missing or hostile status file" {

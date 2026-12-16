@@ -1762,11 +1762,14 @@ app_update_env() {
 # loaded when it changed and Valkey runs. The file belongs to the app, as the credentials file says:
 # a change made in it by hand does not last.
 valkey_refresh_acl() {
-  local pw state
+  local pw state before after
   pw="$(valkey_password)" || return 1
-  PAGE_CHANGED=""
+  # The file's text before and after: page_install_file runs at the end of a pipe, in a subshell,
+  # so a flag it sets is not seen here.
+  before="$(cat "$(valkey_acl_file)" 2>/dev/null)" || before=""
   valkey_write_acl "$pw" || return 1
-  [ "${PAGE_CHANGED:-}" = yes ] || return 0
+  after="$(cat "$(valkey_acl_file)")" || return 1
+  [ "$before" != "$after" ] || return 0
   state="$(valkey_container_state)" || return 1
   [ "$state" = running ] || return 0
   valkey_wait_ready && valkey_acl_load

@@ -26,7 +26,7 @@ rc_valkey() {
   rc_load_app
   if [ "${1:-}" = policy ]; then
     if [ "$#" -eq 1 ]; then
-      echo "$(valkey_policy)"
+      valkey_policy
       exit 0
     fi
     if [ "$#" -ne 2 ]; then
