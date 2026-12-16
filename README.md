@@ -2,13 +2,13 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
 You get:
 
-- **A firewall.** Only SSH, 80 and 443 accept connections from outside, plus the port an app opens for itself (2222 for Git over SSH on Forgejo, 5432 on PostgreSQL) and any port you open with `rc port open <port>`. That holds for services on the server and for ports that containers publish alike. The firewall covers IPv6 too when the server has it.
+- **A firewall.** Only SSH, 80 and 443 accept connections from outside, plus the port an app opens for itself (2222 for Git over SSH on Forgejo, 5432 on PostgreSQL, 3306 on MariaDB) and any port you open with `rc port open <port>`. That holds for services on the server and for ports that containers publish alike. The firewall covers IPv6 too when the server has it.
 - **A locked-down base.** SSH password login is turned off at install only when root's `/root/.ssh/authorized_keys` holds a plain key that sshd accepts; otherwise password login is turned on, root included (see [One app per fresh server](#one-app-per-fresh-server)). A fail2ban jail watches SSH, security updates install themselves, container logs are rotated, and dangling images and old build cache are pruned every week.
 - **HTTPS with no setup.** A reverse proxy gets and renews Let's Encrypt certificates for the app, and for any container that carries two labels. It requests them with the account email abuse@rarecloud.io.
 - **A sensible machine.** Swap sized from your RAM, time sync on, kernel hardening applied.
@@ -50,6 +50,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`openwebui`](#openwebui) | Open WebUI, a chat interface for AI models from a provider or from Ollama | Your `--admin-email` and your password |
 | [`qdrant`](#qdrant) | Qdrant, the vector database, with its REST API and dashboard | An API key generated on the server, shown on the [server page](#the-server-page) |
 | [`postgresql`](#postgresql) | PostgreSQL 18 with pgvector, open on port 5432 over TLS only | User `admin` with a password generated on the server, shown on the server page |
+| [`mariadb`](#mariadb) | MariaDB 12.3, open on port 3306 over TLS only | User `admin` with a password generated on the server, shown on the server page |
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
@@ -82,10 +83,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `ghrunner`, `glrunner` or `coolify` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant and PostgreSQL have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and PostgreSQL's password are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL and MariaDB have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker app does not use it, and Qdrant's API key and the PostgreSQL and MariaDB passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -512,6 +513,47 @@ Add more domains with `rc domain add <domain>`: the server page answers on every
 
 PostgreSQL runs from pgvector's `pg18-trixie` image: PostgreSQL 18 on Debian 13. `rc update` moves it to the newest build of that image, and never to another PostgreSQL major or Debian release: if the tag ever points at one, `rc update` changes nothing and says why. When a newer build brings a newer pgvector, `rc psql -d app -c 'ALTER EXTENSION vector UPDATE'` after `rc update` gives `app` its new functions (do the same in each database where you enabled it); the ones you use keep working without it. A new major cannot open the data without an upgrade, and a new Debian release can change how text sorts in indexes that use the system's collations. Moving to a new major is not automatic. The simple way is a dump with `pg_dump` and a restore with `pg_restore` on a new server that runs the new major.
 
+### mariadb
+
+MariaDB 12.3, the long-term support release, open to your apps on port 3306 over TLS. It comes with one database, `app`, and one account, `admin`, which has every right on `app` and on every database it creates, and can give its rights on `app` to other accounts. `admin` has no right on the server as a whole and none on MariaDB's own databases (`mysql`, `sys` and `performance_schema`), so a leaked password reaches your data but not the server itself. That is also why `admin` cannot create accounts: in MariaDB, the right to create accounts is also the right to change or drop any account, `root` included. `root` logs in only on the server, over MariaDB's local socket: over SSH, `rc mariadb` opens the MariaDB client as `root`, for what `admin` cannot do: making another account with `CREATE USER`, or giving an account rights on another database than `app` with `GRANT`. `admin` can give an account rights on `app`; it cannot pass on its rights to other databases, because an account given rights through `admin`'s wildcard would also reach MariaDB's own databases. Give a new account the host `'%'` or a client's IP address, such as `CREATE USER 'reports'@'%'`, not `localhost` or a host name: MariaDB matches a network connection by its IP address alone, so such an account would never log in from another machine.
+
+The password of `admin` is always generated on the server, 64 random hex characters. The password you set when you ordered the server is never the database password. It is on the [server page](#the-server-page) at `https://<your host>/_server/`, behind a login with the server's root password (opening `https://<your host>/` takes you there): the host, the port, the database, the user, the password (hidden until you show it), a connection string, and short examples for the `mariadb` and `mysql` clients, Python (PyMySQL) and Node.js (`mysql2`) that read the password from the `MYSQL_PWD` environment variable. The same details are in `/root/vps-apps-credentials.txt`, which only root can read, for SSH (`cat /root/vps-apps-credentials.txt`).
+
+Every network connection uses TLS (`rc mariadb` on the server goes through MariaDB's local socket, not the network). A connection without it is refused with error 3159 (`Connections using insecure transport are prohibited`) whatever its user and password, and TLS 1.2 is the oldest version it takes. In the MySQL protocol the client sends its user name and a one-time scramble of its password (never the password itself) in its first message, before the server can refuse it; a client set up without TLS sends those once, in the clear, and gets the refusal. The certificate is the one the proxy gets for the server's own name from a public certificate authority, so your clients check it with the CA certificates their system already has, with no file from you. Ask your client to verify the certificate and its name:
+
+- **`mariadb` client:** `--ssl-verify-server-cert --ssl-ca=/etc/ssl/certs/ca-certificates.crt` (the system's CA bundle on Debian and Ubuntu; elsewhere, your system's file). Give `--ssl-ca`: without it, a client of MariaDB 11.4 or newer may accept a certificate it cannot verify, by checking it against the password instead.
+- **`mysql` client, 8.0 or newer:** `--ssl-mode=VERIFY_IDENTITY --ssl-ca=/etc/ssl/certs/ca-certificates.crt`. On Debian, `mysql` is MariaDB's client, which takes the `mariadb` options above. `admin` logs in with `mysql_native_password`, which a MySQL 9 client may need to load as a plugin.
+- **Python (PyMySQL):** `ssl=ssl.create_default_context()`; PyMySQL verifies nothing when it gets no CA or context.
+- **SQLAlchemy, with PyMySQL:** `connect_args={"ssl": ssl.create_default_context()}` in `create_engine`.
+- **Node.js (`mysql2`):** `ssl: { rejectUnauthorized: true, verifyIdentity: true }`; without `verifyIdentity`, `mysql2` does not check the name.
+
+The connection string on the page ends in `?ssl-mode=VERIFY_IDENTITY`. Not every tool reads that from a URL: `mysql2`, PyMySQL and SQLAlchemy ignore it, so set TLS for them in code, as above.
+
+The certificate renews by itself: twice a day, and two minutes after every reboot, the server gives MariaDB the newest one the proxy holds, and MariaDB loads it with `FLUSH SSL`, without a restart, so open connections keep their session. `rc status` shows when the certificate expires, and warns when that is less than 14 days away, which most often means the server's name no longer points at the server.
+
+Apps on the same server connect like any other client, to the server's name over TLS, whether they run in a container on their own Docker network or on the host itself.
+
+**Make a new password** on the page replaces the password of `admin`: the server makes a new one, puts it in force, and proves that it opens `app` over TLS and that the old one no longer does; if it cannot prove that, `admin` keeps the old one and the page says so. Apps that are connected keep their session; every new connection needs the new password. If you change the password of `admin` yourself (`SET PASSWORD` or `ALTER USER` from a client), the server leaves it as it is: the page and the credentials file keep showing the old one, and after the next reboot the page says that it no longer opens the database. Make a new password on the page to get back to one the page shows.
+
+The installer opens port 3306 in the firewall to every address, over IPv4 and IPv6, so anyone on the internet can reach MariaDB's TLS handshake and try a password. When no client outside the server needs it, close the port with `rc port close 3306`; `rc port open 3306` opens it again, and `rc update` leaves your choice as it is. The firewall opens a port to everyone or to no one: it cannot let in only some addresses.
+
+MariaDB's memory comes from the server's memory at install: half of it for the InnoDB buffer pool (`innodb_buffer_pool_size`), where InnoDB keeps its data and indexes.
+
+Back up with `mariadb-dump`. On the server, as root, this writes a dump of `app`, made as `root`:
+
+```bash
+cd /opt/vps-apps/current/apps/mariadb
+docker compose -f compose.yml -f compose.expose.yml --env-file /opt/vps-apps-data/mariadb/.env exec -T mariadb mariadb-dump --no-defaults --protocol=socket --skip-ssl -u root --single-transaction --routines --events --databases app > /root/app.sql
+```
+
+`--skip-ssl` turns TLS off on MariaDB's local socket alone, which never leaves the container; with TLS asked for there, the client would fail once the certificate has expired. `rc mariadb` does the same.
+
+From another machine, over TLS, `mariadb-dump --host=<your host> --user=admin --ssl-verify-server-cert --ssl-ca=/etc/ssl/certs/ca-certificates.crt --single-transaction --routines --events --databases app > app.sql`, with the password in `MYSQL_PWD`, dumps what `admin` can read. Restore with the `mariadb` client and the same TLS options: `mariadb ... < app.sql`. The data itself is in the `vps-apps-mariadb_mariadb_data` volume; a copy of it is consistent only while MariaDB is stopped, or as part of a snapshot of the whole server.
+
+Add more domains with `rc domain add <domain>`: the server page answers on every name. MariaDB keeps the certificate of the server's own name, so clients connect with that name, the one the page shows.
+
+MariaDB runs from the official `mariadb:12.3` image: MariaDB 12.3 on Ubuntu 24.04. `rc update` moves it to the newest build of 12.3, and never to another release line: if the tag ever points at one, `rc update` changes nothing and says why. A new release line can change the data files and MariaDB's own tables, and MariaDB documents the move as an upgrade of its own, with a backup first. Moving to a new release line is not automatic. The simple way is a dump with `mariadb-dump` and a restore on a new server that runs the new release.
+
 ### ghrunner
 
 A GitHub Actions self-hosted runner. The runner is GitHub's own `actions/runner`, from its newest release, checked against the SHA-256 GitHub publishes for it, and runs on the server itself as the user `ghrunner`, which can use the server's Docker. Jobs that use `container:` and `services:` work as GitHub documents them.
@@ -554,7 +596,7 @@ Coolify updates itself once a day when a new release is out. `rc update` runs Co
 
 ## The server page
 
-Qdrant, PostgreSQL and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, PostgreSQL's password and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
+Qdrant, PostgreSQL, MariaDB and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, the PostgreSQL and MariaDB passwords and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
 
 - **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
 - **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
@@ -571,6 +613,7 @@ rc update                       refresh each image to its tag's newest digest an
 rc restart                      restart the app's containers and wait until the app answers
 rc occ <args>                   Nextcloud only: run occ, Nextcloud's command line
 rc psql [args]                  PostgreSQL only: run psql on the server as the superuser, postgres
+rc mariadb [args]               MariaDB only: run the mariadb client on the server as root
 rc vectordb                     Open WebUI only: say where document vectors are kept
 rc vectordb qdrant <url>        Open WebUI only: keep them in a Qdrant (its API key on stdin)
 rc vectordb chroma              Open WebUI only: keep them in its built-in database again
@@ -580,7 +623,7 @@ rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL server it waits for the server page and for PostgreSQL to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL or MariaDB server it waits for the server page and for the database to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
 On the Docker server, extra domains go on your own containers with the labels above, `rc status` also lists your containers, and `rc logs <container>` follows one of them. `rc logs landing` follows the installer's page, so a container of yours named `landing` is `rc logs container:landing`. WordPress serves one address only, so `rc domain add` refuses there, and so does Coolify, whose domains are set in its dashboard.
 

@@ -1,0 +1,103 @@
+# MariaDB, and the server page beside it. The image digests, the page's user and the buffer pool size
+# come from the .env under /opt/vps-apps-data/mariadb (compose reads it through --env-file); the
+# defaults only keep the file valid on their own. Reached through compose.setup.yml before exposure
+# and compose.expose.yml after: each of them carries MariaDB's whole command line, since the two
+# differ in networking and TLS, and an override replaces a command whole.
+name: vps-apps-mariadb
+
+services:
+  mariadb:
+    image: ${MARIADB_IMAGE:-mariadb:12.3}
+    restart: unless-stopped
+    environment:
+      # root@localhost's password, read once by the image's entrypoint when it makes the data
+      # directory, from a file app.sh generates, mounted read-only below. app_create_admin then moves
+      # root to unix_socket only, which takes no password, so the value is used nowhere after that.
+      MARIADB_ROOT_PASSWORD_FILE: /etc/vps-apps/superuser-password
+      # root@localhost only: without this the entrypoint also makes root@'%', which logs in from any
+      # address with that password.
+      MARIADB_ROOT_HOST: localhost
+    # The image's entrypoint stops MariaDB with SIGTERM, a clean shutdown; give it time to flush the
+    # buffer pool before Docker kills it.
+    stop_grace_period: 60s
+    volumes:
+      # The data, where the image keeps it.
+      - mariadb_data:/var/lib/mysql
+      # The certificate and key for the server's name, copied from the proxy's storage. A directory,
+      # not the files one by one, so a pair replaced by rename is seen by FLUSH SSL without a restart.
+      - type: bind
+        source: /opt/vps-apps-data/mariadb/tls
+        target: /etc/vps-apps/tls
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/mariadb/superuser-password
+        target: /etc/vps-apps/superuser-password
+        read_only: true
+        bind:
+          create_host_path: false
+
+  # The server page (apps/mariadb/page.py, on the shared login of apps/_page-common): the host's
+  # unprivileged user vps-apps-page, a read-only root filesystem, no capabilities, no Docker socket,
+  # no published port. It reads the password's copy and the status read-only, asks the password check
+  # through its socket's directory (read-only too: connecting needs no write access to the mount),
+  # and its only writable path is the inbox on the host's /run, where it leaves a new-password
+  # request. Missing host paths fail the start instead of being created as root.
+  page:
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
+    command: ["python3", "-I", "/app/mariadb/page.py"]
+    volumes:
+      - type: bind
+        source: ./page.py
+        target: /app/mariadb/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-mariadb/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/mariadb/page-key
+        target: /key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/mariadb/page-status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_server/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  mariadb_data:

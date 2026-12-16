@@ -4,11 +4,12 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner|coolify> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
-#   For ghrunner, glrunner, qdrant and postgresql, --root-password-file is the test server's root
-#   password: their server page takes it (checks 19, 20, 22 and 23 fail without it, and say so).
+#   For ghrunner, glrunner, qdrant, postgresql and mariadb, --root-password-file is the test server's
+#   root password: their server page takes it (checks 19, 20, 22, 23 and 25 fail without it, and say
+#   so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
 #
@@ -28,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner|coolify>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -71,18 +72,26 @@ checks:
                    and still working, Docker's address pools, the DOCKER-USER drop rules, Coolify's proxy
                    on 80 and 443 with the base proxy stopped, and both again with the HTTPS login after
                    rc restart and after rc update (coolify only)
+  25 mariadb        the page's root password login and lockout, the password it shows; the mariadb client
+                   over the internet: TLS verified as admin on 12.3, no TLS refused for its transport
+                   with or without the password, root and a wrong password refused, CREATE USER,
+                   grants on the wildcard and on mysql, and performance_schema refused to admin; a
+                   new password from the page (the old one refused), root by the socket only, the
+                   passwords in no log, 3306 open (mariadb only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner, glrunner and
-coolify 1 2 3, their own check (14 to 24), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner, glrunner
+and coolify 1 2 3, their own check (14 to 25), then 7 8 9 10 11 12 13. Check 6 is never a default (it
 installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
-15 16 17 18 19 20 21 22 23 24 7 8 10 12 13 9 11.
-Checks 19, 20, 22 and 23 log in to the server page with the server's root password, from
+15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11.
+Checks 19, 20, 22, 23 and 25 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
 token) are set.
 Check 23 runs psql in a container of the server's own PostgreSQL image: on this machine when Docker
 runs here (it verifies the certificate with this machine's CA bundle, or E2E_CA_BUNDLE), else on
 the server over ssh, from the server's own address. E2E_PSQL=runner or E2E_PSQL=server picks one.
+Check 25 runs the mariadb client the same way, from the server's own MariaDB image; E2E_MARIADB=runner
+or E2E_MARIADB=server picks where.
 USAGE
   exit 2
 }
@@ -113,10 +122,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | ghrunner | glrunner | coolify) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | ghrunner | glrunner | coolify) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, ghrunner, glrunner or coolify" >&2
+      "qdrant, postgresql, mariadb, ghrunner, glrunner or coolify" >&2
     usage
     ;;
 esac
@@ -135,7 +144,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -148,6 +157,7 @@ if [ -z "$CHECKS" ]; then
     openwebui) CHECKS="1,2,3,21,7,8,9,10,11,12,13" ;;
     qdrant) CHECKS="1,2,3,22,7,8,9,10,11,12,13" ;;
     postgresql) CHECKS="1,2,3,23,7,8,9,10,11,12,13" ;;
+    mariadb) CHECKS="1,2,3,25,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
     coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
@@ -156,7 +166,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-4])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 24" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-5])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 25" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -403,7 +413,7 @@ app_health_path() {
     grafana) echo /api/health ;;
     openwebui) echo /health ;;
     qdrant | ghrunner | glrunner) echo /healthz ;;
-    postgresql) echo /_server/healthz ;;
+    postgresql | mariadb) echo /_server/healthz ;;
     coolify) echo /api/health ;;
   esac
 }
@@ -411,10 +421,10 @@ app_health_path() {
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
 # home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
-# runner app's page and PostgreSQL's server page answer ok (page_health_ok).
+# runner app's page and the PostgreSQL and MariaDB server pages answer ok (page_health_ok).
 app_health_ok() {
   local out
-  if is_runner_app || [ "$APP" = postgresql ]; then
+  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; then
     page_health_ok "$1"
     return
   fi
@@ -447,15 +457,15 @@ app_pw_file() {
   gen=""
 }
 
-# --- the server page (ghrunner, glrunner, qdrant, postgresql) ----------------------------------
+# --- the server page (ghrunner, glrunner, qdrant, postgresql, mariadb) -------------------------
 
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
-is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ]; }
+is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; }
 
 # The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest)
-# and on PostgreSQL (where / sends every visitor to /_server/).
+# and on PostgreSQL and MariaDB (where / sends every visitor to /_server/).
 PAGE_PREFIX=""
-case "$APP" in qdrant | postgresql) PAGE_PREFIX=/_server ;; esac
+case "$APP" in qdrant | postgresql | mariadb) PAGE_PREFIX=/_server ;; esac
 # PAGE_JAR keeps the page's cookies (the session and the login form's CSRF value): they are Secure,
 # so curl sends them back over HTTPS only, which is what these checks use.
 PAGE_JAR="$TMP/page.jar"
@@ -804,7 +814,7 @@ check_3_https() {
   local body="$TMP/https.body" vr
   say "waiting for a valid certificate on https://$HOST/"
   ensure_ready || return 1
-  if is_runner_app || [ "$APP" = postgresql ]; then
+  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ]; then
     # The page answers nothing but its login without a session: the gate closed is the reply to wait for.
     retry 300 5 page_gate_closed "$HOST" ||
       { fail "https://$HOST/ never sent a visitor to the page login over a valid certificate"; return 1; }
@@ -1325,7 +1335,7 @@ check_7_app_domain() {
 envf="/opt/vps-apps-data/$1/.env"
 case "$1" in
   uptimekuma) svc=uptime-kuma ;;
-  ghrunner | glrunner | postgresql) svc=page ;;
+  ghrunner | glrunner | postgresql | mariadb) svc=page ;;
   *) svc="$1" ;;
 esac
 grep -qxF "VA_SITE_ADDRS=\"$2 $3\"" "$envf" || { echo "env VA_SITE_ADDRS"; exit 1; }
@@ -1364,6 +1374,12 @@ case "$1" in
     s="$(openssl x509 -in /opt/vps-apps-data/postgresql/tls/server.crt -noout -ext subjectAltName 2>/dev/null)"
     printf '%s\n' "$s" | grep -qF "DNS:$2" || { echo "PostgreSQL's certificate is not for $2"; exit 1; }
     printf '%s\n' "$s" | grep -qF "DNS:$3" && { echo "PostgreSQL's certificate names $3"; exit 1; }
+    ;;
+  mariadb)
+    # The new name reaches the page only: MariaDB keeps the certificate of the server's own name.
+    s="$(openssl x509 -in /opt/vps-apps-data/mariadb/tls/server.crt -noout -ext subjectAltName 2>/dev/null)"
+    printf '%s\n' "$s" | grep -qF "DNS:$2" || { echo "MariaDB's certificate is not for $2"; exit 1; }
+    printf '%s\n' "$s" | grep -qF "DNS:$3" && { echo "MariaDB's certificate names $3"; exit 1; }
     ;;
 esac
 echo ok
@@ -1463,11 +1479,13 @@ EOF
 }
 
 # check_12_rc_port: the port opened and closed again is 5432, except on a PostgreSQL server, where
-# 5432 is the app's own: there it is 5433, and 5432 must still be open at the end.
+# 5432 is the app's own: there it is 5433, and 5432 must still be open at the end. On a MariaDB
+# server, 3306 must still be open at the end.
 check_12_rc_port() {
   local out tp=5432 keep=""
   ensure_ready || return 1
   [ "$APP" != postgresql ] || { tp=5433 keep=5432; }
+  [ "$APP" != mariadb ] || keep=3306
   out="$(vscript "$tp" "$keep" <<'EOF' 2>&1
 set -e
 tp="$1" keep="${2:-}"
@@ -2514,6 +2532,279 @@ cat /var/log/vps-apps-install.log || unread "the install log"')"
   fi
 }
 
+# --- mariadb ------------------------------------------------------------------------------------
+
+# Where check 25's mariadb client runs (my_setup), as check 23's psql does (pg_setup): "runner", in
+# a container on this machine, over the internet as a customer's client connects; or "server", in a
+# one-off container on the server over ssh, on the host network (the firewall is not on that path,
+# so check 25 also probes 3306 from here). Both run the client of the MariaDB image the server's
+# .env pins, with the CA bundle mounted: this machine's (PG_CA) or the server's. E2E_MARIADB=runner
+# or E2E_MARIADB=server picks one.
+MY_VIA="" MY_IMAGE="" MY_IN="$TMP/my.in"
+
+my_setup() {
+  local want="${E2E_MARIADB:-}" ca
+  MY_IMAGE="$(vcmd "sed -n 's/^MARIADB_IMAGE=//p' /opt/vps-apps-data/mariadb/.env | head -n 1" 2>/dev/null | tr -d '\r\n')" || MY_IMAGE=""
+  [[ "$MY_IMAGE" =~ ^[a-z0-9][a-z0-9./_-]*@sha256:[0-9a-f]{64}$ ]] ||
+    { fail "the server's .env pins no MariaDB image by digest ('$MY_IMAGE')"; return 1; }
+  case "$want" in
+    "" | runner | server) ;;
+    *) fail "E2E_MARIADB must be runner or server"; return 1 ;;
+  esac
+  if [ -z "$want" ]; then
+    want=server
+    if command -v docker >/dev/null 2>&1 && timeout 30 docker info >/dev/null 2>&1; then want=runner; fi
+  fi
+  if [ "$want" = runner ]; then
+    if ! ca="$(pg_ca_bundle)"; then
+      [ -z "${E2E_MARIADB:-}" ] || { fail "no CA bundle on this machine for the client: set E2E_CA_BUNDLE"; return 1; }
+      want=server
+    elif ! { cp "$ca" "$PG_CA" && chmod 644 "$PG_CA"; }; then
+      fail "cannot copy the CA bundle $ca"
+      return 1
+    else
+      PG_CA_FROM="$ca"
+      say "mariadb: pulling $MY_IMAGE here for the client"
+      if ! timeout 900 docker pull -q "$MY_IMAGE" >/dev/null 2>&1; then
+        [ -z "${E2E_MARIADB:-}" ] || { fail "docker pull $MY_IMAGE failed on this machine"; return 1; }
+        want=server
+      fi
+    fi
+  fi
+  MY_VIA="$want"
+}
+
+# my_client <tls|plain> <user> <password file, or - for none> <sql>: the mariadb client as <user> in
+# the database app on <host>:3306 (--add-host points the name at the server's IP, so no DNS answer
+# decides where it goes). tls: the certificate verified against the CA bundle and for the name
+# (--ssl-verify-server-cert with --ssl-ca); plain: no TLS at all (--skip-ssl). The SQL on stdin, in
+# batch mode, one row per line. Prints the client's output and errors; returns its exit code. The
+# password reaches the client as MYSQL_PWD, passed to docker by name only: here from a subshell's
+# environment, on the server read from ssh stdin by the read builtin (the SQL follows it there).
+my_client() {
+  local mode="$1" user="$2" pwf="$3" sql="$4" opts remote rc=0
+  local -a env=()
+  opts="--no-defaults --host=$HOST --port=3306 --protocol=tcp --user=$user --connect-timeout=15 --batch --skip-column-names"
+  case "$mode" in
+    tls) opts+=" --ssl-verify-server-cert --ssl-ca=/etc/vps-smoke/ca.crt" ;;
+    plain) opts+=" --skip-ssl" ;;
+    *) return 2 ;;
+  esac
+  if [ "$MY_VIA" = runner ]; then
+    printf '%s\n' "$sql" >"$MY_IN"
+    (
+      if [ "$pwf" != - ]; then
+        MYSQL_PWD="$(cat "$pwf")"
+        export MYSQL_PWD
+        env=(-e MYSQL_PWD)
+      fi
+      # shellcheck disable=SC2086 # opts is a list of plain options, split on purpose
+      MSYS_NO_PATHCONV=1 timeout 120 docker run --rm -i --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user 65534:65534 --add-host "$HOST:$IP" "${env[@]}" \
+        --mount "type=bind,source=$(winpath "$PG_CA"),target=/etc/vps-smoke/ca.crt,readonly" \
+        --entrypoint mariadb "$MY_IMAGE" $opts app <"$MY_IN" 2>&1
+    ) || rc=$?
+  else
+    {
+      [ "$pwf" = - ] || cat "$pwf"
+      printf '\n%s\n' "$sql"
+    } >"$MY_IN"
+    remote='IFS= read -r p || true; e=(); if [ -n "$p" ]; then export MYSQL_PWD="$p"; e=(-e MYSQL_PWD); fi; p=""; '
+    remote+="docker run --rm -i --pull never --network host --read-only --cap-drop ALL --security-opt no-new-privileges"
+    remote+=" --user 65534:65534 --add-host $HOST:$IP \"\${e[@]}\""
+    remote+=" --mount type=bind,source=/etc/ssl/certs/ca-certificates.crt,target=/etc/vps-smoke/ca.crt,readonly"
+    remote+=" --entrypoint mariadb $MY_IMAGE $opts app 2>&1"
+    timeout 180 "$SSH_BIN" "${SSH_OPTS[@]}" "root@$IP" "$remote" <"$MY_IN" || rc=$?
+  fi
+  rm -f "$MY_IN"
+  return "$rc"
+}
+
+# mariadb_page_settled: the server page, logged in, shows the new password's outcome, done or failed
+# (the page is then in BODY).
+mariadb_page_settled() {
+  [ "$(page_get /_server/)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
+# MY_PROBE_SQL: who the client is, over what TLS version, and on which release, each on a line of
+# its own with a name in front.
+MY_PROBE_SQL="SELECT CONCAT('user=', CURRENT_USER());
+SELECT CONCAT('tls=', VARIABLE_VALUE) FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME = 'Ssl_version';
+SELECT CONCAT('version=', VERSION());"
+
+# my_admin_in <password file>: admin logs in over TLS with that password, the certificate verified
+# for HOST, and MY_PROBE_SQL says it is admin over TLS 1.2 or newer, on MariaDB 12.3. MY_TLS gets
+# the TLS version.
+MY_TLS=""
+my_admin_in() {
+  local out rc=0
+  out="$(my_client tls admin "$1" "$MY_PROBE_SQL")" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  [ "$rc" -eq 0 ] || { fail "admin over TLS (--ssl-verify-server-cert) failed: $(pg_reason "$out")"; return 1; }
+  grep -qx 'user=admin@%' <<<"$out" || { fail "the client over TLS is not admin: $(head -c 200 <<<"$out")"; return 1; }
+  MY_TLS="$(sed -n 's/^tls=\(TLSv1\.[23]\)$/\1/p' <<<"$out" | head -n 1)"
+  [ -n "$MY_TLS" ] || { fail "Ssl_version does not show TLS 1.2 or newer for the session: $(grep '^tls=' <<<"$out")"; return 1; }
+  grep -q '^version=12\.3\.' <<<"$out" || { fail "the server is not MariaDB 12.3: $(grep '^version=' <<<"$out")"; return 1; }
+}
+
+# my_refused <tls|plain> <user> <password file or -> <sql> <pattern> <what>: the client fails, and
+# its output has MariaDB's own refusal (the glob pattern). A client that never reached MariaDB does
+# not count.
+my_refused() {
+  local out rc=0
+  out="$(my_client "$1" "$2" "$3" "$4")" || rc=$?
+  out="$(tr -d '\r' <<<"$out")"
+  if [ "$rc" -eq 0 ]; then
+    fail "$6 got in"
+    return 1
+  fi
+  # shellcheck disable=SC2053 # $5 is a glob pattern on purpose
+  [[ "$out" == $5 ]] || { fail "$6 was not refused by MariaDB as expected: $(pg_reason "$out")"; return 1; }
+}
+
+# check_25_mariadb: / sends every visitor to the server page; the page's login (check_page_login);
+# logged in, the page shows the server's own name, 3306, app, admin and a generated password, the
+# same as the credentials file's, with a connection string and examples that verify the certificate
+# and its name and read MYSQL_PWD. Then the mariadb client (my_client, where my_setup put it): admin
+# with that password over verified TLS on MariaDB 12.3; without TLS refused for its transport (3159)
+# with no password and with the right one; root refused over TLS; a wrong password refused; admin
+# refused CREATE USER, a grant on the wildcard `%` or on mysql, and any read or change of
+# performance_schema. "Make a new password" asks to confirm (a form from another Origin answers
+# 403), then the page shows the new password in force: it opens app over TLS, the old one is
+# refused, and the credentials file holds it. On the server: rc status shows the certificate's date,
+# 3306 is listed in open-ports, root@localhost is the only root and logs in by unix_socket, and
+# neither password is in the units' journals, the containers' logs or the install log. 3306 answers
+# from outside.
+check_25_mariadb() {
+  local pwf="$TMP/my.pw" oldf="$TMP/my-old.pw" badf="$TMP/my-bad.pw" code head csrf r leak n
+  local denied="*ERROR 1045 (28000): Access denied for user 'admin'@*"
+  local insecure="*ERROR 3159 (08004): Connections using insecure transport are prohibited while --require_secure_transport=ON.*"
+  [ "$APP" = mariadb ] || { fail "needs --app mariadb"; return 1; }
+  ensure_ready || return 1
+  my_setup || return 1
+  say "mariadb: the client runs $([ "$MY_VIA" = runner ] && echo "here, in a container" || echo "on the server, over ssh")"
+  say "mariadb: / sends every visitor to the server page"
+  head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$HOST/" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /_server/'$'\r''\?$' <<<"$head"; } ||
+    { fail "GET / is not a 302 to /_server/: $(head -n 1 <<<"$head")"; return 1; }
+  check_page_login || return 1
+  say "mariadb: the server page shows the connection details and the password"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  pg_page_password "$pwf" || { fail "the server page shows no generated password (64 hex characters)"; return 1; }
+  [ "$(cat "$pwf")" != "$PW" ] || { fail "the database password is the install password"; return 1; }
+  grep -qF "<code id=\"host\">$HOST</code>" "$BODY" || { fail "the server page does not show the host $HOST"; return 1; }
+  grep -qF '<code id="port">3306</code>' "$BODY" || { fail "the server page does not show the port 3306"; return 1; }
+  grep -qF '<code id="database">app</code>' "$BODY" || { fail "the server page does not show the database app"; return 1; }
+  grep -qF '<code id="user">admin</code>' "$BODY" || { fail "the server page does not show the user admin"; return 1; }
+  grep -qF "@$HOST:3306/app?ssl-mode=VERIFY_IDENTITY" "$BODY" ||
+    { fail "the server page's connection string does not verify the certificate for $HOST"; return 1; }
+  if grep -qE 'ssl-mode=(DISABLED|PREFERRED|REQUIRED|VERIFY_CA)|--skip-ssl|rejectUnauthorized: false|verifyIdentity: false' "$BODY"; then
+    fail "the server page offers a TLS setting that does not verify the certificate and its name"
+    return 1
+  fi
+  grep -qF -- '--ssl-verify-server-cert --ssl-ca=' "$BODY" || { fail "the server page's mariadb example does not verify the certificate"; return 1; }
+  grep -qF 'verifyIdentity: true' "$BODY" || { fail "the server page's Node.js example does not check the name"; return 1; }
+  grep -qF 'process.env.MYSQL_PWD' "$BODY" || { fail "the server page's Node.js example does not read MYSQL_PWD"; return 1; }
+  # The password shows twice: on its own and in the connection string, in no example.
+  n="$(grep -oF -f "$pwf" "$BODY" | wc -l | tr -d ' ')" || n=0
+  [ "$n" = 2 ] || { fail "the server page shows the password $n times, expected 2 (on its own and in the connection string)"; return 1; }
+  pg_cred_matches "$pwf" || { fail "the password on the page is not the one in /root/vps-apps-credentials.txt"; return 1; }
+  say "mariadb: admin over TLS with the page's password, the certificate verified for $HOST"
+  my_admin_in "$pwf" || return 1
+  say "mariadb: refused without TLS for the transport alone, root refused over TLS, a wrong password refused"
+  my_refused plain admin - 'SELECT 1;' "$insecure" "a connection without TLS and without a password" || return 1
+  my_refused plain admin "$pwf" 'SELECT 1;' "$insecure" "a connection without TLS with the right password" || return 1
+  my_refused tls root - 'SELECT 1;' "*ERROR 1045 (28000): Access denied for user 'root'@*" "root over TLS" || return 1
+  printf '%s' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" >"$badf"
+  my_refused tls admin "$badf" 'SELECT 1;' "$denied" "a wrong password" || return 1
+  rm -f "$badf"
+  say "mariadb: admin cannot make an account (that right would reach root)"
+  my_refused tls admin "$pwf" "CREATE USER 'vps_smoke_probe'@'%';" '*ERROR 1227 (42000)*CREATE USER*' "CREATE USER as admin" || return 1
+  say "mariadb: admin cannot pass on its wildcard grant, nor grant on mysql"
+  my_refused tls admin "$pwf" "GRANT SELECT ON \`%\`.* TO 'admin'@'%';" '*ERROR 1044 (42000)*' "a grant on the wildcard as admin" || return 1
+  my_refused tls admin "$pwf" "GRANT SELECT ON \`mysql\`.* TO 'admin'@'%';" '*ERROR 1044 (42000)*' "a grant on mysql as admin" || return 1
+  say "mariadb: admin cannot read or change performance_schema"
+  my_refused tls admin "$pwf" 'SELECT COUNT(*) FROM performance_schema.setup_actors;' '*ERROR 1142 (42000)*' "a SELECT on performance_schema as admin" || return 1
+  my_refused tls admin "$pwf" "UPDATE performance_schema.setup_actors SET ENABLED = 'YES';" '*ERROR 1142 (42000)*' "an UPDATE on performance_schema as admin" || return 1
+  my_refused tls admin "$pwf" 'DELETE FROM performance_schema.setup_actors;' '*ERROR 1142 (42000)*' "a DELETE on performance_schema as admin" || return 1
+  my_refused tls admin "$pwf" 'DROP TABLE performance_schema.setup_actors;' '*ERROR 1142 (42000)*' "a DROP TABLE on performance_schema as admin" || return 1
+  my_refused tls admin "$pwf" 'DROP DATABASE performance_schema;' '*ERROR 1044 (42000)*' "a DROP DATABASE of performance_schema as admin" || return 1
+  say "mariadb: Make a new password: the new one opens app over TLS, the old one is refused"
+  code="$(page_get /_server/)"
+  [ "$code" = 200 ] || { fail "GET /_server/ logged in answered HTTP $code"; return 1; }
+  csrf="$(page_csrf)"
+  code="$(page_post /_server/new-password "$csrf" "https://$HOST")"
+  { [ "$code" = 200 ] && grep -qF 'action="/_server/new-password/confirm"' "$BODY"; } ||
+    { fail "Make a new password answered HTTP $code without the confirmation"; return 1; }
+  code="$(page_post /_server/new-password "$csrf" "https://evil.example.com")"
+  [ "$code" = 403 ] || { fail "a new-password form from another origin answered HTTP $code, expected 403"; return 1; }
+  code="$(page_post /_server/new-password/confirm "$csrf" "https://$HOST")"
+  [ "$code" = 303 ] || { fail "the confirmation answered HTTP $code, expected 303"; return 1; }
+  if ! retry 300 5 mariadb_page_settled || ! grep -qF 'class="state-done"' "$BODY"; then
+    fail "the server page does not show the new password in force: $(sed -n 's/.*class="state-[a-z]*"><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  mv -f "$pwf" "$oldf"
+  pg_page_password "$pwf" || { fail "the server page shows no password after the new one"; return 1; }
+  if cmp -s "$pwf" "$oldf"; then
+    fail "the password did not change"
+    return 1
+  fi
+  my_refused tls admin "$oldf" 'SELECT 1;' "$denied" "the old password" || return 1
+  my_admin_in "$pwf" || return 1
+  pg_cred_matches "$pwf" || { fail "the credentials file does not hold the new password"; return 1; }
+  say "mariadb: on the server, the certificate's date in rc status, 3306 open, root by the socket only, no password in a log"
+  r="$(vscript <<'EOF'
+rc status 2>&1 | grep -qE '^TLS certificate: valid until [0-9]{4}-[0-9]{2}-[0-9]{2}$' ||
+  { echo "rc status does not show the certificate's date"; exit 1; }
+grep -qx '3306/tcp' /etc/vps-apps/open-ports || { echo "3306/tcp is not in /etc/vps-apps/open-ports"; exit 1; }
+[ "$(stat -c '%U %a' /root/vps-apps-credentials.txt)" = "root 600" ] || { echo "the credentials file is not root 0600"; exit 1; }
+# The same expression as app.sh's mariadb_root_accounts_sql: + when an account takes two plugins
+# or more. First proved on three probe accounts, made and dropped here (localhost only, passwords
+# no client can send): one moved back to unix_socket alone, whose auth_or is left as [{}], and one
+# each with two and three plugins.
+plugins="IF(IFNULL(JSON_LENGTH(priv, '$.auth_or'), 0) > 1, '+', '')"
+probe="$(rc mariadb --batch --skip-column-names </dev/null 2>&1 -e "SET SESSION sql_log_bin = 0;
+DROP USER IF EXISTS 'vps_smoke_or1'@'localhost', 'vps_smoke_or2'@'localhost', 'vps_smoke_or3'@'localhost';
+CREATE USER 'vps_smoke_or1'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket;
+ALTER USER 'vps_smoke_or1'@'localhost' IDENTIFIED VIA unix_socket;
+CREATE USER 'vps_smoke_or2'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket;
+CREATE USER 'vps_smoke_or3'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid' OR unix_socket OR mysql_native_password USING 'invalid';
+SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), $plugins) FROM mysql.global_priv WHERE user LIKE 'vps\_smoke\_or_' ORDER BY user;
+DROP USER 'vps_smoke_or1'@'localhost', 'vps_smoke_or2'@'localhost', 'vps_smoke_or3'@'localhost';")" ||
+  { echo "rc mariadb failed on the probe accounts: $(head -c 200 <<<"$probe")"; exit 1; }
+[ "$probe" = "$(printf '%s\n' 'vps_smoke_or1@localhost=unix_socket' 'vps_smoke_or2@localhost=mysql_native_password+' 'vps_smoke_or3@localhost=mysql_native_password+')" ] ||
+  { echo "the root check's plugin test reads the probe accounts wrong: $(paste -sd' ' <<<"$probe" | head -c 300)"; exit 1; }
+roots="$(rc mariadb --batch --skip-column-names -e "SELECT CONCAT(user, '@', host, '=', JSON_VALUE(priv, '$.plugin'), $plugins) FROM mysql.global_priv WHERE user = 'root'" </dev/null 2>&1)" ||
+  { echo "rc mariadb failed: $(head -c 200 <<<"$roots")"; exit 1; }
+[ "$roots" = 'root@localhost=unix_socket' ] || { echo "root is not root@localhost by unix_socket alone: $(head -c 200 <<<"$roots")"; exit 1; }
+echo ok
+EOF
+  )" || { fail "on the server: $r"; return 1; }
+  # Both passwords go to the server on ssh stdin, as grep's pattern file (one per line, no empty
+  # line, which would match everything): on no command line there.
+  { cat "$oldf"; echo; cat "$pwf"; echo; } >"$TMP/my-leak.pat"
+  rm -f "$oldf" "$pwf"
+  leak="$(leak_scan "$TMP/my-leak.pat" 'journalctl -u vps-apps-mariadb-newpass -u vps-apps-mariadb-recover -u vps-apps-mariadb-cert --no-pager || unread journalctl
+logs_of vps-apps-mariadb mariadb
+logs_of vps-apps-mariadb page
+cat /var/log/vps-apps-install.log || unread "the install log"')"
+  rm -f "$TMP/my-leak.pat"
+  [ "$leak" != leak ] || { fail "a log on the server holds a database password"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read the logs on the server: $leak"; return 1; }
+  if ! tcp_open "$IP" 3306; then
+    [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so 3306 was not really tested"; return 1; }
+    fail "3306 does not answer from outside"
+    return 1
+  fi
+  if [ "$MY_VIA" = runner ]; then
+    NOTE="the mariadb client from this machine, in a container, over the internet, CA bundle $PG_CA_FROM, $MY_TLS"
+  else
+    NOTE="the mariadb client on the server over ssh, from the server's own address (second best: no Docker client here, or E2E_MARIADB=server), $MY_TLS; 3306 probed from outside"
+  fi
+}
+
 # --- ghrunner and glrunner -----------------------------------------------------------------------
 
 # check_runner <app>: check 19 (ghrunner) or 20 (glrunner). The page's login (check_page_login: the
@@ -2811,6 +3102,7 @@ name_of() {
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
     21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
+    25) echo mariadb ;;
   esac
 }
 func_of() {
@@ -2822,7 +3114,7 @@ func_of() {
     15) echo check_15_forgejo ;; 16) echo check_16_wordpress ;; 17) echo check_17_uptimekuma ;;
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
-    24) echo check_24_coolify ;;
+    24) echo check_24_coolify ;; 25) echo check_25_mariadb ;;
   esac
 }
 

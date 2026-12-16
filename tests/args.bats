@@ -17,8 +17,8 @@ setup() {
 @test "an unknown --app names every app, in the error and in the usage" {
   run bash "$INSTALL" --app foo --host a.example.com --ip 1.2.3.4 --password-file "$PWF"
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"--app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"--app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|ghrunner|glrunner|coolify>"* ]]
 }
 
 # parses_as <app>: parse_args takes --app <app> and sets VA_APP to it.
@@ -61,6 +61,10 @@ parses_as() {
   parses_as postgresql
 }
 
+@test "--app mariadb is accepted" {
+  parses_as mariadb
+}
+
 @test "--app ghrunner is accepted" {
   parses_as ghrunner
 }
@@ -75,7 +79,7 @@ parses_as() {
 
 @test "--mode is rejected with every app but n8n" {
   local app
-  for app in docker nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql ghrunner glrunner coolify; do
+  for app in docker nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb ghrunner glrunner coolify; do
     run bash "$INSTALL" --app "$app" --mode pro --host a.example.com --ip 1.2.3.4 --password-file "$PWF"
     [ "$status" -eq 2 ]
     [[ "$output" == *"--mode is only valid with --app n8n"* ]]
