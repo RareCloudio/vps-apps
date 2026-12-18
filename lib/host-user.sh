@@ -183,20 +183,23 @@ host_user_keys_sum() {
 
 # host_user_sync_keys <user>: the block synced (host_user_sync_keys_once) under a lock root holds in
 # /run, so the path unit's run and rc update's never overlap: a second one waits up to
-# VA_KEYS_LOCK_WAIT seconds (60) and fails without writing. When root's keys changed while a sync
+# VA_KEYS_LOCK_WAIT seconds (30, below the 60 second limit of both) and fails without writing. The
+# lock's directory is 0700 and the lock 0600, both root's: an app user cannot open it, so it cannot
+# hold it to stop every sync. When root's keys changed while a sync
 # ran (a checksum taken before it, compared after), it runs again, three times at most: the path unit
 # is started again by such a change anyway, so a sync never chases a file that keeps changing.
 host_user_sync_keys() {
   local lock
   lock="$(p "/run/vps-apps/keys-$1.lock")"
-  if ! { mkdir -p "$(dirname "$lock")" && : >>"$lock"; }; then
+  if ! (umask 077 && mkdir -p "$(dirname "$lock")" && chmod 0700 "$(dirname "$lock")" &&
+    : >>"$lock" && chmod 0600 "$lock"); then
     echo "host user: cannot make the lock $lock, $1's SSH keys are not synced" >&2
     return 1
   fi
   (
     local before
-    if ! flock -w "${VA_KEYS_LOCK_WAIT:-60}" 8; then
-      echo "host user: another sync of $1's SSH keys still runs after ${VA_KEYS_LOCK_WAIT:-60} seconds, this one is skipped" >&2
+    if ! flock -w "${VA_KEYS_LOCK_WAIT:-30}" 8; then
+      echo "host user: another sync of $1's SSH keys still runs after ${VA_KEYS_LOCK_WAIT:-30} seconds, this one is skipped" >&2
       exit 1
     fi
     for _ in 1 2 3; do
@@ -214,13 +217,28 @@ host_user_sync_keys() {
 # change made while the server was off). Neither has a start limit: a burst of key changes must not
 # stop them for good, as systemd's default (5 starts in 10 seconds) would. The path unit is enabled
 # and started, the oneshot enabled. Only a plain user name makes units.
+# They live in /usr/local/lib/systemd/system, not /etc/systemd/system: systemctl mask, the owner's
+# opt-out, puts its /dev/null link in /etc and refuses when a unit file is there. A copy an earlier
+# build left in /etc (one that says "Managed by vps-apps") is disabled and removed first; any other
+# file there is the owner's and stays.
 host_user_keys_units() {
-  local user="$1" dir
+  local user="$1" dir etc f
+  local -a stale=()
   if ! [[ "$user" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
     echo "host user: '$user' is not a plain user name, no SSH key units are written" >&2
     return 1
   fi
-  dir="$(p /etc/systemd/system)"
+  etc="$(p /etc/systemd/system)"
+  for f in "vps-apps-$user-keys.path" "vps-apps-$user-keys.service"; do
+    if [ -f "$etc/$f" ] && [ ! -L "$etc/$f" ] && grep -q '^# Managed by vps-apps' "$etc/$f"; then
+      stale+=("$f")
+    fi
+  done
+  if [ "${#stale[@]}" -gt 0 ]; then
+    systemctl disable "${stale[@]}" || true
+    for f in "${stale[@]}"; do rm -f "${etc:?}/$f" || return 1; done
+  fi
+  dir="$(p /usr/local/lib/systemd/system)"
   mkdir -p "$dir" || return 1
   write_atomic "$dir/vps-apps-$user-keys.service" 0644 <<EOF || return 1
 # Managed by vps-apps: root's SSH keys copied into the block kept for them in
@@ -229,6 +247,7 @@ host_user_keys_units() {
 [Unit]
 Description=vps-apps: root's SSH keys for the user $user
 StartLimitIntervalSec=0
+ConditionPathExists=/opt/vps-apps/current/lib/host-user.sh
 
 [Service]
 Type=oneshot
@@ -308,8 +327,9 @@ host_user_write_tree() {
 }
 
 # Run as a program (vps-apps-<user>-keys.service, and rc update's bounded sync): the user's block
-# synced with root's keys, for the users the host apps make only, and only one that exists. Nothing
-# when the owner masked vps-apps-<user>-keys.path (the opt-out; the boot run still starts).
+# synced with root's keys, for the users the host apps make only. Nothing when the owner masked
+# vps-apps-<user>-keys.path (the opt-out; the boot run still starts), and nothing, said in the
+# journal, when the user is gone (the app removed, its units left): the unit must not fail each boot.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -o pipefail
   VA_HOST_USER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -326,8 +346,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     masked | masked-runtime) exit 0 ;;
   esac
   if [ -z "$(getent passwd "$2")" ]; then
-    echo "host user: there is no user $2" >&2
-    exit 1
+    echo "host user: there is no user $2, no SSH keys to sync" >&2
+    exit 0
   fi
   host_user_sync_keys "$2" || exit 1
 fi

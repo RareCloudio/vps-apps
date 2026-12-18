@@ -125,17 +125,29 @@ PAUSED=/var/lib/vps-apps/apt-paused
   [ ! -e "$(p "$PAUSED")" ]
 }
 
-@test "resuming skips a unit that cannot start (masked for this boot, not found, or no answer), so the marker never sticks" {
+@test "resuming skips a unit that cannot start (masked for this boot, or not found), so the marker never sticks" {
   local state
-  for state in masked-runtime not-found ''; do
+  for state in masked-runtime not-found; do
     apt_pause_auto_upgrades
     : >"$BATS_TEST_TMPDIR/systemctl.log"
     printf '%s\n' "$state" >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
-    [ -n "$state" ] || : >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
     apt_resume_auto_upgrades upgrade
     refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
     [ ! -e "$(p "$PAUSED")" ] || { echo "marker kept for is-enabled '$state'"; return 1; }
   done
+}
+
+@test "an empty is-enabled answer counts as enabled: the units are started again" {
+  # systemd 255 answers not-found for a unit it does not know; an empty answer says nothing, and a
+  # pause must never be left in place on a guess.
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  : >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+  apt_resume_auto_upgrades upgrade
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.service' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -e "$(p "$PAUSED")" ]
 }
 
 @test "a unit that does not start again keeps the marker, so the after-finish step tries again" {

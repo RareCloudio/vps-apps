@@ -442,7 +442,7 @@ real_tool() {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   app_prepare
   local d
-  d="$(p /etc/systemd/system)"
+  d="$(p /usr/local/lib/systemd/system)"
   grep -qxF 'PathChanged=/root/.ssh/authorized_keys' "$d/vps-apps-python-keys.path"
   grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/lib/host-user.sh sync-keys python' "$d/vps-apps-python-keys.service"
   grep -qxF 'systemctl enable --now vps-apps-python-keys.path' "$CALLS"
@@ -480,10 +480,10 @@ real_tool() {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   installed
   app_expose
-  rm "$(p /etc/systemd/system/vps-apps-python-keys.path)"
+  rm "$(p /usr/local/lib/systemd/system/vps-apps-python-keys.path)"
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
   app_update_host
-  [ -f "$(p /etc/systemd/system/vps-apps-python-keys.path)" ]
+  [ -f "$(p /usr/local/lib/systemd/system/vps-apps-python-keys.path)" ]
   # rc update runs the sync bounded (60 seconds), as the unit does.
   grep -qxF '  host_user_keys_setup python bounded ||' <(sed -n '/^app_update_host()/,/^}/p' "$APP_DIR/app.sh" | sed 's/ echo .*$//')
   grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"

@@ -196,7 +196,7 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
 @test "the units: a path unit on root's authorized_keys starts a oneshot that syncs the user's block" {
   host_user_keys_units node
   local d
-  d="$(p /etc/systemd/system)"
+  d="$(p /usr/local/lib/systemd/system)"
   grep -qxF 'PathChanged=/root/.ssh/authorized_keys' "$d/vps-apps-node-keys.path"
   grep -qxF 'Unit=vps-apps-node-keys.service' "$d/vps-apps-node-keys.path"
   grep -qxF 'WantedBy=paths.target' "$d/vps-apps-node-keys.path"
@@ -208,12 +208,48 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
   grep -qxF 'enable --now vps-apps-node-keys.path' "$BATS_TEST_TMPDIR/systemctl.log"
 }
 
+@test "the units live in /usr/local/lib/systemd/system, so systemctl mask can put its link in /etc" {
+  # systemctl mask writes /etc/systemd/system/<unit> -> /dev/null, and refuses ("already exists")
+  # when a unit file is there: the documented opt-out only works with the units outside /etc.
+  host_user_keys_units node
+  [ -f "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.path)" ]
+  [ -f "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.service)" ]
+  [ ! -e "$(p /etc/systemd/system/vps-apps-node-keys.path)" ]
+  [ ! -e "$(p /etc/systemd/system/vps-apps-node-keys.service)" ]
+}
+
+@test "a copy of the units left in /etc by an earlier build is disabled and removed, anything else there is kept" {
+  local etc
+  etc="$(p /etc/systemd/system)"
+  mkdir -p "$etc"
+  printf '# Managed by vps-apps: an earlier build\n[Path]\n' >"$etc/vps-apps-node-keys.path"
+  printf '# Managed by vps-apps: an earlier build\n[Service]\n' >"$etc/vps-apps-node-keys.service"
+  printf '[Service]\nExecStart=/bin/true\n' >"$etc/vps-apps-python-keys.service"
+  host_user_keys_units node
+  [ ! -e "$etc/vps-apps-node-keys.path" ]
+  [ ! -e "$etc/vps-apps-node-keys.service" ]
+  grep -qxF 'disable vps-apps-node-keys.path vps-apps-node-keys.service' "$BATS_TEST_TMPDIR/systemctl.log"
+  # The earlier copy goes before the new units are enabled.
+  [ "$(grep -nxF 'disable vps-apps-node-keys.path vps-apps-node-keys.service' "$BATS_TEST_TMPDIR/systemctl.log" | cut -d: -f1)" -lt \
+    "$(grep -nxF 'enable --now vps-apps-node-keys.path' "$BATS_TEST_TMPDIR/systemctl.log" | cut -d: -f1)" ]
+  # A unit file vps-apps did not write stays, whatever its name.
+  host_user_keys_units python
+  [ -f "$etc/vps-apps-python-keys.service" ]
+  refute_grep -q '^disable vps-apps-python' "$BATS_TEST_TMPDIR/systemctl.log"
+}
+
+@test "the sync unit does not run once the code that it runs is gone" {
+  host_user_keys_units node
+  section_of "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.service)" Unit |
+    grep -qxF 'ConditionPathExists=/opt/vps-apps/current/lib/host-user.sh'
+}
+
 @test "a burst of key changes never stops the units: no start limit on either" {
   # systemd's default (5 starts in 10 seconds) would fail the service on a burst of writes, and the
   # path unit with it, for good.
   host_user_keys_units node
   local d
-  d="$(p /etc/systemd/system)"
+  d="$(p /usr/local/lib/systemd/system)"
   section_of "$d/vps-apps-node-keys.service" Unit | grep -qxF 'StartLimitIntervalSec=0'
   section_of "$d/vps-apps-node-keys.path" Unit | grep -qxF 'StartLimitIntervalSec=0'
 }
@@ -221,7 +257,7 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
 @test "the sync also runs at boot, for a change made while the server was off, and never runs past 60 seconds" {
   host_user_keys_units node
   local d
-  d="$(p /etc/systemd/system)"
+  d="$(p /usr/local/lib/systemd/system)"
   section_of "$d/vps-apps-node-keys.service" Install | grep -qxF 'WantedBy=multi-user.target'
   section_of "$d/vps-apps-node-keys.service" Service | grep -qxF 'TimeoutStartSec=60'
   grep -qxF 'enable vps-apps-node-keys.service' "$BATS_TEST_TMPDIR/systemctl.log"
@@ -268,6 +304,20 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
   [ "$(block_of "$KEYS")" = "$A" ]
 }
 
+@test "the lock is root's alone: /run/vps-apps 0700 and the lock file 0600, so an app user cannot hold it" {
+  root_keys "$A"
+  mkdir -p "$(p /run/vps-apps)"
+  chmod 0755 "$(p /run/vps-apps)"
+  host_user_sync_keys node
+  [ "$(stat -c %a "$(p /run/vps-apps)")" = 700 ]
+  [ "$(stat -c %a "$(p /run/vps-apps/keys-node.lock)")" = 600 ]
+}
+
+@test "a second sync waits 30 seconds for the lock by default, below the units' 60 second timeout" {
+  grep -qF 'flock -w "${VA_KEYS_LOCK_WAIT:-30}" 8' "$ROOT_DIR/lib/host-user.sh"
+  refute_grep -qF 'VA_KEYS_LOCK_WAIT:-60' "$ROOT_DIR/lib/host-user.sh"
+}
+
 @test "the block's own comment says it is rewritten from root's keys, and what a missing END line costs" {
   root_keys "$A"
   host_user_sync_keys node
@@ -300,16 +350,18 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
 
 @test "a masked path unit is the opt-out: no unit is written over the mask and no key is synced" {
   root_keys "$A"
-  local d
-  d="$(p /etc/systemd/system)"
-  mkdir -p "$d"
-  ln -s /dev/null "$d/vps-apps-node-keys.path"
+  local etc
+  etc="$(p /etc/systemd/system)"
+  mkdir -p "$etc"
+  # Where systemctl mask puts it.
+  ln -s /dev/null "$etc/vps-apps-node-keys.path"
   printf 'masked\n' >"$STUB_TMP/systemctl_is-enabled"
   run host_user_keys_setup node
   [ "$status" -eq 0 ]
   [[ "$output" == *"vps-apps-node-keys.path is masked"* ]]
-  [ "$(readlink "$d/vps-apps-node-keys.path")" = /dev/null ]
-  [ ! -e "$d/vps-apps-node-keys.service" ]
+  [ "$(readlink "$etc/vps-apps-node-keys.path")" = /dev/null ]
+  [ ! -e "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.service)" ]
+  [ ! -e "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.path)" ]
   [ ! -e "$KEYS" ]
   refute_grep -q '^enable' "$BATS_TEST_TMPDIR/systemctl.log"
   # The boot run of a service enabled before the mask syncs nothing either.
@@ -323,7 +375,7 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
 @test "the units are written for a plain user name only" {
   run host_user_keys_units 'node/../x'
   [ "$status" -ne 0 ]
-  [ -z "$(find "$(p /etc/systemd/system)" -name '*.path' 2>/dev/null)" ]
+  [ -z "$(find "$(p /etc/systemd/system)" "$(p /usr/local/lib/systemd/system)" -name '*.path' 2>/dev/null)" ]
 }
 
 @test "the sync unit's program syncs node or python, and refuses any other user" {
@@ -337,7 +389,9 @@ section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
   [ "$status" -eq 2 ]
   run bash "$ROOT_DIR/lib/host-user.sh" sync-keys
   [ "$status" -eq 2 ]
-  # python has no account here: nothing to sync, and it says so.
+  # python has no account here (the app was removed, its units were not): nothing to sync, which it
+  # says, and the unit does not fail at every boot for it.
   run bash "$ROOT_DIR/lib/host-user.sh" sync-keys python
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"there is no user python, no SSH keys to sync"* ]]
 }

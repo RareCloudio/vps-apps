@@ -58,9 +58,9 @@ apt_pause_auto_upgrades() {
 
 # apt_resume_auto_upgrades [upgrade]: when they are paused (the marker), the two timers and
 # unattended-upgrades started again, each unless its owner disabled or masked it (for good or for
-# this boot), or systemd does not know it or gives no answer: such a unit cannot be started, and a
-# start that cannot succeed would keep the marker for ever. With "upgrade" (the
-# app is ready), also one upgrade run, in the background, so the security updates the image lacks
+# this boot), or systemd does not know it (not-found): such a unit cannot be started, and a start
+# that cannot succeed would keep the marker for ever. Any other answer, an empty one included, counts
+# as enabled: a pause is never left in place on a guess. With "upgrade" (the app is ready), also one upgrade run, in the background, so the security updates the image lacks
 # land at once. After a failure the bootstrap tries again a minute later and pauses them again, so
 # no upgrade run is started for it. Every start is queued without waiting (--no-block): the install
 # never waits on a unit. The marker goes only once every start was queued; when one failed, it stays
@@ -71,7 +71,7 @@ apt_resume_auto_upgrades() {
   [ -e "$marker" ] || return 0
   for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
     case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in
-      disabled | masked | masked-runtime | not-found | "") continue ;;
+      disabled | masked | masked-runtime | not-found) continue ;;
     esac
     [ "$unit" != apt-daily-upgrade.timer ] || kick=yes
     if ! systemctl start --no-block "$unit"; then
