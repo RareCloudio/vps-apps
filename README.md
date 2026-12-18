@@ -744,6 +744,8 @@ The installer runs a fixed list of steps: network, packages, swap, kernel settin
 
 A package upgrade never restarts the installer, even one that unattended-upgrades or another process runs during the install, and it never restarts the few vps-apps services that must not be cut short either (`/etc/needrestart/conf.d/vps-apps.conf`). Services that use a library the install upgraded are restarted at the next package upgrade, for example when the automatic security updates next install one.
 
+The automatic updates wait while the installer runs. A server made from an older image boots with many packages behind, and its first automatic upgrade would otherwise hold apt for twenty minutes or more before the app could install. So the installer stops the apt-daily timers and asks a running upgrade to stop between two packages (nothing is killed), then waits for apt's locks. When the install ends, the timers start again, ready or not, and once the app is ready one upgrade run starts in the background, so the security updates land right after. The timers are stopped, never disabled, so a reboot brings them back too.
+
 Images are pinned by digest at install. `rc update` looks up the tag of each image, the app's and the proxy's, and moves to the digest that tag points to now. The proxy, Caddy, runs from a fixed release tag, so it changes only when that release's image is rebuilt; the Docker socket proxy beside it follows its `latest` tag. Each app's section says which tag the app follows and how far `rc update` moves it. App data and the proxy's certificates live in Docker named volumes, so back those up.
 
 ### IPv6 visitors share one address

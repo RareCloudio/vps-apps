@@ -14,6 +14,11 @@
 # Then the temporary files an app hook keeps a password (.admin-pw.*) or a logged-in session (.jar.*)
 # in, in its data dir, are removed: a hook removes its own, but not when it was killed.
 #
+# Then the first-boot automatic upgrades start again, with one upgrade run, when the installer paused
+# them and could not resume them itself (killed past its timeout): lib/apt.sh. When nothing is
+# paused, nothing is started. No more installs follow on this server, so the run is started in every
+# case.
+#
 # Then, on a server whose bootstrap came from a recipe rendered before the status file got its
 # current name, the status moves to that name (status_migrate in lib/steps.sh), now that the
 # bootstrap made its last write. When it cannot yet, the old name keeps working and rc update moves it.
@@ -37,4 +42,7 @@ rm -f "${VPS_APPS_ROOT:-}"/opt/vps-apps-data/*/.admin-pw.* "${VPS_APPS_ROOT:-}"/
 . "$lib/common.sh"
 # shellcheck source=lib/steps.sh
 . "$lib/steps.sh"
+# shellcheck source=lib/apt.sh
+. "$lib/apt.sh"
+apt_resume_auto_upgrades upgrade || true
 status_migrate || true

@@ -113,3 +113,26 @@ old_status() {
   [ ! -e "$VPS_APPS_ROOT$OLD" ]
   [ ! -e "$STUB_TMP/systemctl.log" ]
 }
+
+# The installer pauses the first-boot automatic upgrades while it runs (lib/apt.sh) and resumes them
+# when it ends. One killed past its timeout cannot, and this hook is what runs next.
+PAUSED=/var/lib/vps-apps/apt-paused
+
+@test "the hook resumes the automatic upgrades an installer killed mid-run left paused, with one upgrade run" {
+  mkdir -p "$VPS_APPS_ROOT/var/lib/vps-apps"
+  : >"$VPS_APPS_ROOT$PAUSED"
+  run run_hook_stubs failed:timeout
+  [ "$status" -eq 0 ]
+  grep -qxF 'start --no-block apt-daily.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start --no-block unattended-upgrades.service' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.service' "$STUB_TMP/systemctl.log"
+  [ ! -e "$VPS_APPS_ROOT$PAUSED" ]
+  [ "$(cat "$VPS_APPS_ROOT$FINISHED")" = failed:timeout ]
+}
+
+@test "the hook starts nothing when the installer resumed the automatic upgrades itself" {
+  run run_hook_stubs ready
+  [ "$status" -eq 0 ]
+  [ ! -e "$STUB_TMP/systemctl.log" ]
+}

@@ -153,6 +153,63 @@ run_driver() {
   grep -qxF app_expose "$CALLS"
 }
 
+# --- the first-boot automatic upgrades, paused while the install runs ---------------------------
+
+# A systemctl that logs into the steps' log with the status at that moment, so the order shows.
+SYSTEMCTL_LOGS='systemctl() { echo "systemctl $* status=$(cat "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/app-status" 2>/dev/null)" >>"'"$BATS_TEST_TMPDIR"'/calls"; }'
+
+@test "the automatic upgrades are paused before the first step and resumed, with one upgrade run, once the app is ready" {
+  run_driver EXTRA="$SYSTEMCTL_LOGS"
+  [ "$status" -eq 0 ]
+  local stop_t stop_s network ready resume kick
+  stop_t="$(grep -n '^systemctl stop apt-daily.timer apt-daily-upgrade.timer ' "$CALLS" | cut -d: -f1)"
+  stop_s="$(grep -n '^systemctl stop --no-block apt-daily.service apt-daily-upgrade.service unattended-upgrades.service ' "$CALLS" | cut -d: -f1)"
+  network="$(grep -nx network "$CALLS" | cut -d: -f1)"
+  ready="$(grep -n '^ready_check' "$CALLS" | tail -n 1 | cut -d: -f1)"
+  resume="$(grep -n '^systemctl start --no-block apt-daily-upgrade.timer status=ready$' "$CALLS" | cut -d: -f1)"
+  kick="$(grep -n '^systemctl start --no-block apt-daily-upgrade.service status=ready$' "$CALLS" | cut -d: -f1)"
+  [ -n "$stop_t" ] && [ -n "$stop_s" ] && [ -n "$resume" ] && [ -n "$kick" ]
+  [ "$stop_t" -lt "$stop_s" ] && [ "$stop_s" -lt "$network" ]
+  [ "$ready" -lt "$resume" ] && [ "$resume" -lt "$kick" ]
+  [ "$(grep -c '^systemctl start --no-block apt-daily-upgrade.service' "$CALLS")" -eq 1 ]
+  [ ! -e "$VPS_APPS_ROOT/var/lib/vps-apps/apt-paused" ]
+}
+
+@test "a failed step starts the timers again, without an upgrade run, before the next attempt" {
+  run_driver EXTRA="$SYSTEMCTL_LOGS"'; base_firewall() { echo firewall >>"'"$CALLS"'"; return 1; }'
+  [ "$status" -eq 1 ]
+  grep -qxF 'systemctl start --no-block apt-daily.timer status=failed:firewall' "$CALLS"
+  grep -qxF 'systemctl start --no-block apt-daily-upgrade.timer status=failed:firewall' "$CALLS"
+  refute_grep -q '^systemctl start --no-block apt-daily-upgrade.service' "$CALLS"
+  [ ! -e "$VPS_APPS_ROOT/var/lib/vps-apps/apt-paused" ]
+}
+
+@test "a failed ready check starts the timers again too" {
+  : >"$BATS_TEST_TMPDIR/check_fail"
+  run_driver EXTRA="$SYSTEMCTL_LOGS"
+  [ "$status" -eq 1 ]
+  grep -qxF 'systemctl start --no-block apt-daily-upgrade.timer status=failed:ready-check' "$CALLS"
+  [ ! -e "$VPS_APPS_ROOT/var/lib/vps-apps/apt-paused" ]
+}
+
+@test "an install stopped by SIGTERM (the bootstrap's timeout) starts the timers again on its way out" {
+  run_driver EXTRA="$SYSTEMCTL_LOGS"'; base_swap() { echo swap >>"'"$CALLS"'"; kill -TERM $$; sleep 1; }'
+  [ "$status" -eq 143 ]
+  grep -qx swap "$CALLS"
+  refute_grep -qx sysctl "$CALLS"
+  grep -q '^systemctl start --no-block apt-daily-upgrade.timer ' "$CALLS"
+  [ ! -e "$VPS_APPS_ROOT/var/lib/vps-apps/apt-paused" ]
+}
+
+@test "a server that is already ready pauses nothing" {
+  run_driver
+  [ "$status" -eq 0 ]
+  : >"$CALLS"
+  run_driver EXTRA="$SYSTEMCTL_LOGS"
+  [ "$status" -eq 0 ]
+  [ ! -s "$CALLS" ]
+}
+
 # seen_pw_is <printf format>: the app got a password file with exactly these bytes, mode 600, a copy
 # that is gone after install.sh, while the given file is left as it was.
 seen_pw_is() {
@@ -309,7 +366,8 @@ VA_APP=docker
 load_code
 for fn in base_network base_packages base_swap base_sysctl base_docker base_firewall base_proxy base_ssh base_motd \\
   app_prepare app_up_setup app_create_admin app_expose app_ready_check app_compose_files app_domain_added \\
-  step_app_create_admin wait_until_ready set_status run_step set_site_mode compose_run; do
+  step_app_create_admin wait_until_ready set_status run_step set_site_mode compose_run \\
+  apt_pause_auto_upgrades apt_resume_auto_upgrades; do
   declare -F "\$fn" >/dev/null || { echo "missing \$fn"; exit 1; }
 done
 for s in "\${VA_STEPS[@]}"; do
