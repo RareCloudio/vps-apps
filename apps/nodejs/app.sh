@@ -36,23 +36,27 @@
 #
 # Root never writes in node's home: node controls it, so a link node planted there would turn a write
 # of root's into one anywhere on the server. Everything that goes there is written by node itself
-# (nodejs_as_node), from what root reads on node's input: root's SSH keys, copied once to node's own
-# file (0600), so `ssh node@<name>` works with the key the customer ordered the server with; the
-# starter app in /home/node/app, from a tar stream of apps/nodejs/starter; PM2's settings,
+# (nodejs_as_node, host_user_as), from what root reads on node's input: root's SSH keys, in a block of
+# node's own authorized_keys (0600) kept equal to root's by a path unit and by rc update
+# (host_user_keys_setup in lib/host-user.sh), so `ssh node@<name>` works with the key the customer
+# ordered the server with and with any key added to root later, while node's own keys stay beside
+# the block; the starter app in /home/node/app, from a tar stream of apps/nodejs/starter; PM2's settings,
 # /home/node/ecosystem.config.cjs, which run `npm start` in /home/node/app, so any app with a start
-# script deploys with them; and PM2's touch file. Each is written only when it is not there: from then
-# on it is the customer's, and rc update never touches it.
+# script deploys with them; and PM2's touch file. Each of these but the key block is written only when
+# it is not there: from then on it is the customer's, and rc update never touches it.
 #
 # What app_prepare keeps under /opt/vps-apps-data/nodejs: .env (NODE_MAJOR, made once, 0644) and the
 # exposed marker.
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# What this app calls that bin/rc does not load: apt_safe (lib/apt.sh), for rc update, and the host
-# app's plumbing. install.sh loads lib/apt.sh too; loading it again changes nothing.
+# What this app calls that bin/rc does not load: apt_safe (lib/apt.sh), for rc update, the host
+# app's plumbing, and the SSH key sync of lib/host-user.sh. install.sh loads lib/apt.sh too; loading it again changes nothing.
 # shellcheck source=lib/apt.sh
 . "$VA_APP_DIR/../../lib/apt.sh"
 # shellcheck source=lib/host-app.sh
 . "$VA_APP_DIR/../../lib/host-app.sh"
+# shellcheck source=lib/host-user.sh
+. "$VA_APP_DIR/../../lib/host-user.sh"
 # The Node.js major version a new server gets: the Active LTS line (nodejs.org, December 2026).
 VA_NODEJS_MAJOR=26
 # PM2, at this exact version.
@@ -214,23 +218,6 @@ nodejs_make_user() {
     --comment Node.js-apps node
 }
 
-# nodejs_copy_keys: root's authorized_keys, when there is one, as node's own copy, once: keys node
-# already has are kept. node writes it, from root's file on its input (umask 077: .ssh 0700, the
-# file 0600); a link where it would go is refused.
-nodejs_copy_keys() {
-  local root_keys
-  root_keys="$(p /root/.ssh/authorized_keys)"
-  [ -f "$root_keys" ] || return 0
-  # shellcheck disable=SC2016 # expanded by node's shell
-  nodejs_as_node /bin/sh -c 'umask 077; cd "$1" || exit 1; k=.ssh/authorized_keys
-    if [ -L .ssh ] || [ -L "$k" ]; then echo "nodejs: ~node/.ssh or its authorized_keys is a link, the SSH keys are not copied" >&2; exit 1; fi
-    [ ! -e "$k" ] || exit 0
-    mkdir -p .ssh && chmod 0700 .ssh || exit 1
-    t="$(mktemp .ssh/.authorized_keys.XXXXXX)" || exit 1
-    if cat >"$t" && chmod 0600 "$t" && mv -fT "$t" "$k"; then exit 0; fi
-    rm -f "$t"; exit 1' sh "$(p /home/node)" <"$root_keys"
-}
-
 # nodejs_write_starter: the starter app in /home/node/app, only when there is nothing there:
 # whatever is there is the customer's. node unpacks it from a tar stream of apps/nodejs/starter into
 # a directory of its own first, so a failure leaves no half starter.
@@ -381,7 +368,7 @@ app_prepare() {
   nodejs_install_pm2 || return 1
   nodejs_make_user || return 1
   nodejs_user_safe || return 1
-  nodejs_copy_keys || return 1
+  host_user_keys_setup node || return 1
   nodejs_write_starter || return 1
   nodejs_write_ecosystem || return 1
   nodejs_pm2_quiet || return 1
@@ -521,7 +508,9 @@ app_status() {
 
 # app_update_host: what this code keeps on the host, written again: the apt source and pin on the
 # recorded major, PM2's unit, its log rotation, the sync unit and its timer, the login shells'
-# setting; then the host app synced with the web network. node's home is left alone.
+# setting, the units that keep root's SSH keys in node's authorized_keys (and that block synced, by
+# node: a failure there is reported and the update goes on); then the host app synced with the web
+# network. Nothing else in node's home is touched.
 app_update_host() {
   local major
   major="$(nodejs_major)" || return 1
@@ -530,6 +519,7 @@ app_update_host() {
   nodejs_write_logrotate || return 1
   nodejs_write_profile || return 1
   systemctl daemon-reload || return 1
+  host_user_keys_setup node || echo "rc update: root's SSH keys were not synced to node (see above); the update goes on" >&2
   host_app_install_units || return 1
   host_app_sync
 }

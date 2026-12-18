@@ -45,9 +45,11 @@
 # The user python: a regular user with its own group, a home in /home/python, bash, its password
 # locked, no sudo and no group with rights over the server; app_prepare and app_expose refuse a user
 # that does not look like that (host_user_safe). Root never writes in python's home
-# (lib/host-user.sh): python writes there itself, from what root hands it on its input: root's SSH
-# keys (once, 0600), the starter app in /home/python/app and /home/python/start.sh (0700), each only
-# when it is not there; from then on it is the customer's, and rc update never touches it.
+# (lib/host-user.sh): python writes there itself, from what root hands it on its input: the starter
+# app in /home/python/app and /home/python/start.sh (0700), each only when it is not there (from then
+# on it is the customer's, and rc update never touches it), and root's SSH keys, in a block of its own
+# authorized_keys (0600) kept equal to root's by a path unit and by rc update (host_user_keys_setup),
+# its own keys kept beside the block.
 #
 # What app_prepare keeps under /opt/vps-apps-data/python: .env (PORT, made once, 0644) and the
 # exposed marker.
@@ -263,7 +265,7 @@ app_prepare() {
   python_journal_persistent || return 1
   host_user_make python Python-apps || return 1
   host_user_safe python || return 1
-  host_user_copy_keys python || return 1
+  host_user_keys_setup python || return 1
   host_user_write_tree python app "$VA_APP_DIR/starter" .python-version index.html main.py pyproject.toml uv.lock || return 1
   host_user_write_once python start.sh 0700 <"$VA_APP_DIR/start.sh"
 }
@@ -378,9 +380,10 @@ app_status() {
 }
 
 # app_update_host: what this code keeps on the host, written again: app.service, uv's settings, the
-# polkit rule, the sync unit and its timer; then the host app synced with the web network. A running
-# app.service is restarted when its unit changed, so the new settings apply. python's home is left
-# alone.
+# polkit rule, the sync unit and its timer, the units that keep root's SSH keys in python's
+# authorized_keys (and that block synced, by python: a failure there is reported and the update goes
+# on); then the host app synced with the web network. A running app.service is restarted when its
+# unit changed, so the new settings apply. Nothing else in python's home is touched.
 app_update_host() {
   local unit before="" after=""
   unit="$(p /etc/systemd/system/app.service)"
@@ -394,6 +397,7 @@ app_update_host() {
     echo "app.service has new settings: restarting your app on them"
     systemctl try-restart app.service || return 1
   fi
+  host_user_keys_setup python || echo "rc update: root's SSH keys were not synced to python (see above); the update goes on" >&2
   host_app_install_units || return 1
   host_app_sync
 }

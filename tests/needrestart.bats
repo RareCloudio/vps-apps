@@ -102,6 +102,10 @@ UNITS=(
   "vps-apps-ipv6-onlink.service 1"
   # The host app's sync (lib/host-app.sh): a oneshot of the same kind, on a timer.
   "vps-apps-host-app.service 1"
+  # Root's SSH keys synced to the nodejs and python apps' users (lib/host-user.sh): oneshots of the
+  # same kind, started by a path unit.
+  "vps-apps-node-keys.service 1"
+  "vps-apps-python-keys.service 1"
   # PM2 for the nodejs app's user node: restarted as usual, as a reboot would. It brings back the
   # apps saved with pm2 save, which the guide ends every deploy with, and a restart is how Node.js
   # picks up a patched C library.
@@ -230,7 +234,8 @@ recipe_copy_ok() {
 @test "every systemd service the code writes has a needrestart decision" {
   local entry known="" found
   for entry in "${UNITS[@]}"; do known+="${entry% *}"$'\n'; done
-  # vps-apps-$app-register.service is written for both runner apps.
+  # vps-apps-$app-register.service is written for both runner apps, vps-apps-$user-keys.service for
+  # the users node and python.
   # The unit files shipped in base/files count too, so a unit installed only through a loop over
   # those files (base/50-firewall.sh) cannot be missed. A unit of another name counts by the path the
   # code writes it to (pm2-node.service).
@@ -239,7 +244,8 @@ recipe_copy_ok() {
     grep -rhoE --exclude='*.md' '/etc/systemd/system/[A-Za-z0-9_-]+\.service' install.sh lib base apps bin recipe | sed 's#.*/##'
     for f in base/files/vps-apps-*.service; do basename "$f"; done
   } |
-    sed 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' |
+    sed -e 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' \
+      -e 's/^vps-apps-\$user-keys\.service$/vps-apps-node-keys.service\nvps-apps-python-keys.service/' |
     sort -u)"
   [ "$found" = "$(printf '%s' "$known" | sort -u)" ]
 }
