@@ -3483,7 +3483,7 @@ command -v git >/dev/null || { echo "git is not installed"; exit 1; }
 for g in $(id -nG node); do case "$g" in root | sudo | admin | wheel | docker | lxd | shadow | disk | adm | kvm | libvirt) echo "node is in $g"; exit 1 ;; esac; done
 LC_ALL=C sudo -n -l -U node 2>&1 | grep -q 'is not allowed to run sudo' || { echo "node may run sudo"; exit 1; }
 k=/home/node/.ssh/authorized_keys
-cmp -s "$k" /root/.ssh/authorized_keys || { echo "node's keys are not root's"; exit 1; }
+b="$(sed -n '/^# BEGIN vps-apps: root keys$/,/^# END vps-apps: root keys$/p' "$k" | grep -vE '^[[:space:]]*(#|$)')"; r="$(grep -vE '^[[:space:]]*(#|$)' /root/.ssh/authorized_keys)"; { [ -n "$r" ] && [ "$b" = "$r" ]; } || { echo "node's managed block is not root's keys"; exit 1; }
 [ "$(stat -c '%a %U' "$k")" = "600 node" ] || { echo "node's keys are $(stat -c '%a %U' "$k")"; exit 1; }
 # Everything in node's home is node's: root wrote nothing there itself.
 o="$(find /home/node -xdev ! -user node -printf '%p ' 2>/dev/null)"
@@ -3665,7 +3665,7 @@ h="$(stat -c '%u %a' /home/python)"
 [ "${h%% *}" = "$uid" ] && [ ! -L /home/python ] && (((8#${h#* } & 8#022) == 0)) || { echo "/home/python is $h, not python's own"; exit 1; }
 LC_ALL=C sudo -n -l -U python 2>&1 | grep -q 'is not allowed to run sudo' || { echo "python may run sudo"; exit 1; }
 k=/home/python/.ssh/authorized_keys
-cmp -s "$k" /root/.ssh/authorized_keys || { echo "python's keys are not root's"; exit 1; }
+b="$(sed -n '/^# BEGIN vps-apps: root keys$/,/^# END vps-apps: root keys$/p' "$k" | grep -vE '^[[:space:]]*(#|$)')"; r="$(grep -vE '^[[:space:]]*(#|$)' /root/.ssh/authorized_keys)"; { [ -n "$r" ] && [ "$b" = "$r" ]; } || { echo "python's managed block is not root's keys"; exit 1; }
 [ "$(stat -c '%a %U' "$k")" = "600 python" ] || { echo "python's keys are $(stat -c '%a %U' "$k")"; exit 1; }
 # Everything in python's home is python's: root wrote nothing there itself.
 o="$(find /home/python -xdev ! -user python -printf '%p ' 2>/dev/null)"
