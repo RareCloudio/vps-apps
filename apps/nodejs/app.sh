@@ -519,7 +519,7 @@ app_update_host() {
   nodejs_write_logrotate || return 1
   nodejs_write_profile || return 1
   systemctl daemon-reload || return 1
-  host_user_keys_setup node || echo "rc update: root's SSH keys were not synced to node (see above); the update goes on" >&2
+  host_user_keys_setup node bounded || echo "rc update: root's SSH keys were not synced to node (see above); the update goes on" >&2
   host_app_install_units || return 1
   host_app_sync
 }

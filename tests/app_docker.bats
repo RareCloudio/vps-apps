@@ -156,7 +156,8 @@ run_driver() {
 # --- the first-boot automatic upgrades, paused while the install runs ---------------------------
 
 # A systemctl that logs into the steps' log with the status at that moment, so the order shows.
-SYSTEMCTL_LOGS='systemctl() { echo "systemctl $* status=$(cat "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/app-status" 2>/dev/null)" >>"'"$BATS_TEST_TMPDIR"'/calls"; }'
+# is-enabled answers "enabled", as on a fresh server, and is not logged.
+SYSTEMCTL_LOGS='systemctl() { [ "$1" != is-enabled ] || { echo enabled; return 0; }; echo "systemctl $* status=$(cat "$VPS_APPS_ROOT/var/lib/vps-apps/public/.well-known/app-status" 2>/dev/null)" >>"'"$BATS_TEST_TMPDIR"'/calls"; }'
 
 @test "the automatic upgrades are paused before the first step and resumed, with one upgrade run, once the app is ready" {
   run_driver EXTRA="$SYSTEMCTL_LOGS"

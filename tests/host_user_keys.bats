@@ -20,9 +20,14 @@ setup() {
   mkdir -p "$BIN"
   # runuser logs its argv and runs the command as the test's own user: what node would do in its
   # home. setsid logs its argv and runs the command after -w.
+  # With $STUB_TMP/next_root_keys, root's file is replaced by it while the first sync runs (after the
+  # sync opened the old one); with $STUB_TMP/always_change, a key is added to root's file during every
+  # sync.
   cat >"$BIN/runuser" <<SH
 #!/usr/bin/env bash
 printf 'runuser %s\n' "\$*" >>"$CALLS"
+if [ -f "$STUB_TMP/next_root_keys" ]; then mv "$STUB_TMP/next_root_keys" "$VPS_APPS_ROOT/root/.ssh/authorized_keys"; fi
+if [ -f "$STUB_TMP/always_change" ]; then echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI\$RANDOM\$RANDOM more@keys" >>"$VPS_APPS_ROOT/root/.ssh/authorized_keys"; fi
 while [ "\$#" -gt 0 ] && [ "\$1" != -- ]; do shift; done
 shift
 exec "\$@"
@@ -32,6 +37,12 @@ SH
 printf 'setsid %s\n' "\$*" >>"$CALLS"
 [ "\$1" != -w ] || shift
 exec "\$@"
+SH
+  # timeout logs its argv, then runs the real one.
+  cat >"$BIN/timeout" <<SH
+#!/usr/bin/env bash
+printf 'timeout %s\n' "\$*" >>"$CALLS"
+exec /usr/bin/timeout "\$@"
 SH
   cat >"$BIN/chown" <<SH
 #!/usr/bin/env bash
@@ -179,6 +190,9 @@ block_of() { sed -n "/^$BEGIN\$/,/^$END\$/p" "$1" | sed '1d;$d' | grep -v '^#' |
   done
 }
 
+# section_of <file> <section>: the lines of one [section] of a unit file.
+section_of() { awk -v s="[$2]" '/^\[/ { on = ($0 == s); next } on && NF' "$1"; }
+
 @test "the units: a path unit on root's authorized_keys starts a oneshot that syncs the user's block" {
   host_user_keys_units node
   local d
@@ -192,6 +206,118 @@ block_of() { sed -n "/^$BEGIN\$/,/^$END\$/p" "$1" | sed '1d;$d' | grep -v '^#' |
   [ "$(stat -c %a "$d/vps-apps-node-keys.service")" = 644 ]
   grep -qxF 'daemon-reload' "$BATS_TEST_TMPDIR/systemctl.log"
   grep -qxF 'enable --now vps-apps-node-keys.path' "$BATS_TEST_TMPDIR/systemctl.log"
+}
+
+@test "a burst of key changes never stops the units: no start limit on either" {
+  # systemd's default (5 starts in 10 seconds) would fail the service on a burst of writes, and the
+  # path unit with it, for good.
+  host_user_keys_units node
+  local d
+  d="$(p /etc/systemd/system)"
+  section_of "$d/vps-apps-node-keys.service" Unit | grep -qxF 'StartLimitIntervalSec=0'
+  section_of "$d/vps-apps-node-keys.path" Unit | grep -qxF 'StartLimitIntervalSec=0'
+}
+
+@test "the sync also runs at boot, for a change made while the server was off, and never runs past 60 seconds" {
+  host_user_keys_units node
+  local d
+  d="$(p /etc/systemd/system)"
+  section_of "$d/vps-apps-node-keys.service" Install | grep -qxF 'WantedBy=multi-user.target'
+  section_of "$d/vps-apps-node-keys.service" Service | grep -qxF 'TimeoutStartSec=60'
+  grep -qxF 'enable vps-apps-node-keys.service' "$BATS_TEST_TMPDIR/systemctl.log"
+}
+
+@test "a change to root's keys while a sync runs is synced too, before the sync ends" {
+  root_keys "$A"
+  printf '%s\n' "$A" "$B" >"$STUB_TMP/next_root_keys"
+  host_user_sync_keys node
+  [ "$(block_of "$KEYS")" = "$(printf '%s\n%s' "$A" "$B")" ]
+  [ "$(grep -c '^runuser ' "$CALLS")" = 2 ]
+}
+
+@test "a sync with nothing changing under it runs once" {
+  root_keys "$A"
+  host_user_sync_keys node
+  [ "$(grep -c '^runuser ' "$CALLS")" = 1 ]
+}
+
+@test "root's keys that never stop changing end the sync after three runs, which says so" {
+  root_keys "$A"
+  : >"$STUB_TMP/always_change"
+  run host_user_sync_keys node
+  [ "$status" -eq 0 ]
+  [ "$(grep -c '^runuser ' "$CALLS")" = 3 ]
+  grep -q "root's SSH keys changed during each of 3 syncs for node" "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "two syncs never overlap: a second one waits for the lock, and gives up without writing" {
+  root_keys "$A"
+  local lock
+  lock="$(p /run/vps-apps/keys-node.lock)"
+  mkdir -p "$(dirname "$lock")"
+  : >"$lock"
+  flock "$lock" sleep 3 &
+  sleep 0.5
+  VA_KEYS_LOCK_WAIT=1 run host_user_sync_keys node
+  wait
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"another sync of node's SSH keys"* ]]
+  [ ! -e "$KEYS" ]
+  # Free again: the sync runs.
+  host_user_sync_keys node
+  [ "$(block_of "$KEYS")" = "$A" ]
+}
+
+@test "the block's own comment says it is rewritten from root's keys, and what a missing END line costs" {
+  root_keys "$A"
+  host_user_sync_keys node
+  grep -qF "rewritten from /root/.ssh/authorized_keys" "$KEYS"
+  grep -qF "without the END line below, every line after this one is dropped" "$KEYS"
+}
+
+@test "an authorized_keys node cannot read (another user's file) is reported in plain words" {
+  [ "$(id -u)" != 0 ] || skip "root reads every file"
+  root_keys "$A"
+  mkdir -p "$HOME_DIR/.ssh"
+  printf '%s\n' "$MINE" >"$KEYS"
+  chmod 0000 "$KEYS"
+  run host_user_sync_keys node
+  chmod 0600 "$KEYS"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"~node/.ssh/authorized_keys cannot be read by node"* ]]
+  [[ "$output" != *awk* ]]
+  [ "$(cat "$KEYS")" = "$MINE" ]
+}
+
+@test "the rc update sync (bounded) runs the sync unit's program under a 60 second timeout" {
+  root_keys "$A"
+  getent() { [ "$1 $2" = "passwd node" ] && echo 'node:x:998:998::/home/node:/bin/bash'; }
+  export -f getent
+  host_user_keys_setup node bounded
+  grep -qE "^timeout 60 bash [^ ]*/lib/host-user\.sh sync-keys node$" "$CALLS"
+  [ "$(block_of "$KEYS")" = "$A" ]
+}
+
+@test "a masked path unit is the opt-out: no unit is written over the mask and no key is synced" {
+  root_keys "$A"
+  local d
+  d="$(p /etc/systemd/system)"
+  mkdir -p "$d"
+  ln -s /dev/null "$d/vps-apps-node-keys.path"
+  printf 'masked\n' >"$STUB_TMP/systemctl_is-enabled"
+  run host_user_keys_setup node
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"vps-apps-node-keys.path is masked"* ]]
+  [ "$(readlink "$d/vps-apps-node-keys.path")" = /dev/null ]
+  [ ! -e "$d/vps-apps-node-keys.service" ]
+  [ ! -e "$KEYS" ]
+  refute_grep -q '^enable' "$BATS_TEST_TMPDIR/systemctl.log"
+  # The boot run of a service enabled before the mask syncs nothing either.
+  getent() { [ "$1 $2" = "passwd node" ] && echo 'node:x:998:998::/home/node:/bin/bash'; }
+  export -f getent
+  run bash "$ROOT_DIR/lib/host-user.sh" sync-keys node
+  [ "$status" -eq 0 ]
+  [ ! -e "$KEYS" ]
 }
 
 @test "the units are written for a plain user name only" {

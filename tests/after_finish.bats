@@ -121,6 +121,7 @@ PAUSED=/var/lib/vps-apps/apt-paused
 @test "the hook resumes the automatic upgrades an installer killed mid-run left paused, with one upgrade run" {
   mkdir -p "$VPS_APPS_ROOT/var/lib/vps-apps"
   : >"$VPS_APPS_ROOT$PAUSED"
+  printf 'enabled\n' >"$STUB_TMP/systemctl_is-enabled"
   run run_hook_stubs failed:timeout
   [ "$status" -eq 0 ]
   grep -qxF 'start --no-block apt-daily.timer' "$STUB_TMP/systemctl.log"

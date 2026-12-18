@@ -101,7 +101,9 @@ host_user_safe() {
 # lines. The block holds exactly root's keys (the lines of root's file that are neither blank nor a
 # comment); every line outside it is the customer's own and is kept as it is. A key removed from root
 # leaves the block. The block is synced at install and by rc update (host_user_keys_setup, from the
-# app's hooks), and by a path unit each time /root/.ssh/authorized_keys changes.
+# app's hooks), by a path unit each time /root/.ssh/authorized_keys changes, and at boot, for a change
+# made while the server was off. Masking vps-apps-<user>-keys.path turns it off: nothing then writes
+# the units again or syncs the block, at boot included.
 HOST_USER_KEYS_BEGIN='# BEGIN vps-apps: root keys'
 HOST_USER_KEYS_END='# END vps-apps: root keys'
 
@@ -126,7 +128,7 @@ BEGIN {
 { lines[m++] = $0 }
 function block(i) {
   print b
-  print "# Kept equal to /root/.ssh/authorized_keys by vps-apps. Add your own keys outside this block."
+  print "# vps-apps keeps this block equal to root's keys: it is rewritten from /root/.ssh/authorized_keys on every change. Add your own keys outside it; without the END line below, every line after this one is dropped."
   for (i = 0; i < n; i++) print keys[i]
   print e
 }
@@ -147,34 +149,71 @@ END {
 AWK
 )"
 
-# host_user_sync_keys <user>: the block of ~<user>/.ssh/authorized_keys made equal to root's keys.
-# The user rewrites its own file, from root's file on its input (nothing when root has none): a temp
-# file in its .ssh (umask 077: .ssh 0700, the file 0600) moved over the old one, and only when
-# something changed. A link at .ssh or at the file is refused. With no key for root and no file for
-# the user, nothing is made.
-host_user_sync_keys() {
+# host_user_sync_keys_once <user>: the block of ~<user>/.ssh/authorized_keys made equal to root's
+# keys, once. The user rewrites its own file, from root's file on its input (nothing when root has
+# none): a temp file in its .ssh (umask 077: .ssh 0700, the file 0600) moved over the old one, and
+# only when something changed. A link at .ssh or at the file is refused, and so, in plain words, is a
+# file or a .ssh the user cannot read or write (one root or another user owns). With no key for root
+# and no file for the user, nothing is made.
+host_user_sync_keys_once() {
   local src=/dev/null
   [ ! -f "$(p /root/.ssh/authorized_keys)" ] || src="$(p /root/.ssh/authorized_keys)"
   # shellcheck disable=SC2016 # expanded by the user's shell
   host_user_as "$1" /bin/sh -c 'umask 077; cd "$1" || exit 1; k=.ssh/authorized_keys
     if [ -L .ssh ] || [ -L "$k" ]; then echo "~$2/.ssh or its authorized_keys is a link, the SSH keys are not synced" >&2; exit 1; fi
+    if [ -e "$k" ] && [ ! -f "$k" ]; then echo "~$2/.ssh/authorized_keys is not a file, the SSH keys are not synced" >&2; exit 1; fi
+    if [ -e "$k" ] && [ ! -r "$k" ]; then echo "~$2/.ssh/authorized_keys cannot be read by $2 (another user, root perhaps, owns it): root'"'"'s SSH keys are not synced until it is $2'"'"'s again (chown $2: ~$2/.ssh/authorized_keys)" >&2; exit 1; fi
+    if [ -d .ssh ] && { [ ! -w .ssh ] || [ ! -x .ssh ]; }; then echo "~$2/.ssh cannot be written by $2 (another user, root perhaps, owns it): root'"'"'s SSH keys are not synced until it is $2'"'"'s again (chown $2: ~$2/.ssh)" >&2; exit 1; fi
     keys="$(cat)" || exit 1
     if [ ! -e "$k" ] && ! printf "%s\n" "$keys" | grep -qv -e "^[[:space:]]*\$" -e "^[[:space:]]*#"; then exit 0; fi
     mkdir -p .ssh && chmod 0700 .ssh || exit 1
-    if [ -e "$k" ] && [ ! -f "$k" ]; then echo "~$2/.ssh/authorized_keys is not a file, the SSH keys are not synced" >&2; exit 1; fi
     cur=/dev/null; [ ! -e "$k" ] || cur="$k"
     t="$(mktemp .ssh/.authorized_keys.XXXXXX)" || exit 1
     if KEYS="$keys" awk -v b="$3" -v e="$4" "$5" "$cur" >"$t" && chmod 0600 "$t"; then
       if [ "$cur" = "$k" ] && cmp -s "$t" "$k" && [ "$(stat -c %a "$k")" = 600 ]; then rm -f "$t"; exit 0; fi
       if mv -fT "$t" "$k"; then exit 0; fi
     fi
-    rm -f "$t"; exit 1' sh "$(p "/home/$1")" "$1" "$HOST_USER_KEYS_BEGIN" "$HOST_USER_KEYS_END" "$HOST_USER_KEYS_AWK" <"$src"
+    rm -f "$t"; exit 1' sh "$(p "/home/$1")" "$1" "$HOST_USER_KEYS_BEGIN" "$HOST_USER_KEYS_END" "$HOST_USER_KEYS_AWK" <"$src" 8<&-
+}
+
+# host_user_keys_sum: a checksum of root's authorized_keys as it is now (the same for none and empty).
+host_user_keys_sum() {
+  { cat "$(p /root/.ssh/authorized_keys)" 2>/dev/null || true; } | sha256sum
+}
+
+# host_user_sync_keys <user>: the block synced (host_user_sync_keys_once) under a lock root holds in
+# /run, so the path unit's run and rc update's never overlap: a second one waits up to
+# VA_KEYS_LOCK_WAIT seconds (60) and fails without writing. When root's keys changed while a sync
+# ran (a checksum taken before it, compared after), it runs again, three times at most: the path unit
+# is started again by such a change anyway, so a sync never chases a file that keeps changing.
+host_user_sync_keys() {
+  local lock
+  lock="$(p "/run/vps-apps/keys-$1.lock")"
+  if ! { mkdir -p "$(dirname "$lock")" && : >>"$lock"; }; then
+    echo "host user: cannot make the lock $lock, $1's SSH keys are not synced" >&2
+    return 1
+  fi
+  (
+    local before
+    if ! flock -w "${VA_KEYS_LOCK_WAIT:-60}" 8; then
+      echo "host user: another sync of $1's SSH keys still runs after ${VA_KEYS_LOCK_WAIT:-60} seconds, this one is skipped" >&2
+      exit 1
+    fi
+    for _ in 1 2 3; do
+      before="$(host_user_keys_sum)"
+      host_user_sync_keys_once "$1" || exit 1
+      [ "$(host_user_keys_sum)" != "$before" ] || exit 0
+    done
+    log "host user: root's SSH keys changed during each of 3 syncs for $1; the next change syncs them again"
+  ) 8<"$lock"
 }
 
 # host_user_keys_units <user>: the path unit that starts the sync each time root's authorized_keys
 # changes (PathChanged: written and closed, or replaced), and the oneshot it starts, which runs this
-# file as a program from the current code. The path unit is enabled and started. Only a plain user
-# name makes units.
+# file as a program from the current code, at most 60 seconds. The oneshot also runs at boot (for a
+# change made while the server was off). Neither has a start limit: a burst of key changes must not
+# stop them for good, as systemd's default (5 starts in 10 seconds) would. The path unit is enabled
+# and started, the oneshot enabled. Only a plain user name makes units.
 host_user_keys_units() {
   local user="$1" dir
   if ! [[ "$user" =~ ^[a-z][a-z0-9_-]{0,31}$ ]]; then
@@ -185,18 +224,25 @@ host_user_keys_units() {
   mkdir -p "$dir" || return 1
   write_atomic "$dir/vps-apps-$user-keys.service" 0644 <<EOF || return 1
 # Managed by vps-apps: root's SSH keys copied into the block kept for them in
-# ~$user/.ssh/authorized_keys, so $user logs in with root's keys (lib/host-user.sh).
+# ~$user/.ssh/authorized_keys, so $user logs in with root's keys (lib/host-user.sh). Started by
+# vps-apps-$user-keys.path when root's keys change, and at boot.
 [Unit]
 Description=vps-apps: root's SSH keys for the user $user
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+TimeoutStartSec=60
 ExecStart=/bin/bash /opt/vps-apps/current/lib/host-user.sh sync-keys $user
+
+[Install]
+WantedBy=multi-user.target
 EOF
   write_atomic "$dir/vps-apps-$user-keys.path" 0644 <<EOF || return 1
 # Managed by vps-apps: starts vps-apps-$user-keys.service each time root's SSH keys change.
 [Unit]
 Description=vps-apps: follow root's SSH keys for the user $user
+StartLimitIntervalSec=0
 
 [Path]
 PathChanged=/root/.ssh/authorized_keys
@@ -206,13 +252,30 @@ Unit=vps-apps-$user-keys.service
 WantedBy=paths.target
 EOF
   systemctl daemon-reload || return 1
+  systemctl enable "vps-apps-$user-keys.service" || return 1
   systemctl enable --now "vps-apps-$user-keys.path"
 }
 
-# host_user_keys_setup <user>: the key units, then the block synced now (install and rc update).
+# The path of this file, for the bounded sync below.
+HOST_USER_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/host-user.sh"
+
+# host_user_keys_setup <user> [bounded]: the key units, then the block synced now (install, and rc
+# update with "bounded": the sync unit's program under a 60 second timeout, so rc update never hangs
+# on it). When the owner masked vps-apps-<user>-keys.path, the opt-out, nothing is written (a unit
+# written over the mask would undo it) and nothing is synced.
 host_user_keys_setup() {
+  case "$(systemctl is-enabled "vps-apps-$1-keys.path" 2>/dev/null || true)" in
+    masked | masked-runtime)
+      echo "vps-apps-$1-keys.path is masked: root's SSH keys are not synced to $1"
+      return 0
+      ;;
+  esac
   host_user_keys_units "$1" || return 1
-  host_user_sync_keys "$1"
+  if [ "${2:-}" = bounded ]; then
+    timeout 60 bash "$HOST_USER_LIB" sync-keys "$1"
+  else
+    host_user_sync_keys "$1"
+  fi
 }
 
 # host_user_write_once <user> <name> <mode>: what is on the input, as ~<user>/<name> with that mode,
@@ -244,8 +307,9 @@ host_user_write_tree() {
   [ "${rc[0]}" -eq 0 ] && [ "${rc[1]}" -eq 0 ]
 }
 
-# Run as a program (vps-apps-<user>-keys.service): the user's block synced with root's keys, for the
-# users the host apps make only, and only one that exists.
+# Run as a program (vps-apps-<user>-keys.service, and rc update's bounded sync): the user's block
+# synced with root's keys, for the users the host apps make only, and only one that exists. Nothing
+# when the owner masked vps-apps-<user>-keys.path (the opt-out; the boot run still starts).
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -o pipefail
   VA_HOST_USER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -257,6 +321,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       echo "usage: host-user.sh sync-keys <node|python>" >&2
       exit 2
       ;;
+  esac
+  case "$(systemctl is-enabled "vps-apps-$2-keys.path" 2>/dev/null || true)" in
+    masked | masked-runtime) exit 0 ;;
   esac
   if [ -z "$(getent passwd "$2")" ]; then
     echo "host user: there is no user $2" >&2

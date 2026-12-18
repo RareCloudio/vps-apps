@@ -484,6 +484,8 @@ real_tool() {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
   app_update_host
   [ -f "$(p /etc/systemd/system/vps-apps-python-keys.path)" ]
+  # rc update runs the sync bounded (60 seconds), as the unit does.
+  grep -qxF '  host_user_keys_setup python bounded ||' <(sed -n '/^app_update_host()/,/^}/p' "$APP_DIR/app.sh" | sed 's/ echo .*$//')
   grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"
   refute_grep -q 'customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
 }

@@ -11,6 +11,9 @@ setup() {
   CALLS="$BATS_TEST_TMPDIR/calls.log"
   : >"$CALLS"
   mkdir -p "$(p /proc)" "$(p /etc)"
+  # systemctl is-enabled answers "enabled" for every unit, as on a fresh server, unless a test says
+  # otherwise.
+  printf 'enabled\n' >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
 }
 
 meminfo() { printf 'MemTotal:       %s kB\n' "$1" >"$(p /proc/meminfo)"; }
@@ -122,9 +125,23 @@ PAUSED=/var/lib/vps-apps/apt-paused
   [ ! -e "$(p "$PAUSED")" ]
 }
 
+@test "resuming skips a unit that cannot start (masked for this boot, not found, or no answer), so the marker never sticks" {
+  local state
+  for state in masked-runtime not-found ''; do
+    apt_pause_auto_upgrades
+    : >"$BATS_TEST_TMPDIR/systemctl.log"
+    printf '%s\n' "$state" >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+    [ -n "$state" ] || : >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+    apt_resume_auto_upgrades upgrade
+    refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+    [ ! -e "$(p "$PAUSED")" ] || { echo "marker kept for is-enabled '$state'"; return 1; }
+  done
+}
+
 @test "a unit that does not start again keeps the marker, so the after-finish step tries again" {
   apt_pause_auto_upgrades
   systemctl() {
+    [ "$1" != is-enabled ] || { echo enabled; return 0; }
     printf '%s\n' "$*" >>"$BATS_TEST_TMPDIR/systemctl.log"
     [ "$*" != 'start --no-block apt-daily-upgrade.timer' ]
   }

@@ -14,10 +14,10 @@
 # Then the temporary files an app hook keeps a password (.admin-pw.*) or a logged-in session (.jar.*)
 # in, in its data dir, are removed: a hook removes its own, but not when it was killed.
 #
-# Then the first-boot automatic upgrades start again, with one upgrade run, when the installer paused
-# them and could not resume them itself (killed past its timeout): lib/apt.sh. When nothing is
-# paused, nothing is started. No more installs follow on this server, so the run is started in every
-# case.
+# Then the first-boot automatic upgrades start again when the installer paused them and could not
+# resume them itself (killed past its timeout): lib/apt.sh. When nothing is paused, nothing is
+# started. No more installs follow on this server, so the upgrade run is started whether the install
+# ended ready or failed, unless apt-daily-upgrade.timer is disabled or masked.
 #
 # Then, on a server whose bootstrap came from a recipe rendered before the status file got its
 # current name, the status moves to that name (status_migrate in lib/steps.sh), now that the

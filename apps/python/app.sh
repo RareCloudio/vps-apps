@@ -397,7 +397,7 @@ app_update_host() {
     echo "app.service has new settings: restarting your app on them"
     systemctl try-restart app.service || return 1
   fi
-  host_user_keys_setup python || echo "rc update: root's SSH keys were not synced to python (see above); the update goes on" >&2
+  host_user_keys_setup python bounded || echo "rc update: root's SSH keys were not synced to python (see above); the update goes on" >&2
   host_app_install_units || return 1
   host_app_sync
 }
