@@ -546,30 +546,57 @@ SH
   [ "$status" -ne 0 ]
 }
 
-@test "root's SSH keys are copied to node as a file of its own, 0600, owned by node" {
+@test "root's SSH keys reach node in the block of its own file, 0600, written by node" {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   app_prepare
   local keys="$HOME_DIR/.ssh/authorized_keys"
   [ -f "$keys" ] && [ ! -L "$keys" ]
-  cmp "$keys" "$(p /root/.ssh/authorized_keys)"
+  [ "$(sed -n '/^# BEGIN vps-apps: root keys$/,/^# END vps-apps: root keys$/p' "$keys" | grep -v '^#')" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop' ]
   [ "$(stat -c %a "$keys")" = 600 ]
   [ "$(stat -c %a "$HOME_DIR/.ssh")" = 700 ]
-  # node writes its own copy, fed on its input; root changes no owner in node's home.
+  # node writes its own file, fed root's keys on its input; root changes no owner in node's home.
   grep -qE '^runuser -u node -- env -i .* /bin/sh -c .*authorized_keys' "$CALLS"
   refute_grep -q '^chown' "$CALLS"
-  # A copy: root's file changing later does not change node's.
-  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
-  refute_grep -q 'other@host' "$keys"
 }
 
-@test "the copy keeps keys node already has, and nothing is made when root has no keys" {
+@test "a key added to root later reaches node: a path unit on root's file runs the sync, installed with the app" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  app_prepare
+  local d
+  d="$(p /usr/local/lib/systemd/system)"
+  grep -qxF 'PathChanged=/root/.ssh/authorized_keys' "$d/vps-apps-node-keys.path"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/lib/host-user.sh sync-keys node' "$d/vps-apps-node-keys.service"
+  grep -qxF 'systemctl enable --now vps-apps-node-keys.path' "$CALLS"
+  # What the unit runs when root's file changes.
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
+  host_user_sync_keys node
+  grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"
+  refute_grep -q 'customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
+}
+
+@test "node's own keys are kept beside the block, and nothing is made when root has no keys" {
   app_prepare
   [ ! -e "$HOME_DIR/.ssh/authorized_keys" ]
   mkdir -p "$HOME_DIR/.ssh"
   printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci\n' >"$HOME_DIR/.ssh/authorized_keys"
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   app_prepare
-  [ "$(cat "$HOME_DIR/.ssh/authorized_keys")" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci' ]
+  [ "$(head -n 1 "$HOME_DIR/.ssh/authorized_keys")" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci' ]
+  grep -qxF 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
+}
+
+@test "rc update writes the key units again and syncs node's block with root's keys" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  installed
+  app_expose
+  rm "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.path)"
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
+  app_update_host
+  [ -f "$(p /usr/local/lib/systemd/system/vps-apps-node-keys.path)" ]
+  # rc update runs the sync bounded (60 seconds), as the unit does.
+  grep -qxF '  host_user_keys_setup node bounded ||' <(sed -n '/^app_update_host()/,/^}/p' "$APP_DIR/app.sh" | sed 's/ echo .*$//')
+  grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"
+  refute_grep -q 'customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
 }
 
 @test "the keys are not copied through a link node's home holds" {

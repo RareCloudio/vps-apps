@@ -14,6 +14,8 @@ VA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$VA_ROOT/lib/steps.sh"
 # shellcheck source=lib/needrestart.sh
 . "$VA_ROOT/lib/needrestart.sh"
+# shellcheck source=lib/apt.sh
+. "$VA_ROOT/lib/apt.sh"
 
 usage_error() {
   echo "install.sh: $1" >&2
@@ -126,15 +128,15 @@ record_install() {
 
 # prepare_password: the password as the apps read it, in a copy without the one trailing newline an
 # editor or `echo` adds, mode 0600 in the state dir. VA_PASSWORD_FILE then names the copy. It is
-# shredded when install.sh exits, and by the bootstrap when it finishes (in case install.sh was
-# killed). The given file itself is left as it is.
+# shredded when install.sh exits (on_exit), and by the bootstrap when it finishes (in case install.sh
+# was killed). The given file itself is left as it is.
 VA_PASSWORD_COPY=""
 prepare_password() {
   local copy last
   copy="$(p /var/lib/vps-apps/.admin-password)"
   mkdir -p "$(dirname "$copy")"
   VA_PASSWORD_COPY="$copy"
-  trap remove_password_copy EXIT
+  trap on_exit EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
   rm -f "$copy"
@@ -150,6 +152,14 @@ prepare_password() {
     cat "$VA_PASSWORD_FILE" >"$copy"
   fi
   VA_PASSWORD_FILE="$copy"
+}
+
+# on_exit: whatever ends install.sh (success, a failed step, a SIGTERM from the bootstrap's timeout),
+# the password copy goes, and the automatic upgrades it paused run again (lib/apt.sh); after a ready
+# install they were resumed already, so this changes nothing then.
+on_exit() {
+  remove_password_copy
+  apt_resume_auto_upgrades || true
 }
 
 remove_password_copy() {
@@ -267,6 +277,9 @@ main() {
   # base_proxy and the app read these.
   export VA_HOST VA_IP VA_ADMIN_EMAIL
   load_code
+  # Before the first step that runs apt: the first-boot automatic upgrades wait until the install
+  # ends (lib/apt.sh), so the app is ready in minutes. on_exit resumes them on any way out.
+  apt_pause_auto_upgrades
 
   # run_step stays a plain command (errexit must apply to it), so a failed step ends the install.
   for s in "${VA_STEPS[@]}"; do
@@ -274,6 +287,9 @@ main() {
   done
   wait_until_ready
   set_status ready
+  # The app is ready: the automatic upgrades run again, with one upgrade run now for the security
+  # updates the image lacks. A failure is logged, and the after-finish step tries again.
+  apt_resume_auto_upgrades upgrade || log "install.sh: the automatic upgrades did not all start again"
   log "install.sh: ready"
 }
 

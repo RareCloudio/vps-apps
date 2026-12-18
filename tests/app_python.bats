@@ -426,28 +426,68 @@ real_tool() {
   [ "$status" -ne 0 ]
 }
 
-@test "root's SSH keys are copied to python as a file of its own, 0600, written by python" {
+@test "root's SSH keys reach python in the block of its own file, 0600, written by python" {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   app_prepare
   local keys="$HOME_DIR/.ssh/authorized_keys"
   [ -f "$keys" ] && [ ! -L "$keys" ]
-  cmp "$keys" "$(p /root/.ssh/authorized_keys)"
+  [ "$(sed -n '/^# BEGIN vps-apps: root keys$/,/^# END vps-apps: root keys$/p' "$keys" | grep -v '^#')" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop' ]
   [ "$(stat -c %a "$keys")" = 600 ]
   [ "$(stat -c %a "$HOME_DIR/.ssh")" = 700 ]
   grep -qE '^runuser -u python -- env -i .* /bin/sh -c .*authorized_keys' "$CALLS"
   refute_grep -q '^chown' "$CALLS"
-  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
-  refute_grep -q 'other@host' "$keys"
 }
 
-@test "the copy keeps keys python already has, and nothing is made when root has no keys" {
+@test "a key added to root later reaches python: a path unit on root's file runs the sync, installed with the app" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  app_prepare
+  local d
+  d="$(p /usr/local/lib/systemd/system)"
+  grep -qxF 'PathChanged=/root/.ssh/authorized_keys' "$d/vps-apps-python-keys.path"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/lib/host-user.sh sync-keys python' "$d/vps-apps-python-keys.service"
+  grep -qxF 'systemctl enable --now vps-apps-python-keys.path' "$CALLS"
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
+  host_user_sync_keys python
+  grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"
+  refute_grep -q 'customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
+}
+
+@test "python's own keys are kept beside the block, and nothing is made when root has no keys" {
   app_prepare
   [ ! -e "$HOME_DIR/.ssh/authorized_keys" ]
   mkdir -p "$HOME_DIR/.ssh"
   printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci\n' >"$HOME_DIR/.ssh/authorized_keys"
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   app_prepare
-  [ "$(cat "$HOME_DIR/.ssh/authorized_keys")" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci' ]
+  [ "$(head -n 1 "$HOME_DIR/.ssh/authorized_keys")" = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMine deploy@ci' ]
+  grep -qxF 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
+}
+
+@test "a key sync that fails in rc update is reported and does not stop the update" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  installed
+  app_expose
+  rm -rf "$HOME_DIR/.ssh"
+  mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+  ln -s "$BATS_TEST_TMPDIR/elsewhere" "$HOME_DIR/.ssh"
+  run app_update_host
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"root's SSH keys were not synced to python"* ]]
+  [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ]
+}
+
+@test "rc update writes the key units again and syncs python's block with root's keys" {
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
+  installed
+  app_expose
+  rm "$(p /usr/local/lib/systemd/system/vps-apps-python-keys.path)"
+  root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOther other@host'
+  app_update_host
+  [ -f "$(p /usr/local/lib/systemd/system/vps-apps-python-keys.path)" ]
+  # rc update runs the sync bounded (60 seconds), as the unit does.
+  grep -qxF '  host_user_keys_setup python bounded ||' <(sed -n '/^app_update_host()/,/^}/p' "$APP_DIR/app.sh" | sed 's/ echo .*$//')
+  grep -q 'other@host' "$HOME_DIR/.ssh/authorized_keys"
+  refute_grep -q 'customer@laptop' "$HOME_DIR/.ssh/authorized_keys"
 }
 
 # --- the starter app and start.sh ---------------------------------------------------------------

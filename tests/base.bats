@@ -11,6 +11,9 @@ setup() {
   CALLS="$BATS_TEST_TMPDIR/calls.log"
   : >"$CALLS"
   mkdir -p "$(p /proc)" "$(p /etc)"
+  # systemctl is-enabled answers "enabled" for every unit, as on a fresh server, unless a test says
+  # otherwise.
+  printf 'enabled\n' >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
 }
 
 meminfo() { printf 'MemTotal:       %s kB\n' "$1" >"$(p /proc/meminfo)"; }
@@ -28,8 +31,139 @@ meminfo() { printf 'MemTotal:       %s kB\n' "$1" >"$(p /proc/meminfo)"; }
   echo 2 >"$BATS_TEST_TMPDIR/fuser_held"
   VA_APT_LOCK_INTERVAL=0 apt_safe install foo
   [ "$(wc -l <"$BATS_TEST_TMPDIR/fuser.log")" -eq 3 ]
-  [ "$(sed -n 1p "$BATS_TEST_TMPDIR/fuser.log")" = "$(p /var/lib/dpkg/lock-frontend) $(p /var/lib/dpkg/lock)" ]
+  [ "$(sed -n 1p "$BATS_TEST_TMPDIR/fuser.log")" = "$(p /var/lib/dpkg/lock-frontend) $(p /var/lib/dpkg/lock) $(p /var/lib/apt/lists/lock) $(p /var/cache/apt/archives/lock)" ]
   [ "$(sed -n 1p "$CALLS")" = "dpkg --configure -a" ]
+}
+
+@test "the lock wait covers apt's lists and archives locks, not only dpkg's" {
+  # An apt-get update of unattended-upgrades or apt-daily holds the lists lock without the dpkg lock.
+  echo 1 >"$BATS_TEST_TMPDIR/fuser_held"
+  VA_APT_LOCK_INTERVAL=0 apt_wait_lock
+  grep -qF "$(p /var/lib/apt/lists/lock)" "$BATS_TEST_TMPDIR/fuser.log"
+  grep -qF "$(p /var/cache/apt/archives/lock)" "$BATS_TEST_TMPDIR/fuser.log"
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/fuser.log")" -eq 2 ]
+}
+
+# --- the first-boot automatic upgrades, paused while the app installs ---------------------------
+
+PAUSED=/var/lib/vps-apps/apt-paused
+
+@test "pausing the automatic upgrades writes the marker first, stops the timers, then asks the services to stop without waiting, then waits for the locks" {
+  # The marker exists before anything is stopped, so a resume always follows.
+  systemctl() {
+    [ -e "$(p "$PAUSED")" ] || echo "no marker yet" >>"$BATS_TEST_TMPDIR/order"
+    printf 'systemctl %s\n' "$*" >>"$BATS_TEST_TMPDIR/order"
+  }
+  fuser() { echo fuser >>"$BATS_TEST_TMPDIR/order"; return 1; }
+  apt_pause_auto_upgrades
+  [ "$(cat "$BATS_TEST_TMPDIR/order")" = "$(printf '%s\n' \
+    'systemctl stop apt-daily.timer apt-daily-upgrade.timer' \
+    'systemctl stop --no-block apt-daily.service apt-daily-upgrade.service unattended-upgrades.service' \
+    fuser)" ]
+  [ -f "$(p "$PAUSED")" ]
+  grep -q 'apt: automatic upgrades paused' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "pausing never kills anything: systemd's own stop, which unattended-upgrades ends between packages" {
+  apt_pause_auto_upgrades
+  refute_grep -qE '^(kill|stop --signal|.*(-9|SIGKILL|KILL))' "$BATS_TEST_TMPDIR/systemctl.log"
+  refute_grep -qE '\b(kill|pkill|killall)\b' <(sed -n '/^apt_pause_auto_upgrades()/,/^}/p' "$BATS_TEST_DIRNAME/../lib/apt.sh" | grep -v '^ *#')
+}
+
+@test "a lock still held after the wait does not fail the pause: the first apt run waits again" {
+  echo forever >"$BATS_TEST_TMPDIR/fuser_held"
+  VA_APT_LOCK_WAIT=1 VA_APT_LOCK_INTERVAL=0.2 run apt_pause_auto_upgrades
+  [ "$status" -eq 0 ]
+  [ -f "$(p "$PAUSED")" ]
+}
+
+@test "without the marker nothing is paused: a resume could not follow" {
+  mkdir -p "$(p /var/lib)"
+  : >"$(p /var/lib/vps-apps)"
+  run apt_pause_auto_upgrades
+  [ "$status" -eq 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/systemctl.log" ]
+}
+
+@test "resuming after ready starts the timers and unattended-upgrades again, then kicks one upgrade run in the background" {
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  apt_resume_auto_upgrades upgrade
+  [ "$(grep -v '^is-enabled ' "$BATS_TEST_TMPDIR/systemctl.log")" = "$(printf '%s\n' \
+    'start --no-block apt-daily.timer' \
+    'start --no-block apt-daily-upgrade.timer' \
+    'start --no-block unattended-upgrades.service' \
+    'start --no-block apt-daily-upgrade.service')" ]
+  [ ! -e "$(p "$PAUSED")" ]
+  grep -q 'apt: automatic upgrades resumed' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "resuming after a failure starts the timers again but kicks no upgrade run" {
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  apt_resume_auto_upgrades
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  refute_grep -qxF 'start --no-block apt-daily-upgrade.service' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -e "$(p "$PAUSED")" ]
+}
+
+@test "resuming does nothing when nothing was paused, so a second resume kicks no second run" {
+  apt_pause_auto_upgrades
+  apt_resume_auto_upgrades upgrade
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  apt_resume_auto_upgrades upgrade
+  [ ! -s "$BATS_TEST_TMPDIR/systemctl.log" ]
+}
+
+@test "resuming leaves a unit the owner disabled or masked alone" {
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  printf 'disabled\n' >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+  apt_resume_auto_upgrades upgrade
+  refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -e "$(p "$PAUSED")" ]
+}
+
+@test "resuming skips a unit that cannot start (masked for this boot, or not found), so the marker never sticks" {
+  local state
+  for state in masked-runtime not-found; do
+    apt_pause_auto_upgrades
+    : >"$BATS_TEST_TMPDIR/systemctl.log"
+    printf '%s\n' "$state" >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+    apt_resume_auto_upgrades upgrade
+    refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+    [ ! -e "$(p "$PAUSED")" ] || { echo "marker kept for is-enabled '$state'"; return 1; }
+  done
+}
+
+@test "an empty is-enabled answer counts as enabled: the units are started again" {
+  # systemd 255 answers not-found for a unit it does not know; an empty answer says nothing, and a
+  # pause must never be left in place on a guess.
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  : >"$BATS_TEST_TMPDIR/systemctl_is-enabled"
+  apt_resume_auto_upgrades upgrade
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block apt-daily-upgrade.service' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -e "$(p "$PAUSED")" ]
+}
+
+@test "a unit that does not start again keeps the marker, so the after-finish step tries again" {
+  apt_pause_auto_upgrades
+  systemctl() {
+    [ "$1" != is-enabled ] || { echo enabled; return 0; }
+    printf '%s\n' "$*" >>"$BATS_TEST_TMPDIR/systemctl.log"
+    [ "$*" != 'start --no-block apt-daily-upgrade.timer' ]
+  }
+  run apt_resume_auto_upgrades upgrade
+  [ "$status" -ne 0 ]
+  [ -f "$(p "$PAUSED")" ]
+  # The others are still started.
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'start --no-block unattended-upgrades.service' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -q 'apt: could not start' "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "a dpkg lock held past the wait fails apt_safe before dpkg runs" {
