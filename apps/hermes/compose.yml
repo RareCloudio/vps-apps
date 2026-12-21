@@ -1,0 +1,119 @@
+# Hermes Agent and its setup page. The images' digests and the page's user come from the .env under
+# /opt/vps-apps-data/hermes (compose reads it through --env-file); the image defaults only keep the
+# file valid on its own. compose.expose.yml adds the proxy labels, to the page only.
+#
+# The agent (app.sh says why each line is there):
+#   - publishes no port, has no proxy label and is on a network of its own, "agent": it only
+#     connects out, to the AI provider and the chat platforms;
+#   - has no Docker socket: the container is the boundary for the commands the agent runs;
+#   - starts as root because the image's init (s6-overlay) must, and runs every Hermes process as
+#     the user hermes (uid 10000). It keeps only the capabilities that init needs to set up the data
+#     volume and drop to hermes, and no process can gain privileges;
+#   - starts through hermesctl.py, which writes the lock-down settings and refuses to start Hermes
+#     when a setting would open it up (hermesctl.py, start);
+#   - keeps its data, settings and secrets in the named volume "data", at /opt/data.
+# The page runs as the host's unprivileged user vps-apps-page, as the runner apps' page does.
+name: vps-apps-hermes
+
+services:
+  hermes:
+    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.8}
+    restart: unless-stopped
+    entrypoint: ["/opt/hermes/.venv/bin/python", "-I", "/opt/vps-apps/hermesctl.py", "start"]
+    command: ["gateway", "run"]
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # No package installs at start or on first use (hermesctl.py, LOCKDOWN, says the same in
+      # config.yaml).
+      HERMES_DISABLE_LAZY_INSTALLS: "1"
+    networks:
+      - agent
+    volumes:
+      - type: volume
+        source: data
+        target: /opt/data
+      - type: bind
+        source: ./hermesctl.py
+        target: /opt/vps-apps/hermesctl.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./rules.py
+        target: /opt/vps-apps/rules.py
+        read_only: true
+        bind:
+          create_host_path: false
+
+  page:
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    pids_limit: 32
+    # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
+    command: ["python3", "-I", "/app/hermes/page.py"]
+    volumes:
+      - type: bind
+        source: ./page.py
+        target: /app/hermes/page.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./rules.py
+        target: /app/hermes/rules.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../_page-common/pagelib.py
+        target: /app/_page-common/pagelib.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vps-apps-hermes/inbox
+        target: /inbox
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /opt/vps-apps-data/hermes/status
+        target: /status
+        read_only: true
+        bind:
+          create_host_path: false
+      # The password check's socket (apps/_page-common/page.sh): the page asks it whether a password is
+      # the server's root password. Connecting needs no write access to the mount.
+      - type: bind
+        source: /run/vps-apps-auth
+        target: /auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+networks:
+  agent: {}
+
+volumes:
+  data: {}

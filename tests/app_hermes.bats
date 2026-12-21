@@ -1,0 +1,873 @@
+#!/usr/bin/env bats
+# The hermes app: Hermes Agent, its setup page (the shared server page, apps/_page-common), the root
+# unit that applies the page's requests, and rc update. The settings code that runs inside the
+# agent's container (hermesctl.py, rules.py) and the page itself are unit-tested in
+# tests/py/test_hermes.py and tests/py/test_hermes_page.py, run at the end of this file.
+load test_helper
+load page_helper
+
+setup() {
+  root_shadow '!'
+  ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  APP_DIR="$ROOT_DIR/apps/hermes"
+  # shellcheck source=../lib/common.sh
+  . "$ROOT_DIR/lib/common.sh"
+  # shellcheck source=../lib/compose.sh
+  . "$ROOT_DIR/lib/compose.sh"
+  # shellcheck source=../lib/images.sh
+  . "$ROOT_DIR/lib/images.sh"
+  # shellcheck source=../lib/steps.sh
+  . "$ROOT_DIR/lib/steps.sh"
+  # shellcheck source=../base/60-proxy.sh
+  . "$ROOT_DIR/base/60-proxy.sh"
+  # shellcheck source=../apps/hermes/app.sh
+  . "$APP_DIR/app.sh"
+  VA_HOST=hermes-ab12cd.example.com
+  export VA_HOST
+  DATA="$(p /opt/vps-apps-data/hermes)"
+  RUN="$(p /run/vps-apps-hermes)"
+  F="$BATS_TEST_TMPDIR/f"
+  mkdir -p "$F"
+  PWF="$BATS_TEST_TMPDIR/password"
+  printf '%s' 'Secret123' >"$PWF"
+  # Built at run time, so the CI secret scan does not read a fixture as a real token.
+  TG_TOKEN="7123456789:AAH$(printf 'x%.0s' $(seq 32))"
+  fake_host
+  PAGE_HOST=hermes.example.com
+  # The tags the registry has past v1.0.8 by default: none.
+  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+}
+
+teardown() {
+  if [ -n "${PAGE_PID:-}" ]; then
+    kill "$PAGE_PID" 2>/dev/null || true
+    wait "$PAGE_PID" 2>/dev/null || true
+  fi
+  stop_auth
+}
+
+# real_curl: the system curl (the stub is first on PATH).
+real_curl() {
+  local d
+  while IFS= read -r d; do
+    [ "$d" = "$BATS_TEST_DIRNAME/stubs" ] && continue
+    [ -x "$d/curl" ] && { "$d/curl" "$@"; return; }
+  done < <(tr ':' '\n' <<<"$PATH")
+  return 127
+}
+
+# fake_host: users, ownership and privilege changes as functions, since the tests do not run as
+# root (as in tests/app_ghrunner.bats).
+fake_host() {
+  USERS="$BATS_TEST_TMPDIR/users"
+  mkdir -p "$USERS"
+  ME_UID="$(command id -u)"
+  ME_GID="$(command id -g)"
+  useradd() {
+    printf 'useradd %s\n' "$*" >>"$STUB_TMP/calls.log"
+    : >"$USERS/${*: -1}"
+  }
+  usermod() { printf 'usermod %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  chown() { printf 'chown %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  id() {
+    if [ "$#" -eq 2 ] && { [ "$1" = -u ] || [ "$1" = -g ]; }; then
+      [ -e "$USERS/$2" ] || return 1
+      if [ "$1" = -u ]; then echo "$ME_UID"; else echo "$ME_GID"; fi
+      return 0
+    fi
+    command id "$@"
+  }
+}
+
+# stub_agent: docker is the stub on PATH, except what runs in the agent's image, answered here and
+# logged in docker.log like every call:
+#   hermesctl.py apply     its stdin saved in $F/apply_stdin; prints a line of Hermes's own output
+#                          with the request in it (which must go nowhere), then its message; fails
+#                          with a message when $F/apply_fail exists
+#   hermesctl.py describe  $F/describe.json, or a default
+#   hermesctl.py harden    logged in $F/order; check fails when $F/check_fail exists
+#   hermes backup          logged in $F/order; fails when $F/backup_fail exists
+#   ps ... hermes          an id, unless $F/agent_down exists
+#   restart hermes         logged in $F/order; fails when $F/restart_fail exists
+stub_agent() {
+  docker() {
+    case "$*" in
+      *"/hermesctl.py apply")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        cat >"$F/apply_stdin"
+        printf 'hermes says: %s\n' "$(cat "$F/apply_stdin")"
+        if [ -e "$F/apply_fail" ]; then
+          echo "hermesctl: Paste the Telegram token: none is saved yet."
+          return 1
+        fi
+        echo "hermesctl: Telegram is set up for 1 allowed user(s)."
+        ;;
+      *"/hermesctl.py describe")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        cat "$F/describe.json" 2>/dev/null ||
+          echo '{"provider":{"name":"openrouter","model":"m","base_url":"","key_set":true},"platforms":{"telegram":{"token_set":true,"allowed_users":["12345"]}}}'
+        ;;
+      *"/hermesctl.py harden" | *"/hermesctl.py check")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo "${*: -1}" >>"$F/order"
+        [ "${*: -1}" != check ] || [ ! -e "$F/check_fail" ]
+        ;;
+      *" hermes backup -k 3")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo backup >>"$F/order"
+        [ ! -e "$F/backup_fail" ]
+        ;;
+      *" hermes setup")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo setup >>"$F/order"
+        ;;
+      *" ps --status running -q hermes")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ -e "$F/agent_down" ] || echo 0123abcd
+        ;;
+      *" restart hermes")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo restart >>"$F/order"
+        [ ! -e "$F/restart_fail" ]
+        ;;
+      *) command docker "$@" ;;
+    esac
+  }
+}
+
+# Docker Desktop reached from WSL is a Windows binary and wants Windows paths; elsewhere a no-op.
+native_path() {
+  if command -v wslpath >/dev/null; then wslpath -w "$1"; else echo "$1"; fi
+}
+
+merged_config() {
+  local docker f
+  local -a args=()
+  docker="$(real_docker)" || { echo "merged_config needs a real docker: start the test with need_real_docker" >&2; return 1; }
+  for f in "$@"; do args+=(-f "$(native_path "$APP_DIR/$f")"); done
+  "$docker" compose "${args[@]}" --env-file "$(native_path "$DATA/.env")" config --format json
+}
+
+# label <cfg> <name>: a label of the page as Docker gets it (compose config writes $ as $$).
+label() {
+  jq -r --arg l "$2" '.services.page.labels[$l] // "" | gsub("\\$\\$"; "$")' <<<"$1"
+}
+
+prepared() {
+  stub_agent
+  app_prepare
+}
+
+with_login() {
+  prepared
+  app_create_admin "$PWF"
+}
+
+# start_page: page.py on 127.0.0.1, a free port, with the real password check, its inbox and status
+# in the test's directory. VA_PAGE_PORT is its port, for page_exec_here.
+start_page() {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  PAGE_INBOX="$BATS_TEST_TMPDIR/inbox"
+  PAGE_LOG="$BATS_TEST_TMPDIR/page.log"
+  mkdir -p "$PAGE_INBOX"
+  HERMES_PAGE_INBOX="$PAGE_INBOX" HERMES_PAGE_STATUS="$BATS_TEST_TMPDIR/status.json" HERMES_PAGE_BIND=127.0.0.1 \
+    HERMES_PAGE_PORT=0 PAGE_AUTH_SOCKET="$(p /run/vps-apps-auth/auth.sock)" \
+    python3 -I "$APP_DIR/page.py" 2>"$PAGE_LOG" 3>&- &
+  PAGE_PID=$!
+  wait_listening "$PAGE_LOG"
+  PAGE_URL="http://127.0.0.1:$PAGE_PORT"
+  VA_PAGE_PORT="$PAGE_PORT"
+  export VA_PAGE_PORT
+}
+
+# page_exec_here: "docker compose ... exec -T page <command...>" runs the command here, against the
+# page start_page started; everything else goes to stub_agent.
+page_exec_here() {
+  stub_agent
+  eval "agent_$(declare -f docker)"
+  docker() {
+    if [[ " $* " == *" exec -T page "* ]]; then
+      local -a rest=("$@")
+      printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+      while [ "${#rest[@]}" -gt 0 ] && [ "${rest[0]}" != page ]; do rest=("${rest[@]:1}"); done
+      "${rest[@]:1}"
+      return
+    fi
+    agent_docker "$@"
+  }
+}
+
+# queue_request <json>: a request in the inbox, as the page writes it.
+queue_request() {
+  printf '%s' "$1" >"$RUN/inbox/request"
+  chmod 0600 "$RUN/inbox/request"
+}
+
+status_field() {
+  jq -r ".$1" "$DATA/status/status.json"
+}
+
+# --- Install --------------------------------------------------------------------------------
+
+@test "app_prepare writes a 0600 .env with Hermes and the page pinned by digest, their refs, the page user and the host" {
+  prepared
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  want="$(printf '%s' nousresearch/hermes-agent:v1.0.8 | sha256sum | cut -d' ' -f1)"
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$DATA/.env"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
+  want="$(printf '%s' python:3.14-alpine | sha256sum | cut -d' ' -f1)"
+  grep -qxF "PAGE_IMAGE=python@sha256:$want" "$DATA/.env"
+  grep -qxF 'PAGE_IMAGE_REF=python:3.14-alpine' "$DATA/.env"
+  grep -qxF "PAGE_UID=$ME_UID" "$DATA/.env"
+  grep -qxF "PAGE_GID=$ME_GID" "$DATA/.env"
+  grep -qxF 'VA_SITE_ADDRS="hermes-ab12cd.example.com"' "$DATA/.env"
+  refute_grep -q '@[A-Z_]*@' "$DATA/.env"
+  # No secret of any kind: the agent's own live in its volume.
+  [ "$(grep -c . "$DATA/.env")" = 7 ]
+}
+
+@test "a second app_prepare keeps the .env byte for byte and resolves nothing" {
+  with_login
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  : >"$STUB_TMP/docker.log"
+  app_prepare
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/first"
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+}
+
+@test "a new server gets the newest v1 release: patches, then the next minor; never v2, latest or stable" {
+  printf 'agent:v1.0.11\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  prepared
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.10' "$DATA/.env"
+  want="$(printf '%s' nousresearch/hermes-agent:v1.0.10 | sha256sum | cut -d' ' -f1)"
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$DATA/.env"
+  rm -f "$DATA/.env"
+  printf 'agent:v1.0.9\nagent:v1.1.3\nagent:v1.2.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  : >"$STUB_TMP/docker.log"
+  app_prepare
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.1.2' "$DATA/.env"
+  refute_grep -qE 'hermes-agent:(v?2|latest|stable|main|canary)' "$STUB_TMP/docker.log"
+  refute_grep -qE 'hermes-agent:(latest|stable)|:latest' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" "$APP_DIR/app.sh"
+  grep -qF 'image: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.8}' "$APP_DIR/compose.yml"
+}
+
+@test "the lookup stops after VA_HERMES_PROBES steps and fails only when the starting release cannot be resolved" {
+  rm -f "$STUB_TMP/inspect_fail_match_tags"
+  VA_HERMES_PROBES=3 run hermes_newest nousresearch/hermes-agent:v1.0.8
+  [ "$status" -eq 0 ]
+  [ "${output%% *}" = nousresearch/hermes-agent:v1.0.11 ]
+  : >"$STUB_TMP/inspect_fail"
+  run hermes_newest nousresearch/hermes-agent:v1.0.8
+  [ "$status" -ne 0 ]
+  run hermes_newest nousresearch/hermes-agent:v2.0.0
+  [ "$status" -ne 0 ]
+}
+
+@test "an image that cannot be resolved fails app_prepare and leaves no .env" {
+  stub_agent
+  : >"$STUB_TMP/inspect_fail"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/.env" ]
+}
+
+@test "app_prepare makes the page user and the password check's user, nobody with a login shell, no user for the agent" {
+  prepared
+  grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-page' "$STUB_TMP/calls.log"
+  grep -qxF 'useradd --system --user-group --shell /usr/sbin/nologin --no-create-home --home-dir /nonexistent vps-apps-auth' "$STUB_TMP/calls.log"
+  [ "$(grep -c '^useradd' "$STUB_TMP/calls.log")" = 2 ]
+  refute_grep -q 'usermod.*docker' "$STUB_TMP/calls.log"
+}
+
+@test "the inbox belongs to the page user and the work directory to root, both 0700 on /run, now and at every boot" {
+  prepared
+  [ "$(stat -c %a "$RUN")" = 755 ]
+  [ "$(stat -c %a "$RUN/inbox")" = 700 ]
+  [ "$(stat -c %a "$RUN/work")" = 700 ]
+  grep -qxF "chown $ME_UID:$ME_GID $RUN/inbox" "$STUB_TMP/calls.log"
+  conf="$(p /etc/tmpfiles.d/vps-apps-hermes.conf)"
+  grep -qxF 'd /run/vps-apps-hermes 0755 root root -' "$conf"
+  grep -qxF 'd /run/vps-apps-hermes/inbox 0700 vps-apps-page vps-apps-page -' "$conf"
+  grep -qxF 'd /run/vps-apps-hermes/work 0700 root root -' "$conf"
+}
+
+@test "the status starts as nothing set up, readable by the page, and a second run keeps it" {
+  prepared
+  st="$DATA/status/status.json"
+  [ "$(stat -c %a "$DATA/status")" = 755 ]
+  [ "$(stat -c %a "$st")" = 644 ]
+  [ "$(status_field state)" = none ]
+  [ "$(status_field message)" = "Nothing is set up yet." ]
+  [ "$(status_field settings)" = "{}" ]
+  hermes_write_status "done" "Saved." '{"provider":{"name":"openai"}}'
+  app_prepare
+  [ "$(status_field state)" = done ]
+  [ "$(status_field settings.provider.name)" = openai ]
+}
+
+@test "the path unit watches the inbox request and starts the root apply service, enabled at once" {
+  prepared
+  path="$(p /etc/systemd/system/vps-apps-hermes-apply.path)"
+  svc="$(p /etc/systemd/system/vps-apps-hermes-apply.service)"
+  grep -qxF 'PathExists=/run/vps-apps-hermes/inbox/request' "$path"
+  grep -qxF 'Unit=vps-apps-hermes-apply.service' "$path"
+  grep -qxF 'Type=oneshot' "$svc"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/apply.sh' "$svc"
+  grep -qxF 'Environment=TMPDIR=/run/vps-apps-hermes/work' "$svc"
+  grep -qxF 'UMask=0077' "$svc"
+  refute_grep -q '^User=' "$svc"
+  grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable --now vps-apps-hermes-apply.path' "$STUB_TMP/systemctl.log"
+  [ -f "$APP_DIR/apply.sh" ]
+}
+
+@test "app_prepare sets up the page's password check: its socket listening, its service, the socket's directory" {
+  prepared
+  [ -f "$(p /etc/systemd/system/vps-apps-auth.socket)" ]
+  grep -qxF 'User=vps-apps-auth' "$(p /etc/systemd/system/vps-apps-auth.service)"
+  grep -qxF 'enable --now vps-apps-auth.socket' "$STUB_TMP/systemctl.log"
+}
+
+@test "the compose files are the base one, then the base and expose ones once the marker exists" {
+  prepared
+  run app_compose_files
+  [ "${#lines[@]}" -eq 1 ]
+  [ "${lines[0]}" = "$APP_DIR/compose.yml" ]
+  : >"$DATA/exposed"
+  run app_compose_files
+  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[1]}" = "$APP_DIR/compose.expose.yml" ]
+}
+
+@test "app_up_setup starts the agent and the page without exposure" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  app_up_setup
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
+  [ ! -e "$DATA/exposed" ]
+}
+
+# --- The containers ------------------------------------------------------------------------------
+
+@test "the agent publishes no port, has no label, no Docker socket, and is on its own network only, before and after exposure" {
+  need_real_docker
+  prepared
+  for files in "compose.yml" "compose.yml compose.expose.yml"; do
+    # shellcheck disable=SC2086 # one file per word
+    cfg="$(merged_config $files)"
+    [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = hermes,page ]
+    [ "$(jq -r '.services.hermes.ports // [] | length' <<<"$cfg")" = 0 ]
+    [ "$(jq -r '.services.hermes.expose // [] | length' <<<"$cfg")" = 0 ]
+    [ "$(jq -r '.services.hermes.labels // {} | length' <<<"$cfg")" = 0 ]
+    [ "$(jq -r '.services.hermes.networks | keys | join(",")' <<<"$cfg")" = agent ]
+    [ "$(jq -r '.services.hermes.network_mode // ""' <<<"$cfg")" = "" ]
+    [ "$(jq -r '[.services.hermes.volumes[].source | select(test("docker"))] | length' <<<"$cfg")" = 0 ]
+    [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
+  done
+  refute_grep -q 'docker.sock' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
+  refute_grep -qE '^\s+ports:' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
+}
+
+@test "the agent drops every capability but its init's, gains no privilege, and starts through hermesctl.py" {
+  need_real_docker
+  prepared
+  cfg="$(merged_config compose.yml)"
+  [ "$(jq -r '.services.hermes.cap_drop | join(",")' <<<"$cfg")" = ALL ]
+  [ "$(jq -r '.services.hermes.cap_add | sort | join(",")' <<<"$cfg")" = CHOWN,DAC_OVERRIDE,FOWNER,KILL,SETGID,SETUID ]
+  [ "$(jq -r '.services.hermes.security_opt | join(",")' <<<"$cfg")" = no-new-privileges:true ]
+  [ "$(jq -r '.services.hermes.privileged // false' <<<"$cfg")" = false ]
+  [ "$(jq -r '.services.hermes.entrypoint | join(" ")' <<<"$cfg")" = "/opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py start" ]
+  [ "$(jq -r '.services.hermes.command | join(" ")' <<<"$cfg")" = "gateway run" ]
+  [ "$(jq -r '.services.hermes.environment.HERMES_DISABLE_LAZY_INSTALLS' <<<"$cfg")" = 1 ]
+  [ "$(jq -r '.services.hermes.environment.HERMES_DASHBOARD // "unset"' <<<"$cfg")" = unset ]
+  want="$(printf '%s' nousresearch/hermes-agent:v1.0.8 | sha256sum | cut -d' ' -f1)"
+  [ "$(jq -r .services.hermes.image <<<"$cfg")" = "nousresearch/hermes-agent@sha256:$want" ]
+}
+
+@test "the agent's data is a named volume, and its code mounts are read-only and never created" {
+  need_real_docker
+  prepared
+  cfg="$(merged_config compose.yml)"
+  [ "$(jq -r '.services.hermes.volumes | length' <<<"$cfg")" = 3 ]
+  [ "$(jq -r '.services.hermes.volumes[0] | "\(.type) \(.source) \(.target)"' <<<"$cfg")" = "volume data /opt/data" ]
+  [ "$(jq -r '.volumes | keys | join(",")' <<<"$cfg")" = data ]
+  for i in 1 2; do
+    [ "$(jq -r ".services.hermes.volumes[$i] | \"\(.type) \(.read_only)\"" <<<"$cfg")" = "bind true" ]
+  done
+  [ "$(jq -r '.services.hermes.volumes[1].target' <<<"$cfg")" = /opt/vps-apps/hermesctl.py ]
+  [ "$(jq -r '.services.hermes.volumes[2].target' <<<"$cfg")" = /opt/vps-apps/rules.py ]
+  [ "$(jq -r '[.services[].volumes[] | select(.type == "bind") | .bind.create_host_path // false] | unique | join(",")' <<<"$cfg")" = false ]
+}
+
+@test "the page runs unprivileged with only its code, the status, the auth socket and the inbox" {
+  need_real_docker
+  prepared
+  cfg="$(merged_config compose.yml)"
+  [ "$(jq -r .services.page.user <<<"$cfg")" = "$ME_UID:$ME_GID" ]
+  [ "$(jq -r .services.page.read_only <<<"$cfg")" = true ]
+  [ "$(jq -r '.services.page.cap_drop | join(",")' <<<"$cfg")" = ALL ]
+  [ "$(jq -r '.services.page.cap_add // [] | length' <<<"$cfg")" = 0 ]
+  [ "$(jq -r '.services.page.security_opt | join(",")' <<<"$cfg")" = no-new-privileges:true ]
+  [ "$(jq -r .services.page.mem_limit <<<"$cfg")" = 67108864 ]
+  [ "$(jq -r .services.page.pids_limit <<<"$cfg")" = 32 ]
+  [ "$(jq -r '.services.page.command | join(" ")' <<<"$cfg")" = "python3 -I /app/hermes/page.py" ]
+  [ "$(jq -r '[.services.page.volumes[] | "\(.target) \(.read_only // false)"] | join(",")' <<<"$cfg")" = \
+    "/app/hermes/page.py true,/app/hermes/rules.py true,/app/_page-common/pagelib.py true,/inbox false,/status true,/auth true" ]
+  [ "$(jq -r '.services.page.volumes[3].source' <<<"$cfg")" = /run/vps-apps-hermes/inbox ]
+  [ "$(jq -r '.services.page.volumes[4].source' <<<"$cfg")" = /opt/vps-apps-data/hermes/status ]
+  [ "$(jq -r '.services.page.volumes[5].source' <<<"$cfg")" = /run/vps-apps-auth ]
+  [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = default ]
+}
+
+@test "after exposure the page alone is on the proxy network, with the caddy labels and no basic auth" {
+  need_real_docker
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'agent.example.org\n' >"$(p /etc/vps-apps/domains)"
+  with_login
+  cfg="$(merged_config compose.yml compose.expose.yml)"
+  [ "$(jq -r '.services.page.networks | keys | join(",")' <<<"$cfg")" = web ]
+  [ "$(jq -r '.networks.web.external' <<<"$cfg")" = true ]
+  [ "$(label "$cfg" caddy)" = "hermes-ab12cd.example.com agent.example.org" ]
+  [ "$(label "$cfg" caddy.reverse_proxy)" = "{{upstreams 8080}}" ]
+  [ "$(jq -r '.services.page.labels | keys | join(",")' <<<"$cfg")" = "caddy,caddy.reverse_proxy,caddy.reverse_proxy.request_buffers" ]
+  refute_grep -qi 'basic_auth\|9120\|8642\|9119' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
+}
+
+# --- The login and exposure ----------------------------------------------------------------------
+
+@test "app_create_admin keeps the install password's hash for the password check, and the password nowhere" {
+  with_login
+  [ -f "$(p /etc/vps-apps-auth/install.hash)" ]
+  refute_grep -rqF Secret123 "$(p /etc)" "$DATA" "$STUB_TMP/docker.log"
+}
+
+@test "app_expose refuses while the password check does not answer or the page does not enforce its login" {
+  prepared
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  : >"$STUB_TMP/docker.log"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+  grep -qF 'hermes: refusing to expose, the password check does not answer' "$(p /var/log/vps-apps-install.log)"
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+  refute_grep -q compose.expose.yml "$STUB_TMP/docker.log"
+}
+
+@test "app_expose refuses a page that shows its content without a session" {
+  prepared
+  export VA_PAGE_CHECK_TRIES=1 VA_PAGE_CHECK_INTERVAL=0
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  docker() {
+    if [[ " $* " == *" exec -T page "* ]]; then
+      printf 'HTTP/1.1 200 x\nLocation: \n\n<form action="/provider"><input name="api_key"></form>'
+      return 0
+    fi
+    command docker "$@"
+  }
+  run app_expose
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/exposed" ]
+}
+
+@test "app_expose brings the setup stack up, proves the page's login in its container, then exposes" {
+  with_login
+  start_page
+  page_exec_here
+  : >"$STUB_TMP/docker.log"
+  app_expose
+  [ -f "$DATA/exposed" ]
+  [ "$(cat "$(p /var/lib/vps-apps/site-mode)")" = app ]
+  setup="$(grep -nxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | cut -d: -f1)"
+  probe="$(grep -nF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T page python3 -I -c" "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
+  expose="$(grep -nxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log" | cut -d: -f1)"
+  [ -n "$setup" ] && [ -n "$probe" ] && [ -n "$expose" ]
+  [ "$setup" -lt "$probe" ]
+  [ "$probe" -lt "$expose" ]
+}
+
+@test "the real page shows nothing without a session, and its forms only with the root password" {
+  start_page
+  head="$(real_curl -sS -D - -o "$F/page.html" -H "Host: $PAGE_HOST" "$PAGE_URL/")"
+  [[ "$head" == "HTTP/1.0 303 "* ]]
+  grep -qi '^location: /login' <<<"$head"
+  refute_grep -qF 'AI provider' "$F/page.html"
+  code="$(real_curl -sS -o /dev/null -w '%{http_code}' -H "Host: $PAGE_HOST" -H "Origin: https://$PAGE_HOST" \
+    --data-urlencode 'csrf=x' --data-urlencode "token=$TG_TOKEN" --data-urlencode 'allowed_users=12345' "$PAGE_URL/telegram")"
+  [ "$code" = 303 ]
+  [ -z "$(ls -A "$PAGE_INBOX")" ]
+  page_login "$PAGE_URL" "" wrong-password
+  [ "$LOGIN_CODE" = 401 ]
+  page_login "$PAGE_URL" ""
+  [ "$LOGIN_CODE" = 303 ]
+  real_curl -sS -o "$F/page.html" -b "$COOKIE" -H "Host: $PAGE_HOST" "$PAGE_URL/"
+  grep -qF '<h2>AI provider</h2>' "$F/page.html"
+  # CSRF: a form without the session's value queues nothing; with it, one request.
+  code="$(real_curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Host: $PAGE_HOST" -H "Origin: https://$PAGE_HOST" \
+    --data-urlencode 'csrf=x' --data-urlencode "token=$TG_TOKEN" --data-urlencode 'allowed_users=12345' "$PAGE_URL/telegram")"
+  [ "$code" = 403 ]
+  [ -z "$(ls -A "$PAGE_INBOX")" ]
+  code="$(real_curl -sS -o /dev/null -w '%{http_code}' -b "$COOKIE" -H "Host: $PAGE_HOST" -H "Origin: https://$PAGE_HOST" \
+    --data-urlencode "csrf=$(csrf_of "$F/page.html")" --data-urlencode "token=$TG_TOKEN" --data-urlencode 'allowed_users=12345' \
+    "$PAGE_URL/telegram")"
+  [ "$code" = 303 ]
+  [ "$(jq -c . "$PAGE_INBOX/request")" = "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}" ]
+  # The token is in no log line and never on the page again.
+  refute_grep -qF "$TG_TOKEN" "$PAGE_LOG"
+  real_curl -sS -o "$F/page.html" -b "$COOKIE" -H "Host: $PAGE_HOST" "$PAGE_URL/"
+  refute_grep -qF "$TG_TOKEN" "$F/page.html"
+}
+
+# ready_curl: a curl for app_ready_check over HTTPS (as in tests/app_ghrunner.bats).
+ready_curl() {
+  curl() {
+    printf '%s\n' "$*" >>"$F/ready_argv"
+    [ -z "${READY_RC:-}" ] || return "$READY_RC"
+    case "${*: -1}" in
+      */healthz) printf '%s' "${READY_HEALTH-ok}" ;;
+      */login) printf '%s' "${READY_LOGIN-<form method=\"post\" action=\"/login\"><input name=\"password\" type=\"password\"></form>}" ;;
+      */) printf '%s' "${READY_HEAD-$'HTTP/1.1 303 See Other\r\nLocation: /login\r\n\r\n'}" ;;
+      *) return 22 ;;
+    esac
+  }
+}
+
+@test "app_ready_check needs the page's login over HTTPS, the password check, and the agent running" {
+  prepared
+  ready_curl
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  app_ready_check
+  grep -qF -- "--resolve hermes-ab12cd.example.com:443:127.0.0.1 https://hermes-ab12cd.example.com/healthz" "$F/ready_argv"
+  refute_grep -qE -- '(^| )(-k|--insecure)( |$)' "$F/ready_argv"
+  READY_HEAD=$'HTTP/1.1 200 OK\r\n\r\n' run app_ready_check
+  [ "$status" -ne 0 ]
+  READY_HEALTH='nope' run app_ready_check
+  [ "$status" -ne 0 ]
+  : >"$F/agent_down"
+  run app_ready_check
+  [ "$status" -ne 0 ]
+  rm -f "$F/agent_down"
+  stop_auth
+  run app_ready_check
+  [ "$status" -ne 0 ]
+}
+
+@test "app_domain_added serves every name, keeps every other line of the .env and recreates the stack" {
+  with_login
+  : >"$STUB_TMP/docker.log"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/before"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'agent.example.org\n' >"$(p /etc/vps-apps/domains)"
+  : >"$DATA/exposed"
+  app_domain_added agent.example.org
+  grep -qxF 'VA_SITE_ADDRS="hermes-ab12cd.example.com agent.example.org"' "$DATA/.env"
+  diff <(grep -v '^VA_SITE_ADDRS=' "$BATS_TEST_TMPDIR/before") <(grep -v '^VA_SITE_ADDRS=' "$DATA/.env")
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
+}
+
+# --- A request from the page (the apply unit) ------------------------------------------------------
+
+@test "no request: nothing happens and the status stays" {
+  prepared
+  cp "$DATA/status/status.json" "$BATS_TEST_TMPDIR/before"
+  : >"$STUB_TMP/docker.log"
+  hermes_handle_request
+  cmp "$DATA/status/status.json" "$BATS_TEST_TMPDIR/before"
+  [ ! -s "$STUB_TMP/docker.log" ]
+}
+
+@test "a request reaches hermesctl.py on stdin, as the user hermes; the agent restarts; the page gets the message and the settings" {
+  prepared
+  req="{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  queue_request "$req"
+  : >"$STUB_TMP/docker.log"
+  run hermes_handle_request
+  [ "$status" -eq 0 ]
+  [ "$(cat "$F/apply_stdin")" = "$req" ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py apply" "$STUB_TMP/docker.log"
+  [ "$(cat "$F/order")" = restart ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent restarted with it." ]
+  [ "$(status_field settings.platforms.telegram.allowed_users[0])" = 12345 ]
+  # The secret is on no command line, in no line the unit logs, in no file left behind.
+  refute_grep -qF "$TG_TOKEN" "$STUB_TMP/docker.log"
+  [[ "$output" != *"$TG_TOKEN"* ]]
+  [[ "$output" == "hermes: applying the telegram settings"*"hermes: the telegram settings were applied and the agent restarted" ]]
+  refute_grep -rqF "$TG_TOKEN" "$DATA" "$RUN"
+  [ -z "$(ls -A "$RUN/inbox")" ]
+  [ -z "$(ls "$RUN/work")" ]
+}
+
+@test "a request hermesctl.py refuses fails with its message alone, and the agent is not restarted" {
+  prepared
+  : >"$F/apply_fail"
+  queue_request "{\"section\":\"telegram\",\"token\":\"\",\"allowed_users\":[\"12345\"]}"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Paste the Telegram token: none is saved yet." ]
+  [ ! -e "$F/order" ]
+  [ "$(status_field settings.provider.name)" = openrouter ]
+}
+
+@test "an agent that does not restart is said on the page" {
+  prepared
+  : >"$F/restart_fail"
+  queue_request "{\"section\":\"remove\",\"platform\":\"slack\"}"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [[ "$(status_field message)" == *"The agent did not restart: rc status and rc logs hermes say why." ]]
+}
+
+@test "requests that are not the page's are dropped before they reach the agent" {
+  prepared
+  for bad in 'not json' '[]' '{"section":"webapp","enabled":true}' '{"section":1}' '"telegram"'; do
+    queue_request "$bad"
+    : >"$STUB_TMP/docker.log"
+    run hermes_handle_request
+    [ "$status" -ne 0 ]
+    [ "$(status_field state)" = failed ]
+    [ "$(status_field message)" = "The request is not valid. Send the form again." ]
+    refute_grep -q hermesctl "$STUB_TMP/docker.log"
+    [ -z "$(ls -A "$RUN/inbox")" ]
+  done
+}
+
+@test "a symlink, a hard link, a directory, an oversized request or another user's is dropped and never followed" {
+  prepared
+  printf 'secret' >"$F/target"
+  ln -s "$F/target" "$RUN/inbox/request"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field message)" = "The request could not be read. Send the form again." ]
+  [ -f "$F/target" ]
+  ln "$F/target" "$RUN/inbox/request"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(cat "$F/target")" = secret ]
+  mkdir "$RUN/inbox/request"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  head -c 5000 /dev/zero | tr '\0' a >"$RUN/inbox/request"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  sed -i 's/^PAGE_UID=.*/PAGE_UID=4242/' "$DATA/.env"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  refute_grep -q hermesctl "$STUB_TMP/docker.log"
+  [ -z "$(ls -A "$RUN/inbox")" ]
+}
+
+@test "apply.sh refuses when Hermes Agent is not the installed app, and does nothing without a request" {
+  run bash "$APP_DIR/apply.sh"
+  [ "$status" -eq 2 ]
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'APP=ghrunner\nMODE=\nVA_HOST=x.example.com\nVA_IP=203.0.113.9\nADMIN_EMAIL=\n' >"$(p /etc/vps-apps/app.env)"
+  run bash "$APP_DIR/apply.sh"
+  [ "$status" -eq 2 ]
+  prepared
+  printf 'APP=hermes\nMODE=\nVA_HOST=%s\nVA_IP=203.0.113.9\nADMIN_EMAIL=\n' "$VA_HOST" >"$(p /etc/vps-apps/app.env)"
+  cp "$DATA/status/status.json" "$BATS_TEST_TMPDIR/before"
+  run bash "$APP_DIR/apply.sh"
+  [ "$status" -eq 0 ]
+  cmp "$DATA/status/status.json" "$BATS_TEST_TMPDIR/before"
+}
+
+@test "apply.sh stopped by systemd (SIGTERM) while working leaves the status failed" {
+  prepared
+  mkdir -p "$(p /etc/vps-apps)" "$BATS_TEST_TMPDIR/bin"
+  printf 'APP=hermes\nMODE=\nVA_HOST=%s\nVA_IP=203.0.113.9\nADMIN_EMAIL=\n' "$VA_HOST" >"$(p /etc/vps-apps/app.env)"
+  hermes_write_status working "Applying the telegram settings."
+  printf '#!/bin/sh\n: >"%s/hung"\nexec sleep 30\n' "$F" >"$BATS_TEST_TMPDIR/bin/flock"
+  chmod +x "$BATS_TEST_TMPDIR/bin/flock"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$APP_DIR/apply.sh" 3>&- &
+  pid=$!
+  for _ in $(seq 100); do
+    [ ! -e "$F/hung" ] || break
+    sleep 0.05
+  done
+  [ -e "$F/hung" ]
+  # shellcheck disable=SC2046 # one pid per word
+  kill -TERM "$pid" $(pgrep -P "$pid")
+  wait "$pid" || true
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Applying the settings was interrupted. Send the form again." ]
+}
+
+@test "hermes_message keeps hermesctl.py's own line only, printable and short" {
+  printf 'noise\nhermesctl: first\nmore noise with a token\nhermesctl: The agent uses m from OpenAI.\x1b[31m\n' >"$F/out"
+  [ "$(hermes_message "$F/out")" = "The agent uses m from OpenAI.[31m" ]
+  printf 'hermesctl: %s\n' "$(printf 'a%.0s' $(seq 400))" >"$F/out"
+  [ "$(hermes_message "$F/out" | wc -c)" = 300 ]
+  printf 'only noise\n' >"$F/out"
+  [ -z "$(hermes_message "$F/out")" ]
+}
+
+# --- rc update, rc status, rc hermes setup ----------------------------------------------------------
+
+@test "rc update moves to the newest v1 release, after a backup taken from the image that runs now" {
+  prepared
+  printf 'agent:v1.0.10\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$F/out"
+  want="$(printf '%s' nousresearch/hermes-agent:v1.0.9 | sha256sum | cut -d' ' -f1)"
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
+  [[ "$output" == *"Hermes Agent moves to nousresearch/hermes-agent:v1.0.9; its data was backed up first"* ]]
+  [ "$(cat "$F/order")" = backup ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes backup -k 3" "$STUB_TMP/docker.log"
+  # The .env itself is not written by the hook, and every line but the images stays.
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
+  diff <(grep -v '_IMAGE=\|_IMAGE_REF=' "$DATA/.env") <(grep -v '_IMAGE=\|_IMAGE_REF=' "$F/out")
+}
+
+@test "a backup that fails refuses the update, and no new image means no backup" {
+  prepared
+  printf 'agent:v1.0.10\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  : >"$F/backup_fail"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Hermes Agent's backup (hermes backup) failed, so its image stays as it is"* ]]
+  rm -f "$F/backup_fail" "$F/order"
+  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [ ! -e "$F/order" ]
+  cmp <(grep HERMES "$DATA/.env") <(grep HERMES "$F/out")
+}
+
+@test "rc update never moves Hermes to v2, and a tag set by hand stays as it resolves" {
+  prepared
+  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  refute_grep -qE 'hermes-agent:v2' "$STUB_TMP/docker.log"
+  sed -i 's#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:v2.0.0#' "$DATA/.env"
+  : >"$STUB_TMP/docker.log"
+  run app_update_env "$DATA/.env" "$F/out"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v2.0.0' "$F/out"
+  refute_grep -qE 'hermes-agent:v2\.0\.1|hermes-agent:v2\.1\.0|hermes-agent:v3' "$STUB_TMP/docker.log"
+}
+
+@test "rc update keeps the agent's settings and secrets: its volume is never removed or recreated" {
+  refute_grep -qE 'down -v|down --volumes|volume rm|volume prune|rm -v' "$APP_DIR/app.sh" "$APP_DIR/apply.sh" \
+    "$ROOT_DIR/bin/rc.d/update.sh" "$ROOT_DIR/bin/rc.d/restart.sh" "$ROOT_DIR/bin/rc.d/hermes.sh"
+  grep -qE '^volumes:$' "$APP_DIR/compose.yml"
+  grep -qE '^  data: \{\}$' "$APP_DIR/compose.yml"
+  # The project name is fixed, so the volume's name (vps-apps-hermes_data) is the same after rc update.
+  grep -qxF 'name: vps-apps-hermes' "$APP_DIR/compose.yml"
+}
+
+@test "app_update_host writes the host side again, and app_update_check stops the page when its login cannot be proven" {
+  prepared
+  rm -f "$(p /etc/systemd/system/vps-apps-hermes-apply.service)"
+  app_update_host
+  [ -f "$(p /etc/systemd/system/vps-apps-hermes-apply.service)" ]
+  ready_curl
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  export VA_PAGE_CHECK_TRIES=2 VA_PAGE_CHECK_INTERVAL=0
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/docker.log"
+  app_update_check
+  refute_grep -q ' stop page' "$STUB_TMP/docker.log"
+  READY_HEAD=$'HTTP/2 200 \r\n\r\n' run app_update_check
+  [ "$status" -ne 0 ]
+  grep -qxF "compose -f $APP_DIR/compose.yml -f $APP_DIR/compose.expose.yml --env-file $DATA/.env stop page" "$STUB_TMP/docker.log"
+}
+
+@test "rc status names the model and each chat platform set up, with its number of allowed users" {
+  prepared
+  hermes_write_status "done" "Saved." '{"provider":{"name":"openrouter","model":"anthropic/claude-sonnet-4"},"platforms":{"telegram":{"token_set":true,"allowed_users":["1","2"]},"discord":{"token_set":false,"allowed_users":[]}}}'
+  run app_status
+  [ "${lines[0]}" = "Hermes Agent: model anthropic/claude-sonnet-4 (openrouter)" ]
+  [ "${lines[1]}" = "  telegram: 2 allowed user(s)" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "hermes_setup runs Hermes's setup as hermes, then the lock-down and the check, restarts the agent and reads its settings" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  hermes_setup
+  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden check restart " ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes setup" "$STUB_TMP/docker.log"
+  [ "$(status_field message)" = "Changed over SSH (rc hermes setup)." ]
+  rm -f "$F/order"
+  : >"$F/check_fail"
+  run hermes_setup
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Hermes Agent will not start with these settings"* ]]
+}
+
+@test "rc hermes setup is Hermes Agent's alone, takes setup only, and needs a terminal" {
+  mkdir -p "$(p /etc/vps-apps)" "$(p /opt/vps-apps)" "$(p /var/lib/vps-apps)"
+  ln -s "$ROOT_DIR" "$(p /opt/vps-apps/current)"
+  printf 'APP=valkey\nMODE=\nVA_HOST=x.example.com\nVA_IP=203.0.113.9\n' >"$(p /etc/vps-apps/app.env)"
+  run "$ROOT_DIR/bin/rc" hermes setup
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"this is Hermes Agent's command, and this server runs valkey"* ]]
+  printf 'APP=hermes\nMODE=\nVA_HOST=x.example.com\nVA_IP=203.0.113.9\n' >"$(p /etc/vps-apps/app.env)"
+  run "$ROOT_DIR/bin/rc" hermes
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"usage: rc hermes setup"* ]]
+  run "$ROOT_DIR/bin/rc" hermes setup --yes
+  [ "$status" -eq 2 ]
+  printf 'app\n' >"$(p /var/lib/vps-apps/site-mode)"
+  run "$ROOT_DIR/bin/rc" hermes setup </dev/null
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"asks questions; run it in a terminal"* ]]
+  run "$ROOT_DIR/bin/rc"
+  [[ "$output" == *"rc hermes setup"* ]]
+}
+
+# --- The settings code in the agent's container, and the page (Python) -----------------------------
+
+py_class() {
+  command -v python3 >/dev/null || skip "no python3 on this machine"
+  run bash -c 'cd "$1" && python3 -B -m unittest "$2"' _ "$ROOT_DIR/tests/py" "$1"
+  [ "$status" -eq 0 ] || { printf '%s\n' "$output"; return 1; }
+}
+
+@test "rules.py: the values the page and the agent's container both accept" {
+  py_class test_hermes.Rules
+}
+
+@test "hermesctl.py: the lock-down settings, written at every start" {
+  py_class test_hermes.Harden
+}
+
+@test "hermesctl.py: the agent does not start with a web service on, everyone allowed, or answers for strangers" {
+  py_class test_hermes.Check
+}
+
+@test "hermesctl.py: a request applied through Hermes's own code, nothing of a refused one, no secret printed" {
+  py_class test_hermes.Apply
+}
+
+@test "hermesctl.py: the settings the page shows, without a secret" {
+  py_class test_hermes.Describe
+}
+
+@test "hermesctl.py: the request on stdin, the start guard as the user hermes" {
+  py_class test_hermes.Main
+}
+
+@test "page.py: the login in front of everything" {
+  py_class test_hermes_page.TheLogin
+}
+
+@test "page.py: what it shows, never a secret" {
+  py_class test_hermes_page.WhatItShows
+}
+
+@test "page.py: the requests it writes, CSRF, one at a time" {
+  py_class test_hermes_page.TheRequests
+}

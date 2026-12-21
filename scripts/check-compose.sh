@@ -86,6 +86,10 @@ for rn in apps/ghrunner apps/glrunner; do
   check "$rn/compose.yml"
   check "$rn/compose.yml" "$rn/compose.expose.yml"
 done
+# Hermes Agent: the agent and its setup page from the start (no setup overlay), then the page's labels.
+# It needs the page's user and group, set above.
+check apps/hermes/compose.yml
+check apps/hermes/compose.yml apps/hermes/compose.expose.yml
 # Coolify: its installer runs Coolify itself; the stack here is the status server alone, from start to
 # end (no setup or expose overlay).
 check apps/coolify/compose.yml

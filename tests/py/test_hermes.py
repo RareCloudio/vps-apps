@@ -1,0 +1,486 @@
+"""Unit tests of apps/hermes/rules.py (what the page and the agent's container both accept) and
+apps/hermes/hermesctl.py (the settings side that runs inside the agent's container), against a
+stand-in for Hermes's own settings code. Run by tests/app_hermes.bats."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = os.path.join(HERE, "..", "..", "apps", "hermes")
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rules = load("rules", os.path.join(APP, "rules.py"))
+ctl = load("hermesctl", os.path.join(APP, "hermesctl.py"))
+
+# Fixtures built at run time, so no scanner reads them as real credentials.
+TG_TOKEN = "7123456789:" + "AAH" + "x" * 32
+DC_TOKEN = "M" + "a" * 25 + ".Gh1Ab2." + "z" * 30
+SLACK_BOT = "xo" + "xb-" + "1234-5678-" + "a" * 24
+SLACK_APP = "xa" + "pp-" + "1-A1B2-" + "b" * 24
+OR_KEY = "sk-" + "or-v1-" + "c" * 40
+
+
+class Fake:
+    """Hermes's settings as hermesctl sees them: config.yaml as written (raw), the merged view
+    (defaults under it) and the .env. set and unset behave as hermes_cli.config's do: a value is
+    coerced to a bool or an int, an UPPER_SNAKE key goes to the .env."""
+
+    DEFAULTS = {"webapp": {"enabled": False}, "gateway": {"allow_all_users": False}, "updates": {"check": True},
+                "plugins": {"auto_update_check_hours": 24, "auto_apply": True},
+                "security": {"allow_lazy_installs": True, "redact_secrets": True},
+                "unauthorized_dm_behavior": "pair"}
+
+    def __init__(self, raw=None, env=None):
+        self.raw_cfg = raw or {}
+        self.env_vals = env or {}
+        self.calls = []
+
+    @staticmethod
+    def coerce(value):
+        if value in ("true", "false"):
+            return value == "true"
+        if value.isdigit():
+            return int(value)
+        return value
+
+    def raw(self):
+        return json.loads(json.dumps(self.raw_cfg))
+
+    def merged(self):
+        def merge(a, b):
+            out = dict(a)
+            for k, v in b.items():
+                out[k] = merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+            return out
+        return merge(json.loads(json.dumps(self.DEFAULTS)), self.raw())
+
+    def env(self):
+        return dict(self.env_vals)
+
+    def set(self, key, value):
+        self.calls.append(("set", key))
+        if key.isupper():
+            self.env_vals[key] = value
+            return
+        node = self.raw_cfg
+        parts = key.split(".")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = self.coerce(value)
+
+    def unset(self, key):
+        self.calls.append(("unset", key))
+        if key.isupper():
+            self.env_vals.pop(key, None)
+            return
+        node = self.raw_cfg
+        parts = key.split(".")
+        for p in parts[:-1]:
+            node = node.get(p, {})
+        node.pop(parts[-1], None)
+
+
+def hardened(**env):
+    f = Fake(env=env)
+    ctl.harden(f)
+    return f
+
+
+class Rules(unittest.TestCase):
+    def test_a_provider_request(self):
+        req, err = rules.from_form("provider", {"provider": "openrouter", "model": " anthropic/claude-sonnet-4 ",
+                                                "base_url": "https://ignored.example", "api_key": OR_KEY})
+        self.assertIsNone(err)
+        self.assertEqual(req, {"section": "provider", "provider": "openrouter", "model": "anthropic/claude-sonnet-4",
+                               "base_url": "", "api_key": OR_KEY})
+
+    def test_a_custom_provider_needs_its_address_and_only_it_takes_one(self):
+        _, err = rules.from_form("provider", {"provider": "custom", "model": "m", "base_url": "", "api_key": "k" * 10})
+        self.assertEqual(err, rules.MESSAGES["base_url"])
+        req, err = rules.from_form("provider", {"provider": "custom", "model": "m",
+                                                "base_url": "https://llm.example.com/v1/", "api_key": "k" * 10})
+        self.assertIsNone(err)
+        self.assertEqual(req["base_url"], "https://llm.example.com/v1")
+        for bad in ("ftp://x.example", "https://a b.example", "https://x.example:99999", "javascript:alert(1)",
+                    "https://x.example/\n", "https://" + "a" * 300):
+            _, err = rules.check({"section": "provider", "provider": "custom", "model": "m", "base_url": bad, "api_key": ""})
+            self.assertEqual(err, rules.MESSAGES["base_url"], bad)
+        _, err = rules.check({"section": "provider", "provider": "openai", "model": "m",
+                              "base_url": "https://x.example", "api_key": ""})
+        self.assertEqual(err, rules.MESSAGES["no_base_url"])
+
+    def test_unknown_providers_models_and_keys_are_refused(self):
+        base = {"section": "provider", "provider": "openai", "model": "gpt-5", "base_url": "", "api_key": ""}
+        self.assertIsNone(rules.check(base)[1])
+        for field, value, msg in (("provider", "evil", "provider"), ("model", "", "model"), ("model", "a b", "model"),
+                                  ("model", "-x", "model"), ("api_key", "short", "api_key"),
+                                  ("api_key", "has space in it", "api_key"), ("api_key", "k\u00e9y-12345", "api_key")):
+            self.assertEqual(rules.check(dict(base, **{field: value}))[1], rules.MESSAGES[msg], (field, value))
+
+    def test_a_chat_platform_always_has_an_allow_list(self):
+        for section, form, msg in (
+            ("telegram", {"token": TG_TOKEN, "allowed_users": ""}, "telegram_users"),
+            ("discord", {"token": DC_TOKEN, "allowed_users": " , "}, "discord_users"),
+            ("slack", {"bot_token": SLACK_BOT, "app_token": SLACK_APP, "allowed_users": ""}, "slack_users"),
+        ):
+            req, err = rules.from_form(section, form)
+            self.assertIsNone(req)
+            self.assertEqual(err, rules.MESSAGES[msg])
+            raw = dict(form, section=section, allowed_users=[])
+            self.assertEqual(rules.check(raw)[1], rules.MESSAGES[msg])
+
+    def test_an_allow_list_takes_only_ids_never_a_wildcard(self):
+        for section, bad in (("telegram", "*"), ("telegram", "12345,*"), ("telegram", "@name"), ("telegram", "0123"),
+                             ("discord", "123"), ("discord", "*"), ("slack", "u012ab3cd4e"), ("slack", "*"),
+                             ("telegram", "12345\n*")):
+            form = {"token": "", "bot_token": "", "app_token": "", "allowed_users": bad}
+            form = {k: form[k] for k in rules.FIELDS[section]}
+            self.assertIsNone(rules.from_form(section, form)[0], (section, bad))
+            raw = dict({k: "" for k in rules.FIELDS[section]}, section=section, allowed_users=[bad])
+            self.assertIsNotNone(rules.check(raw)[1], (section, bad))
+
+    def test_ids_are_split_on_commas_and_spaces_and_kept_once(self):
+        req, err = rules.from_form("telegram", {"token": "", "allowed_users": "12345, 67890 12345\n55555"})
+        self.assertIsNone(err)
+        self.assertEqual(req["allowed_users"], ["12345", "67890", "55555"])
+        many = ",".join(str(10000 + i) for i in range(rules.MAX_USERS + 1))
+        req, err = rules.from_form("telegram", {"token": "", "allowed_users": many})
+        self.assertIsNone(req)
+        self.assertEqual(err, rules.MESSAGES["too_many_users"])
+
+    def test_tokens_are_checked_and_an_empty_one_keeps_the_saved_one(self):
+        self.assertIsNone(rules.from_form("telegram", {"token": TG_TOKEN, "allowed_users": "12345"})[1])
+        self.assertIsNone(rules.from_form("telegram", {"token": "", "allowed_users": "12345"})[1])
+        self.assertEqual(rules.from_form("telegram", {"token": "123:abc", "allowed_users": "12345"})[1],
+                         rules.MESSAGES["telegram_token"])
+        self.assertEqual(rules.from_form("discord", {"token": "x.y.z", "allowed_users": "1" * 18})[1],
+                         rules.MESSAGES["discord_token"])
+        self.assertEqual(rules.from_form("slack", {"bot_token": SLACK_APP, "app_token": "", "allowed_users": "U012AB3CD4E"})[1],
+                         rules.MESSAGES["slack_bot"])
+        self.assertEqual(rules.from_form("slack", {"bot_token": "", "app_token": SLACK_BOT, "allowed_users": "U012AB3CD4E"})[1],
+                         rules.MESSAGES["slack_app"])
+
+    def test_a_request_with_any_other_shape_is_refused(self):
+        good = {"section": "remove", "platform": "telegram"}
+        self.assertIsNone(rules.check(good)[1])
+        for bad in ([], "x", {}, {"section": "remove"}, dict(good, platform="api_server"), dict(good, extra="1"),
+                    {"section": "webapp", "enabled": "true"}, {"section": "telegram", "token": TG_TOKEN, "allowed_users": "12345"},
+                    {"section": "telegram", "token": 5, "allowed_users": ["12345"]}, {"section": 1}):
+            self.assertIsNotNone(rules.check(bad)[1], bad)
+
+
+class Harden(unittest.TestCase):
+    def test_harden_writes_every_lock_down_key_into_config_yaml(self):
+        f = hardened()
+        raw = f.raw()
+        self.assertIs(raw["webapp"]["enabled"], False)
+        self.assertIs(raw["platforms"]["api_server"]["enabled"], False)
+        self.assertIs(raw["updates"]["check"], False)
+        self.assertEqual(raw["plugins"]["auto_update_check_hours"], 0)
+        self.assertIs(raw["plugins"]["auto_apply"], False)
+        self.assertIs(raw["security"]["allow_lazy_installs"], False)
+        self.assertIs(raw["security"]["redact_secrets"], True)
+        self.assertIs(raw["gateway"]["allow_all_users"], False)
+        self.assertEqual(raw["unauthorized_dm_behavior"], "ignore")
+        self.assertEqual(ctl.check(f, {}), [])
+
+    def test_a_second_harden_writes_nothing(self):
+        f = hardened()
+        f.calls.clear()
+        ctl.harden(f)
+        self.assertEqual(f.calls, [])
+
+    def test_harden_turns_off_what_rc_hermes_setup_turned_on(self):
+        f = hardened()
+        f.raw_cfg["webapp"]["enabled"] = True
+        f.raw_cfg["platforms"]["api_server"]["enabled"] = True
+        f.raw_cfg["unauthorized_dm_behavior"] = "pair"
+        ctl.harden(f)
+        self.assertEqual(ctl.check(f, {}), [])
+
+
+class Check(unittest.TestCase):
+    """The start guard: the agent does not start while any of these holds."""
+
+    def reasons(self, env=None, environ=None, **raw):
+        f = hardened(**(env or {}))
+        for key, value in raw.items():
+            node = f.raw_cfg
+            parts = key.split("__")
+            for p in parts[:-1]:
+                node = node.setdefault(p, {})
+            node[parts[-1]] = value
+        return ctl.check(f, environ or {})
+
+    def test_a_hardened_agent_with_an_allow_list_or_without_one_starts(self):
+        self.assertEqual(self.reasons(), [])
+        self.assertEqual(self.reasons(env={"TELEGRAM_BOT_TOKEN": TG_TOKEN, "TELEGRAM_ALLOWED_USERS": "12345"}), [])
+        # No allow-list: Hermes answers nobody (default deny), and pairing codes are off (ignore).
+        self.assertEqual(self.reasons(env={"TELEGRAM_BOT_TOKEN": TG_TOKEN}), [])
+
+    def test_the_webapp_or_the_api_server_on_stops_the_start(self):
+        self.assertTrue(self.reasons(webapp__enabled=True))
+        self.assertTrue(self.reasons(platforms__api_server__enabled=True))
+        f = Fake()
+        self.assertTrue(any("API server" in r for r in ctl.check(f, {})))
+
+    def test_letting_everyone_in_stops_the_start(self):
+        for env in ({"GATEWAY_ALLOW_ALL_USERS": "true"}, {"TELEGRAM_ALLOW_ALL_USERS": "1"},
+                    {"DISCORD_ALLOW_ALL_USERS": "yes"}, {"TELEGRAM_ALLOWED_USERS": "12345,*"},
+                    {"GATEWAY_ALLOWED_USERS": "*"}, {"SLACK_ALLOWED_USERS": " * "},
+                    {"TELEGRAM_GROUP_ALLOWED_CHATS": "*"}, {"HERMES_DASHBOARD": "1"}, {"API_SERVER_ENABLED": "true"}):
+            self.assertTrue(self.reasons(env=env), env)
+            self.assertTrue(self.reasons(environ=env), env)
+        self.assertTrue(self.reasons(gateway__allow_all_users=True))
+        self.assertEqual(self.reasons(env={"GATEWAY_ALLOW_ALL_USERS": "false"}), [])
+
+    def test_pairing_codes_for_strangers_stop_the_start(self):
+        self.assertTrue(self.reasons(unauthorized_dm_behavior="pair"))
+        self.assertTrue(self.reasons(platforms__telegram__unauthorized_dm_behavior="pair"))
+        self.assertTrue(self.reasons(platforms__telegram__dm_policy="pairing"))
+        self.assertTrue(self.reasons(platforms__discord__dm_policy="open"))
+        self.assertEqual(self.reasons(platforms__telegram__dm_policy="allowlist"), [])
+
+
+class Apply(unittest.TestCase):
+    def apply(self, f, req):
+        return ctl.apply(f, req)
+
+    def test_a_provider_is_set_with_its_key_in_hermes_env(self):
+        f = hardened()
+        ok, msg = self.apply(f, {"section": "provider", "provider": "openrouter", "model": "anthropic/claude-sonnet-4",
+                                 "base_url": "", "api_key": OR_KEY})
+        self.assertTrue(ok, msg)
+        self.assertEqual(f.raw_cfg["model"]["provider"], "openrouter")
+        self.assertEqual(f.raw_cfg["model"]["default"], "anthropic/claude-sonnet-4")
+        self.assertEqual(f.env_vals["OPENROUTER_API_KEY"], OR_KEY)
+        self.assertNotIn(OR_KEY, msg)
+
+    def test_an_empty_key_keeps_the_saved_one_and_is_refused_when_there_is_none(self):
+        f = hardened()
+        req = {"section": "provider", "provider": "anthropic", "model": "claude-sonnet-4", "base_url": "", "api_key": ""}
+        ok, msg = self.apply(f, req)
+        self.assertFalse(ok)
+        self.assertIn("API key", msg)
+        self.assertNotIn("model", f.raw_cfg)
+        f.env_vals["ANTHROPIC_API_KEY"] = "sk-ant-" + "d" * 30
+        ok, _ = self.apply(f, req)
+        self.assertTrue(ok)
+        self.assertEqual(f.env_vals["ANTHROPIC_API_KEY"], "sk-ant-" + "d" * 30)
+
+    def test_a_custom_provider_gets_its_address_and_key_in_config(self):
+        f = hardened()
+        ok, _ = self.apply(f, {"section": "provider", "provider": "custom", "model": "my-model",
+                               "base_url": "https://llm.example.com/v1", "api_key": "k" * 20})
+        self.assertTrue(ok)
+        self.assertEqual(f.raw_cfg["model"]["provider"], "custom")
+        self.assertEqual(f.raw_cfg["model"]["base_url"], "https://llm.example.com/v1")
+        self.assertEqual(f.raw_cfg["model"]["api_key"], "k" * 20)
+        # Moving to a named provider drops the custom address and key.
+        ok, _ = self.apply(f, {"section": "provider", "provider": "openai", "model": "gpt-5", "base_url": "",
+                               "api_key": "sk-" + "e" * 30})
+        self.assertTrue(ok)
+        self.assertNotIn("api_key", f.raw_cfg["model"])
+        self.assertNotIn("base_url", f.raw_cfg["model"])
+        self.assertEqual(f.raw_cfg["model"]["provider"], "openai-api")
+
+    def test_leaving_a_custom_provider_drops_the_key_hermes_keeps_in_its_env(self):
+        # Hermes 1.0.8 writes a custom key as a reference in config.yaml and the value in .env.
+        f = hardened(HERMES_MODEL_API_KEY="k" * 20)
+        f.raw_cfg["model"] = {"provider": "custom", "default": "m", "base_url": "https://llm.example.com/v1",
+                              "api_key": "${HERMES_MODEL_API_KEY}"}
+        ok, _ = self.apply(f, {"section": "provider", "provider": "openrouter", "model": "m", "base_url": "",
+                               "api_key": "sk-or-" + "f" * 30})
+        self.assertTrue(ok)
+        self.assertNotIn("HERMES_MODEL_API_KEY", f.env_vals)
+        self.assertNotIn("api_key", f.raw_cfg["model"])
+
+    def test_a_chat_platform_gets_its_token_and_allow_list(self):
+        f = hardened()
+        ok, _ = self.apply(f, {"section": "telegram", "token": TG_TOKEN, "allowed_users": ["12345", "67890"]})
+        self.assertTrue(ok)
+        self.assertEqual(f.env_vals["TELEGRAM_BOT_TOKEN"], TG_TOKEN)
+        self.assertEqual(f.env_vals["TELEGRAM_ALLOWED_USERS"], "12345,67890")
+        ok, _ = self.apply(f, {"section": "slack", "bot_token": SLACK_BOT, "app_token": SLACK_APP,
+                               "allowed_users": ["U012AB3CD4E"]})
+        self.assertTrue(ok)
+        self.assertEqual((f.env_vals["SLACK_BOT_TOKEN"], f.env_vals["SLACK_APP_TOKEN"]), (SLACK_BOT, SLACK_APP))
+        self.assertEqual(ctl.check(f, {}), [])
+
+    def test_a_new_allow_list_keeps_the_token_and_a_first_one_needs_a_token(self):
+        f = hardened()
+        ok, msg = self.apply(f, {"section": "discord", "token": "", "allowed_users": ["1" * 18]})
+        self.assertFalse(ok)
+        self.assertIn("token", msg)
+        self.assertNotIn("DISCORD_ALLOWED_USERS", f.env_vals)
+        f.env_vals["DISCORD_BOT_TOKEN"] = DC_TOKEN
+        ok, _ = self.apply(f, {"section": "discord", "token": "", "allowed_users": ["1" * 18]})
+        self.assertTrue(ok)
+        self.assertEqual(f.env_vals["DISCORD_BOT_TOKEN"], DC_TOKEN)
+
+    def test_remove_turns_a_platform_off(self):
+        f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345")
+        ok, _ = self.apply(f, {"section": "remove", "platform": "telegram"})
+        self.assertTrue(ok)
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", f.env_vals)
+        self.assertNotIn("TELEGRAM_ALLOWED_USERS", f.env_vals)
+
+    def test_an_invalid_request_changes_nothing(self):
+        f = hardened()
+        f.calls.clear()
+        for bad in ({"section": "telegram", "token": TG_TOKEN, "allowed_users": ["*"]},
+                    {"section": "webapp", "enabled": "true"},
+                    {"section": "telegram", "token": TG_TOKEN, "allowed_users": []}):
+            ok, _ = self.apply(f, bad)
+            self.assertFalse(ok)
+        self.assertEqual(f.calls, [])
+
+    def test_hermes_prints_nothing_of_a_secret(self):
+        class Loud(Fake):
+            def set(self, key, value):
+                print(f"Set {key} = {value}")
+                super().set(key, value)
+
+        f = Loud()
+        ctl.harden(f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok, msg = ctl.apply(f, {"section": "telegram", "token": TG_TOKEN, "allowed_users": ["12345"]})
+        self.assertTrue(ok)
+        self.assertNotIn(TG_TOKEN, out.getvalue() + msg)
+
+
+class Describe(unittest.TestCase):
+    def test_describe_says_what_is_set_and_never_a_secret(self):
+        f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345,67890",
+                     SLACK_BOT_TOKEN=SLACK_BOT, OPENROUTER_API_KEY=OR_KEY)
+        ctl.apply(f, {"section": "provider", "provider": "openrouter", "model": "anthropic/claude-sonnet-4",
+                      "base_url": "", "api_key": ""})
+        d = ctl.describe(f)
+        text = json.dumps(d)
+        for secret in (TG_TOKEN, SLACK_BOT, OR_KEY):
+            self.assertNotIn(secret, text)
+        self.assertEqual(d["provider"], {"name": "openrouter", "model": "anthropic/claude-sonnet-4", "base_url": "",
+                                         "key_set": True})
+        self.assertEqual(d["platforms"]["telegram"], {"token_set": True, "allowed_users": ["12345", "67890"]})
+        self.assertEqual(d["platforms"]["slack"], {"bot_token_set": True, "app_token_set": False, "allowed_users": []})
+        self.assertEqual(d["platforms"]["discord"], {"token_set": False, "allowed_users": []})
+
+    def test_describe_drops_what_is_not_an_id_and_a_provider_it_does_not_know(self):
+        f = hardened(TELEGRAM_ALLOWED_USERS="12345,<b>x</b>,*")
+        f.raw_cfg["model"] = {"provider": "nous", "default": "x" * 500}
+        d = ctl.describe(f)
+        self.assertEqual(d["platforms"]["telegram"]["allowed_users"], ["12345"])
+        self.assertEqual(d["provider"]["name"], "other")
+        self.assertEqual(d["provider"]["model"], "")
+
+
+class Main(unittest.TestCase):
+    def setUp(self):
+        self.backend = ctl.backend
+
+    def tearDown(self):
+        ctl.backend = self.backend
+
+    def test_an_oversized_request_is_refused_unread(self):
+        ctl.backend = lambda: hardened()
+        sys_stdin = sys.stdin
+        sys.stdin = io.StringIO(json.dumps({"section": "remove", "platform": "telegram", "x": "y" * 5000}))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = ctl.main(["apply"])
+        finally:
+            sys.stdin = sys_stdin
+        self.assertEqual(rc, 2)
+
+    def test_apply_reads_its_request_from_stdin_never_argv(self):
+        f = hardened()
+        ctl.backend = lambda: f
+        try:
+            sys_stdin = sys.stdin
+            sys.stdin = io.StringIO(json.dumps({"section": "telegram", "token": TG_TOKEN, "allowed_users": ["12345"]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = ctl.main(["apply"])
+        finally:
+            sys.stdin = sys_stdin
+        self.assertEqual(rc, 0)
+        self.assertEqual(f.env_vals["TELEGRAM_BOT_TOKEN"], TG_TOKEN)
+        self.assertEqual(out.getvalue(), "hermesctl: Telegram is set up for 1 allowed user(s).\n")
+
+    def test_a_request_that_is_not_json_fails_with_a_message(self):
+        ctl.backend = lambda: hardened()
+        sys_stdin = sys.stdin
+        sys.stdin = io.StringIO("not json")
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(err):
+                rc = ctl.main(["apply"])
+        finally:
+            sys.stdin = sys_stdin
+        self.assertEqual(rc, 2)
+        self.assertEqual(err.getvalue(), "hermesctl: The request is not valid.\n")
+
+    def test_check_exits_1_with_the_reasons(self):
+        f = hardened(GATEWAY_ALLOW_ALL_USERS="true")
+        ctl.backend = lambda: f
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = ctl.main(["check"])
+        self.assertEqual(rc, 1)
+        self.assertIn("GATEWAY_ALLOW_ALL_USERS", err.getvalue())
+
+    def test_start_hardens_and_checks_as_hermes_then_runs_hermes_own_entrypoint(self):
+        runs, execs = [], []
+
+        class R:
+            returncode = 0
+
+        def run(argv, **kw):
+            runs.append((argv[-1], kw.get("user"), kw.get("group"), kw.get("extra_groups")))
+            return R()
+
+        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids)
+        ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = run, lambda p, a: execs.append((p, a)), lambda: (10000, 10000)
+        try:
+            ctl.main(["start", "gateway", "run"])
+        finally:
+            ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = old
+        self.assertEqual(runs, [("harden", 10000, 10000, []), ("check", 10000, 10000, [])])
+        self.assertEqual(execs, [(ctl.ENTRYPOINT, [ctl.ENTRYPOINT, "gateway", "run"])])
+
+    def test_start_refuses_to_run_hermes_when_the_check_fails(self):
+        execs = []
+
+        class R:
+            def __init__(self, rc):
+                self.returncode = rc
+
+        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids)
+        ctl.subprocess.run = lambda argv, **kw: R(1 if argv[-1] == "check" else 0)
+        ctl.os.execv = lambda p, a: execs.append(p)
+        ctl.hermes_ids = lambda: (10000, 10000)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = ctl.main(["start", "gateway", "run"])
+        finally:
+            ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = old
+        self.assertEqual(rc, 78)
+        self.assertEqual(execs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

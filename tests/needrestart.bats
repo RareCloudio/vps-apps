@@ -32,6 +32,8 @@ $nrconf{override_rc}->{qr(^vps-apps-install\.service$)} = 0;
 $nrconf{override_rc}->{qr(^vps-apps-(ghrunner|glrunner)-register\.service$)} = 0;
 # A new Qdrant API key, asked for once from the server page: a restart would cut the change halfway.
 $nrconf{override_rc}->{qr(^vps-apps-qdrant-newkey\.service$)} = 0;
+# Hermes Agent settings from its setup page, handed over once: a restart loses them.
+$nrconf{override_rc}->{qr(^vps-apps-hermes-apply\.service$)} = 0;
 # The PostgreSQL certificate sync, twice a day: a restart only runs it again, and the upgrade waits
 # for it.
 $nrconf{override_rc}->{qr(^vps-apps-postgresql-cert\.service$)} = 0;
@@ -80,6 +82,7 @@ UNITS=(
   "vps-apps-ghrunner-register.service 0"
   "vps-apps-glrunner-register.service 0"
   "vps-apps-qdrant-newkey.service 0"
+  "vps-apps-hermes-apply.service 0"
   "vps-apps-postgresql-cert.service 0"
   "vps-apps-postgresql-newpass.service 0"
   "vps-apps-postgresql-recover.service 0"
@@ -220,12 +223,13 @@ recipe_copy_ok() {
     vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice vps-apps-postgresql-newpassXservice
     vps-apps-postgresql-recoverXservice vps-apps-mariadb-certXservice vps-apps-mariadb-newpassXservice
     vps-apps-mariadb-recoverXservice vps-apps-valkey-certXservice vps-apps-valkey-newpassXservice
-    vps-apps-valkey-recoverXservice)
+    vps-apps-valkey-recoverXservice vps-apps-hermes-applyXservice)
   want+=$'vps-apps-installXservice 1\nxvps-apps-install.service 1\nvps-apps-install.service.bak 1\nvps-apps-ghrunner-registerXservice 1\n'
   want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\nvps-apps-postgresql-newpassXservice 1\n'
   want+=$'vps-apps-postgresql-recoverXservice 1\n'
   want+=$'vps-apps-mariadb-certXservice 1\nvps-apps-mariadb-newpassXservice 1\nvps-apps-mariadb-recoverXservice 1\n'
   want+=$'vps-apps-valkey-certXservice 1\nvps-apps-valkey-newpassXservice 1\nvps-apps-valkey-recoverXservice 1\n'
+  want+=$'vps-apps-hermes-applyXservice 1\n'
   run nr_decide "$NR_SRC" "${names[@]}"
   [ "$status" -eq 0 ]
   [ "$output" = "${want%$'\n'}" ]
