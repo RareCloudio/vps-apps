@@ -4,12 +4,12 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
-#   For ghrunner, glrunner, qdrant, postgresql, mariadb and valkey, --root-password-file is the test server's
-#   root password: their server page takes it (checks 19, 20, 22, 23, 25 and 26 fail without it, and say
-#   so).
+#   For ghrunner, glrunner, qdrant, postgresql, mariadb, valkey and hermes, --root-password-file is the test
+#   server's root password: their server page takes it (checks 19, 20, 22, 23, 25, 26 and 29 fail without
+#   it, and say so).
 #   For ghrunner and glrunner, E2E_RUNNER_URL and E2E_RUNNER_TOKEN_FILE (both optional) make check 19
 #   or 20 register the runner from the page with a real repository or GitLab instance.
 #
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -106,12 +106,17 @@ checks:
                    journalctl -u app as python, a restart of another unit refused; rc status, rc
                    logs, rc restart, rc update (the app untouched), then a Docker restart and a
                    reboot with the app still served (python only)
+  29 hermes         the setup page's root password login and lockout, CSRF, a malformed token and an
+                   empty allow-list refused, a Telegram bot saved from the page with its token shown
+                   only as saved and in no log, then turned off; the apply unit, the agent with no
+                   published port, on its own network, nothing listening beyond loopback, its
+                   settings passing hermesctl.py check; 8642, 9119, 9120 and 8080 closed (hermes only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner
-and coolify 1 2 3, their own check (14 to 28), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner,
+coolify and hermes 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
 installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
-15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 8 10 12 13 9 11.
-Checks 19, 20, 22, 23, 25 and 26 log in to the server page with the server's root password, from
+15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 8 10 12 13 9 11.
+Checks 19, 20, 22, 23, 25, 26 and 29 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
 token) are set.
@@ -151,10 +156,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify | hermes) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify" >&2
+      "qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner, coolify or hermes" >&2
     usage
     ;;
 esac
@@ -173,7 +178,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -193,12 +198,13 @@ if [ -z "$CHECKS" ]; then
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
     coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
+    hermes) CHECKS="1,2,3,29,7,8,9,10,11,12,13" ;;
   esac
 fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-8])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 28" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-9])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 29" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -434,8 +440,8 @@ curl_cred() {
 # app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant
 # and Coolify answer once they are up (Coolify's health endpoint, on its dashboard's name); nothing
 # for docker and n8n. Uptime
-# Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok), and
-# so does PostgreSQL's server page, under /_server.
+# Kuma's / only redirects. The runner apps' page and Hermes Agent's setup page answer it without a
+# login (page_health_ok), and so does PostgreSQL's server page, under /_server.
 app_health_path() {
   case "$APP" in
     nextcloud) echo /status.php ;;
@@ -444,7 +450,7 @@ app_health_path() {
     uptimekuma) echo /api/entry-page ;;
     grafana) echo /api/health ;;
     openwebui) echo /health ;;
-    qdrant | ghrunner | glrunner) echo /healthz ;;
+    qdrant | ghrunner | glrunner | hermes) echo /healthz ;;
     postgresql | mariadb | valkey) echo /_server/healthz ;;
     coolify) echo /api/health ;;
     nodejs | python) echo / ;;
@@ -457,7 +463,7 @@ app_health_path() {
 # runner app's page and the PostgreSQL, MariaDB and Valkey server pages answer ok (page_health_ok).
 app_health_ok() {
   local out
-  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ]; then
+  if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ] || [ "$APP" = hermes ]; then
     page_health_ok "$1"
     return
   fi
@@ -492,10 +498,10 @@ app_pw_file() {
   gen=""
 }
 
-# --- the server page (ghrunner, glrunner, qdrant, postgresql, mariadb, valkey) -----------------
+# --- the server page (ghrunner, glrunner, qdrant, postgresql, mariadb, valkey, hermes) ----------
 
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
-is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ]; }
+is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ] || [ "$APP" = hermes ]; }
 
 # The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest)
 # and on PostgreSQL, MariaDB and Valkey (where / sends every visitor to /_server/).
@@ -1382,7 +1388,7 @@ check_7_app_domain() {
 envf="/opt/vps-apps-data/$1/.env"
 case "$1" in
   uptimekuma) svc=uptime-kuma ;;
-  ghrunner | glrunner | postgresql | mariadb | valkey) svc=page ;;
+  ghrunner | glrunner | postgresql | mariadb | valkey | hermes) svc=page ;;
   *) svc="$1" ;;
 esac
 grep -qxF "VA_SITE_ADDRS=\"$2 $3\"" "$envf" || { echo "env VA_SITE_ADDRS"; exit 1; }
@@ -3857,6 +3863,143 @@ EOF
   NOTE="$(grep -m1 '^Python ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and restarted as python"
 }
 
+# --- hermes --------------------------------------------------------------------------------------
+
+# hermes_post <section> <csrf> <origin> [curl args...]: a form of the setup page, POSTed with the
+# session; the answer in BODY; prints the HTTP status.
+hermes_post() {
+  local section="$1"
+  shift
+  page_post "/$section" "$@"
+}
+
+# hermes_settled: the page, logged in, shows the last request's outcome, done or failed (the page
+# is then in BODY).
+hermes_settled() {
+  [ "$(page_get /)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
+# hermes_telegram_off: the page, logged in, shows the last request done and Telegram not set up.
+hermes_telegram_off() {
+  hermes_settled && grep -qF 'class="state-done"' "$BODY" && grep -qF 'Telegram is not set up.' "$BODY"
+}
+
+# check_29_hermes: the page's login (check_page_login); logged in, the setup page with its status,
+# the AI provider form and a form for Telegram, Discord and Slack, every secret field empty. A form
+# without the CSRF value or from another origin answers 403, a malformed token and an empty
+# allow-list 400, the token not echoed, and none of them queues a request. A Telegram bot with a
+# made-up token of the real shape and one allowed user is saved from the page: the page then says
+# Telegram is set up, shows the token as saved and never its value; the token is in no log (the
+# apply unit's journal, the agent's and the page's container logs), then Telegram is turned off
+# from the page again. On the server: the apply path unit, the inbox and work directory; the agent's
+# container with no published port, on its own network only, without the Docker socket or a
+# label, nothing listening in it beyond loopback and nothing on 8642, 9119 or 9120, and
+# hermesctl.py check passing in it as the user hermes; 8642, 9119, 9120 and 8080 closed from
+# outside; rc status names the agent.
+check_29_hermes() {
+  local code csrf r leak tok="$TMP/hermes.token" users=123456789
+  [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
+  ensure_ready || return 1
+  check_page_login || return 1
+  say "hermes: the login opens the setup page, with the status, the provider and each chat platform"
+  code="$(page_get /)"
+  { [ "$code" = 200 ] && grep -qF '<h1>Hermes Agent</h1>' "$BODY" && grep -qF '<h2>Status</h2>' "$BODY" &&
+    grep -qF 'action="/provider"' "$BODY" && grep -qF 'action="/telegram"' "$BODY" &&
+    grep -qF 'action="/discord"' "$BODY" && grep -qF 'action="/slack"' "$BODY"; } ||
+    { fail "GET / logged in answered HTTP $code without the setup page: $(head -c 200 "$BODY")"; return 1; }
+  if grep -qE 'type="password"[^>]* value="[^"]' "$BODY"; then
+    fail "a secret field of the page has a value"
+    return 1
+  fi
+  csrf="$(page_csrf)"
+  [ -n "$csrf" ] || { fail "the page has no CSRF value in its forms"; return 1; }
+  say "hermes: forms without the CSRF value, from another origin, with a malformed token or nobody allowed queue nothing"
+  # A made-up token of the real shape: ten digits, a colon, 35 characters.
+  printf '7%09d:AA%s' "$(((RANDOM * 32768 + RANDOM) % 1000000000))" \
+    "$(od -An -N17 -tx1 /dev/urandom | tr -d ' \n' | head -c 33)" >"$tok"
+  code="$(hermes_post telegram "" "https://$HOST" --data-urlencode "token@$(winpath "$tok")" --data-urlencode "allowed_users=$users")"
+  [ "$code" = 403 ] || { rm -f "$tok"; fail "a form without the CSRF value answered HTTP $code, expected 403"; return 1; }
+  code="$(hermes_post telegram "$csrf" "https://evil.example.com" --data-urlencode "token@$(winpath "$tok")" --data-urlencode "allowed_users=$users")"
+  [ "$code" = 403 ] || { rm -f "$tok"; fail "a form from another origin answered HTTP $code, expected 403"; return 1; }
+  code="$(hermes_post telegram "$csrf" "https://$HOST" --data-urlencode "token=not-a-token" --data-urlencode "allowed_users=$users")"
+  [ "$code" = 400 ] || { rm -f "$tok"; fail "a malformed token answered HTTP $code, expected 400"; return 1; }
+  grep -qF 'not-a-token' "$BODY" && { rm -f "$tok"; fail "the page echoed the token it refused"; return 1; }
+  code="$(hermes_post telegram "$csrf" "https://$HOST" --data-urlencode "token@$(winpath "$tok")" --data-urlencode "allowed_users=")"
+  [ "$code" = 400 ] || { rm -f "$tok"; fail "a bot with nobody allowed answered HTTP $code, expected 400"; return 1; }
+  if grep -qF -f "$tok" "$BODY"; then
+    rm -f "$tok"
+    fail "the page echoed the token of a refused form"
+    return 1
+  fi
+  vcmd "test ! -e /run/vps-apps-hermes/inbox/request" >/dev/null 2>&1 || { rm -f "$tok"; fail "a refused form left a request in the inbox"; return 1; }
+  say "hermes: a Telegram bot with one allowed user is saved from the page, its token shown only as saved"
+  code="$(hermes_post telegram "$csrf" "https://$HOST" --data-urlencode "token@$(winpath "$tok")" --data-urlencode "allowed_users=$users")"
+  [ "$code" = 303 ] || { rm -f "$tok"; fail "the Telegram form answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  if ! retry 300 5 hermes_settled || ! grep -qF 'class="state-done"' "$BODY"; then
+    rm -f "$tok"
+    fail "the page does not show the Telegram settings applied: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  { grep -qF "Telegram is set up. Allowed users: $users." "$BODY" && grep -qF 'Saved. Leave empty to keep it.' "$BODY"; } ||
+    { rm -f "$tok"; fail "the page does not show Telegram set up with its saved token"; return 1; }
+  if grep -qF -f "$tok" "$BODY"; then
+    rm -f "$tok"
+    fail "the page shows the saved token"
+    return 1
+  fi
+  # Long enough for the gateway to try the made-up token and log what it logs about it.
+  sleep 20
+  # The token goes to the server on ssh stdin, as grep's pattern file: on no command line there.
+  leak="$(leak_scan "$tok" "journalctl -u vps-apps-hermes-apply --no-pager || unread 'journalctl -u vps-apps-hermes-apply'
+logs_of vps-apps-hermes hermes
+logs_of vps-apps-hermes page")"
+  rm -f "$tok"
+  [ "$leak" != leak ] || { fail "the apply unit's journal or a container's log holds the Telegram token"; return 1; }
+  [ "$leak" = clean ] || { fail "the leak check could not read a log: $leak"; return 1; }
+  say "hermes: Telegram is turned off from the page"
+  page_get / >/dev/null
+  csrf="$(page_csrf)"
+  code="$(hermes_post remove "$csrf" "https://$HOST" --data-urlencode "platform=telegram")"
+  [ "$code" = 303 ] || { fail "Turn off Telegram answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  if ! retry 300 5 hermes_telegram_off; then
+    fail "the page does not show Telegram turned off"
+    return 1
+  fi
+  say "hermes: the apply unit, the inbox and the agent's container on the server"
+  r="$(vscript hermes <<'SCRIPT'
+systemctl is-enabled --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not enabled"; exit 1; }
+systemctl is-active --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not active"; exit 1; }
+[ "$(stat -c '%U %a' /run/vps-apps-hermes/inbox)" = "vps-apps-page 700" ] || { echo "inbox owner or mode"; exit 1; }
+[ "$(stat -c '%U %a' /run/vps-apps-hermes/work)" = "root 700" ] || { echo "work directory owner or mode"; exit 1; }
+c="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes | head -n 1)"
+[ -n "$c" ] || { echo "no hermes container running"; exit 1; }
+[ -z "$(docker port "$c")" ] || { echo "the agent publishes a port"; exit 1; }
+[ "$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c")" = "vps-apps-hermes_agent " ] ||
+  { echo "the agent is on another network than its own"; exit 1; }
+docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$c" | grep -q 'docker\.sock' && { echo "the agent has the Docker socket"; exit 1; }
+[ -z "$(docker inspect -f '{{index .Config.Labels "caddy"}}' "$c")" ] || { echo "the agent has a caddy label"; exit 1; }
+[ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c")" = false ] || { echo "the agent is privileged"; exit 1; }
+pid="$(docker inspect -f '{{.State.Pid}}' "$c")"
+l="$(nsenter -t "$pid" -n ss -Hltn | awk '{print $4}')"
+printf '%s\n' "$l" | grep -vE '^(127\.[0-9.]+|\[::1\]):[0-9]+$' | grep -q . && { echo "the agent listens beyond loopback: $(printf '%s ' $l)"; exit 1; }
+printf '%s\n' "$l" | grep -qE ':(8642|9119|9120)$' && { echo "the agent's API server, dashboard or webapp listens: $(printf '%s ' $l)"; exit 1; }
+docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py check </dev/null >/dev/null 2>&1 ||
+  { echo "hermesctl.py check refuses the agent's settings"; exit 1; }
+rc status 2>&1 | grep -q '^Hermes Agent' || { echo "rc status does not name Hermes Agent"; exit 1; }
+echo ok
+SCRIPT
+  )" || { fail "on the server: $r"; return 1; }
+  say "hermes: 8642, 9119, 9120 and 8080 closed from outside"
+  for port in 8642 9119 9120 8080; do
+    if tcp_open "$IP" "$port"; then
+      fail "port $port answers from outside"
+      return 1
+    fi
+  done
+  [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so the ports were not really tested"; return 1; }
+  NOTE="the agent's settings applied and turned off from the page; no bot connected (made-up token)"
+}
+
 name_of() {
   case "$1" in
     1) echo install ;; 2) echo status ;; 3) echo https ;; 4) echo n8n ;; 5) echo docker ;;
@@ -3864,7 +4007,7 @@ name_of() {
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
     21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
-    25) echo mariadb ;; 26) echo valkey ;; 27) echo nodejs ;; 28) echo python ;;
+    25) echo mariadb ;; 26) echo valkey ;; 27) echo nodejs ;; 28) echo python ;; 29) echo hermes ;;
   esac
 }
 func_of() {
@@ -3877,7 +4020,7 @@ func_of() {
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
     24) echo check_24_coolify ;; 25) echo check_25_mariadb ;; 26) echo check_26_valkey ;;
-    27) echo check_27_nodejs ;; 28) echo check_28_python ;;
+    27) echo check_27_nodejs ;; 28) echo check_28_python ;; 29) echo check_29_hermes ;;
   esac
 }
 
