@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js or Python server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js or Python server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, Hermes Agent, an AI agent you talk to on Telegram, Discord or Slack, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
@@ -57,6 +57,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
+| [`hermes`](#hermes) | Hermes Agent by Nous Research, an AI agent you talk to on Telegram, Discord or Slack, with no web interface open to the internet | The server page, where you set its AI provider and chat bot |
 
 "Your password" is the one in `--password-file`, the password chosen for the server when it installs at first boot. Your `--admin-email` is `admin@<your host>` when it is not given. When an app does not accept your password, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. The server page logs in with the server's root password. [The apps](#the-apps) has the details of each.
 
@@ -86,10 +87,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `python`, `ghrunner`, `glrunner` or `coolify` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `python`, `ghrunner`, `glrunner`, `coolify` or `hermes` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker, Node.js and Python apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Hermes Agent, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker, Node.js and Python apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -699,9 +700,28 @@ Coolify needs a server with at least 2 vCPU, 2 GB of memory and 30 GB of disk. B
 
 Coolify updates itself once a day when a new release is out. `rc update` runs Coolify's own upgrade at once when a newer stable release is out, waits until the new version answers, and checks again that sign-up is off. `rc status` shows the Coolify version that runs, the dashboard's address (the domain set in Coolify's settings) and Coolify's containers, `rc logs` follows Coolify's app, with its realtime server (`rc logs coolify-db`, `coolify-redis`, `coolify-proxy` or `coolify-sentinel`, Coolify's metrics agent when it is on, follows the others), and `rc restart` restarts Coolify's app container only: its database, its proxy and the apps you deployed keep running. It waits until the dashboard answers on its address, also after you changed its domain in Coolify. Coolify keeps its files in `/data/coolify` and its database in the `coolify-db` volume: back up both. Coolify can also back up its own database from its **Settings**.
 
+### hermes
+
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, an AI agent that runs on the server and that you talk to on Telegram, Discord or Slack. It runs from Nous Research's official image, pinned to the release installed, with its data in the `vps-apps-hermes_data` volume.
+
+Set it up on the page at `https://<your host>/`. It is a [server page](#the-server-page): it shows nothing before a login with the server's root password. On the page:
+
+- **AI provider.** OpenRouter, OpenAI, Anthropic or any OpenAI-compatible address, with your API key and the model to use.
+- **Telegram, Discord or Slack.** Your bot's token (for Slack, the bot token and the app-level token) and the users the agent answers there, by their ids. Each platform's section says where to find them.
+
+Saving a form applies it and restarts the agent; the page then shows what is in force. Keys and tokens are never shown again: their fields stay empty, and say a value is saved. Leave a field empty to keep the saved value. For other providers, more chat platforms and every other setting, log in over SSH as root and run `rc hermes setup`, Hermes Agent's own setup.
+
+The agent answers only the users you allow. A bot with nobody allowed is refused, and the agent will not start when its settings would let everyone in or answer strangers; people you have not allowed get no answer. The agent can run commands and change files in its own container, and anyone you allow can ask it to, so allow only yourself and people you trust with the server.
+
+Nothing of Hermes Agent listens on the internet: its web dashboard, its webapp and its API server are off, and the agent only connects out, to your AI provider and to the chat platforms. It runs without the Docker socket, so it cannot reach the server's Docker. Its own update checks and plugin updates are off.
+
+Give it a server with at least 1 vCPU, 2 GB of memory and 25 GB of disk: the image alone takes about 4.2 GB.
+
+`rc update` moves Hermes Agent to the newest 1.x release, never to 2.x, after a backup made with `hermes backup` (a zip in its volume, the newest three kept); when the backup fails, the agent stays as it is. Your settings and keys are in the volume and stay through every update. `rc status` names the model and each chat platform set up, with its number of allowed users. `rc logs hermes` follows the agent, and each change from the page is in `journalctl -u vps-apps-hermes-apply`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login.
+
 ## The server page
 
-Qdrant, PostgreSQL, MariaDB, Valkey and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, the PostgreSQL, MariaDB and Valkey passwords and connection details, and the runner's registration. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
+Qdrant, PostgreSQL, MariaDB, Valkey, Hermes Agent and the runner apps serve a page of their own, for what the app has no web login for: Qdrant's API key, the PostgreSQL, MariaDB and Valkey passwords and connection details, the runner's registration, and Hermes Agent's AI provider and chat bots. The page's login is one field, **the server's root password**, the one root uses over SSH. Change root's password, with `passwd` over SSH or from your hosting panel, and the page takes the new one at once. On a server whose root account has no password at all (some providers' cloud images have none), the page takes the password you set when you ordered the server instead, and only there: the install keeps it only when root has no password, and `rc update` removes it once root has one. Once the password check has seen a root password, it never takes the ordered password again, even if root's password is removed later; it keeps that note in `/var/lib/vps-apps-auth`. A locked root password (`passwd -l`) opens nothing, and neither does an expired one: log in over SSH once to set a new one.
 
 - **Wrong passwords.** Five wrong passwords from one address lock it out for a minute, and each further wrong password once the lock is over doubles it, up to an hour. A right password, or a day without a wrong one, starts the address over. A locked address is refused at once, without checking the password. Locked yourself out? Over SSH, `systemctl restart vps-apps-auth` lifts every lock.
 - **Many addresses at once.** When wrong passwords come from many addresses, the server checks one password at a time and makes the gap grow: one every 3 seconds past 20 wrong passwords in 10 minutes, every 10 seconds past 100 in an hour, every 30 seconds past 500 in a day. A login that comes before its turn is answered at once with how many seconds to wait, so no one waits behind someone else's guess. At worst that is about 3,250 guesses on the first day and 2,880 a day after that, for the whole server. A long, random root password stays out of reach of that. An attacker with a few hundred addresses can take nearly every turn, so an address that logged in with the right password in the last 30 days skips the wait: from where you logged in before, you get in at once. It still has its own limit of five wrong passwords, and one wrong password from it ends this until its next right one. Anyone else is told to wait while the attack lasts and may not get a turn: a first visitor, you from a new address, and everyone after a restart of `vps-apps-auth` or of the server, since it keeps the addresses in memory only (the latest 1,000). SSH is the other way in; there, `systemctl restart vps-apps-auth` ends the brake until the attack builds it up again.
@@ -724,13 +744,14 @@ rc valkey policy [<policy>]     Valkey only: show or change the eviction policy
 rc vectordb                     Open WebUI only: say where document vectors are kept
 rc vectordb qdrant <url>        Open WebUI only: keep them in a Qdrant (its API key on stdin)
 rc vectordb chroma              Open WebUI only: keep them in its built-in database again
+rc hermes setup                 Hermes Agent only: its own setup, for everything the page does not offer
 rc port open <port>[/tcp|/udp]  open a port to every address (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
 rc domain add <domain>          serve the app on one more domain
 ```
 
-`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL, MariaDB or Valkey server it waits for the server page and for the database to answer over TLS. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
+`rc restart` stops the app's own containers and starts them again as they are (the app before its database, and the database first on the way up), with nothing pulled or changed, then waits up to five minutes for the same check the installer waits for, and says `ready` or that the app does not answer yet. On a PostgreSQL, MariaDB or Valkey server it waits for the server page and for the database to answer over TLS. On a Hermes Agent server it waits for the setup page and for the agent to run. On the two runner servers it waits for the registration page to answer, and on a GitHub runner server it restarts only that page: the runner itself is the `vps-apps-ghrunner.service` unit, which `systemctl restart vps-apps-ghrunner.service` restarts. It refuses while the install is still running.
 
 On a Node.js server, `rc status` shows Node.js, PM2 and PM2's list, and whether your app answers on port 3000, `rc logs [app]` follows PM2's logs, `rc restart` reloads every app PM2 runs, and `rc update` updates Node.js within its major version and PM2, never your app.
 

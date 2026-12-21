@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Turns a fresh Ubuntu 24.04 VPS into an app server: Docker, n8n, Nextcloud, Forgejo, WordPress,
-# Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, or a GitHub Actions or GitLab CI runner.
+# Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey, Node.js, Python, Coolify,
+# Hermes Agent, or a GitHub Actions or GitLab CI runner.
 # Usage: install.sh --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes>
 #          --host <fqdn> --ip <ipv4> --password-file <path> [--mode starter|pro] [--admin-email <email>]
 #        install.sh --site-failed   (the bootstrap, after its last attempt: see site_failed)
