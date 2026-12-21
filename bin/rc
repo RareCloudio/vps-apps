@@ -35,6 +35,7 @@ rc_usage() {
     echo "  rc vectordb                       Open WebUI only: say where document vectors are kept"
     echo "  rc vectordb qdrant <url>          Open WebUI only: keep them in a Qdrant (its API key on stdin)"
     echo "  rc vectordb chroma                Open WebUI only: keep them in its built-in database again"
+    echo "  rc hermes setup                   Hermes Agent only: its own setup, for everything the page does not offer"
     echo "  rc domain add <domain>            serve the app on one more domain"
     echo "  rc port open <port>[/tcp|/udp]    open a host or container port"
     echo "  rc port close <port>[/tcp|/udp]   close it again"
@@ -51,7 +52,7 @@ rc_load_env() {
     echo "rc: $(p /etc/vps-apps/app.env) is missing, no app is installed on this server" >&2
     exit 1
   fi
-  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify) ;; *)
+  case "$VA_APP" in docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify | hermes) ;; *)
     echo "rc: $VA_ENV_FILE has no valid APP" >&2
     exit 1
     ;;

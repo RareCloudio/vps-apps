@@ -683,7 +683,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs python ghrunner glrunner coolify; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs python ghrunner glrunner coolify hermes; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -863,6 +863,10 @@ loads_app() {
 
 @test "rc takes APP=coolify and loads its hooks" {
   loads_app coolify
+}
+
+@test "rc takes APP=hermes and loads its hooks" {
+  loads_app hermes
 }
 
 @test "rc takes APP=grafana and loads its hooks" {
@@ -1060,6 +1064,19 @@ motd_for() {
   [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner authentication token (glrt-) from GitLab."* ]]
   refute_grep -q 'GitHub' <<<"$output"
+}
+
+@test "the motd names the Hermes setup page, its root password login, and rc hermes setup for the rest" {
+  motd_for hermes
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
+  [[ "$output" == *"  Set up your agent: https://app.example.com/, with an AI provider key and a Telegram, Discord or Slack bot."* ]]
+  [[ "$output" == *"  Anything else (other providers, more chat platforms): rc hermes setup"* ]]
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  mkdir -p "$(p /root)"
+  printf 'Username: admin\nPassword: %s\n' "$(printf 'c%.0s' $(seq 35))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for hermes
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
+  refute_grep -q 'does not meet' <<<"$output"
 }
 
 @test "on a runner server the motd names the root password even when an earlier release left a generated login" {

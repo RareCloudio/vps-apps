@@ -117,8 +117,9 @@ elif [ "$app" = python ]; then
   echo "    A private repository: ssh-keygen -t ed25519 as python, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
   echo "    Logs: journalctl -u app -f (as python), rc logs (as root)"
   echo "  Your own domain, as root: rc domain add <domain>"
-# The runner apps' page takes the server's root password, whatever the credentials file holds.
-elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then
+# The runner apps' page, and Hermes Agent's setup page, take the server's root password, whatever
+# the credentials file holds.
+elif [ "$app" = ghrunner ] || [ "$app" = glrunner ] || [ "$app" = hermes ]; then
   echo "  Login: the server's root password, the one root uses over SSH."
 elif [ -f "$R/root/vps-apps-credentials.txt" ]; then
   echo "  The password you set does not meet the app's password rules: the generated login is in /root/vps-apps-credentials.txt"
@@ -139,5 +140,10 @@ if [ "$app" = ghrunner ] && [ -n "$host" ]; then
   echo "  Register the runner: https://$host/, with a runner registration token from GitHub."
 elif [ "$app" = glrunner ] && [ -n "$host" ]; then
   echo "  Register the runner: https://$host/, with a runner authentication token (glrt-) from GitLab."
+fi
+# Hermes Agent is set up from its page (an AI provider key and a chat bot); the rest over SSH.
+if [ "$app" = hermes ]; then
+  [ -z "$host" ] || echo "  Set up your agent: https://$host/, with an AI provider key and a Telegram, Discord or Slack bot."
+  echo "  Anything else (other providers, more chat platforms): rc hermes setup"
 fi
 echo
