@@ -108,11 +108,12 @@ checks:
                    reboot with the app still served (python only)
   29 hermes         the setup page's root password login and lockout, CSRF, a malformed token and an
                    empty allow-list refused, a Telegram bot saved from the page with its token shown
-                   only as saved and in no log, then turned off; the apply unit, the agent with no
-                   published port, on its own network, nothing listening beyond loopback, its
-                   settings passing hermesctl.py check, its limits; from inside it the cloud metadata
-                   and the host's SSH and 443 unreachable, the internet reachable; 8642, 9119, 9120
-                   and 8080 closed (hermes only)
+                   only as saved and in no log, the made-up token said to be refused by Telegram,
+                   then turned off; the apply unit, the agent with no published port, on its own
+                   network, nothing listening beyond loopback, its settings passing hermesctl.py
+                   check, its limits; from inside it the cloud metadata and the host's SSH and 443
+                   unreachable, the internet reachable, the metadata service unreachable all through
+                   a restart of Docker; 8642, 9119, 9120 and 8080 closed (hermes only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner,
 coolify and hermes 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -3881,9 +3882,20 @@ hermes_settled() {
   [ "$(page_get /)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
 }
 
-# hermes_telegram_off: the page, logged in, shows the last request done and Telegram not set up.
+# hermes_settled_since <time>: hermes_settled, and the page's "Last change" is after <time> (the
+# server's clock, UTC, as the status writes it): the outcome of the request sent after <time>, never
+# the one before it, which the page shows until the root unit takes the new request.
+hermes_settled_since() {
+  local at
+  hermes_settled || return 1
+  at="$(sed -n 's/.*<p>Last change: \([0-9TZ:-]*\)<\/p>.*/\1/p' "$BODY" | head -n 1)"
+  [[ "$at" > "$1" ]]
+}
+
+# hermes_telegram_off <time>: the page, logged in, shows the request sent after <time> done and
+# Telegram not set up.
 hermes_telegram_off() {
-  hermes_settled && grep -qF 'class="state-done"' "$BODY" && grep -qF 'Telegram is not set up.' "$BODY"
+  hermes_settled_since "$1" && grep -qF 'class="state-done"' "$BODY" && grep -qF 'Telegram is not set up.' "$BODY"
 }
 
 # check_29_hermes: the page's login (check_page_login); logged in, the setup page with its status,
@@ -3891,18 +3903,23 @@ hermes_telegram_off() {
 # without the CSRF value or from another origin answers 403, a malformed token and an empty
 # allow-list 400, the token not echoed, and none of them queues a request. A Telegram bot with a
 # made-up token of the real shape and one allowed user is saved from the page: the page then says
-# Telegram is set up, shows the token as saved and never its value; the token is in no log (the
-# apply unit's journal, the agent's and the page's container logs), then Telegram is turned off
-# from the page again. On the server: the apply path unit, the inbox and work directory; the agent's
+# Telegram is set up, shows the token as saved and never its value, and says Hermes could not
+# connect to Telegram because the token was refused (Telegram's own answer, read from the gateway's
+# record); the token is in no log (the apply unit's journal, the agent's and the page's container
+# logs), then Telegram is turned off from the page again. Each outcome read is the one of its own
+# request (hermes_settled_since). On the server: the apply path unit, the inbox and work directory; the agent's
 # container with no published port, on its own network only, without the Docker socket or a
 # label, nothing listening in it beyond loopback and nothing on 8642, 9119 or 9120, and
 # hermesctl.py check passing in it as the user hermes; its bridge vps-hermes0, its memory, process
 # and shared memory limits; from inside it, as hermes: the cloud metadata service (169.254.169.254:80)
-# and the host's SSH and 443, by the bridge's gateway and by the public address, unreachable, and
-# 1.1.1.1:443 reachable, so a refused probe is the firewall and not a broken probe; 8642, 9119, 9120
-# and 8080 closed from outside; rc status names the agent.
+# and the host's SSH and 443, by the bridge's gateway and by the public address the runner reaches
+# the server on (a cloud VM's own route names its private one), unreachable, and 1.1.1.1:443
+# reachable, so a refused probe is the firewall and not a broken probe; the fence in the host's own
+# nft table, and the metadata service unreachable while Docker restarts (it rewrites FORWARD, and
+# for seconds its own chain came first), the agent trying it every 50 ms; 8642, 9119, 9120 and 8080
+# closed from outside; rc status names the agent.
 check_29_hermes() {
-  local code csrf r leak tok="$TMP/hermes.token" users=123456789
+  local code csrf r leak since tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
   ensure_ready || return 1
   check_page_login || return 1
@@ -3937,12 +3954,15 @@ check_29_hermes() {
     return 1
   fi
   vcmd "test ! -e /run/vps-apps-hermes/inbox/request" >/dev/null 2>&1 || { rm -f "$tok"; fail "a refused form left a request in the inbox"; return 1; }
-  say "hermes: a Telegram bot with one allowed user is saved from the page, its token shown only as saved"
+  say "hermes: a Telegram bot with one allowed user is saved from the page, its token shown only as saved and said to be refused"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
   code="$(hermes_post telegram "$csrf" "https://$HOST" --data-urlencode "token@$(winpath "$tok")" --data-urlencode "allowed_users=$users")"
   [ "$code" = 303 ] || { rm -f "$tok"; fail "the Telegram form answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
-  if ! retry 300 5 hermes_settled || ! grep -qF 'class="state-done"' "$BODY"; then
+  # Saved, the agent restarted, and Telegram refused the made-up token: the gateway parks the platform.
+  if ! retry 300 5 hermes_settled_since "$since" || ! grep -qF 'class="state-failed"' "$BODY" ||
+    ! grep -qF 'Hermes could not connect to Telegram: the token was refused.' "$BODY"; then
     rm -f "$tok"
-    fail "the page does not show the Telegram settings applied: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    fail "the page does not say Telegram refused the made-up token: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
     return 1
   fi
   { grep -qF "Telegram is set up. Allowed users: $users." "$BODY" && grep -qF 'Saved. Leave empty to keep it.' "$BODY"; } ||
@@ -3964,14 +3984,17 @@ logs_of vps-apps-hermes page")"
   say "hermes: Telegram is turned off from the page"
   page_get / >/dev/null
   csrf="$(page_csrf)"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
   code="$(hermes_post remove "$csrf" "https://$HOST" --data-urlencode "platform=telegram")"
   [ "$code" = 303 ] || { fail "Turn off Telegram answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
-  if ! retry 300 5 hermes_telegram_off; then
+  if ! retry 300 5 hermes_telegram_off "$since"; then
     fail "the page does not show Telegram turned off"
     return 1
   fi
-  say "hermes: the apply unit, the inbox and the agent's container on the server"
-  r="$(vscript hermes <<'SCRIPT'
+  say "hermes: the apply unit, the inbox and the agent's container on the server, then the fence through a Docker restart"
+  # The public address is the one this runner reaches the server on: on a cloud VM the server's own
+  # route names its private address. About 70 s idle on 1 vCPU, plus the Docker restart's minute.
+  r="$(vscript_t 420 hermes "$IP" <<'SCRIPT'
 systemctl is-enabled --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not enabled"; exit 1; }
 systemctl is-active --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not active"; exit 1; }
 [ "$(stat -c '%U %a' /run/vps-apps-hermes/inbox)" = "vps-apps-page 700" ] || { echo "inbox owner or mode"; exit 1; }
@@ -4000,7 +4023,7 @@ probe() { docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c 'im
 probe 1.1.1.1 443 || { echo "the agent cannot reach the internet (1.1.1.1:443), so the probes below prove nothing"; exit 1; }
 probe 169.254.169.254 80 && { echo "the agent reaches the cloud metadata service (169.254.169.254:80)"; exit 1; }
 gw="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' vps-apps-hermes_agent | awk '{print $1}')"
-pub="$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
+pub="${2:-}"
 ssh_port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')"
 [ -n "$gw" ] && [ -n "$pub" ] || { echo "cannot tell the agent's gateway ($gw) or the public address ($pub)"; exit 1; }
 for h in "$gw" "$pub"; do
@@ -4008,10 +4031,35 @@ for h in "$gw" "$pub"; do
     probe "$h" "$port" && { echo "the agent reaches the host's port $port on $h"; exit 1; }
   done
 done
+# The fence in the host's own nft table, which Docker never rewrites; then the metadata service tried
+# every 50 ms from inside the agent while Docker restarts (live-restore keeps the agent running).
+nft list chain inet vps_apps forward 2>/dev/null | grep -qF 'iifname "vps-hermes0" oifname != ' ||
+  { echo "the host's nft table has no forward fence for vps-hermes0"; exit 1; }
+docker exec -d -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c '
+import socket, time
+end = time.time() + 40
+with open("/tmp/vps-apps-fence-probe", "w", buffering=1) as f:
+    while time.time() < end:
+        try:
+            socket.create_connection(("169.254.169.254", 80), timeout=0.15).close()
+            f.write("CONNECTED\n")
+        except OSError:
+            f.write("blocked\n")
+        time.sleep(0.05)
+' || { echo "the probe could not start in the agent's container"; exit 1; }
+sleep 3
+systemctl restart docker || { echo "systemctl restart docker failed"; exit 1; }
+sleep 40
+c="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes | head -n 1)"
+[ -n "$c" ] || { echo "the agent does not run after Docker restarted"; exit 1; }
+n="$(docker exec "$c" sh -c 'wc -l </tmp/vps-apps-fence-probe' 2>/dev/null)"
+hit="$(docker exec "$c" sh -c 'grep -c CONNECTED /tmp/vps-apps-fence-probe || true' 2>/dev/null)"
+[ "${n:-0}" -ge 100 ] 2>/dev/null || { echo "the probe made ${n:-no} tries while Docker restarted, so it proves nothing"; exit 1; }
+[ "${hit:-0}" = 0 ] || { echo "the agent reached the cloud metadata service while Docker restarted ($hit of $n tries)"; exit 1; }
 rc status 2>&1 | grep -q '^Hermes Agent' || { echo "rc status does not name Hermes Agent"; exit 1; }
 echo ok
 SCRIPT
-  )" || { fail "on the server: $r"; return 1; }
+  )" || { fail "on the server: ${r:-no answer within 420 s (the step timed out, or ssh failed)}"; return 1; }
   say "hermes: 8642, 9119, 9120 and 8080 closed from outside"
   for port in 8642 9119 9120 8080; do
     if tcp_open "$IP" "$port"; then

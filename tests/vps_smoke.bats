@@ -545,3 +545,30 @@ logs_of vps-apps-qdrant page'
   grep -qF 'token@$(winpath "$tok")' <<<"$body"
   refute_grep -qF 'token=$(cat' <<<"$body"
 }
+
+@test "check 29 waits for the outcome of its own request, and the made-up token is said to be refused" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # The page's "Last change" after the POST, so the outcome before it is never read as this one's.
+  [ "$(grep -c 'retry 300 5 hermes_settled_since "$since"' <<<"$body")" -eq 1 ]
+  grep -qF 'retry 300 5 hermes_telegram_off "$since"' <<<"$body"
+  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 2 ]
+  sed -n '/^hermes_settled_since() {/,/^}/p' "$SMOKE" | grep -qF 'Last change: '
+  # The gateway's own word: a made-up token is refused by Telegram.
+  grep -qF 'Hermes could not connect to Telegram: the token was refused.' <<<"$body"
+}
+
+@test "check 29's server step: the real public address, room to run, a reason when it fails, and the fence through a Docker restart" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # The address the runner reaches the server on (a cloud VM's own route says its private one).
+  grep -qF 'vscript_t 420 hermes "$IP"' <<<"$body"
+  grep -qF 'pub="${2:-}"' <<<"$body"
+  refute_grep -qF 'ip -4 route get' <<<"$body"
+  grep -qF 'fail "on the server: ${r:-' <<<"$body"
+  # Docker rewrites FORWARD when it starts; the agent tries the metadata service all along.
+  grep -qF "nft list chain inet vps_apps forward" <<<"$body"
+  grep -qF 'systemctl restart docker' <<<"$body"
+  grep -qF '/tmp/vps-apps-fence-probe' <<<"$body"
+  grep -qF 'grep -c CONNECTED /tmp/vps-apps-fence-probe' <<<"$body"
+}
