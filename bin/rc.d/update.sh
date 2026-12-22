@@ -51,7 +51,7 @@
 # Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
 
 rc_update() {
-  local proxy app_env tmp prev resolve_app=resolve_env_images own_proxy=no config_rc=0 kept=""
+  local proxy app_env tmp prev said resolve_app=resolve_env_images own_proxy=no config_rc=0 kept=""
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
@@ -77,8 +77,8 @@ rc_update() {
   fi
 
   tmp="$(mktemp -d)"
-  # What the hook says (on stdout) is held back until every image resolved and both files are
-  # written, so it never announces a change that did not happen. What it says on stderr (why it
+  # What the hook says (on stdout) is held back until the images are pulled and the app is up again,
+  # so it never announces a change that did not happen. What it says on stderr (why it
   # refused, for the apps that refuse a move) is held back too, so on a failure it comes last,
   # after the line that says nothing changed, where the customer reads it.
   if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" 2>"$tmp/why" &&
@@ -99,7 +99,9 @@ rc_update() {
   [ "$own_proxy" = yes ] || cp -p "$proxy/.env" "$prev/proxy"
   rc_update_images "$app_env" "$tmp/app" "$own_proxy" "$proxy/.env" "$tmp/proxy"
   cat "$tmp/why" >&2
-  cat "$tmp/said"
+  # What the hook said about the move is said once it happened: after a pull that failed, or a
+  # release the app kept (VA_UPDATE_KEPT), it did not.
+  said="$(cat "$tmp/said")"
 
   # An app that runs on the host (no compose file) has no image to pull: its app_self_update updates it.
   if { rc_has_stack && ! compose_run "$app_env" pull; } || { [ "$own_proxy" = no ] && ! proxy_compose pull; }; then
@@ -131,6 +133,9 @@ rc_update() {
   fi
   if [ "$own_proxy" = no ]; then
     proxy_compose up -d
+  fi
+  if [ -n "$said" ] && [ "$config_rc" -ne "$VA_UPDATE_KEPT" ]; then
+    printf '%s\n' "$said"
   fi
   rc_update_base
   if declare -F app_self_update >/dev/null && ! app_self_update; then

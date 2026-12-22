@@ -15,6 +15,7 @@ rc_hermes_usage() {
     echo "       rc hermes webapp status        the Webapp's mode and sign-in"
     echo "       rc hermes update               Hermes Agent's image to the newest v1 release (daily, by a timer)"
     echo "       rc hermes watch                the start guard's check on the running agent (every fifteen minutes, by a timer)"
+    echo "       rc hermes guard                the server page told when the agent's own start passed its guard (run at each start)"
   } >&2
   exit 2
 }
@@ -32,7 +33,8 @@ rc_hermes_usage() {
 # rc_hermes page: a single-use link to the server page (app.sh, hermes_page_link), the way in once the
 # Webapp has been on the internet (the page no longer takes the root password then).
 # rc_hermes watch: the timer's check (app.sh, hermes_watch), quiet and successful while the install
-# runs or before the app serves: there is nothing to watch yet.
+# runs or before the app serves: there is nothing to watch yet. rc_hermes guard: the same, for
+# vps-apps-hermes-guard.service (app.sh, hermes_guard_event).
 rc_hermes() {
   local status=""
   rc_load_env
@@ -41,12 +43,12 @@ rc_hermes() {
     exit 2
   fi
   case "${1:-} ${2:-} $#" in
-    "setup  1" | "update  1" | "page  1" | "watch  1" | "webapp public 2" | "webapp private 2" | "webapp off 2" | \
+    "setup  1" | "update  1" | "page  1" | "watch  1" | "guard  1" | "webapp public 2" | "webapp private 2" | "webapp off 2" | \
       "webapp nous 2" | "webapp cancel 2" | "webapp password 2" | "webapp sign-out 2" | "webapp status 2") ;;
     *) rc_hermes_usage ;;
   esac
   status="$(status_read)"
-  if [ "$1" = watch ] && { [ "$status" = installing ] || [ "$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" != app ]; }; then
+  if { [ "$1" = watch ] || [ "$1" = guard ]; } && { [ "$status" = installing ] || [ "$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" != app ]; }; then
     exit 0
   fi
   if [ "$status" = installing ]; then
@@ -69,6 +71,7 @@ rc_hermes() {
       echo "Open it within 10 minutes; it works once, in one browser. Run rc hermes page again for another."
       ;;
     watch) hermes_with_lock_now hermes_watch || exit 1 ;;
+    guard) hermes_with_lock_now hermes_guard_event || exit 1 ;;
     webapp) rc_hermes_webapp "$2" ;;
   esac
 }

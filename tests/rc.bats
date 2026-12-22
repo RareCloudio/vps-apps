@@ -671,6 +671,35 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+@test "rc update says what the app's app_update_env said only once the move happened: never after a failed pull or a kept release" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_env() { echo "the app moves to 9.9.9"; resolve_env_images "$1" "$2"; }
+app_update_config() {
+  [ ! -e "$STUB_TMP/kept" ] && return 0
+  echo "rc update: the app stays on 9.9.8" >&2
+  return "$VA_UPDATE_KEPT"
+}
+APP
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"moves to"* ]]
+  rm -f "$STUB_TMP/compose_pull_fail"
+  : >"$STUB_TMP/kept"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"moves to"* ]]
+  [[ "$output" == *"rc update: the app stays on 9.9.8"* ]]
+  rm -f "$STUB_TMP/kept"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "${lines[${#lines[@]} - 2]}" = "the app moves to 9.9.9" ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
 @test "rc update on n8n says nothing about a move when the proxy image cannot be resolved" {
   real_n8n_app
   repo=docker.n8n.io/n8nio/n8n

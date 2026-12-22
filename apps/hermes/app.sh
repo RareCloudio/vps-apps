@@ -332,8 +332,9 @@ hermes_write_status() {
 #     /run/vps-apps-hermes/work, root's (0700), made now and at every boot by tmpfiles.d (before
 #     Docker starts the page);
 #   - the status directory (root, 0755, mounted read-only into the page) with "nothing set up yet";
-#   - the path unit and the root service that applies a request, the daily update's timer and the
-#     watch's (every fifteen minutes), enabled.
+#   - the path unit and the root service that applies a request, the daily update's timer, the
+#     watch's (every fifteen minutes) and the service that follows the agent's starts
+#     (guard-events.sh), enabled.
 # Rewritten whole on every run; an existing status is kept. Every step checks its result, since the
 # callers run it inside a condition, where errexit is off.
 hermes_prepare_host() {
@@ -440,7 +441,25 @@ OnUnitActiveSec=15min
 [Install]
 WantedBy=timers.target
 UNIT
+  # Each start of the agent's container (Docker's restart after its start guard refused, a reboot):
+  # rc hermes guard puts the page right once the guard passed (hermes_guard_event), without waiting
+  # for the watch's next turn. Root on purpose (no User=): it runs docker.
+  write_atomic "$unit_dir/vps-apps-hermes-guard.service" 0644 <<UNIT || return 1
+[Unit]
+Description=vps-apps: the server page told when Hermes Agent's own start passes its guard (rc hermes guard)
+After=docker.service
+
+[Service]
+Environment=VA_HERMES_WATCH_TIMER=yes
+ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/guard-events.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+UNIT
   systemctl daemon-reload || return 1
+  systemctl enable --now vps-apps-hermes-guard.service || return 1
   systemctl enable --now vps-apps-hermes-apply.path || return 1
   systemctl enable --now vps-apps-hermes-update.timer || return 1
   systemctl enable --now vps-apps-hermes-watch.timer
@@ -650,6 +669,7 @@ app_domain_added() {
 # file's content: hermes_cli/backup.py, run_backup) goes to the install log, its last 20 lines.
 hermes_backup() {
   local out rc=0
+  HERMES_BACKUP_NAME=""
   [ -n "${1:-}" ] || return 1
   out="$(HERMES_IMAGE="$1" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3 </dev/null 2>&1)" || rc=$?
@@ -659,6 +679,35 @@ hermes_backup() {
     return 1
   fi
   log "hermes: hermes backup: ${out% }"
+  HERMES_BACKUP_NAME="$(grep -o 'hermes-backup-[A-Za-z0-9._-]*\.zip' <<<"$out" | tail -n 1)"
+}
+
+# hermes_move_backup_record: the move the last backup before a move was made for (its new image) and
+# that backup's name in the agent's volume.
+hermes_move_backup_record() {
+  printf '%s/update-backup\n' "$(app_data_dir)"
+}
+
+# hermes_move_backup <new-image> <old-image>: the backup before a move to <new-image>, made from
+# <old-image> (hermes_backup). The one an earlier try of the same move made (a check that could not
+# run, a release that did not keep running) is removed first: it holds less than the new one, and
+# tries that fail day after day would otherwise push every older backup out of the newest three. A
+# move to another release keeps it.
+hermes_move_backup() {
+  local rec prev
+  rec="$(hermes_move_backup_record)"
+  if [ "$(hermes_env_get "$rec" HERMES_IMAGE_NEW 2>/dev/null)" = "$1" ]; then
+    prev="$(hermes_env_get "$rec" HERMES_BACKUP 2>/dev/null)"
+    if [[ "$prev" =~ ^hermes-backup-[A-Za-z0-9._-]+\.zip$ ]] &&
+      ! HERMES_IMAGE="$2" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" \
+        --entrypoint rm hermes-run -f -- "/opt/data/$prev" </dev/null >/dev/null 2>&1; then
+      log "hermes: the backup an earlier try of this move made ($prev) could not be removed"
+    fi
+  fi
+  rm -f -- "$rec"
+  hermes_backup "$2" || return 1
+  [ -z "$HERMES_BACKUP_NAME" ] ||
+    printf 'HERMES_IMAGE_NEW=%s\nHERMES_BACKUP=%s\n' "$1" "$HERMES_BACKUP_NAME" | write_atomic "$rec" 0600 || true
 }
 
 hermes_update_record() {
@@ -879,11 +928,11 @@ app_update_code() {
 
 # app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
 # (lib/images.sh), then the newest v1 release of Hermes from the one the .env names (hermes_newest).
-# When Hermes's image changes, its backup is taken first, from the image it runs now: a backup that
-# fails refuses the update, so nothing changes. Then the image it replaces is recorded for
-# app_update_config (hermes_update_record, root's only). A release app_update_config refused here
+# When Hermes's image changes, the image it replaces is recorded for app_update_config
+# (hermes_update_record, root's only), which backs the agent's data up from it once the new image is
+# pulled, before its check. A release app_update_config refused here
 # before (hermes_rejected_record, the same image) is not moved to again: Hermes stays where it is
-# until a newer release is out. Says what it did on stdout. A tag that is not a v1 release (latest
+# until a newer release is out. Says on stdout what rc update prints once the move happened. A tag that is not a v1 release (latest
 # or stable, set by hand) is re-resolved as it is, so it follows that tag, to v2 too;
 # app_update_config checks whatever it brings. The image it moves from, and its tag, are the ones the
 # agent runs (hermes_from) when the .env names another, one whose check never ran here.
@@ -917,34 +966,25 @@ app_update_env() {
     return 0
   fi
   if hermes_retried_unchecked "$new"; then
-    # Its check could not run here last time: the backup waits until the check passes
-    # (app_update_config), right before the start, so a check that keeps failing makes none and the
-    # one made holds what the agent did on the old release meanwhile.
-    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run; its backup is made right before its check"
-    printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\nHERMES_BACKUP_PENDING=yes\n' \
-      "$cur" "$cur_ref" "$new" | write_atomic "$record" 0600 || return 1
-    echo "rc update: Hermes Agent tries $(hermes_env_get "$2" HERMES_IMAGE_REF) again; its data is backed up right before its check"
-    return 0
+    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run"
   fi
-  # Another release, or the same one by another check's code (a newer vps-apps): backed up now. The
-  # record of the same release is kept for its date (rc status), and dropped by its check's outcome.
+  # The record of the same release is kept for its date (rc status), and dropped by its check's
+  # outcome.
   if [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_IMAGE 2>/dev/null)" != "$new" ]; then
     rm -f -- "$(hermes_unchecked_record)"
   fi
-  if ! hermes_backup "$cur"; then
-    echo "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" >&2
-    return 1
-  fi
-  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\n' "$cur" "$cur_ref" "$new" |
-    write_atomic "$record" 0600 || return 1
-  echo "rc update: Hermes Agent moves to $(hermes_env_get "$2" HERMES_IMAGE_REF); its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)"
+  # The backup waits until the new image is pulled, right before its check (app_update_config): a
+  # pull that fails makes none, and the one made holds what the agent did until then.
+  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\nHERMES_BACKUP_PENDING=yes\n' \
+    "$cur" "$cur_ref" "$new" | write_atomic "$record" 0600 || return 1
+  # Printed by rc update only once the move happened (bin/rc.d/update.sh).
+  echo "rc update: Hermes Agent moved to $(hermes_env_get "$2" HERMES_IMAGE_REF); its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)"
 }
 
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
 # app_update_env moved Hermes to a new image (its record names the image the .env names now), first
-# the backup app_update_env left for this point when the release is tried again after its check
-# could not run (HERMES_BACKUP_PENDING, taken from the image it replaces), before anything of the new
-# release writes the agent's volume; then the check as the next start runs it (hermesctl.py
+# the backup (HERMES_BACKUP_PENDING, taken from the image it replaces: hermes_move_backup), before
+# anything of the new release writes the agent's volume; then the check as the next start runs it (hermesctl.py
 # precheck, in a throwaway container of the new image with the agent's own volume: the lock-down
 # keys written back first, as the start does, so one changed over SSH never refuses a release), and
 # the settings the page shows (describe). The precheck's harden is the start's, so nothing writes
@@ -980,7 +1020,7 @@ app_update_config() {
   old="$(hermes_env_get "$record" HERMES_IMAGE)"
   old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
-  if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_backup "$old"; then
+  if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_move_backup "$new" "$old"; then
     step=check
     said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
     HERMES_PREFLIGHT_RC="$check_rc"
@@ -1927,6 +1967,26 @@ hermes_watch() {
     "The watch found settings the agent must not run with"
 }
 
+# hermes_guard_event: rc hermes guard, run by vps-apps-hermes-guard.service (guard-events.sh) at each
+# start of the agent's container. Only while the page says the agent does not start
+# (hermes_agent_down_marker): the start guard is waited for as hermes_restart_agent does, and once it
+# passed (its own next try, after a setting was fixed over SSH), the route is put where it belongs
+# and the page says the agent runs again, at once rather than at the watch's next turn. The guard's
+# state is read in the container (hermes_guard_state); the event only says when to look.
+hermes_guard_event() {
+  local i g=""
+  [ -e "$(hermes_agent_down_marker)" ] || return 0
+  for ((i = 0; i < ${VA_HERMES_START_TRIES:-60}; i++)); do
+    [ "$i" -eq 0 ] || sleep "${VA_HERMES_POLL:-3}"
+    g="$(hermes_guard_state | head -n 1)" || g=""
+    case "$g" in passed | refused) break ;; esac
+  done
+  [ "$g" = passed ] && [ -e "$(hermes_agent_down_marker)" ] || return 0
+  log "hermes: the agent's start guard passed on its own next try, and the agent runs again"
+  hermes_sync_route || true
+  hermes_refresh_status "The agent's start guard passed on its own next try, and the agent runs again."
+}
+
 # hermes_watch_later_record: how many of the watch's checks in a row could not run this time
 # (hermesctl.py watch exit 75). Root's, on /run.
 hermes_watch_later_record() {
@@ -2066,7 +2126,7 @@ hermes_update_image() {
   fi
   app_update_config || rc=$?
   if [ "$rc" -ne 0 ]; then
-    log "hermes: the daily update: $new_ref did not pass its check, or it could not run; it stays on $cur_ref"
+    log "hermes: the daily update: $new_ref did not pass its check, or its backup or check could not run; it stays on $cur_ref"
     # The check itself, not the record, says whether it still could not run: a refusal (78), or a
     # backup or describe that failed, fails the unit.
     if [ "$retry" = yes ] && [ "${HERMES_PREFLIGHT_RC:-0}" -eq 70 ]; then

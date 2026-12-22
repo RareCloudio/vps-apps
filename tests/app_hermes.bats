@@ -151,7 +151,9 @@ fake_host() {
 #                          fails, saying so on stderr, when $F/model_restore_fail exists
 #   model-restore
 #   hermes backup          logged in $F/order, the image it runs from (HERMES_IMAGE) in
-#                          $F/backup_image; prints the archive's path; fails when $F/backup_fail exists
+#                          $F/backup_image; prints the archive's path (hermes-backup-<n>.zip, n
+#                          counting the backups); fails when $F/backup_fail exists; rm of one is
+#                          logged only
 #   ps ... hermes          an id, unless $F/agent_down exists
 #   cat of the guard file  $F/guard (one state a line, the next one at each call, the last one
 #                          again when none is left; refused is followed by $F/guard_reasons),
@@ -306,7 +308,10 @@ stub_agent() {
           echo "Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'"
           return 1
         fi
-        echo "Backup complete: /opt/data/hermes-backup-x.zip"
+        echo "Backup complete: /opt/data/hermes-backup-$(wc -l <"$F/backup_image").zip"
+        ;;
+      *" --entrypoint rm hermes-run -f -- /opt/data/"*)
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         ;;
       *" exec -T hermes cat /opt/vps-apps-state/guard")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -869,6 +874,32 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'OnUnitActiveSec=15min' "$timer"
   grep -qxF 'WantedBy=timers.target' "$timer"
   grep -qxF 'enable --now vps-apps-hermes-watch.timer' "$STUB_TMP/systemctl.log"
+}
+
+@test "a service runs rc hermes guard at each start of the agent's container (docker events), as root" {
+  prepared
+  svc="$(p /etc/systemd/system/vps-apps-hermes-guard.service)"
+  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/guard-events.sh' "$svc"
+  grep -qxF 'After=docker.service' "$svc"
+  grep -qxF 'Restart=always' "$svc"
+  # Quiet when another change holds the lock, as the watch timer's run (hermes_with_lock_now).
+  grep -qxF 'Environment=VA_HERMES_WATCH_TIMER=yes' "$svc"
+  grep -qxF 'WantedBy=multi-user.target' "$svc"
+  refute_grep -q '^User=' "$svc"
+  grep -qxF 'enable --now vps-apps-hermes-guard.service' "$STUB_TMP/systemctl.log"
+  # The script: docker events for the agent's container starts, rc hermes guard for each.
+  mkdir -p "$F/bin"
+  cat >"$F/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$F/events.log"
+printf 'aaa\nbbb\n'
+STUB
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"$F/rc.log"\n' >"$F/bin/rc"
+  chmod +x "$F/bin/docker" "$F/bin/rc"
+  F="$F" PATH="$F/bin:$PATH" VA_HERMES_RC="$F/bin/rc" run bash "$APP_DIR/guard-events.sh"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$F/events.log")" = "events --filter type=container --filter event=start --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes --format {{.ID}}" ]
+  [ "$(cat "$F/rc.log")" = "$(printf 'hermes guard\nhermes guard')" ]
 }
 
 @test "app_prepare sets up the page's password check: its socket listening, its service, the socket's directory" {
@@ -1594,7 +1625,7 @@ updated() {
   apply_env_images "$DATA/.env" "$F/out"
 }
 
-@test "rc update moves to the newest v1 release, after a backup taken from the image that runs now" {
+@test "rc update moves to the newest v1 release, backed up from the image that runs now once the new one is pulled, right before its check" {
   prepared
   hub_tags v1.0.8 v1.0.9
   old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
@@ -1604,21 +1635,56 @@ updated() {
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$F/out"
   want="$(printf '%s' nousresearch/hermes-agent:v1.0.9 | sha256sum | cut -d' ' -f1)"
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
-  [[ "$output" == *"Hermes Agent moves to nousresearch/hermes-agent:v1.0.9; its data was backed up first"* ]]
-  [ "$(cat "$F/order")" = backup ]
-  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3" "$STUB_TMP/docker.log"
-  # From the image the agent runs now, named to compose over the .env's.
-  [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
-  # What the backup said (paths only) is in the install log.
-  grep -qF 'hermes: hermes backup: Backup complete: /opt/data/hermes-backup-x.zip' "$(p /var/log/vps-apps-install.log)"
+  # What rc update prints once the move happened (never before: bin/rc.d/update.sh).
+  [ "$output" = "rc update: Hermes Agent moved to nousresearch/hermes-agent:v1.0.9; its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)" ]
+  # No backup before the pull: a pull that fails makes none.
+  [ ! -e "$F/order" ]
   # The image it replaces, for app_update_config, root's only.
   [ "$(cat "$DATA/update-previous")" = "$old
 HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8
-HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
+HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want
+HERMES_BACKUP_PENDING=yes" ]
   [ "$(stat -c %a "$DATA/update-previous")" = 600 ]
   # The .env itself is not written by the hook, and every line but the images stays.
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
   diff <(grep -v '_IMAGE=\|_IMAGE_REF=' "$DATA/.env") <(grep -v '_IMAGE=\|_IMAGE_REF=' "$F/out")
+  # Pulled: the backup, from the image the agent runs now named to compose over the .env's, then the
+  # check.
+  apply_env_images "$DATA/.env" "$F/out"
+  run app_update_config
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3" "$STUB_TMP/docker.log"
+  [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
+  # What the backup said (paths only) is in the install log.
+  grep -qF 'hermes: hermes backup: Backup complete: /opt/data/hermes-backup-1.zip' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "tries of the same move that fail again replace their own backup, so the newest three stay ones worth keeping" {
+  prepared
+  updated v1.0.8 v1.0.9
+  : >"$F/check_later"
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
+  # The next try of the same move: the first try's backup removed, then a new one.
+  : >"$STUB_TMP/docker.log"
+  updated v1.0.8 v1.0.9
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  rm_at="$(grep -n -- '--entrypoint rm hermes-run -f -- /opt/data/hermes-backup-1.zip$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  backup_at="$(grep -n 'hermes-run backup -k 3$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  [ -n "$rm_at" ]
+  [ "$rm_at" -lt "$backup_at" ]
+  # It passes; a later move to another release keeps this one's backup.
+  rm -f "$F/check_later"
+  updated v1.0.8 v1.0.9
+  app_update_config
+  : >"$STUB_TMP/docker.log"
+  updated v1.0.8 v1.0.9 v1.0.10
+  app_update_config
+  grep -q 'hermes-run backup -k 3$' "$STUB_TMP/docker.log"
+  refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
 }
 
 @test "rc update moves from the image the agent runs when the .env names one it never ran, so that image is checked first" {
@@ -1634,13 +1700,19 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
-  # A move from the image it runs: backed up from that one, recorded for app_update_config's check
-  # with that image's own tag (its container's label), so a rollback names what it runs.
-  [ "$(cat "$F/order")" = backup ]
-  [ "$(cat "$F/backup_image")" = "$running" ]
+  # A move from the image it runs: recorded for app_update_config's backup and check with that image's
+  # own tag (its container's label), so a rollback names what it runs.
   [ "$(cat "$DATA/update-previous")" = "HERMES_IMAGE=$running
 HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.7
-HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
+HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want
+HERMES_BACKUP_PENDING=yes" ]
+  cp "$DATA/update-previous" "$F/record"
+  cp "$DATA/.env" "$F/env-before"
+  apply_env_images "$DATA/.env" "$F/out"
+  run app_update_config
+  [ "$(cat "$F/backup_image")" = "$running" ]
+  cp "$F/env-before" "$DATA/.env"
+  cp "$F/record" "$DATA/update-previous"
   # A container made before the label: the .env's tag.
   rm -f "$F/agent_ref" "$F/order" "$DATA/update-previous"
   run app_update_env "$DATA/.env" "$F/out"
@@ -1655,14 +1727,17 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   [ ! -e "$DATA/update-previous" ]
 }
 
-@test "a backup that fails refuses the update and says where its output is; no new image means no backup" {
+@test "a backup that fails keeps the release that runs and says where its output is; no new image means no backup" {
   prepared
-  hub_tags v1.0.8 v1.0.9
+  cp "$DATA/.env" "$F/before"
+  updated v1.0.8 v1.0.9
   : >"$F/backup_fail"
-  run app_update_env "$DATA/.env" "$F/out"
-  [ "$status" -ne 0 ]
-  [ "$output" = "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" ]
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  [ "$output" = "rc update: Hermes Agent's backup (hermes backup) failed, so it stays on nousresearch/hermes-agent:v1.0.8; the next update tries nousresearch/hermes-agent:v1.0.9 again. What it said is in $(p /var/log/vps-apps-install.log)" ]
   grep -qF "hermes: hermes backup failed (exit 1): Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'" "$(p /var/log/vps-apps-install.log)"
+  [ "$(cat "$F/order")" = backup ]
+  cmp "$DATA/.env" "$F/before"
   [ ! -e "$DATA/update-previous" ]
   rm -f "$F/backup_fail" "$F/order"
   hub_tags v1.0.8
@@ -1772,10 +1847,11 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   : >"$STUB_TMP/docker.log"
   run app_update_config
   [ "$status" -eq 0 ]
-  # In throwaway containers of the image the .env names now, the new one, with the agent's volume:
-  # the precheck (which writes the lock-down first, as the start does) and describe. No harden of
+  # The backup from the image it replaces, then in throwaway containers of the image the .env names
+  # now, the new one, with the agent's volume: the precheck (which writes the lock-down first, as
+  # the start does) and describe. No harden of
   # its own after them: the precheck's is the start's (review round 8).
-  [ "$(tr '\n' ' ' <"$F/order")" = "precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
   refute_grep -q 'hermesctl.py harden$' "$STUB_TMP/docker.log"
   for cmd in precheck describe; do
     grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py $cmd" "$STUB_TMP/docker.log"
@@ -1826,9 +1902,9 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
       [ ! -e "$DATA/unchecked-release" ]
     fi
   done
-  # A lock-down that cannot be written fails the precheck, which writes it first as the start does,
-  # with its reason (78, as the start would refuse it), and nothing runs after it.
-  [ "$(tr '\n' ' ' <"$F/order")" = "precheck " ]
+  # A lock-down that cannot be written fails the precheck (after the backup), which writes it first
+  # as the start does, with its reason (78, as the start would refuse it), and nothing runs after it.
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
   grep -qF 'did not pass: vps-apps: refusing to start Hermes Agent: the lock-down settings could not be written into config.yaml (SystemExit)' "$(p /var/log/vps-apps-install.log)"
   rm -rf "$DATA" "${F:?}"/*
   prepared
@@ -1836,7 +1912,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   rm -f "$F/order"
   : >"$F/check_fail"
   run app_update_config
-  [ "$(cat "$F/order")" = precheck ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
   grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
 }
 
@@ -1849,7 +1925,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   : >"$F/lockdown_drift"
   run app_update_config
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
   # The precheck's harden wrote the key back before the start.
   [ ! -e "$F/lockdown_drift" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
@@ -1887,15 +1963,15 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   [ "$status" -eq "$VA_UPDATE_KEPT" ]
   rm -f "$F/check_fail"
   # The record names the check that refused it; another check's record is dropped, and the release
-  # is tried (backed up first, then checked again).
+  # is tried (backed up once pulled, then checked again).
   hermes_env_set "$DATA/rejected-release" HERMES_CHECK_CODE 0000000000000000000000000000000000000000000000000000000000000000
   rm -f "$F/order"
   hub_tags v1.0.8 v1.0.9
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
-  [[ "$output" == "rc update: Hermes Agent moves to nousresearch/hermes-agent:v1.0.9"* ]]
+  [[ "$output" == "rc update: Hermes Agent moved to nousresearch/hermes-agent:v1.0.9"* ]]
   [ ! -e "$DATA/rejected-release" ]
-  grep -qx backup "$F/order"
+  [ "$(hermes_env_get "$DATA/update-previous" HERMES_BACKUP_PENDING)" = yes ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$F/out"
   # A record of no check at all (an older release of this code) is another check's too.
   printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=x\n' "$(hermes_env_get "$F/out" HERMES_IMAGE)" >"$DATA/rejected-release"
@@ -2559,7 +2635,7 @@ nous_link() {
   grep -q ' pull hermes' "$STUB_TMP/docker.log"
   [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate recreate " ]
   grep -qxF "$old" "$DATA/.env"
-  grep -qF 'is tried again after its check could not run; its backup is made right before its check' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'is tried again after its check could not run' "$(p /var/log/vps-apps-install.log)"
   # The day it starts: moved, and the record gone.
   rm -f "$F/guard" "$F/guarded" "$F/order"
   run hermes_update_image
@@ -2678,7 +2754,7 @@ nous_link() {
   # rc update's hooks, in its order: no backup before the pull, one right before the check.
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Hermes Agent tries nousresearch/hermes-agent:v1.0.9 again; its data is backed up right before its check"* ]]
+  [[ "$output" == *"Hermes Agent moved to nousresearch/hermes-agent:v1.0.9; its data was backed up first"* ]]
   [ ! -e "$F/order" ]
   apply_env_images "$DATA/.env" "$F/out"
   run app_update_config
@@ -3152,7 +3228,8 @@ nous_link() {
   [ "$status" -eq 0 ]
   restart="$(grep -n ' restart hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   route="$(grep -n '^rm -f 9a8b7c6d$' "$STUB_TMP/docker.log" | cut -d: -f1)"
-  [ -n "$restart" ] && [ "$route" -lt "$restart" ]
+  [ -n "$restart" ]
+  [ "$route" -lt "$restart" ]
   grep -qF "hermes: the watch could not check the running agent's settings 3 times in a row (the settings could not be checked this time: the check took longer than 300 seconds" "$(p /var/log/vps-apps-install.log)"
   grep -qF "the agent restarted, its start guard checked its settings, and it runs again" "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = done ]
@@ -3169,6 +3246,39 @@ nous_link() {
   [ "$(status_field state)" = failed ]
   [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: the settings could not be checked within 300 seconds. rc status lists every reason." ]
   [ -e "$(hermes_agent_down_marker)" ]
+}
+
+@test "the agent's own start that passes its guard puts the page and the route right at once (rc hermes guard), only while the page says it is down" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  # Not down: nothing is asked.
+  : >"$STUB_TMP/docker.log"
+  hermes_write_status done "Saved."
+  run hermes_guard_event
+  [ "$status" -eq 0 ]
+  [ ! -s "$STUB_TMP/docker.log" ]
+  [ "$(status_field message)" = "Saved." ]
+  # Down, and the start refuses again: nothing changes.
+  hermes_status_agent_down "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: x. rc status lists every reason."
+  printf 'checking\nrefused\n' >"$F/guard"
+  rm -f "$F/guarded"
+  VA_HERMES_POLL=0 run hermes_guard_event
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = failed ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  [ ! -e "$F/route_up" ]
+  # The next start passes: the page says so and the route is back, without the watch.
+  printf 'checking\nchecking\npassed\n' >"$F/guard"
+  rm -f "$F/guarded"
+  VA_HERMES_POLL=0 run hermes_guard_event
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The agent's start guard passed on its own next try, and the agent runs again." ]
+  [ ! -e "$(hermes_agent_down_marker)" ]
+  [ -e "$F/route_up" ]
+  grep -qF "hermes: the agent's start guard passed on its own next try, and the agent runs again" "$(p /var/log/vps-apps-install.log)"
+  refute_grep -q 'hermesctl.py watch' "$STUB_TMP/docker.log"
 }
 
 @test "the watch never says the agent runs again over a status written after the one that said it was down" {
