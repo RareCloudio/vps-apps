@@ -147,8 +147,9 @@ fw_docker_user_whole() {
 # iptables (4, the default) or ip6tables (6). Container ports reached from the outside interface are
 # dropped unless they are 80, 443 or listed; the chain declaration flushes DOCKER-USER atomically.
 # A fenced bridge (fenced_bridges) comes first: over IPv4 it reaches no link-local address but DNS
-# (port 53: some clouds answer DNS on one) and no published port through a host address (a DNAT'd
-# connection); over IPv6 nothing (Docker gives its network no IPv6).
+# (port 53: some clouds answer DNS on one), no published port through a host address (a DNAT'd
+# connection) and no interface but <ext_if> (no VPN, WireGuard or private network); over IPv6
+# nothing (Docker gives its network no IPv6). A fenced bridge named <ext_if> fails the render.
 render_docker_user() {
   local ext_if="$1" family="${3:-4}" entry name names
   local -a entries=(80/tcp 443/tcp)
@@ -160,6 +161,11 @@ render_docker_user() {
   printf -- '-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n'
   while IFS= read -r name; do
     [ -n "$name" ] || continue
+    # Fencing the external interface itself would cut the server off from everything it forwards.
+    if [ "$name" = "$ext_if" ]; then
+      echo "firewall: the fenced bridge $name is the external interface, see $(fenced_bridges_file)" >&2
+      return 1
+    fi
     if [ "$family" = 6 ]; then
       printf -- '-A DOCKER-USER -i %s -j DROP\n' "$name"
       continue
@@ -168,6 +174,8 @@ render_docker_user() {
     printf -- '-A DOCKER-USER -i %s -d 169.254.0.0/16 -p tcp --dport 53 -j RETURN\n' "$name"
     printf -- '-A DOCKER-USER -i %s -d 169.254.0.0/16 -j DROP\n' "$name"
     printf -- '-A DOCKER-USER -i %s -m conntrack --ctstate DNAT -j DROP\n' "$name"
+    # Out through the external interface only: no VPN, WireGuard or private-network peer.
+    printf -- '-A DOCKER-USER -i %s ! -o %s -j DROP\n' "$name" "$ext_if"
   done <<<"$names"
   for entry in "${entries[@]}"; do
     printf -- '-A DOCKER-USER -i %s -p %s -m conntrack --ctorigdstport %s -j RETURN\n' \

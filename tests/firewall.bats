@@ -616,7 +616,7 @@ host_app_at() {
   refute_grep -q 'iifname' "$f"
 }
 
-@test "a fenced bridge reaches no link-local address but DNS, no published port, and nothing over IPv6" {
+@test "a fenced bridge reaches no link-local address but DNS, no published port, no interface but the external one, and nothing over IPv6" {
   printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
   render_docker_user eth0 "$PORTS" >"$BATS_TEST_TMPDIR/d4"
   render_docker_user eth0 "$PORTS" 6 >"$BATS_TEST_TMPDIR/d6"
@@ -628,6 +628,7 @@ host_app_at() {
 -A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -p tcp --dport 53 -j RETURN
 -A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP
 -A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP
+-A DOCKER-USER -i vps-hermes0 ! -o eth0 -j DROP
 -A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
 -A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
 -A DOCKER-USER -i eth0 -j DROP
@@ -674,6 +675,24 @@ COMMIT'
     [ "$output" = 0 ]
     cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
   done
+}
+
+@test "a fenced bridge named as the external interface refuses the apply: it would cut the server off" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  : >"$FWLOG"
+  printf 'eth0\n' >"$DIR/fenced-bridges"
+  run firewall_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: the fenced bridge eth0 is the external interface"* ]]
+  run grep -c '^nft ' "$FWLOG"
+  [ "$output" = 0 ]
+  cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  run render_docker_user eth1 "$PORTS" 6
+  [ "$status" -eq 0 ]
+  printf 'eth1\n' >"$DIR/fenced-bridges"
+  run render_docker_user eth1 "$PORTS" 6
+  [ "$status" -ne 0 ]
 }
 
 @test "fence_bridge adds a bridge to the record once, keeping the others" {
