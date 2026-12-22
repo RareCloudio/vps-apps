@@ -3939,6 +3939,12 @@ hermes_webapp_done() {
   hermes_settled_since "$1" && grep -qF 'class="state-done"' "$BODY" && hermes_root webapp
 }
 
+# hermes_status_says <time> <text>: the outcome of the request sent after <time> (hermes_settled_since)
+# holds <text>.
+hermes_status_says() {
+  hermes_settled_since "$1" && grep -qF "$2" "$BODY"
+}
+
 # hermes_settled_since <time>: hermes_settled, and the page's "Last change" is after <time> (the
 # server's clock, UTC, as the status writes it): the outcome of the request sent after <time>, never
 # the one before it, which the page shows until the root unit takes the new request.
@@ -3993,13 +3999,17 @@ hermes_telegram_off() {
 # bridge vps-hermes0, its memory, process
 # and shared memory limits; from inside it, as hermes: the cloud metadata service (169.254.169.254:80)
 # and the host's SSH and 443, by the bridge's gateway and by the public address the runner reaches
-# the server on (a cloud VM's own route names its private one), unreachable, and 1.1.1.1:443
-# reachable, so a refused probe is the firewall and not a broken probe; the fence in the host's own
+# the server on (a cloud VM's own route names its private one), unreachable, and a public address
+# whose route leaves by the default interface (the first of 1.1.1.1, 1.0.0.1, 8.8.8.8 and others
+# that does, by ip route get) reachable on 443, so a refused probe is the firewall and not a broken
+# probe; the fence in the host's own
 # nft table, and the metadata service unreachable while Docker restarts (it rewrites FORWARD, and
 # for seconds its own chain came first), the agent trying it every 50 ms; the proxy, asked from inside
 # the agent's container over TLS on its own name, cuts it off without an answer; 8642, 9119, 9120 and
-# 8080 closed from outside; rc status names the agent and the Webapp. Then the OIDC sign-in is taken
-# away from the page, the route container is removed, and the site's root leads to the page again.
+# 8080 closed from outside; rc status names the agent and the Webapp. Then taking the OIDC sign-in away
+# is refused while it is the public Webapp's only way in (the Webapp stays served), the Webapp is
+# switched off from the page (the route container removed, the site's root on the page again at
+# once), and the OIDC sign-in is taken away. Nothing waits for the watch.
 check_29_hermes() {
   local code csrf r leak since link head worker tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
@@ -4228,7 +4238,16 @@ ip link show vps-hermes0 >/dev/null 2>&1 || { echo "the agent's network has no b
 grep -qx vps-hermes0 /etc/vps-apps/fenced-bridges || { echo "vps-hermes0 is not in /etc/vps-apps/fenced-bridges"; exit 1; }
 # A TCP connection from inside the agent's container, as hermes (one line: the function ends at "^}").
 probe() { docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()' "$1" "$2" >/dev/null 2>&1; }
-probe 1.1.1.1 443 || { echo "the agent cannot reach the internet (1.1.1.1:443), so the probes below prove nothing"; exit 1; }
+# The positive control: a public address whose route leaves by the default route's interface, the
+# one the fence lets the agent out by (a cloud VM's DHCP may route 1.1.1.1 by its private NIC).
+route_dev() { ip route get "$1" 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'; }
+out_dev="$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')"
+target=""
+for t in 1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112; do
+  [ -n "$out_dev" ] && [ "$(route_dev "$t")" = "$out_dev" ] && { target="$t"; break; }
+done
+[ -n "$target" ] || { echo "no public resolver's address routes by the default interface (${out_dev:-none}), so the probes below would have no positive control"; exit 1; }
+probe "$target" 443 || { echo "the agent cannot reach the internet ($target:443, by $out_dev), so the probes below prove nothing"; exit 1; }
 probe 169.254.169.254 80 && { echo "the agent reaches the cloud metadata service (169.254.169.254:80)"; exit 1; }
 gw="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' vps-apps-hermes_agent | awk '{print $1}')"
 pub="${2:-}"
@@ -4295,14 +4314,34 @@ SCRIPT
     fi
   done
   [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so the ports were not really tested"; return 1; }
-  say "hermes: the OIDC sign-in is taken away from the page, and the site's root leads to the page again"
+  # Nothing below waits for the watch (every fifteen minutes): each step is the page's own outcome.
+  say "hermes: the OIDC sign-in, the Webapp's only way in on its public address, is not taken away while it is public"
   page_get "$PAGE_PREFIX/" >/dev/null
   csrf="$(page_csrf)"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
   code="$(hermes_post signin_remove "$csrf" "https://$HOST" --data-urlencode "provider=oidc")"
   [ "$code" = 303 ] || { fail "removing the OIDC sign-in answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
-  retry 300 5 hermes_root page || { fail "https://$HOST/ does not lead to /_server/ again once the Webapp has no sign-in"; return 1; }
-  hermes_route_up && { fail "the route container still runs once the Webapp has no sign-in"; return 1; }
+  retry 300 5 hermes_status_says "$since" "only way in on its public address, so it stays" ||
+    { fail "the page does not refuse to take the last public sign-in away: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"; return 1; }
+  { hermes_route_up && hermes_root webapp; } || { fail "the Webapp is not served any more after the refused removal"; return 1; }
+  say "hermes: the Webapp switched off from the page, and the site's root leads to the page again at once"
+  page_get "$PAGE_PREFIX/" >/dev/null
+  csrf="$(page_csrf)"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
+  code="$(hermes_post webapp "$csrf" "https://$HOST" --data-urlencode "mode=off")"
+  [ "$code" = 303 ] || { fail "switching the Webapp off answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  retry 600 5 hermes_status_says "$since" "The Webapp is off." || { fail "the page does not say the Webapp is off"; return 1; }
+  retry 30 3 hermes_root page || { fail "https://$HOST/ does not lead to /_server/ once the Webapp is off"; return 1; }
+  hermes_route_up && { fail "the route container still runs once the Webapp is off"; return 1; }
   page_gate_closed "$HOST" || { fail "the page's login is open again once the Webapp is off: it must stay closed"; return 1; }
+  say "hermes: with the Webapp off, the OIDC sign-in is taken away from the page"
+  page_get "$PAGE_PREFIX/" >/dev/null
+  csrf="$(page_csrf)"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
+  code="$(hermes_post signin_remove "$csrf" "https://$HOST" --data-urlencode "provider=oidc")"
+  [ "$code" = 303 ] || { fail "removing the OIDC sign-in answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  retry 600 5 hermes_status_says "$since" "Sign-in through your OIDC provider is taken away." ||
+    { fail "the page does not say the OIDC sign-in is taken away"; return 1; }
   NOTE="the agent's settings applied and turned off from the page; no bot connected (made-up token); the Webapp served with a made-up OIDC client, then taken off"
 }
 

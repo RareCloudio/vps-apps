@@ -540,7 +540,8 @@ logs_of vps-apps-qdrant page'
   grep -qF 'ip link show vps-hermes0' <<<"$body"
   grep -qF 'probe 169.254.169.254 80 &&' <<<"$body"
   grep -qF 'for h in "$gw" "$pub"; do' <<<"$body"
-  grep -qF 'probe 1.1.1.1 443 ||' <<<"$body"
+  grep -qF 'probe "$target" 443 ||' <<<"$body"
+  refute_grep -qF 'probe 1.1.1.1 443' <<<"$body"
   grep -qF '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' <<<"$body"
   # The token goes by file, never on a command line.
   grep -qF 'token@$(winpath "$tok")' <<<"$body"
@@ -553,7 +554,7 @@ logs_of vps-apps-qdrant page'
   # The page's "Last change" after the POST, so the outcome before it is never read as this one's.
   [ "$(grep -c 'retry 300 5 hermes_settled_since "$since"' <<<"$body")" -eq 1 ]
   grep -qF 'retry 300 5 hermes_telegram_off "$since"' <<<"$body"
-  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 3 ]
+  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 6 ]
   grep -qF 'retry 300 5 hermes_webapp_done "$since"' <<<"$body"
   sed -n '/^hermes_settled_since() {/,/^}/p' "$SMOKE" | grep -qF 'Last change: '
   # The gateway's own word: a made-up token is refused by Telegram.
@@ -596,6 +597,31 @@ logs_of vps-apps-qdrant page'
   grep -qF 'it must stay closed' <<<"$body"
   sed -n '/^hermes_link() {/,/^}/p' "$SMOKE" | grep -qF "rc hermes page"
   sed -n '/^page_gate_closed() {/,/^}/p' "$SMOKE" | grep -qF 'id="root-login-closed"'
+}
+
+@test "check 29 never waits for the watch: the last public sign-in is refused, the Webapp switched off from the page, then the sign-in taken away" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  grep -qF 'hermes_status_says "$since" "only way in on its public address, so it stays"' <<<"$body"
+  grep -qF 'hermes_post webapp "$csrf" "https://$HOST" --data-urlencode "mode=off"' <<<"$body"
+  grep -qF 'hermes_status_says "$since" "The Webapp is off."' <<<"$body"
+  grep -qF 'retry 30 3 hermes_root page' <<<"$body"
+  grep -qF 'hermes_status_says "$since" "Sign-in through your OIDC provider is taken away."' <<<"$body"
+  # No wait long enough for the watch's turn (fifteen minutes) on the root's move back to the page.
+  refute_grep -qF 'retry 300 5 hermes_root page' <<<"$body"
+  # The texts it waits for are the ones the server writes.
+  grep -qF 'only way in on its public address, so it stays' "$BATS_TEST_DIRNAME/../apps/hermes/hermesctl.py"
+  grep -qF 'HERMES_MESSAGE="The Webapp is $mode.$(hermes_webapp_note)"' "$BATS_TEST_DIRNAME/../apps/hermes/app.sh"
+  grep -qF '"Sign-in through your OIDC provider is taken away."' "$BATS_TEST_DIRNAME/../apps/hermes/hermesctl.py"
+}
+
+@test "check 29's positive control is a public address routed by the default interface, never a fixed one" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  grep -qF 'ip route show default' <<<"$body"
+  grep -qF 'ip route get "$1"' <<<"$body"
+  grep -qF '[ "$(route_dev "$t")" = "$out_dev" ]' <<<"$body"
+  grep -qF 'probe "$target" 443 ||' <<<"$body"
 }
 
 @test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in under /app/ through the proxy, a WebSocket, 9120 reachable through the proxy only" {
