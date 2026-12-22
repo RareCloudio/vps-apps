@@ -534,6 +534,13 @@ logs_of vps-apps-qdrant page'
   grep -qF 'docker port "$c"' <<<"$body"
   grep -qF '8642|9119|9120' <<<"$body"
   grep -qF 'for port in 8642 9119 9120 8080' <<<"$body"
+  # From inside the agent's container: no cloud metadata, no port of the host by its bridge gateway or
+  # its public address, the internet open (so a refused probe is the firewall, not a broken probe).
+  grep -qF 'ip link show vps-hermes0' <<<"$body"
+  grep -qF 'probe 169.254.169.254 80 &&' <<<"$body"
+  grep -qF 'for h in "$gw" "$pub"; do' <<<"$body"
+  grep -qF 'probe 1.1.1.1 443 ||' <<<"$body"
+  grep -qF '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' <<<"$body"
   # The token goes by file, never on a command line.
   grep -qF 'token@$(winpath "$tok")' <<<"$body"
   refute_grep -qF 'token=$(cat' <<<"$body"

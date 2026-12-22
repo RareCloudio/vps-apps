@@ -110,7 +110,9 @@ checks:
                    empty allow-list refused, a Telegram bot saved from the page with its token shown
                    only as saved and in no log, then turned off; the apply unit, the agent with no
                    published port, on its own network, nothing listening beyond loopback, its
-                   settings passing hermesctl.py check; 8642, 9119, 9120 and 8080 closed (hermes only)
+                   settings passing hermesctl.py check, its limits; from inside it the cloud metadata
+                   and the host's SSH and 443 unreachable, the internet reachable; 8642, 9119, 9120
+                   and 8080 closed (hermes only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner,
 coolify and hermes 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -3894,8 +3896,11 @@ hermes_telegram_off() {
 # from the page again. On the server: the apply path unit, the inbox and work directory; the agent's
 # container with no published port, on its own network only, without the Docker socket or a
 # label, nothing listening in it beyond loopback and nothing on 8642, 9119 or 9120, and
-# hermesctl.py check passing in it as the user hermes; 8642, 9119, 9120 and 8080 closed from
-# outside; rc status names the agent.
+# hermesctl.py check passing in it as the user hermes; its bridge vps-hermes0, its memory, process
+# and shared memory limits; from inside it, as hermes: the cloud metadata service (169.254.169.254:80)
+# and the host's SSH and 443, by the bridge's gateway and by the public address, unreachable, and
+# 1.1.1.1:443 reachable, so a refused probe is the firewall and not a broken probe; 8642, 9119, 9120
+# and 8080 closed from outside; rc status names the agent.
 check_29_hermes() {
   local code csrf r leak tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
@@ -3985,6 +3990,24 @@ printf '%s\n' "$l" | grep -vE '^(127\.[0-9.]+|\[::1\]):[0-9]+$' | grep -q . && {
 printf '%s\n' "$l" | grep -qE ':(8642|9119|9120)$' && { echo "the agent's API server, dashboard or webapp listens: $(printf '%s ' $l)"; exit 1; }
 docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py check </dev/null >/dev/null 2>&1 ||
   { echo "hermesctl.py check refuses the agent's settings"; exit 1; }
+[ "$(docker inspect -f '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' "$c")" = "1024 1073741824" ] ||
+  { echo "the agent's process or shared memory limit: $(docker inspect -f '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' "$c")"; exit 1; }
+[ "$(docker inspect -f '{{.HostConfig.Memory}}' "$c")" -gt 0 ] || { echo "the agent has no memory limit"; exit 1; }
+ip link show vps-hermes0 >/dev/null 2>&1 || { echo "the agent's network has no bridge vps-hermes0"; exit 1; }
+grep -qx vps-hermes0 /etc/vps-apps/fenced-bridges || { echo "vps-hermes0 is not in /etc/vps-apps/fenced-bridges"; exit 1; }
+# A TCP connection from inside the agent's container, as hermes (one line: the function ends at "^}").
+probe() { docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5).close()' "$1" "$2" >/dev/null 2>&1; }
+probe 1.1.1.1 443 || { echo "the agent cannot reach the internet (1.1.1.1:443), so the probes below prove nothing"; exit 1; }
+probe 169.254.169.254 80 && { echo "the agent reaches the cloud metadata service (169.254.169.254:80)"; exit 1; }
+gw="$(docker network inspect -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' vps-apps-hermes_agent | awk '{print $1}')"
+pub="$(ip -4 route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
+ssh_port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')"
+[ -n "$gw" ] && [ -n "$pub" ] || { echo "cannot tell the agent's gateway ($gw) or the public address ($pub)"; exit 1; }
+for h in "$gw" "$pub"; do
+  for port in "${ssh_port:-22}" 443; do
+    probe "$h" "$port" && { echo "the agent reaches the host's port $port on $h"; exit 1; }
+  done
+done
 rc status 2>&1 | grep -q '^Hermes Agent' || { echo "rc status does not name Hermes Agent"; exit 1; }
 echo ok
 SCRIPT
