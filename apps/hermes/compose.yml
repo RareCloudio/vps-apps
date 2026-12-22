@@ -50,7 +50,9 @@ x-hermes: &hermes
     - KILL
   security_opt:
     - no-new-privileges:true
-  mem_limit: ${HERMES_MEM_LIMIT:-1536m}
+  # The server's RAM less 512 MB (app.sh, hermes_mem_limit, in .env); without it, as on the smallest
+  # plan's 4 GB.
+  mem_limit: ${HERMES_MEM_LIMIT:-3328m}
   pids_limit: 1024
   shm_size: 1g
   environment:
@@ -63,6 +65,9 @@ x-hermes: &hermes
     VPS_APPS_WEBAPP_URL: ${HERMES_WEBAPP_URL:-}
     VPS_APPS_WEBAPP_ADDRESS: 172.30.255.2
     VPS_APPS_WEBAPP_PROXY: 172.30.255.3
+    # The SHA-256 of hermesctl.py and rules.py (app.sh, HERMES_CODE): new code, a new container, so
+    # the guard, the page's changes and the watch never run the code the container started with.
+    VPS_APPS_CODE: ${HERMES_CODE:-}
   volumes:
     - type: volume
       source: data
@@ -110,6 +115,8 @@ services:
     command: ["python3", "-I", "/app/hermes/page.py"]
     environment:
       VPS_APPS_WEBAPP_URL: ${HERMES_WEBAPP_URL:-}
+      # The SHA-256 of the code mounted below (app.sh, PAGE_CODE): new code, a new container.
+      VPS_APPS_CODE: ${PAGE_CODE:-}
     volumes:
       - type: bind
         source: ./page.py

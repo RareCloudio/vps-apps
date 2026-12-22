@@ -36,9 +36,9 @@ setup() {
   PAGE_HOST=hermes.example.com
   # The releases Docker Hub lists by default: none past v1.0.8.
   hub_tags v1.0.7 v1.0.8
-  # A server with 2 GB of RAM, as the smallest plan.
+  # A server with 4 GB of RAM, as the smallest plan (2 vCPU, 4 GB).
   mkdir -p "$(p /proc)"
-  printf 'MemTotal:        2014856 kB\nMemFree:          912000 kB\n' >"$(p /proc)/meminfo"
+  printf 'MemTotal:        4015000 kB\nMemFree:          912000 kB\n' >"$(p /proc)/meminfo"
   export VA_HERMES_SETTLE=0 VA_HERMES_POLL=0 VA_HERMES_START_TRIES=5 VA_HERMES_CONNECT_INTERVAL=0 VA_HERMES_CONNECT_TRIES=4
 }
 
@@ -135,7 +135,12 @@ fake_host() {
 #                          $F/check_unchecked exists; harden fails when $F/harden_fail exists
 #   hermesctl.py watch     logged in $F/order: the guard's state ($F/watch_guard, or passed), then
 #                          as check does (check_fail: 78 with a reason, check_broken, check_unchecked),
-#                          the Webapp's mode and whether it is on from $F/describe.json
+#                          the Webapp's mode and whether it is on from $F/describe.json, and when it
+#                          passes the fingerprint (stub_fingerprint)
+#   hermesctl.py           logged in $F/order: the guard's state and stub_fingerprint; fails when
+#   fingerprint            $F/fingerprint_broken exists
+#   hermesctl.py           logged in $F/order; the Webapp answers once it was asked more times than
+#   webapp-ready           $F/webapp_ready_after says (0: at once)
 #   ps ... service=hermes  (the docker CLI, by its compose labels) 0123abcd, unless $F/agent_down
 #   hermesctl.py           logged in $F/order; model-save fails when $F/model_save_fail exists,
 #   model-save and         model-restore says it restored something when $F/model_changed exists, and
@@ -162,6 +167,13 @@ fake_host() {
 #   the route's container  ps (-q or -aq) by its compose labels prints 9a8b7c6d while $F/route_up
 #                          exists; up -d route (logged in $F/order as route) makes it, and fails
 #                          when $F/route_fail exists; rm -f 9a8b7c6d removes it
+# stub_fingerprint: hermesctl.py fingerprint's answer in the stub: what the check reads, as the
+# stub keeps it (the Webapp's settings, $F/settings, and the check's own outcome).
+stub_fingerprint() {
+  { cat "$F/describe.json" "$F/settings" 2>/dev/null; ls "$F" | grep -x 'check_fail\|check_unchecked\|check_broken'; } |
+    sha256sum | cut -d ' ' -f 1
+}
+
 stub_agent() {
   docker() {
     case "$*" in
@@ -217,6 +229,17 @@ stub_agent() {
         fi
         [ "${*: -1}" != harden ] || [ ! -e "$F/harden_fail" ]
         ;;
+      *"/hermesctl.py webapp-ready")
+        echo webapp-ready >>"$F/order"
+        echo x >>"$F/webapp_asked"
+        [ "$(wc -l <"$F/webapp_asked")" -gt "$(cat "$F/webapp_ready_after" 2>/dev/null || echo 0)" ]
+        ;;
+      *"/hermesctl.py fingerprint")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo fingerprint >>"$F/order"
+        [ ! -e "$F/fingerprint_broken" ] || return 1
+        jq -cn --arg g "$(cat "$F/watch_guard" 2>/dev/null || echo passed)" --arg f "$(stub_fingerprint)" '{guard: $g, fingerprint: $f}'
+        ;;
       *"/hermesctl.py watch")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo watch >>"$F/order"
@@ -236,8 +259,9 @@ stub_agent() {
           echo '{"guard":"passed","reasons":["strangers get an answer (unauthorized_dm_behavior is not ignore)"],"webapp":{"mode":"public","enabled":true}}'
           return 78
         fi
-        jq -c '{guard: "passed", reasons: [], webapp: {mode: (.webapp.mode // "off"), enabled: (.webapp.enabled // false)}}' \
-          "$F/describe.json" 2>/dev/null || echo '{"guard":"passed","reasons":[],"webapp":{"mode":"off","enabled":false}}'
+        jq -c --arg f "$(stub_fingerprint)" '{guard: "passed", reasons: [], fingerprint: $f,
+          webapp: {mode: (.webapp.mode // "off"), enabled: (.webapp.enabled // false)}}' "$F/describe.json" 2>/dev/null ||
+          jq -cn --arg f "$(stub_fingerprint)" '{guard: "passed", reasons: [], fingerprint: $f, webapp: {mode: "off", enabled: false}}'
         ;;
       "ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -439,16 +463,19 @@ status_field() {
   grep -qxF "PAGE_UID=$ME_UID" "$DATA/.env"
   grep -qxF "PAGE_GID=$ME_GID" "$DATA/.env"
   grep -qxF 'VA_SITE_ADDRS="hermes-ab12cd.example.com"' "$DATA/.env"
-  # The agent's memory limit: the server's RAM (1967 MB) less 512 MB for the host and the page.
-  grep -qxF 'HERMES_MEM_LIMIT=1455m' "$DATA/.env"
+  # The agent's memory limit: the server's RAM (3920 MB) less 512 MB for the host and the page.
+  grep -qxF 'HERMES_MEM_LIMIT=3408m' "$DATA/.env"
   # The Webapp: public by default, at the server's own name, which its route serves (VA_HOST).
   grep -qxF 'HERMES_WEBAPP=public' "$DATA/.env"
   grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com/app' "$DATA/.env"
   grep -qxF 'VA_HOST=hermes-ab12cd.example.com' "$DATA/.env"
   refute_grep -q '^HERMES_ROOT_UPSTREAM=' "$DATA/.env"
   refute_grep -q '@[A-Z_]*@' "$DATA/.env"
+  # The code the agent's and the page's containers mount, by its SHA-256 (compose.yml, VPS_APPS_CODE).
+  grep -qxF "HERMES_CODE=$(hermes_check_code)" "$DATA/.env"
+  grep -qxF "PAGE_CODE=$(hermes_page_code)" "$DATA/.env"
   # No secret of any kind: the agent's own live in its volume.
-  [ "$(grep -c . "$DATA/.env")" = 11 ]
+  [ "$(grep -c . "$DATA/.env")" = 13 ]
 }
 
 @test "a second app_prepare keeps the .env byte for byte and resolves nothing" {
@@ -546,7 +573,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   printf 'MemTotal:         524288 kB\n' >"$(p /proc)/meminfo"
   prepared
   grep -qxF 'HERMES_MEM_LIMIT=256m' "$DATA/.env"
-  grep -qxF '  mem_limit: ${HERMES_MEM_LIMIT:-1536m}' "$APP_DIR/compose.yml"
+  grep -qxF '  mem_limit: ${HERMES_MEM_LIMIT:-3328m}' "$APP_DIR/compose.yml"
   [ "$(grep -c '^  pids_limit: 1024$' "$APP_DIR/compose.yml")" = 1 ]
   # Chromium, for the agent's web tools, needs more shared memory than Docker's 64 MB.
   [ "$(grep -c '^  shm_size: 1g$' "$APP_DIR/compose.yml")" = 1 ]
@@ -576,6 +603,58 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   printf 'MemTotal:        8000000 kB\n' >"$(p /proc)/meminfo"
   app_fill_env "$DATA/.env"
   cmp "$DATA/.env" "$F/second"
+}
+
+@test "app_fill_env records the code the containers mount, so rc update's compose up recreates them when it changed, and only then" {
+  prepared
+  # A server installed before the code was recorded gets it.
+  grep -v '^HERMES_CODE=\|^PAGE_CODE=' "$DATA/.env" >"$F/old"
+  cp "$F/old" "$DATA/.env"
+  app_fill_env "$DATA/.env"
+  grep -qxF "HERMES_CODE=$(hermes_check_code)" "$DATA/.env"
+  grep -qxF "PAGE_CODE=$(hermes_page_code)" "$DATA/.env"
+  diff <(grep -v '^HERMES_CODE=\|^PAGE_CODE=' "$DATA/.env") "$F/old"
+  # New code (the current link moved, then rc update): both recorded anew, each once.
+  hermes_env_set "$DATA/.env" HERMES_CODE old PAGE_CODE old
+  app_fill_env "$DATA/.env"
+  [ "$(grep -c '^HERMES_CODE=' "$DATA/.env")" = 1 ]
+  [ "$(grep -c '^PAGE_CODE=' "$DATA/.env")" = 1 ]
+  grep -qxF "HERMES_CODE=$(hermes_check_code)" "$DATA/.env"
+  grep -qxF "PAGE_CODE=$(hermes_page_code)" "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # The same code: the .env is not written again.
+  inode="$(stat -c %i "$DATA/.env")"
+  app_fill_env "$DATA/.env"
+  [ "$(stat -c %i "$DATA/.env")" = "$inode" ]
+}
+
+@test "each container's code hash covers every file it mounts, and the containers get it, so new code means a new container" {
+  need_real_docker
+  prepared
+  cfg="$(merged_config compose.yml)"
+  [ "$(jq -r '.services.hermes.environment.VPS_APPS_CODE' <<<"$cfg")" = "$(hermes_check_code)" ]
+  [ "$(jq -r '.services.page.environment.VPS_APPS_CODE' <<<"$cfg")" = "$(hermes_page_code)" ]
+  # Each bind-mounted file, changed in a copy of the code: its container's hash changes.
+  mkdir -p "$F/code/apps"
+  for svc in hermes:hermes_check_code page:hermes_page_code; do
+    # Its code: the bind mounts read from vps-apps (the page's status, socket, inbox and links are
+    # under /run and /opt/vps-apps-data).
+    sources="$(jq -r --arg s "${svc%%:*}" '.services[$s].volumes[] | select(.type == "bind") | .source
+      | select(test("^/(run|opt)/") | not)' <<<"$cfg")"
+    [ "$(wc -l <<<"$sources")" = "$([ "${svc%%:*}" = hermes ] && echo 2 || echo 3)" ]
+    while IFS= read -r src; do
+      # Docker Desktop from WSL gives Windows paths.
+      src="${src//\\//}"
+      rel="$(basename "$(dirname "$src")")/$(basename "$src")"
+      [ -f "$ROOT_DIR/apps/$rel" ]
+      rm -rf "$F/code/apps"/*
+      cp -r "$ROOT_DIR/apps/hermes" "$ROOT_DIR/apps/_page-common" "$F/code/apps/"
+      before="$(VA_APP_DIR="$F/code/apps/hermes" "${svc#*:}")"
+      echo "# changed" >>"$F/code/apps/$rel"
+      after="$(VA_APP_DIR="$F/code/apps/hermes" "${svc#*:}")"
+      [ "$before" != "$after" ] || { echo "${svc%%:*}: $rel is not in its code hash" >&2; false; }
+    done <<<"$sources"
+  done
 }
 
 @test "app_fill_env moves a Webapp address at the site's root (before the Webapp moved under /app) to /app, and no other" {
@@ -671,8 +750,10 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   refute_grep -q '^User=' "$svc"
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-hermes-apply.path' "$STUB_TMP/systemctl.log"
-  # A Nous Portal sign-in waits up to 15 minutes for the customer, within the request's run.
-  grep -qxF 'TimeoutStartSec=30min' "$svc"
+  # A change waits up to 15 minutes for the one before, and a Nous Portal sign-in up to 15 minutes for
+  # the customer, within the request's run.
+  grep -qxF 'TimeoutStartSec=45min' "$svc"
+  [ "$VA_HERMES_LOCK_WAIT" = 900 ]
   [ -f "$APP_DIR/apply.sh" ]
 }
 
@@ -691,12 +772,21 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'enable --now vps-apps-hermes-update.timer' "$STUB_TMP/systemctl.log"
 }
 
+@test "the automatic upgrades the install paused start again an hour after ready, so the customer's first changes are not slowed by them" {
+  # lib/apt.sh, apt_resume_auto_upgrades, loaded by install.sh with this file.
+  [ "$VA_APT_RESUME_DELAY" = 3600 ]
+  grep -qF '"$VA_ROOT/apps/$VA_APP/app.sh"' "$ROOT_DIR/install.sh"
+  grep -qF 'apt_resume_auto_upgrades upgrade' "$ROOT_DIR/install.sh"
+}
+
 @test "a timer runs the watch every fifteen minutes (rc hermes watch), as root, from five minutes after boot" {
   prepared
   svc="$(p /etc/systemd/system/vps-apps-hermes-watch.service)"
   timer="$(p /etc/systemd/system/vps-apps-hermes-watch.timer)"
   grep -qxF 'Type=oneshot' "$svc"
   grep -qxF 'ExecStart=/opt/vps-apps/current/bin/rc hermes watch' "$svc"
+  # The timer's run is quiet when another change holds the lock; a run by hand says so (hermes_with_lock_now).
+  grep -qxF 'Environment=VA_HERMES_WATCH_TIMER=yes' "$svc"
   refute_grep -q '^User=' "$svc"
   grep -qxF 'OnBootSec=5min' "$timer"
   grep -qxF 'OnUnitActiveSec=15min' "$timer"
@@ -752,7 +842,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
       "public https://hermes-ab12cd.example.com/app 172.30.255.2 172.30.255.3" ]
     [ "$(jq -r '.services.hermes.pids_limit' <<<"$cfg")" = 1024 ]
     [ "$(jq -r '.services.hermes.shm_size' <<<"$cfg")" = "$((1024 * 1024 * 1024))" ]
-    [ "$(jq -r '.services.hermes.mem_limit' <<<"$cfg")" = "$((1455 * 1024 * 1024))" ]
+    [ "$(jq -r '.services.hermes.mem_limit' <<<"$cfg")" = "$((3408 * 1024 * 1024))" ]
     [ "$(jq -r '.services.hermes.network_mode // ""' <<<"$cfg")" = "" ]
     [ "$(jq -r '[.services.hermes.volumes[].source | select(test("docker"))] | length' <<<"$cfg")" = 0 ]
     [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
@@ -1825,6 +1915,40 @@ sign-in: password" ]
   refute_grep -q 'up -d page' "$STUB_TMP/docker.log"
 }
 
+@test "a change that puts the Webapp on the internet says done once the Webapp answers, or says truthfully that it is still starting" {
+  prepared
+  : >"$DATA/exposed"
+  env="$DATA/.env"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  hermes_env_set "$env" HERMES_WEBAPP off
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  # It answers at the third ask: the page says done after that, with nothing more to say.
+  echo 2 >"$F/webapp_ready_after"
+  rm -f "$F/order" "$F/webapp_asked"
+  hermes_set_mode public
+  [ "$HERMES_MESSAGE" = "The Webapp is public." ]
+  [ "$(grep -c '^webapp-ready$' "$F/order")" = 3 ]
+  # The route first, then the wait.
+  [ "$(grep -m1 -n '^route$' "$F/order" | cut -d: -f1)" -lt "$(grep -m1 -n '^webapp-ready$' "$F/order" | cut -d: -f1)" ]
+  # Not answering when the wait ends: done, and the page says it is still starting.
+  echo 1000 >"$F/webapp_ready_after"
+  rm -f "$F/webapp_asked"
+  VA_HERMES_WEBAPP_WAIT=0 hermes_set_mode public
+  [ "$HERMES_MESSAGE" = "The Webapp is public. The Webapp is still starting: it answers in a minute or two." ]
+  grep -qF "hermes: the Webapp did not answer within 0 seconds of the agent's start" "$(p /var/log/vps-apps-install.log)"
+  # From the page: a sign-in that turns it on says the same.
+  queue_request '{"section":"oidc","issuer":"https://id.example.com","client_id":"abc"}'
+  rm -f "$F/webapp_asked"
+  VA_HERMES_WEBAPP_WAIT=0 hermes_handle_request || true
+  [ "$(status_field state)" = done ]
+  [[ "$(status_field message)" == *"The agent restarted with it. The Webapp is still starting: it answers in a minute or two." ]]
+  # Off the internet: nothing waits for it.
+  rm -f "$F/order"
+  hermes_set_mode private
+  [ "$HERMES_MESSAGE" = "The Webapp is private." ]
+  refute_grep -q '^webapp-ready$' "$F/order"
+}
+
 @test "the page's root login is never opened again: no request, mode or rc command removes its marker" {
   refute_grep -nE '\b(rm|unlink|remove|rename|mv)\b[^#]*(root-login|ROOT_LOGIN|root_login_marker)' "$APP_DIR/app.sh" "$APP_DIR/page.py" "$ROOT_DIR/bin/rc.d/hermes.sh"
   # Named once (its definition) and used once (hermes_close_root_login, which only writes it).
@@ -2498,7 +2622,7 @@ nous_link() {
   [ "$route" -lt "$restart" ] && [ "$disconnect" -lt "$restart" ]
   grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the Webapp is off the internet, and after its restart the start guard refuses them: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "Settings changed while the agent ran that it must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason." ]
+  [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason." ]
   # The check refuses, and the restart's lock-down puts the settings right: the guard passes, the
   # agent runs, the route is back at once, and that is what the log and the page say.
   rm -f "$F/guarded"
@@ -2512,7 +2636,7 @@ nous_link() {
   [ -e "$F/route_up" ]
   grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the agent restarted, its lock-down put them right, and it runs again' "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = done ]
-  [ "$(status_field message)" = "Settings changed while the agent ran that it must not run with; it restarted, its lock-down put them right, and it runs again." ]
+  [ "$(status_field message)" = "The watch found settings the agent must not run with; it restarted, its lock-down put them right, and it runs again." ]
 }
 
 @test "the watch: a check that cannot run against the code of an agent whose guard passed takes the Webapp off the internet, without a restart, and says so once" {
@@ -2666,6 +2790,84 @@ nous_link() {
   refute_grep -q 'hermesctl.py' "$STUB_TMP/docker.log"
 }
 
+@test "the watch's routine run: settings unchanged on the same agent are not checked again for a day; a change, another agent, a day, a guard not passed or no fingerprint run the full check" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  rec="$(hermes_watch_record)"
+  # What the watch ran in the agent (the route's container, made again, is in the order too).
+  checks() { grep -vx route "$F/order"; }
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = watch ]
+  # The full check that passed is kept, root's alone: what it read, the agent, when, the route.
+  [ "$(stat -c %a "$rec")" = 600 ]
+  read -r fp id at want <"$rec"
+  [ "$fp $id $want" = "$(stub_fingerprint) 0123abcd webapp" ]
+  [ $(($(date +%s) - at)) -lt 5 ]
+  # Unchanged: one docker exec, of the fingerprint alone (no Hermes code), and the route follows
+  # where the full check put it (back after it was lost).
+  rm -f "$F/order" "$F/route_up"
+  : >"$STUB_TMP/docker.log"
+  hermes_watch
+  [ "$(checks)" = fingerprint ]
+  [ "$(grep -c '^exec ' "$STUB_TMP/docker.log")" = 1 ]
+  grep -qxF 'exec --user 10000:10000 -e HOME=/opt/data 0123abcd /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py fingerprint' "$STUB_TMP/docker.log"
+  [ -e "$F/route_up" ]
+  # What the check reads changed (the Webapp turned off): the full check, and the route goes.
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"off","enabled":false}}' >"$F/describe.json"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = $'fingerprint\nwatch' ]
+  [ ! -e "$F/route_up" ]
+  [ "$(cut -d ' ' -f 4 "$rec")" = page ]
+  # A setting the agent must not run with: the full check refuses, and nothing is kept.
+  echo 'allow_all' >"$F/settings"
+  : >"$F/check_fail"
+  run hermes_watch
+  [ ! -e "$rec" ]
+  rm -f "$F/check_fail" "$F/settings"
+  hermes_watch
+  [ -e "$rec" ]
+  # A day since the last full check: the full check, even with nothing changed.
+  read -r fp id at want <"$rec"
+  printf '%s %s %s %s\n' "$fp" "$id" "$((at - VA_HERMES_WATCH_FULL_EVERY))" "$want" >"$rec"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = watch ]
+  # Another container of the agent (a restart, an update, a reboot): the full check.
+  read -r fp id at want <"$rec"
+  printf '%s %s %s %s\n' "$fp" 4567cdef "$at" "$want" >"$rec"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = watch ]
+  # No fingerprint: the full check.
+  : >"$F/fingerprint_broken"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = $'fingerprint\nwatch' ]
+  rm -f "$F/fingerprint_broken"
+  # The guard not passed (the agent restarting in the same container): the full check's answer, and
+  # nothing kept.
+  echo checking >"$F/watch_guard"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = $'fingerprint\nwatch' ]
+  [ ! -e "$rec" ]
+  rm -f "$F/watch_guard"
+  # While the check cannot run against the agent's code, no routine run brings the route back.
+  hermes_watch
+  [ -e "$rec" ]
+  : >"$(hermes_watch_unchecked_marker)"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = watch ]
+  # A full check at least once a day.
+  [ "$VA_HERMES_WATCH_FULL_EVERY" = 86400 ]
+}
+
 @test "one change at a time: rc update holds the lock until it ends, the page's changes wait or give up, and the watch skips a turn" {
   prepared
   # rc update's lock, in another process.
@@ -2680,9 +2882,16 @@ nous_link() {
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock true' _ "$ROOT_DIR"
   [ "$status" -ne 0 ]
   [[ "$output" == *"another change is being applied"* ]]
-  # The watch does not wait: it runs again in fifteen minutes.
+  # The watch does not wait. The timer's run skips its turn quietly: it runs again in fifteen minutes.
   : >"$F/watched"
-  hermes_with_lock_now rm -f "$F/watched"
+  run env VA_HERMES_WATCH_TIMER=yes bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock_now rm -f "$2"' _ "$ROOT_DIR" "$F/watched"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ -e "$F/watched" ]
+  # Run by hand, it says that nothing was checked, and fails.
+  run bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock_now rm -f "$2"' _ "$ROOT_DIR" "$F/watched"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc hermes watch: another change of Hermes Agent is being applied"*"nothing was checked; run it again when that is done"* ]]
   [ -e "$F/watched" ]
   # And app_update_lock itself gives up with a message.
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; app_update_lock' _ "$ROOT_DIR"
@@ -2696,7 +2905,8 @@ nous_link() {
   [[ "$output" == *"rc restart: another change of Hermes Agent is being applied"* ]]
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; app_domain_added extra.example.org' _ "$ROOT_DIR"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"rc domain add: another change of Hermes Agent is being applied"* ]]
+  # It says that it waits, and for how long, then that it gave up.
+  [[ "$output" == "rc domain add: waiting for another change of Hermes Agent to end"*", up to 1 minutes"*"rc domain add: another change of Hermes Agent is being applied"* ]]
   refute_grep -q '^compose ' "$STUB_TMP/docker.log"
   cmp "$DATA/.env" "$F/env.before"
   : >"$F/release"
@@ -2718,7 +2928,7 @@ nous_link() {
     for _ in $(seq 1 50); do [ -e "$F/held" ] && break; sleep 0.1; done
     [ -e "$F/held" ]
     : >"$F/watched"
-    hermes_with_lock_now rm -f "$F/watched"
+    VA_HERMES_WATCH_TIMER=yes hermes_with_lock_now rm -f "$F/watched"
     [ -e "$F/watched" ]
     : >"$F/release"
     wait "$holder"
@@ -2823,6 +3033,10 @@ py_class() {
 
 @test "hermesctl.py: the agent's AI provider kept before the Nous Portal sign-in and put back after it" {
   py_class test_hermes.ModelSnapshot
+}
+
+@test "hermesctl.py webapp-ready: the Webapp answers below 500 at its own address, a redirect not followed" {
+  py_class test_hermes.WebappReady
 }
 
 @test "page.py: once the Webapp was served here, the login no longer takes the root password" {
