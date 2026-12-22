@@ -598,7 +598,7 @@ logs_of vps-apps-qdrant page'
   sed -n '/^page_gate_closed() {/,/^}/p' "$SMOKE" | grep -qF 'id="root-login-closed"'
 }
 
-@test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in through the proxy, a WebSocket, 9120 reachable through the proxy only" {
+@test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in under /app/ through the proxy, a WebSocket, 9120 reachable through the proxy only" {
   local body
   body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
   # Without a sign-in the site's root leads to the page; with the OIDC one, to Hermes's own sign-in.
@@ -610,7 +610,21 @@ logs_of vps-apps-qdrant page'
   grep -qF '"auth_providers":["self-hosted"]' <<<"$body"
   # A WebSocket handshake answered 101 through the proxy.
   grep -qF -- "-H 'Upgrade: websocket'" <<<"$body"
-  grep -qF '"https://$HOST/api/display/ws"' <<<"$body"
+  grep -qF '"https://$HOST/app/api/display/ws"' <<<"$body"
+  # The Webapp under /app/: the root a 302 to /app/, its sign-in, its prefix and its callback there,
+  # its notification worker there and not at the root, and no COOP or Service-Worker-Allowed from it.
+  sed -n '/^hermes_root() {/,/^}/p' "$SMOKE" | grep -qF "'^location: /app/'"
+  sed -n '/^hermes_root() {/,/^}/p' "$SMOKE" | grep -qF '/app/(auth/)?login'
+  grep -qF '"https://$HOST/app/login"' <<<"$body"
+  grep -qF 'data-prefix="/app"' <<<"$body"
+  grep -qF 'redirect_uri=https%3A%2F%2F$HOST%2Fapp%2Fauth%2Fcallback' <<<"$body"
+  grep -qF '"https://$HOST/app/notification-worker.js"' <<<"$body"
+  grep -qF '"https://$HOST/notification-worker.js"' <<<"$body"
+  grep -qF '(cross-origin-opener-policy|service-worker-allowed)' <<<"$body"
+  # Every issuer needs the restricted box, not only Google's.
+  grep -qF 'for r in https://accounts.google.com https://auth.example.org; do' <<<"$body"
+  grep -qF "Restrict this client to your own accounts" <<<"$body"
+  grep -qF 'for path in /_server/login / /app/ /app/login; do' <<<"$body"
   grep -qF '[ "$code" = 101 ]' <<<"$body"
   # On the server: the Webapp on its own internal network, the proxy at its trusted address, the
   # bridge sealed, the page's container kept from 9120, nothing else of the agent listening.

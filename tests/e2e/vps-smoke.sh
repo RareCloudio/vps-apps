@@ -109,7 +109,8 @@ checks:
   29 hermes         the setup page's root password login and lockout, CSRF, a malformed token and an
                    empty allow-list refused, a Telegram bot saved from the page with its token shown
                    only as saved and in no log, the made-up token said to be refused by Telegram,
-                   then turned off; the apply unit, the agent with no published port, on its own
+                   then turned off; the Webapp at /app/ (/ to /app/, its sign-in, callback and
+                   WebSocket under /app/, its notification worker at /app/ only); the apply unit, the agent with no published port, on its own
                    network, nothing listening beyond loopback, its settings passing hermesctl.py
                    check, its limits; from inside it the cloud metadata and the host's SSH and 443
                    unreachable, the internet reachable, the metadata service unreachable all through
@@ -3918,14 +3919,17 @@ hermes_settled() {
 }
 
 # hermes_root <expected>: where https://$HOST/ sends a visitor without a cookie: "page" (a redirect
-# to /_server/) or "webapp" (Hermes's own redirect to its sign-in, /login).
+# to /_server/) or "webapp" (a redirect to /app/, and from there Hermes's own redirect to its
+# sign-in, under /app/: /app/login, or /app/auth/login with its one provider).
 hermes_root() {
   local head
   head="$(curl -sS -o /dev/null -D - --max-time 15 "https://$HOST/" 2>/dev/null)" || return 1
   case "$1" in
     page) grep -qi '^location: /_server/'$'\r''\?$' <<<"$head" ;;
-    webapp) [[ "$head" =~ ^HTTP/[0-9.]+\ 30[0-9] ]] && grep -qi '^location: [^\r]*/login' <<<"$head" &&
-      ! grep -qi '^location: [^\r]*/_server' <<<"$head" ;;
+    webapp)
+      [[ "$head" =~ ^HTTP/[0-9.]+\ 302 ]] && grep -qi '^location: /app/'$'\r''\?$' <<<"$head" || return 1
+      head="$(curl -sS -o /dev/null -D - --max-time 15 "https://$HOST/app/" 2>/dev/null)" || return 1
+      [[ "$head" =~ ^HTTP/[0-9.]+\ 30[0-9] ]] && grep -qiE '^location: (https://[^/]+)?/app/(auth/)?login' <<<"$head" ;;
   esac
 }
 
@@ -3963,13 +3967,18 @@ hermes_telegram_off() {
 # record); the token is in no log (the apply unit's journal, the agent's and the page's container
 # logs), then Telegram is turned off from the page again. Each outcome read is the one of its own
 # request (hermes_settled_since). The Webapp: the site's root leads to the page while it has no
-# sign-in; Google's issuer is refused unless the customer says the client is restricted to their own
-# accounts; an OIDC sign-in saved from the page with that said (Google's issuer, a made-up client:
-# nobody signs in, the Webapp only has to offer it) turns it on, by the route's own container, and
-# then https://<host>/ is Hermes's own redirect to its
-# sign-in, /login is its sign-in page with the self-hosted provider, /api/status lists that provider
-# alone, and a WebSocket upgrade through the proxy is accepted (101: Hermes checks the Host, the Origin
-# and the visitor's address, which it reads from the proxy it trusts, before it accepts). The page's
+# sign-in; an OIDC issuer, Google's or any other, is refused unless the customer says the client is
+# restricted to their own accounts; an OIDC sign-in saved from the page with that said (Google's
+# issuer, a made-up client: nobody signs in, the Webapp only has to offer it) turns it on, by the
+# route's own container, and then https://<host>/ leads to /app/, which is Hermes's own redirect to
+# its sign-in under /app/; /app/login is its sign-in page with the self-hosted provider and the
+# prefix (data-prefix="/app", its button at /app/auth/login), without a Cross-Origin-Opener-Policy or
+# Service-Worker-Allowed header; the sign-in's start sends the browser to Google with
+# https://<host>/app/auth/callback as its redirect_uri; /app/api/status lists that provider alone;
+# /app/notification-worker.js is the Webapp's worker while /notification-worker.js is not; and a
+# WebSocket upgrade to /app/api/display/ws through the proxy is accepted (101: Hermes checks the
+# Host, the Origin and the visitor's address, which it reads from the proxy it trusts, before it
+# accepts). The page's
 # session from before is kept (the page was not made again), the page no longer takes the root
 # password (its closed login, a root password POST refused with 403), a link from rc hermes page opens
 # it once and only once, and a script's request (Sec-Fetch-Mode cors) to /_server/ is refused. On the
@@ -3991,7 +4000,7 @@ hermes_telegram_off() {
 # 8080 closed from outside; rc status names the agent and the Webapp. Then the OIDC sign-in is taken
 # away from the page, the route container is removed, and the site's root leads to the page again.
 check_29_hermes() {
-  local code csrf r leak since link tok="$TMP/hermes.token" users=123456789
+  local code csrf r leak since link head worker tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
   ensure_ready || return 1
   if vcmd 'test -e /opt/vps-apps-data/hermes/status/root-login-closed' >/dev/null 2>&1; then
@@ -4075,15 +4084,18 @@ logs_of vps-apps-hermes page")"
   fi
   say "hermes: the site's root leads to the page while the Webapp has no sign-in"
   hermes_root page || { fail "https://$HOST/ does not lead to /_server/ while the Webapp has no sign-in"; return 1; }
-  say "hermes: Google's issuer, which signs in any Google account, is refused unless the client is said to be restricted"
-  page_get "$PAGE_PREFIX/" >/dev/null
-  csrf="$(page_csrf)"
-  code="$(hermes_post oidc "$csrf" "https://$HOST" --data-urlencode "issuer=https://accounts.google.com" \
-    --data-urlencode "client_id=vps-apps-e2e-open.apps.googleusercontent.com" \
-    --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")"
-  [ "$code" = 400 ] || { fail "Google's issuer without the restricted box answered HTTP $code, expected 400"; return 1; }
-  vcmd "test ! -e /run/vps-apps-hermes/inbox/request" >/dev/null 2>&1 || { fail "the refused OIDC form left a request in the inbox"; return 1; }
-  say "hermes: an OIDC sign-in saved from the page turns the Webapp on at https://$HOST/"
+  say "hermes: an OIDC issuer, Google's or any other, is refused unless the client is said to be restricted"
+  for r in https://accounts.google.com https://auth.example.org; do
+    page_get "$PAGE_PREFIX/" >/dev/null
+    csrf="$(page_csrf)"
+    code="$(hermes_post oidc "$csrf" "https://$HOST" --data-urlencode "issuer=$r" \
+      --data-urlencode "client_id=vps-apps-e2e-open.apps.googleusercontent.com" \
+      --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")"
+    { [ "$code" = 400 ] && grep -qF 'Restrict this client to your own accounts' "$BODY"; } ||
+      { fail "the issuer $r without the restricted box answered HTTP $code, expected 400 asking for it"; return 1; }
+    vcmd "test ! -e /run/vps-apps-hermes/inbox/request" >/dev/null 2>&1 || { fail "the refused OIDC form left a request in the inbox"; return 1; }
+  done
+  say "hermes: an OIDC sign-in saved from the page turns the Webapp on at https://$HOST/app/"
   page_get "$PAGE_PREFIX/" >/dev/null
   csrf="$(page_csrf)"
   since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
@@ -4092,24 +4104,42 @@ logs_of vps-apps-hermes page")"
     --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" --data-urlencode "restricted=yes")"
   [ "$code" = 303 ] || { fail "the OIDC form answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   if ! retry 300 5 hermes_webapp_done "$since"; then
-    fail "the Webapp did not come on at https://$HOST/ after the OIDC sign-in: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    fail "the Webapp did not come on at https://$HOST/app/ after the OIDC sign-in: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
     return 1
   fi
   : >"$BODY"
-  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/login" 2>/dev/null)" || code=000
-  { [ "$code" = 200 ] && grep -qiE '<title>[^<]*Sign in[^<]*Hermes Agent' "$BODY" && grep -qF 'provider=self-hosted' "$BODY"; } ||
-    { fail "https://$HOST/login is not Hermes's sign-in page with the OIDC provider (HTTP $code): $(head -c 200 "$BODY")"; return 1; }
+  head="$(curl -sS -o "$(winpath "$BODY")" -D - --max-time 15 "https://$HOST/app/login" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 200 ]] && grep -qiE '<title>[^<]*Sign in[^<]*Hermes Agent' "$BODY" &&
+    grep -qF 'data-prefix="/app"' "$BODY" && grep -qF 'href="/app/auth/login?provider=self-hosted' "$BODY"; } ||
+    { fail "https://$HOST/app/login is not Hermes's sign-in page under /app/ with the OIDC provider: $(head -c 200 "$BODY")"; return 1; }
+  grep -qiE '^(cross-origin-opener-policy|service-worker-allowed):' <<<"$head" &&
+    { fail "the Webapp's answer still carries a Cross-Origin-Opener-Policy or Service-Worker-Allowed header"; return 1; }
+  # The sign-in's start: the browser is sent to the provider, which is to send it back to /app/auth/callback.
+  head="$(curl -sS -o /dev/null -D - --max-time 15 "https://$HOST/app/auth/login?provider=self-hosted" 2>/dev/null)" || head=""
+  { [[ "$head" =~ ^HTTP/[0-9.]+\ 30[0-9] ]] && grep -qi '^location: https://accounts\.google\.com/' <<<"$head" &&
+    grep -i '^location:' <<<"$head" | grep -qiF "redirect_uri=https%3A%2F%2F$HOST%2Fapp%2Fauth%2Fcallback"; } ||
+    { fail "the sign-in's start does not send the browser to the provider with https://$HOST/app/auth/callback: $(grep -i '^location:' <<<"$head" | head -c 300)"; return 1; }
   : >"$BODY"
-  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/api/status" 2>/dev/null)" || code=000
+  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/app/api/status" 2>/dev/null)" || code=000
   { [ "$code" = 200 ] && tr -d ' \n' <"$BODY" | grep -qF '"auth_providers":["self-hosted"]'; } ||
-    { fail "/api/status does not list the OIDC provider alone (HTTP $code): $(head -c 300 "$BODY")"; return 1; }
+    { fail "/app/api/status does not list the OIDC provider alone (HTTP $code): $(head -c 300 "$BODY")"; return 1; }
+  # The notification worker is the Webapp's under /app/ only (its scope /app/), never at the root,
+  # whose scope would cover /_server/.
+  : >"$BODY"
+  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/app/notification-worker.js" 2>/dev/null)" || code=000
+  { [ "$code" = 200 ] && [ -s "$BODY" ]; } || { fail "https://$HOST/app/notification-worker.js answered HTTP $code"; return 1; }
+  worker="$(sha256sum <"$BODY" | cut -d' ' -f1)"
+  : >"$BODY"
+  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/notification-worker.js" 2>/dev/null)" || code=000
+  [ "$code" = 200 ] && [ "$(sha256sum <"$BODY" | cut -d' ' -f1)" = "$worker" ] &&
+    { fail "https://$HOST/notification-worker.js is the Webapp's worker: its scope would cover /_server/"; return 1; }
   # A WebSocket handshake through the proxy: 101 once Hermes accepts it; the ticket it lacks is
   # refused afterwards, in a close frame. curl stops at the timeout, after the 101. The handshake's
   # key is 16 random bytes in base64, as a browser makes it.
   code="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 --max-time 8 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
     -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(head -c 16 /dev/urandom | base64)" -H "Origin: https://$HOST" \
-    "https://$HOST/api/display/ws" 2>/dev/null)" || true
-  [ "$code" = 101 ] || { fail "a WebSocket upgrade to https://$HOST/api/display/ws answered HTTP ${code:-nothing}, expected 101"; return 1; }
+    "https://$HOST/app/api/display/ws" 2>/dev/null)" || true
+  [ "$code" = 101 ] || { fail "a WebSocket upgrade to https://$HOST/app/api/display/ws answered HTTP ${code:-nothing}, expected 101"; return 1; }
   say "hermes: the page kept its session, and from now on takes no root password: it opens once with a link from rc hermes page"
   code="$(page_get "$PAGE_PREFIX/")"
   { [ "$code" = 200 ] && grep -qF '<h1>Hermes Agent</h1>' "$BODY"; } ||
@@ -4203,7 +4233,7 @@ for h in "$gw" "$pub"; do
 done
 # The proxy, asked from the agent's network on the server's own name (the page's login, the Webapp),
 # cuts the connection off without an answer.
-for path in /_server/login /; do
+for path in /_server/login / /app/ /app/login; do
   said="$(docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c '
 import socket, ssl, sys
 host, path = sys.argv[1], sys.argv[2]
