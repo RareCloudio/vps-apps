@@ -98,6 +98,34 @@ PAUSED=/var/lib/vps-apps/apt-paused
   grep -q 'apt: automatic upgrades resumed' "$(p /var/log/vps-apps-install.log)"
 }
 
+@test "an app that asks for it has the automatic upgrades started later after ready, by a transient timer; a failure or no timer starts them now" {
+  systemd-run() { printf '%s\n' "$*" >>"$BATS_TEST_TMPDIR/systemd-run.log"; }
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ "$(cat "$BATS_TEST_TMPDIR/systemd-run.log")" = "--unit=vps-apps-apt-resume --on-active=3600s --description=vps-apps: the automatic upgrades started again after the app's first use systemctl start --no-block apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service apt-daily-upgrade.service" ]
+  # Nothing is left paused: the timer starts them, and the units stay enabled for a reboot before it.
+  [ ! -e "$(p "$PAUSED")" ]
+  grep -q 'apt: automatic upgrades resume in 3600 seconds (vps-apps-apt-resume.timer)' "$(p /var/log/vps-apps-install.log)"
+  refute_grep -q '^disable\|^mask' "$BATS_TEST_TMPDIR/systemctl.log"
+  # After a failed install (no upgrade run), nothing waits.
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  : >"$BATS_TEST_TMPDIR/systemd-run.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -s "$BATS_TEST_TMPDIR/systemd-run.log" ]
+  # A timer that cannot be made: they start now.
+  systemd-run() { return 1; }
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  [ "$(grep -c '^start --no-block ' "$BATS_TEST_TMPDIR/systemctl.log")" = 4 ]
+  [ ! -e "$(p "$PAUSED")" ]
+  grep -q 'apt: could not start the automatic upgrades later (systemd-run), so they start now' "$(p /var/log/vps-apps-install.log)"
+}
+
 @test "resuming after a failure starts the timers again but kicks no upgrade run" {
   apt_pause_auto_upgrades
   : >"$BATS_TEST_TMPDIR/systemctl.log"

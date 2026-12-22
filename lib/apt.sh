@@ -64,9 +64,11 @@ apt_pause_auto_upgrades() {
 # land at once. After a failure the bootstrap tries again a minute later and pauses them again, so
 # no upgrade run is started for it. Every start is queued without waiting (--no-block): the install
 # never waits on a unit. The marker goes only once every start was queued; when one failed, it stays
-# for the next resume and this fails.
+# for the next resume and this fails. An app may have them started later after ready
+# (VA_APT_RESUME_DELAY, below).
 apt_resume_auto_upgrades() {
-  local marker unit kick=no failed=0
+  local marker unit kick=no failed=0 delay="${VA_APT_RESUME_DELAY:-0}"
+  local -a units=()
   marker="$(p "$VA_APT_PAUSED")"
   [ -e "$marker" ] || return 0
   for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
@@ -74,15 +76,33 @@ apt_resume_auto_upgrades() {
       disabled | masked | masked-runtime | not-found) continue ;;
     esac
     [ "$unit" != apt-daily-upgrade.timer ] || kick=yes
+    units+=("$unit")
+  done
+  [ "${1:-}" != upgrade ] || [ "$kick" != yes ] || units+=(apt-daily-upgrade.service)
+  # An app whose first minutes after ready are its customer's busiest (VA_APT_RESUME_DELAY, seconds,
+  # set by its app.sh) has them all started that much later, by a transient timer of systemd's. The
+  # units stay enabled, so a reboot before then starts them at boot. A timer that cannot be made
+  # falls back to starting them now.
+  if [ "${1:-}" = upgrade ] && [[ "$delay" =~ ^[1-9][0-9]*$ ]] && [ "${#units[@]}" -gt 0 ]; then
+    if systemd-run --unit=vps-apps-apt-resume --on-active="${delay}s" \
+      --description="vps-apps: the automatic upgrades started again after the app's first use" \
+      systemctl start --no-block "${units[@]}" >/dev/null 2>&1; then
+      rm -f "$marker"
+      log "apt: automatic upgrades resume in $delay seconds (vps-apps-apt-resume.timer)"
+      return 0
+    fi
+    log "apt: could not start the automatic upgrades later (systemd-run), so they start now"
+  fi
+  for unit in "${units[@]}"; do
     if ! systemctl start --no-block "$unit"; then
-      log "apt: could not start $unit again"
+      if [ "$unit" = apt-daily-upgrade.service ]; then
+        log "apt: could not start an upgrade run (apt-daily-upgrade.service)"
+      else
+        log "apt: could not start $unit again"
+      fi
       failed=1
     fi
   done
-  if [ "${1:-}" = upgrade ] && [ "$kick" = yes ] && ! systemctl start --no-block apt-daily-upgrade.service; then
-    log "apt: could not start an upgrade run (apt-daily-upgrade.service)"
-    failed=1
-  fi
   [ "$failed" -eq 0 ] || return 1
   rm -f "$marker"
   log "apt: automatic upgrades resumed"
