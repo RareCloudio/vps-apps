@@ -27,10 +27,13 @@ Commands:
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
                    (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
                    resolves them (Hermes.resolved, resolved_reasons). Each profile under
-                   /opt/data/profiles is checked the same way, in a process of its own.
+                   /opt/data/profiles is checked the same way, in a process of its own. A file it
+                   reads that is not a regular file (a FIFO, a device), a link at config.yaml, or a
+                   profile that is a link is refused before any of it is read (file_reasons).
   precheck         As the next start: harden, then the check, in this home and (each in a process
-                   of its own) in every profile, the lock-down keys left out of the check; a failure
-                   of harden or of the check itself is 70 (unchecked), never 78. For the update's
+                   of its own) in every profile, the lock-down keys left out of the check; a harden
+                   that failed is a refusal with its reason (78), as the start would refuse it, and
+                   only a name of Hermes's code that does not resolve is 70 (unchecked). For the update's
                    pre-flight and the page's check before a restart (app.sh), so a lock-down key
                    changed over SSH, which that start writes back, never refuses a release or a
                    change.
@@ -272,13 +275,15 @@ class Hermes:
             self.names.update(resolve_module(module))
 
     def raw(self):
-        """config.yaml as written (no defaults under it), {} when there is none."""
+        """config.yaml as written (no defaults under it), {} when there is none. Read as the
+        fingerprint reads (read_regular): a FIFO, a device or a file over FINGERPRINT_MAX raises
+        Unstable, never blocks or fills the memory."""
         safe_load = self.n("yaml.safe_load")
         try:
-            with open(os.path.join(HERMES_HOME, "config.yaml"), encoding="utf-8") as f:
-                data = safe_load(f)
+            data = read_regular(os.path.join(HERMES_HOME, "config.yaml"))
         except FileNotFoundError:
             return {}
+        data = safe_load(data.decode("utf-8"))
         return data if isinstance(data, dict) else {}
 
     def merged(self):
@@ -342,6 +347,10 @@ class Hermes:
         for name in names:
             path = os.path.join(root, name)
             if name.startswith(".") or not os.path.isdir(path):
+                continue
+            if os.path.islink(path):
+                # Hermes's gateway serves it as a profile; harden_profiles never writes through it.
+                out.append((name, [PROFILE_LINK]))
                 continue
             env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
             cmd = "precheck" if os.environ.get(BEFORE_HARDEN) else "check"
@@ -452,6 +461,10 @@ def harden(b, environ=None):
     server's off switch while config.yaml has none; then the Webapp's settings for the server's mode
     (webapp_target): turned off before it moves, turned on only after every other key is written."""
     environ = environ or {}
+    if file_reasons():
+        # A home the check refuses before it reads it (a link, a FIFO): nothing is written there,
+        # through a link least of all, and the check says why the agent does not start.
+        return
     raw = b.raw()
     for key, value in LOCKDOWN:
         if not same(get(raw, key), value):
@@ -492,7 +505,8 @@ def harden_profiles():
     rc = 0
     for name in names:
         path = os.path.join(root, name)
-        if name.startswith(".") or not os.path.isdir(path):
+        if name.startswith(".") or not os.path.isdir(path) or os.path.islink(path):
+            # A profile that is a link is never written through: the check refuses it (PROFILE_LINK).
             continue
         env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
         r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "harden"], env=env,
@@ -595,6 +609,16 @@ def truthy(value):
     return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in TRUTHY)
 
 
+def redact_on(value):
+    """Secret redaction on, as Hermes v1.0.8 reads it: agent/redact.py takes
+    os.getenv("HERMES_REDACT_SECRETS", "true").lower() in {"1", "true", "yes", "on"}, with no strip, and
+    the bridge from config.yaml's security.redact_secrets sets that variable to str(value).lower()
+    (hermes_cli/main.py, cli_config_load.py, gateway/run.py). So "true " or " 1" runs with redaction
+    off, and is off here too; truthy() strips, which is right only for switches that turn something
+    on."""
+    return value is True or (not isinstance(value, bool) and str(value).lower() in TRUTHY)
+
+
 def word(value):
     return str(value).strip().lower() if value is not None else ""
 
@@ -690,7 +714,10 @@ def lockdown_reasons(merged):
     reasons = []
     for key, value in LOCKDOWN:
         current = get(merged, key)
-        if same(current, value) or word(current) == text(value):
+        if key == "security.redact_secrets":
+            if redact_on(current):
+                continue
+        elif same(current, value) or word(current) == text(value):
             continue
         if key in ("allow_all_users", "gateway.allow_all_users") and truthy(current) or key == "unauthorized_dm_behavior":
             continue  # raw_reasons says it, in words of its own
@@ -717,7 +744,7 @@ def env_reasons(env, where=""):
             reasons.append(f"strangers get an answer ({key}{where})")
         elif WEB_SERVICE.fullmatch(key) and truthy(value):
             reasons.append(f"{key} turns on a web service{where}")
-        elif key == "HERMES_REDACT_SECRETS" and not truthy(value):
+        elif key == "HERMES_REDACT_SECRETS" and not redact_on(value):
             # Hermes reads it before security.redact_secrets (agent/redact.py), so harden cannot win.
             reasons.append(f"secrets are not redacted (HERMES_REDACT_SECRETS{where} is not true); remove it")
         elif key == "GATEWAY_RELAY_URL" and value.strip():
@@ -887,7 +914,15 @@ def check(b, environ):
     every upstream name resolved (main: Hermes.resolve_all), so whatever Hermes's code raises while it
     reads the settings (an AttributeError on "security: 5" included) is a refusal; so is an ImportError
     raised inside one of Hermes's own functions (a lazy import in load_gateway_config): that fails
-    closed. Raises Unchecked when a name it uses is gone, or a profile's own check could not run."""
+    closed. Raises Unchecked when a name it uses is gone, or a profile's own check could not run.
+    A home whose files the check will not read (file_reasons: a FIFO, a device, a link at
+    config.yaml) is refused for them, with no code of Hermes run on it; its profiles are still
+    checked."""
+    reasons = file_reasons()
+    if reasons:
+        for name, found in b.profile_reasons():
+            reasons += [f"in the profile {name}: {r}" for r in found]
+        return reasons
     try:
         env = merged_env(b, environ)
     except Unchecked:
@@ -934,7 +969,58 @@ FINGERPRINT_MAX = 4 * 1024 * 1024
 
 
 class Unstable(Exception):
-    """A file the fingerprint will not read."""
+    """A file the fingerprint (and Hermes.raw) will not read."""
+
+
+def read_regular(path, limit=None):
+    """The bytes of path, opened without blocking (a FIFO) and read only when it is a regular file of
+    limit bytes at most (FINGERPRINT_MAX; never /dev/zero). Raises FileNotFoundError, OSError, or
+    Unstable for a file of another kind or a larger one."""
+    limit = FINGERPRINT_MAX if limit is None else limit
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            raise Unstable(path)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read(limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise Unstable(path)
+    return data
+
+
+# The reason a profile that is a link is refused: Hermes's gateway serves what it points to, and
+# harden never writes through it.
+PROFILE_LINK = ("the profile is a link to another folder, not a folder of its own: Hermes would serve "
+                "what it points to, and its lock-down is never written through a link; remove the link "
+                "or put a real folder there")
+
+
+def file_reasons():
+    """Refusals for the files of this home the check reads (CHECKED_FILES) that it will not hand to
+    Hermes's code: one that is not a regular file (a FIFO would block the check, a device fill its
+    memory), and a link at config.yaml, the file harden writes; in a profile's own process, a home
+    that is itself a link. A link to a regular file elsewhere is read as Hermes reads it. A file
+    that is missing or cannot be looked at is left to Hermes's own reading, which says it."""
+    if os.environ.get("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
+        return [PROFILE_LINK]
+    reasons = []
+    for rel in CHECKED_FILES:
+        path = os.path.join(HERMES_HOME, rel)
+        try:
+            if rel == "config.yaml" and os.path.islink(path):
+                reasons.append("config.yaml is a link to another file: the lock-down is written into "
+                               "config.yaml itself, never through a link; put the file itself there")
+                continue
+            mode = os.stat(path).st_mode
+        except OSError:
+            continue
+        if not stat.S_ISREG(mode):
+            reasons.append(f"{rel} is not a regular file (a FIFO, a device or a folder), so it was not "
+                           "read and the settings could not be checked; put the file there, or remove it")
+    return reasons
 
 
 def fingerprint():
@@ -956,25 +1042,13 @@ def _fingerprint():
         h.update(len(label).to_bytes(4, "big") + label + len(data).to_bytes(8, "big") + data)
 
     def content(path):
-        # Opened without blocking (a FIFO), then read only when it is a regular file of
-        # FINGERPRINT_MAX bytes at most (never /dev/zero): the watch holds the lock meanwhile.
+        # read_regular: the watch holds the lock meanwhile, so nothing may block or fill the memory.
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+            return b"file\0" + read_regular(path)
         except FileNotFoundError:
             return b"missing"
         except OSError as e:
             return b"unreadable\0" + type(e).__name__.encode()
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > FINGERPRINT_MAX:
-                raise Unstable(path)
-            with os.fdopen(fd, "rb", closefd=False) as f:
-                data = f.read(FINGERPRINT_MAX + 1)
-        finally:
-            os.close(fd)
-        if len(data) > FINGERPRINT_MAX:
-            raise Unstable(path)
-        return b"file\0" + data
 
     for path in (os.path.abspath(__file__), os.path.abspath(rules.__file__)):
         add(path, content(path))
@@ -1259,6 +1333,15 @@ def guard(state, reasons=()):
         pass
 
 
+def harden_reason(e):
+    """The refusal for a harden that failed: the exception's type and, for a YAML error, its line;
+    never its text, which can quote a value."""
+    mark = getattr(e, "problem_mark", None)
+    line = f", line {mark.line + 1}" if isinstance(getattr(mark, "line", None), int) else ""
+    return (f"the lock-down settings could not be written into config.yaml ({type(e).__name__}{line}); "
+            "Hermes would refuse to start on it too: fix config.yaml with rc hermes setup or over SSH")
+
+
 def refused(_sig, _frame):
     """SIGTERM while a refused start waits: docker stop does not wait out the pause."""
     raise SystemExit(EX_CONFIG)
@@ -1335,11 +1418,21 @@ def main(argv):
             # The import boundary: every upstream name, before any setting is read.
             b = backend()
             b.resolve_all()
+            unwritten = []
             if cmd == "precheck":
                 # As the start does: the lock-down keys written back first, here (a profile's
-                # precheck writes its own).
-                quiet(harden, b, dict(os.environ))
+                # precheck writes its own). A harden that fails is a fault of the settings (Hermes's
+                # writer refused a value, or config.yaml does not parse), refused with its reason
+                # beside the check's: the start would refuse it too.
+                try:
+                    quiet(harden, b, dict(os.environ))
+                except (Unchecked, ImportError):
+                    raise
+                except (Exception, SystemExit) as e:  # noqa: BLE001 - said, as the start says it
+                    unwritten = [harden_reason(e)]
             out = quiet(watch if cmd == "watch" else check, b, dict(os.environ))
+            if unwritten:
+                out = unwritten + [r for r in out if r not in unwritten]
         except (Unchecked, ImportError) as e:
             said = f"{UNCHECKED}: Hermes Agent's code is not what this check knows ({e})"
             print(f"vps-apps: {said}", file=sys.stderr)
@@ -1348,12 +1441,8 @@ def main(argv):
                                   "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
             return EX_SOFTWARE
         except (Exception, SystemExit) as e:  # noqa: BLE001 - never a traceback the watch reads as "nothing changed"
-            if cmd == "precheck":
-                # Before an update or a restart, an error of the moment (or a harden that failed) is
-                # not a verdict on the settings: unchecked (tried again), never a release rejected
-                # for good.
-                print(f"vps-apps: {UNCHECKED}: the check failed ({type(e).__name__})", file=sys.stderr)
-                return EX_SOFTWARE
+            # A refusal with its reason, the precheck's included: only a name of Hermes's code that
+            # does not resolve (above) is unchecked.
             reasons = [f"the check failed ({type(e).__name__}), so the settings are not known to be safe"]
             out = {"guard": "passed", "reasons": reasons, "webapp": {"mode": "", "enabled": False}} if cmd == "watch" else reasons
         reasons = out["reasons"] if cmd == "watch" else out

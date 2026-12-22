@@ -445,6 +445,24 @@ class Check(unittest.TestCase):
                 self.assertTrue([r for r in reasons if "HERMES_REDACT_SECRETS" in r], (value, where, reasons))
         self.assertEqual(self.reasons(env={"HERMES_REDACT_SECRETS": "true"}), [])
 
+    def test_secrets_redacted_only_as_hermes_reads_the_switch_unstripped(self):
+        # agent/redact.py takes os.getenv("HERMES_REDACT_SECRETS", "true").lower() in {"1", "true",
+        # "yes", "on"} with no strip, and the bridge from config.yaml is str(value).lower(): a padded
+        # value runs with redaction off, so it is a refusal here too.
+        for value in ("true ", " true", "1 ", "TRUE\t", " on"):
+            for where in ("env", "environ"):
+                reasons = self.reasons(**{where: {"HERMES_REDACT_SECRETS": value}})
+                self.assertTrue([r for r in reasons if "HERMES_REDACT_SECRETS" in r], (value, where, reasons))
+            self.assertTrue([r for r in self.reasons(security__redact_secrets=value) if "security.redact_secrets" in r],
+                            value)
+        for value in ("TRUE", "Yes", "on", "1"):
+            self.assertEqual(self.reasons(env={"HERMES_REDACT_SECRETS": value}), [], value)
+        # Where Hermes strips or reads fewer words than this check (the allow-all switches, the
+        # dashboard), a padded value is still refused: this check reads the wider set.
+        for env in ({"GATEWAY_ALLOW_ALL_USERS": "true "}, {"TELEGRAM_ALLOW_ALL_USERS": " yes"},
+                    {"LINE_ALLOW_ALL_USERS": "on"}, {"HERMES_DASHBOARD": "TRUE "}, {"WEBHOOK_ENABLED": " 1"}):
+            self.assertTrue(self.reasons(env=env), env)
+
     def test_the_webapp_on_a_server_whose_webapp_is_off_stops_the_start(self):
         self.assertTrue(self.reasons(webapp__enabled=True))
         self.assertTrue(self.reasons(webapp__enabled=True, environ={"VPS_APPS_WEBAPP": "off"}))
@@ -1539,7 +1557,7 @@ class Main(unittest.TestCase):
                         ctl.Hermes.profile_reasons(object.__new__(ctl.Hermes))
         self.assertEqual(seen, [("check", None), ("precheck", None), ("check", "true"), ("precheck", "true")])
 
-    def test_precheck_leaves_out_what_harden_puts_back_and_never_rejects_on_its_own_failure(self):
+    def test_precheck_leaves_out_what_harden_puts_back_and_refuses_a_fault_with_its_reason(self):
         # Live review, 22 Dec: security.redact_secrets: false set over SSH made the update's pre-flight
         # (a check, 78) reject a release for good, though the start's harden writes it back first.
         # precheck runs as the next start does: harden, then the check. Every lock-down key, the
@@ -1562,22 +1580,27 @@ class Main(unittest.TestCase):
                     self.assertEqual(ctl.main(["precheck"]), 0, (key, err.getvalue()))
             self.assertEqual(ctl.get(f.raw(), key), value, key)
         self.assertNotIn(ctl.BEFORE_HARDEN, os.environ)
-        # A harden that fails (Hermes's writer exits on a value) is unchecked, not a refusal.
+        # A harden that fails (Hermes's writer exits on a value) is a fault of the settings, said as
+        # one (78), never "the code is not what this check knows" (70), which would be tried again
+        # for good (review round 8).
         f = hardened()
         f.raw_cfg["security"]["redact_secrets"] = False
         f.fail_on = "security.redact_secrets"
         ctl.backend = lambda: f
         err = io.StringIO()
         with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err):
-            self.assertEqual(ctl.main(["precheck"]), ctl.EX_SOFTWARE)
-        self.assertIn(ctl.UNCHECKED, err.getvalue())
+            self.assertEqual(ctl.main(["precheck"]), 78)
+        self.assertNotIn(ctl.UNCHECKED, err.getvalue())
+        self.assertIn(ctl.REFUSING + "the lock-down settings could not be written into config.yaml (SystemExit)",
+                      err.getvalue())
         f = hardened()
         # What harden does not put right is still a refusal.
         f.env_vals["GATEWAY_ALLOW_ALL_USERS"] = "true"
         with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ctl.main(["precheck"]), 78)
 
-        # A check that failed in itself is unchecked (70, tried again), never a rejected release.
+        # A check that failed in itself is a refusal with its reason, in the precheck too: only a
+        # name of Hermes's code that does not resolve is unchecked (70).
         class ProfilesRaise(Fake):
             def profile_reasons(self):
                 raise RuntimeError("boom")
@@ -1585,13 +1608,153 @@ class Main(unittest.TestCase):
         g = ProfilesRaise()
         ctl.harden(g)
         ctl.backend = lambda: g
-        for cmd, rc in (("precheck", ctl.EX_SOFTWARE), ("check", 78)):
+        for cmd in ("precheck", "check"):
             err = io.StringIO()
             with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err):
-                self.assertEqual(ctl.main([cmd]), rc, cmd)
+                self.assertEqual(ctl.main([cmd]), 78, cmd)
             self.assertIn("the check failed (RuntimeError)", err.getvalue())
-            if cmd == "precheck":
-                self.assertIn(ctl.UNCHECKED, err.getvalue())
+            self.assertNotIn(ctl.UNCHECKED, err.getvalue())
+
+        class Gone(Fake):
+            def resolve_all(self):
+                raise ctl.Unchecked("gateway.relay.relay_url is gone")
+
+        ctl.backend = Gone
+        for cmd in ("precheck", "check"):
+            err = io.StringIO()
+            with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err):
+                self.assertEqual(ctl.main([cmd]), ctl.EX_SOFTWARE, cmd)
+            self.assertIn(ctl.UNCHECKED, err.getvalue())
+
+    def test_a_settings_file_that_is_not_a_plain_file_is_refused_before_hermes_reads_it(self):
+        # Review round 8: a FIFO at profiles/a/config.yaml held the full check for 17 minutes, in a
+        # plain open. The files the check reads are refused, with their reason, before any code of
+        # Hermes (or this file) opens them; a link at config.yaml too, since harden writes there.
+        import tempfile
+
+        class NoRead(Fake):
+            def raw(self):
+                raise AssertionError("config.yaml was read")
+
+            def merged(self):
+                raise AssertionError("config.yaml was read")
+
+            def env(self):
+                raise AssertionError(".env was read")
+
+            def resolved(self):
+                raise AssertionError("the gateway settings were read")
+
+        for rel, kind, said in (("config.yaml", "fifo", "config.yaml is not a regular file"),
+                                (".env", "fifo", ".env is not a regular file"),
+                                ("auth.json", "directory", "auth.json is not a regular file"),
+                                (".env", "device", ".env is not a regular file"),
+                                ("config.yaml", "link", "config.yaml is a link")):
+            home = tempfile.mkdtemp()
+            path = os.path.join(home, rel)
+            if kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "directory":
+                os.mkdir(path)
+            elif kind == "device":
+                os.symlink("/dev/zero", path)
+            else:
+                with open(os.path.join(home, "elsewhere.yaml"), "w", encoding="utf-8") as fh:
+                    fh.write("{}\n")
+                os.symlink(os.path.join(home, "elsewhere.yaml"), path)
+            f = NoRead()
+            f.profiles = [("work", ["everyone is allowed (GATEWAY_ALLOW_ALL_USERS)"])]
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
+                reasons = ctl.check(f, {})
+                self.assertTrue([r for r in reasons if r.startswith(said)], (rel, kind, reasons))
+                self.assertIn("in the profile work: everyone is allowed (GATEWAY_ALLOW_ALL_USERS)", reasons)
+                # harden writes nothing in such a home: the check refuses it, with its reason.
+                g = NoRead()
+                ctl.harden(g)
+                self.assertEqual(g.calls, [], (rel, kind))
+        # A link to a plain file is read as Hermes reads it (.env, auth.json): only config.yaml,
+        # which harden writes, must be the file itself.
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "real.env"), "w", encoding="utf-8") as fh:
+            fh.write("A=1\n")
+        os.symlink(os.path.join(home, "real.env"), os.path.join(home, ".env"))
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
+            self.assertEqual(ctl.file_reasons(), [])
+
+    def test_hermes_raw_reads_no_fifo_device_or_huge_config(self):
+        # The same reading as the fingerprint's: opened without blocking, a regular file of
+        # FINGERPRINT_MAX bytes at most, so even a FIFO put there after the check looked never holds it.
+        import tempfile
+        import threading
+        b = object.__new__(ctl.Hermes)
+        b.names = {"yaml.safe_load": json.loads}
+        for kind in ("missing", "plain", "fifo", "device", "huge"):
+            home = tempfile.mkdtemp()
+            path = os.path.join(home, "config.yaml")
+            if kind == "plain":
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write('{"a": 1}')
+            elif kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "device":
+                os.symlink("/dev/zero", path)
+            elif kind == "huge":
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write('{"a": "' + "x" * 64 + '"}')
+            got = []
+
+            def read():
+                try:
+                    got.append(b.raw())
+                except Exception as e:  # noqa: BLE001
+                    got.append(e)
+
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "FINGERPRINT_MAX", 32):
+                t = threading.Thread(target=read, daemon=True)
+                t.start()
+                t.join(10)
+            self.assertFalse(t.is_alive(), kind)
+            if kind == "missing":
+                self.assertEqual(got, [{}])
+            elif kind == "plain":
+                self.assertEqual(got, [{"a": 1}])
+            else:
+                self.assertIsInstance(got[0], ctl.Unstable, kind)
+
+    def test_a_profile_that_is_a_link_is_refused_and_never_written_through(self):
+        # Review round 8: profiles/x -> /etc made the precheck say "the code is not what this check
+        # knows" (70) and the update retry it daily. A profile that is a link is refused with its
+        # reason, and harden never writes through it; a real profile directory is still hardened.
+        import tempfile
+        home = tempfile.mkdtemp()
+        target = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "profiles", "real"))
+        os.symlink(target, os.path.join(home, "profiles", "linked"))
+        ran = []
+
+        class R:
+            returncode, stdout, stderr = 0, "", ""
+
+        def run(cmd, **kw):
+            ran.append(os.path.basename(kw["env"]["HERMES_HOME"]))
+            return R()
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl.subprocess, "run", run):
+            found = ctl.Hermes.profile_reasons(object.__new__(ctl.Hermes))
+            self.assertEqual(ran, ["real"])
+            self.assertEqual([name for name, _ in found], ["linked"])
+            self.assertTrue(found[0][1][0].startswith("the profile is a link to another folder"), found)
+            ran.clear()
+            self.assertEqual(ctl.harden_profiles(), 0)
+            self.assertEqual(ran, ["real"])
+        self.assertEqual(os.listdir(target), [])
+        # In the profile's own process (VPS_APPS_PROFILE), a home that is a link is not written.
+        f = Fake()
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", os.path.join(home, "profiles", "linked")), \
+                unittest.mock.patch.dict(os.environ, {"VPS_APPS_PROFILE": "linked"}):
+            ctl.harden(f)
+            self.assertEqual(f.calls, [])
+            self.assertTrue([r for r in ctl.check(f, {}) if r.startswith("the profile is a link to another folder")])
 
     def test_the_fingerprint_reads_no_fifo_device_directory_or_huge_file(self):
         # It runs with the lock held: a FIFO must not block it, /dev/zero must not fill the memory.
