@@ -135,7 +135,7 @@ apply_env_images() {
 # with it after a failed pull, so a setting another change wrote meanwhile is not lost.
 put_env_images() {
   local line key content=""
-  local -A from=() done=()
+  local -A from=() put=()
   while IFS= read -r line || [ -n "$line" ]; do
     if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)= ]]; then
       from["${BASH_REMATCH[1]}"]="$line"
@@ -144,16 +144,16 @@ put_env_images() {
   while IFS= read -r line || [ -n "$line" ]; do
     if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)= ]]; then
       key="${BASH_REMATCH[1]}"
-      if [ -n "${from[$key]+x}" ] && [ -z "${done[$key]+x}" ]; then
+      if [ -n "${from[$key]+x}" ] && [ -z "${put[$key]+x}" ]; then
         content+="${from[$key]}"$'\n'
-        done["$key"]=1
+        put["$key"]=1
       fi
     else
       content+="$line"$'\n'
     fi
   done <"$1" || return 1
   for key in "${!from[@]}"; do
-    [ -n "${done[$key]+x}" ] || content+="${from[$key]}"$'\n'
+    [ -n "${put[$key]+x}" ] || content+="${from[$key]}"$'\n'
   done
   printf '%s' "$content" | write_atomic "$1" "$(stat -c %a "$1")"
 }
