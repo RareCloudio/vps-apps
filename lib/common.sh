@@ -83,6 +83,54 @@ host_app_file() {
   p /etc/vps-apps/host-app
 }
 
+# fenced_bridges_file: the path of the record of fenced container networks, one Linux bridge name per
+# line: networks whose containers may reach the internet and nothing of the server (hermes: its agent's
+# network, where an AI agent with a shell runs). base/50-firewall.sh renders, for each, a drop of
+# everything the bridge sends to the host itself (the input chain: SSH, the proxy, any opened port),
+# and in DOCKER-USER a drop of link-local addresses (a cloud's metadata service, 169.254.169.254) but
+# DNS, of any published port reached through one of the host's addresses (a DNAT'd connection), and of
+# everything over IPv6.
+fenced_bridges_file() {
+  p /etc/vps-apps/fenced-bridges
+}
+
+# fenced_bridges: each bridge name of the record, once, in order; nothing when there is no record.
+# Fails with a message when a line is not a bridge name (1 to 15 of a-z, 0-9, ".", "_" and "-",
+# starting with a letter or a digit), so a bad record never reaches a rule.
+fenced_bridges() {
+  local f line seen=" "
+  f="$(fenced_bridges_file)"
+  [ -e "$f" ] || return 0
+  if [ ! -r "$f" ]; then
+    echo "firewall: cannot read $f" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if ! [[ "$line" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
+      echo "firewall: $f has a line that is not a bridge name: '$line'" >&2
+      return 1
+    fi
+    [[ "$seen" != *" $line "* ]] || continue
+    seen+="$line "
+    printf '%s\n' "$line"
+  done <"$f"
+}
+
+# fence_bridge <name>: the bridge added to the record (0644) unless it is there; the other lines kept.
+fence_bridge() {
+  local f names
+  if ! [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
+    echo "firewall: not a bridge name: '$1'" >&2
+    return 1
+  fi
+  names="$(fenced_bridges)" || return 1
+  ! grep -qxF -- "$1" <<<"$names" || return 0
+  f="$(fenced_bridges_file)"
+  mkdir -p "$(dirname "$f")" || return 1
+  printf '%s\n' ${names:+"$names"} "$1" | write_atomic "$f" 0644
+}
+
 # host_app_valid <port> <bridge> <subnet> <gateway>: each has its shape: a port from 1 to 65535, an
 # interface name (15 characters at most, as the kernel allows), an IPv4 subnet with its prefix, an
 # IPv4 address. IPv6 is refused: the web network's IPv4 side is the one the proxy uses.

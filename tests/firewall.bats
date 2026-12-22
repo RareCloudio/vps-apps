@@ -595,3 +595,93 @@ host_app_at() {
   run "$RC" port open 3000
   [ "$status" -eq 0 ]
 }
+
+# --- fenced container networks (/etc/vps-apps/fenced-bridges) --------------------------------------
+
+@test "a fenced bridge reaches no port of the host: the input chain drops it before any port is accepted" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  printf '5432/tcp\n' >"$PORTS"
+  render_nft "$PORTS" >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft"
+  grep -qxF '    iifname "vps-hermes0" drop' "$f"
+  # After the established and invalid lines, before icmp, 22, 80, 443 and the opened ports.
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -gt "$(line_of "$f" '    ct state invalid drop')" ]
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -lt "$(line_of "$f" '    ip protocol icmp accept')" ]
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -lt "$(line_of "$f" '    tcp dport { 22, 80, 443 } accept')" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  refute_grep -q '@' "$f"
+  # Without the record there is no such rule.
+  rm "$DIR/fenced-bridges"
+  render_nft "$PORTS" >"$f"
+  refute_grep -q 'iifname' "$f"
+}
+
+@test "a fenced bridge reaches no link-local address but DNS, no published port, and nothing over IPv6" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  render_docker_user eth0 "$PORTS" >"$BATS_TEST_TMPDIR/d4"
+  render_docker_user eth0 "$PORTS" 6 >"$BATS_TEST_TMPDIR/d6"
+  local expected
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -p udp --dport 53 -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -p tcp --dport 53 -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP
+-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d4")" = "$expected" ]
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes0 -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d6")" = "$expected" ]
+}
+
+@test "firewall_apply loads the fence into nft and both DOCKER-USER families, and rc port keeps it" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  run firewall_apply
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "vps-hermes0" drop' "$DIR/vps-apps.nft"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP' "$DIR/docker-user.v4"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -j DROP' "$DIR/docker-user.v6"
+  run "$RC" port open 5432
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "vps-hermes0" drop' "$DIR/vps-apps.nft"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP' "$DIR/docker-user.v4"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP' "$BATS_TEST_TMPDIR/iptables-restore.in"
+}
+
+@test "a malformed fenced-bridges record refuses the apply and keeps the old rules" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  local bad
+  for bad in 'vps-hermes0 accept' '*' 'eth0; drop' 'a-name-longer-than-15' '-x'; do
+    : >"$FWLOG"
+    printf '%s\n' "$bad" >"$DIR/fenced-bridges"
+    run firewall_apply
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"fenced-bridges"* ]]
+    run grep -c '^nft ' "$FWLOG"
+    [ "$output" = 0 ]
+    cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  done
+}
+
+@test "fence_bridge adds a bridge to the record once, keeping the others" {
+  printf 'other0\n' >"$DIR/fenced-bridges"
+  fence_bridge vps-hermes0
+  fence_bridge vps-hermes0
+  [ "$(cat "$DIR/fenced-bridges")" = $'other0\nvps-hermes0' ]
+  [ "$(stat -c %a "$DIR/fenced-bridges")" = 644 ]
+  run fence_bridge 'bad name'
+  [ "$status" -ne 0 ]
+}
