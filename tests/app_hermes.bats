@@ -160,8 +160,12 @@ fake_host() {
 #   inspect (the state)    "<running> <restarting> <restart count>": once the agent was restarted
 #                          and $F/state_after exists, its next line at each call (the last one
 #                          again when none is left), else "true false 0"
-#   inspect (the image)    the image the agent runs: $F/agent_image, else the one the .env names
+#   inspect (the image)    the image the agent runs: $F/agent_image, else the one the .env names;
+#                          its label vps-apps.image-ref: $F/agent_ref when $F/agent_image exists
+#                          (none: a container made before the label), else the .env's tag
 #   up -d hermes           logged in $F/order as recreate; fails when $F/restart_fail exists
+#   up -d (hermes too)     the image the agent is started from (HERMES_IMAGE as compose gets it)
+#                          appended to $F/up_image
 #   the Webapp's network   network inspect prints $F/web_network (absent: no such network);
 #                          network create writes it as Docker would report the network made, and
 #                          fails when $F/web_create_fail exists
@@ -345,6 +349,14 @@ stub_agent() {
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         cat "$F/agent_image" 2>/dev/null || hermes_env_get "$DATA/.env" HERMES_IMAGE
         ;;
+      "inspect --format {{index .Config.Labels \"vps-apps.image-ref\"}} 0123abcd")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        if [ -e "$F/agent_image" ]; then
+          cat "$F/agent_ref" 2>/dev/null || echo "<no value>"
+        else
+          hermes_env_get "$DATA/.env" HERMES_IMAGE_REF
+        fi
+        ;;
       *" hermes-run setup")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo setup >>"$F/order"
@@ -365,6 +377,7 @@ stub_agent() {
       *" up -d hermes")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo recreate >>"$F/order"
+        printf '%s\n' "${HERMES_IMAGE:-$(hermes_env_get "$DATA/.env" HERMES_IMAGE)}" >>"$F/up_image"
         [ ! -e "$F/restart_fail" ]
         ;;
       "network inspect --format "*" vps-apps-hermes-web")
@@ -397,6 +410,10 @@ stub_agent() {
         "ps -aq --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=route")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         [ ! -e "$F/route_up" ] || echo 9a8b7c6d
+        ;;
+      *" up -d")
+        printf '%s\n' "${HERMES_IMAGE:-$(hermes_env_get "$DATA/.env" HERMES_IMAGE)}" >>"$F/up_image"
+        command docker "$@"
         ;;
       *" up -d route")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -682,6 +699,8 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   prepared
   cfg="$(merged_config compose.yml)"
   [ "$(jq -r '.services.hermes.environment.VPS_APPS_CODE' <<<"$cfg")" = "$(hermes_check_code)" ]
+  # The tag the agent's image was resolved from, on its container (hermes_agent_ref).
+  [ "$(label "$cfg" vps-apps.image-ref hermes)" = "$(hermes_env_get "$DATA/.env" HERMES_IMAGE_REF)" ]
   [ "$(jq -r '.services.page.environment.VPS_APPS_CODE' <<<"$cfg")" = "$(hermes_page_code)" ]
   # Each bind-mounted file, changed in a copy of the code: its container's hash changes.
   mkdir -p "$F/code/apps"
@@ -802,7 +821,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   # The request's worst case fits its run with ten minutes to spare: the change before it (15
   # minutes), a Nous Portal sign-in waiting for the customer (15) and for the lock again (5), the
   # agent's restart (up to 10) and the Webapp's first answer (4).
-  grep -qxF 'TimeoutStartSec=60min' "$svc"
+  grep -qxF 'TimeoutStartSec=80min' "$svc"
   [ "$VA_HERMES_LOCK_WAIT" = 900 ]
   [ "$VA_HERMES_RELOCK_WAIT" = 300 ]
   [ $((VA_HERMES_LOCK_WAIT + 900 + VA_HERMES_RELOCK_WAIT + 600 + VA_HERMES_WEBAPP_WAIT)) -le $((60 * 60 - 600)) ]
@@ -840,6 +859,11 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'ExecStart=/opt/vps-apps/current/bin/rc hermes watch' "$svc"
   # The timer's run is quiet when another change holds the lock; a run by hand says so (hermes_with_lock_now).
   grep -qxF 'Environment=VA_HERMES_WATCH_TIMER=yes' "$svc"
+  # Room for the longest check hermesctl.py allows (CHECK_TIMEOUT_MAX) and what follows it: the
+  # Webapp's route taken away, the agent's restart and its start guard waited for, the status.
+  grep -qxF 'TimeoutStartSec=20min' "$svc"
+  max="$(sed -n 's/^CHECK_TIMEOUT_MAX = \([0-9]*\)$/\1/p' "$APP_DIR/hermesctl.py")"
+  [ -n "$max" ] && [ $((max + 60 * 3 + 2 * 60)) -le $((20 * 60)) ]
   refute_grep -q '^User=' "$svc"
   grep -qxF 'OnBootSec=5min' "$timer"
   grep -qxF 'OnUnitActiveSec=15min' "$timer"
@@ -875,7 +899,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
 
 # --- The containers ------------------------------------------------------------------------------
 
-@test "the agent publishes no port, has no label, no Docker socket, and is on its own two networks only, before and after exposure" {
+@test "the agent publishes no port, has no proxy label, no Docker socket, and is on its own two networks only, before and after exposure" {
   need_real_docker
   prepared
   for files in "compose.yml" "compose.yml compose.expose.yml"; do
@@ -885,7 +909,8 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
     [ "$(jq -r '.services | keys | join(",")' <<<"$cfg")" = hermes,page ]
     [ "$(jq -r '.services.hermes.ports // [] | length' <<<"$cfg")" = 0 ]
     [ "$(jq -r '.services.hermes.expose // [] | length' <<<"$cfg")" = 0 ]
-    [ "$(jq -r '.services.hermes.labels // {} | length' <<<"$cfg")" = 0 ]
+    # One label, the tag its image was resolved from (hermes_agent_ref); none the proxy reads.
+    [ "$(jq -r '.services.hermes.labels // {} | keys | join(",")' <<<"$cfg")" = vps-apps.image-ref ]
     [ "$(jq -r '.services.hermes.networks | keys | join(",")' <<<"$cfg")" = agent,webapp ]
     [ "$(jq -r '.services.hermes.networks.webapp.ipv4_address' <<<"$cfg")" = 172.30.255.2 ]
     [ "$(jq -r '.networks.agent.driver_opts["com.docker.network.bridge.name"]' <<<"$cfg")" = vps-hermes0 ]
@@ -1342,7 +1367,7 @@ ready_curl() {
   [[ "$(status_field message)" != *"would not start"* ]]
   [[ "$(status_field message)" != *"few minutes"* ]]
   # The check could not run this time (75: a full disk, a check that took too long): nothing
-  # restarted, and the page says to send the form again in a while.
+  # restarted, and the page says to send the form again, without promising that a while fixes it.
   rm -f "$F/order" "$F/check_unchecked"
   : >"$F/check_later"
   queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
@@ -1350,8 +1375,9 @@ ready_curl() {
   [ "$status" -eq 1 ]
   [ "$(cat "$F/order")" = precheck ]
   [ "$(status_field state)" = failed ]
-  [[ "$(status_field message)" == *"The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Send the form again in a few minutes; rc logs hermes says more." ]]
+  [[ "$(status_field message)" == *"The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Send the form again; if it happens again, rc logs hermes says why." ]]
   [[ "$(status_field message)" != *"would not start"* ]]
+  [[ "$(status_field message)" != *"few minutes"* ]]
 }
 
 @test "an agent that does not restart is said on the page" {
@@ -1602,17 +1628,24 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   # that stopped between its .env and its pull, or a hand edit): that release's check never ran here.
   running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
   printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
   want="$(printf '%s' nousresearch/hermes-agent:v1.0.8 | sha256sum | cut -d' ' -f1)"
   sed -i "s#^HERMES_IMAGE=.*#HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want#" "$DATA/.env"
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
-  # A move from the image it runs: backed up from that one, recorded for app_update_config's check.
+  # A move from the image it runs: backed up from that one, recorded for app_update_config's check
+  # with that image's own tag (its container's label), so a rollback names what it runs.
   [ "$(cat "$F/order")" = backup ]
   [ "$(cat "$F/backup_image")" = "$running" ]
   [ "$(cat "$DATA/update-previous")" = "HERMES_IMAGE=$running
-HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8
+HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.7
 HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
+  # A container made before the label: the .env's tag.
+  rm -f "$F/agent_ref" "$F/order" "$DATA/update-previous"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [ "$(hermes_env_get "$DATA/update-previous" HERMES_IMAGE_REF)" = nousresearch/hermes-agent:v1.0.8 ]
   grep -qF "hermes: the agent runs $running, not the image $DATA/.env names" "$(p /var/log/vps-apps-install.log)"
   # The agent runs what the .env names: no move, no backup, no record.
   rm -f "$F/agent_image" "$F/order" "$DATA/update-previous"
@@ -2665,6 +2698,91 @@ nous_link() {
   [ -e "$(hermes_unchecked_record)" ]
 }
 
+@test "rc hermes update moves from the image the agent runs, by its own tag: no image the .env names is skipped unchecked or rolled back onto" {
+  prepared
+  hub_tags v1.0.8
+  # The .env names v1.0.8, the newest release, but the agent runs v1.0.7 (an rc update that stopped
+  # between its .env and its pull): v1.0.8's check never ran here.
+  running="nousresearch/hermes-agent@sha256:$(printf '%s' nousresearch/hermes-agent:v1.0.7 | sha256sum | cut -d' ' -f1)"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
+  updated_env="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
+  # v1.0.8 is a move: backed up from the image the agent runs, pulled, checked, then started.
+  printf 'checking\nrefused\npassed\n' >"$F/guard"
+  printf 'something new the start guard refuses\n' >"$F/guard_reasons"
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "$(cat "$F/backup_image")" = "$running" ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate recreate " ]
+  # Its start guard refused: back on the image the agent ran, by its own tag, never on v1.0.8.
+  [ "${lines[-1]}" = "rc hermes update: nousresearch/hermes-agent:v1.0.8 did not start with this server's settings, so Hermes Agent is back on nousresearch/hermes-agent:v1.0.7" ]
+  grep -qxF "HERMES_IMAGE=$running" "$DATA/.env"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.7' "$DATA/.env"
+  [ "$(tail -n 1 "$F/up_image")" = "$running" ]
+  [ "$updated_env" != "HERMES_IMAGE=$running" ]
+}
+
+@test "rc hermes update: the .env that names an image the agent never ran names the one it runs again when that is the newest" {
+  prepared
+  hub_tags v1.0.8
+  running="$(hermes_env_get "$DATA/.env" HERMES_IMAGE)"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.8 >"$F/agent_ref"
+  # A hand edit names another image by the same tag.
+  sed -i "s#^HERMES_IMAGE=.*#HERMES_IMAGE=nousresearch/hermes-agent@sha256:$(printf 'b%.0s' $(seq 64))#" "$DATA/.env"
+  : >"$STUB_TMP/docker.log"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  [ "$output" = "rc hermes update: Hermes Agent stays on nousresearch/hermes-agent:v1.0.8" ]
+  grep -qxF "HERMES_IMAGE=$running" "$DATA/.env"
+  refute_grep -qE 'pull|backup| up -d' "$STUB_TMP/docker.log"
+}
+
+@test "rc domain add and a change of the Webapp's mode start the agent only on the image it runs, never one whose check never ran" {
+  with_login
+  running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
+  mkdir -p "$(p /etc/vps-apps)"
+  printf 'agent.example.org\n' >"$(p /etc/vps-apps/domains)"
+  : >"$DATA/exposed"
+  app_domain_added agent.example.org
+  [ "$(cat "$F/up_image")" = "$running" ]
+  # The .env keeps naming the image the next update checks.
+  [ "$(hermes_env_get "$DATA/.env" HERMES_IMAGE)" != "$running" ]
+  rm -f "$F/up_image"
+  hermes_set_mode off || true
+  [ "$(cat "$F/up_image")" = "$running" ]
+  # The agent runs what the .env names: as before.
+  rm -f "$F/up_image" "$F/agent_image" "$F/agent_ref"
+  app_domain_added agent.example.org
+  [ "$(cat "$F/up_image")" = "$(hermes_env_get "$DATA/.env" HERMES_IMAGE)" ]
+}
+
+@test "rc hermes update: a check that could not run this time, three runs in a row, is said by rc status; any other outcome clears it" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  : >"$F/check_later"
+  for i in 1 2 3; do
+    run hermes_update_image
+    [ "$status" -ne 0 ]
+    run app_status
+    if [ "$i" -lt 3 ]; then
+      [[ "$output" != *"could not run on this server the last"* ]]
+    fi
+  done
+  [[ "$output" == *"  Update: the check of nousresearch/hermes-agent:v1.0.9 could not run on this server the last 3 times (since "*"); rc logs hermes says why"* ]]
+  grep -qF 'hermes: the check of nousresearch/hermes-agent:v1.0.9 could not run 3 times in a row; rc status says so' "$(p /var/log/vps-apps-install.log)"
+  # It passes: moved, and nothing is said any more.
+  rm -f "$F/check_later"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  run app_status
+  [[ "$output" != *"could not run on this server the last"* ]]
+  [ ! -e "$(hermes_later_record)" ]
+}
+
 @test "rc hermes update: a release that Docker could not start, or that stopped, is rolled back and tried again the next day" {
   prepared
   hub_tags v1.0.8 v1.0.9
@@ -3011,6 +3129,59 @@ nous_link() {
   run hermes_watch
   [ "$status" -eq 0 ]
   [ -e "$F/route_up" ]
+}
+
+@test "the watch: a check that could not run this time, three turns in a row, restarts the agent so its start guard decides" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  : >"$F/check_later"
+  # Two turns, then one that passes, then two more: never three in a row, never a restart.
+  for outcome in later later pass later later; do
+    if [ "$outcome" = pass ]; then rm -f "$F/check_later"; else : >"$F/check_later"; fi
+    run hermes_watch
+  done
+  refute_grep -qx restart "$F/order"
+  # The third in a row: the Webapp off, the agent restarted; its start guard checks the settings.
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  printf 'checking\npassed\n' >"$F/guard"
+  rm -f "$F/guarded"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  restart="$(grep -n ' restart hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  route="$(grep -n '^rm -f 9a8b7c6d$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  [ -n "$restart" ] && [ "$route" -lt "$restart" ]
+  grep -qF "hermes: the watch could not check the running agent's settings 3 times in a row (the settings could not be checked this time: the check took longer than 300 seconds" "$(p /var/log/vps-apps-install.log)"
+  grep -qF "the agent restarted, its start guard checked its settings, and it runs again" "$(p /var/log/vps-apps-install.log)"
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so it restarted the agent; its start guard checked them, and it runs again." ]
+  [ -e "$F/route_up" ]
+  [ ! -e "$(hermes_watch_unchecked_marker)" ]
+  # Three more, and the guard refuses after the restart: said as the agent being down.
+  for i in 1 2; do run hermes_watch; done
+  printf 'checking\nrefused\n' >"$F/guard"
+  printf 'the settings could not be checked within 300 seconds\n' >"$F/guard_reasons"
+  rm -f "$F/guarded"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: the settings could not be checked within 300 seconds. rc status lists every reason." ]
+  [ -e "$(hermes_agent_down_marker)" ]
+}
+
+@test "the watch never says the agent runs again over a status written after the one that said it was down" {
+  prepared
+  hermes_status_agent_down "The agent did not restart: rc status and rc logs hermes say why."
+  [ -e "$(hermes_agent_down_marker)" ]
+  # A later change failed on its own: the page says that, and the watch leaves it.
+  hermes_write_status failed "Saved. The settings could not be checked this time, so the agent was not restarted and runs with the ones before."
+  [ ! -e "$(hermes_agent_down_marker)" ]
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ "$(status_field message)" = "Saved. The settings could not be checked this time, so the agent was not restarted and runs with the ones before." ]
+  refute_grep -qF "runs again" "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "the watch: while its check cannot run, rc update, rc domain add and every change keep the Webapp off; rc status and the page say why" {

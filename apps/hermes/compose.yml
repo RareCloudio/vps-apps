@@ -88,6 +88,10 @@ x-hermes: &hermes
 services:
   hermes:
     <<: *hermes
+    # The tag its image was resolved from (lib/images.sh): an update that finds the agent running
+    # another image than the .env names moves from it by this tag (app.sh, hermes_agent_ref).
+    labels:
+      vps-apps.image-ref: ${HERMES_IMAGE_REF:-nousresearch/hermes-agent:v1.0.8}
     networks:
       agent: {}
       webapp:

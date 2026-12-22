@@ -2197,7 +2197,7 @@ class Main(unittest.TestCase):
             for cmd in ("fingerprint", "describe", "apply", "model-save", "model-restore", "webapp-ready"):
                 self.assertEqual(ctl.time_limit(cmd), ctl.CHECK_TIMEOUT, cmd)
         # The cap leaves the watch's unit room for what follows a check (route, restart, status).
-        self.assertLessEqual(ctl.CHECK_TIMEOUT_MAX + 5 * 60, 20 * 60)
+        self.assertLessEqual(ctl.CHECK_TIMEOUT_MAX + 3 * 60 + 2 * 60, 20 * 60)
 
     def test_profiles_that_cannot_be_listed_now_or_a_profile_killed_is_a_try_again(self):
         # Review round 10, item 5: an I/O error listing the profiles, or a profile's process killed
