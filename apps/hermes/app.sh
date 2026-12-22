@@ -145,6 +145,9 @@ VA_HERMES_WEBAPP_WAIT="${VA_HERMES_WEBAPP_WAIT:-240}"
 # How long a change waits for the one before it (seconds): a change from the page restarts the agent,
 # whose start guard alone takes minutes on a busy server.
 VA_HERMES_LOCK_WAIT="${VA_HERMES_LOCK_WAIT:-900}"
+# How long a Nous Portal sign-in waits to take the lock again after the customer's wait
+# (hermes_nous_wait): shorter, so the apply unit's worst case fits its TimeoutStartSec.
+VA_HERMES_RELOCK_WAIT="${VA_HERMES_RELOCK_WAIT:-300}"
 # The watch checks the agent's settings in full at least this often (seconds), and whenever what the
 # check reads changed (hermes_watch).
 VA_HERMES_WATCH_FULL_EVERY="${VA_HERMES_WATCH_FULL_EVERY:-86400}"
@@ -373,9 +376,11 @@ Type=oneshot
 ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/apply.sh
 Environment=TMPDIR=/run/vps-apps-hermes/work
 UMask=0077
-# A change waits up to 15 minutes for the one before (VA_HERMES_LOCK_WAIT), and a Nous Portal sign-in
-# up to 15 minutes for the customer (hermes_nous_signin).
-TimeoutStartSec=45min
+# The worst case, about 50 minutes: a change waits up to 15 minutes for the one before
+# (VA_HERMES_LOCK_WAIT), a Nous Portal sign-in up to 15 minutes for the customer (hermes_nous_signin)
+# and 5 more for the lock again (VA_HERMES_RELOCK_WAIT), then the agent's restart (up to about 10) and
+# the Webapp's first answer (VA_HERMES_WEBAPP_WAIT, 4).
+TimeoutStartSec=60min
 UNIT
   # Hermes's image follows its v1 line every day, alone (rc hermes update): a security release does
   # not wait for the customer's rc update. Persistent: a server that was off runs it when it starts.
@@ -522,11 +527,17 @@ hermes_page_exec() {
 # would read.
 hermes_ctl() {
   if hermes_running; then
-    app_compose exec -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data hermes \
-      /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py "$1"
+    hermes_ctl_exec "$1"
   else
     hermes_ctl_image "$1"
   fi
+}
+
+# hermes_ctl_exec <command>: hermesctl.py <command> in the agent's running container only (fails when
+# it does not run).
+hermes_ctl_exec() {
+  app_compose exec -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data hermes \
+    /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py "$1"
 }
 
 # hermes_ctl_image <command>: hermesctl.py <command> in a container of its own from the image the
@@ -739,15 +750,25 @@ app_restart() {
 # app_apply_env <env-file> <resolved-file>: rc update's hook in place of apply_env_images: only the
 # image lines (<NAME>_IMAGE and <NAME>_IMAGE_REF) of the resolved file go into the .env, each set in
 # one write (hermes_env_set); every other line stays as the .env has it now, never as it was when
-# rc update read it.
+# rc update read it. With them, the code the containers mount, by its SHA-256 (HERMES_CODE and
+# PAGE_CODE, compose.yml's VPS_APPS_CODE): a bind mount of a file through the current link keeps the
+# file it found when its container started, so rc update's compose up recreates a container only
+# when this changed, and it then runs the new code. Written here, past every step that can stop rc
+# update before anything changes, never earlier.
 app_apply_env() {
-  local line
+  local line code page
   local -a kv=()
   while IFS= read -r line || [ -n "$line" ]; do
     if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)=(.*)$ ]]; then
       kv+=("${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}")
     fi
   done <"$2"
+  if code="$(hermes_check_code)" && page="$(hermes_page_code)"; then
+    [ "$(hermes_env_get "$1" HERMES_CODE)" = "$code" ] || kv+=(HERMES_CODE "$code")
+    [ "$(hermes_env_get "$1" PAGE_CODE)" = "$page" ] || kv+=(PAGE_CODE "$page")
+  else
+    log "hermes: the SHA-256 of the code the containers mount could not be read, so they may keep the code they started with until rc restart"
+  fi
   [ "${#kv[@]}" -gt 0 ] || return 0
   hermes_env_set "$1" "${kv[@]}"
 }
@@ -810,8 +831,10 @@ app_update_env() {
 
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
 # app_update_env moved Hermes to a new image (its record names the image the .env names now), the
-# check and the settings the page shows run in throwaway containers of the new image with the
-# agent's own volume; once both pass, the backup app_update_env left for this point when the release
+# check as the next start runs it (hermesctl.py precheck: the lock-down keys written back first, as
+# the start does, so one changed over SSH never refuses a release; a harden or a check that failed
+# in itself is 70, never 78) and the settings the page shows run in throwaway containers of the new
+# image with the agent's own volume; once both pass, the backup app_update_env left for this point when the release
 # is tried again after its check could not run (HERMES_BACKUP_PENDING, taken from the image it
 # replaces), then the lock-down (which writes config.yaml). Sets HERMES_PREFLIGHT_RC to the check's
 # exit (0 when it passed or did not run). When one fails:
@@ -841,7 +864,7 @@ app_update_config() {
   old="$(hermes_env_get "$record" HERMES_IMAGE)"
   old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
-  said="$(hermes_ctl_image check </dev/null 2>&1)" || check_rc=$?
+  said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
   HERMES_PREFLIGHT_RC="$check_rc"
   if [ "$check_rc" -eq 0 ] && hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
     step=backup
@@ -871,7 +894,7 @@ app_update_config() {
   fi
   if [ "$check_rc" -ne 78 ]; then
     said="$(printf '%s\n' "$said" | tr -cd '[:print:]\n' | grep . | tail -n 5 | tr '\n' ' ')"
-    log "hermes: the new release $new_ref could not be checked (hermesctl.py check exit $check_rc, or describe or harden failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
+    log "hermes: the new release $new_ref could not be checked (hermesctl.py precheck exit $check_rc, or describe or harden failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
     echo "rc update: Hermes Agent's new release $new_ref could not be checked against this server's settings, so it stays on $old_ref; the next update tries it again. What went wrong is in $(p /var/log/vps-apps-install.log)" >&2
     return "$VA_UPDATE_KEPT"
   fi
@@ -889,7 +912,7 @@ app_update_config() {
 # server whose .env still says the site's root went to the Webapp (HERMES_ROOT_UPSTREAM, before the
 # route had a container of its own) served it here already, so the page's root login is closed.
 app_fill_env() {
-  local mem code page add=""
+  local mem add=""
   if grep -qxF "HERMES_ROOT_UPSTREAM=$VA_HERMES_WEB_ADDRESS:$VA_HERMES_WEBAPP_PORT" "$1"; then
     hermes_close_root_login || return 1
   fi
@@ -904,13 +927,6 @@ app_fill_env() {
   grep -q '^HERMES_WEBAPP=' "$1" || add+="HERMES_WEBAPP=public"$'\n'
   grep -q '^HERMES_WEBAPP_URL=' "$1" || add+="HERMES_WEBAPP_URL=https://$VA_HOST$VA_HERMES_WEBAPP_PATH"$'\n'
   grep -q '^VA_HOST=' "$1" || add+="VA_HOST=$VA_HOST"$'\n'
-  # The code the containers mount, by its SHA-256 (compose.yml, VPS_APPS_CODE): a bind mount of a file
-  # through the current link keeps the file it found when its container started, so rc update's
-  # compose up recreates a container only when this changed, and it then runs the new code.
-  code="$(hermes_check_code)" && page="$(hermes_page_code)" || return 1
-  if [ "$(hermes_env_get "$1" HERMES_CODE)" != "$code" ] || [ "$(hermes_env_get "$1" PAGE_CODE)" != "$page" ]; then
-    hermes_env_set "$1" HERMES_CODE "$code" PAGE_CODE "$page" || return 1
-  fi
   [ -n "$add" ] || return 0
   {
     cat "$1"
@@ -1221,13 +1237,21 @@ hermes_sync_route() {
 
 # hermes_webapp_note: once the site's root went to the Webapp (its route runs), waits up to
 # VA_HERMES_WEBAPP_WAIT seconds for the Webapp to answer in the agent (hermesctl.py webapp-ready), so
-# the page says done when a visitor gets the Webapp, not the proxy's 502 while it starts. Prints the
-# sentence the page adds when it did not answer in time; nothing otherwise.
+# the page says done when a visitor gets the Webapp, not the proxy's 502 while it starts. Asks the
+# running agent only (hermes_ctl_exec), and stops as soon as it is not running: nothing to wait for,
+# and never a container of the agent's image started again and again with the lock held. Prints the
+# sentence the page adds when it did not answer in time or the agent stopped; nothing otherwise.
 hermes_webapp_note() {
   local deadline
   hermes_route_running || return 0
   deadline=$((SECONDS + VA_HERMES_WEBAPP_WAIT))
-  until hermes_ctl webapp-ready </dev/null >/dev/null 2>&1; do
+  while :; do
+    if ! hermes_running; then
+      log "hermes: the agent stopped while its Webapp was starting"
+      printf ' The agent stopped after its restart: rc status says why.'
+      return 0
+    fi
+    hermes_ctl_exec webapp-ready </dev/null >/dev/null 2>&1 && return 0
     if [ "$SECONDS" -ge "$deadline" ]; then
       log "hermes: the Webapp did not answer within $VA_HERMES_WEBAPP_WAIT seconds of the agent's start"
       printf ' The Webapp is still starting: it answers in a minute or two.'
@@ -1319,7 +1343,8 @@ hermes_us() {
 # other change: the agent may restart for it). Prints why it ended: finished, timeout, cancelled or
 # request. Runs without the lock (fd 8), which the caller let go before it showed the link, so the
 # page's other requests, rc and the timers are not held up for a quarter of an hour; takes it again
-# before it returns, and prints "lock" when it cannot be had again.
+# before it returns, waiting up to VA_HERMES_RELOCK_WAIT seconds, and prints "lock" when it cannot be
+# had again.
 hermes_nous_wait() {
   local pid="$1" why=timeout inbox end
   inbox="$(hermes_run_dir)/inbox/request"
@@ -1345,7 +1370,7 @@ hermes_nous_wait() {
     kill "$pid" 2>/dev/null || true
     hermes_stop_nous
   fi
-  if ! flock -w "$VA_HERMES_LOCK_WAIT" 8; then
+  if ! flock -w "$VA_HERMES_RELOCK_WAIT" 8; then
     echo lock
     return
   fi
@@ -1612,7 +1637,9 @@ hermes_agent_id() {
 # what changed: when the last full check passed on this same container less than
 # VA_HERMES_WATCH_FULL_EVERY seconds ago (hermes_watch_record) and the guard's state and what the check
 # reads are what they were then (hermesctl.py fingerprint, no Hermes code), the route is put where that
-# check put it, and nothing else is done. Anything else, or a failed fingerprint, runs the full check.
+# check put it, and nothing else is done. Anything else, or a failed fingerprint, runs the full check;
+# so does a record from the future (the clock set back) and rc hermes watch run by hand (only the
+# timer's run, VA_HERMES_WATCH_TIMER=yes, takes the routine path).
 #   - No agent running: nothing to check; the route goes and the page keeps the root.
 #   - The guard still checking: nothing is done; the next turn looks again.
 #   - The guard refused at the agent's start: it said why (rc status, the page), and the agent waits
@@ -1638,9 +1665,9 @@ hermes_watch() {
     return 0
   fi
   rec="$(hermes_watch_record)"
-  if [ -f "$rec" ] && [ ! -e "$(hermes_watch_unchecked_marker)" ] && read -r r_fp r_id r_at r_want <"$rec" &&
-    [ "$r_id" = "$id" ] && [[ "$r_at" =~ ^[0-9]+$ ]] &&
-    [ $(($(date +%s) - r_at)) -lt "$VA_HERMES_WATCH_FULL_EVERY" ]; then
+  if [ "${VA_HERMES_WATCH_TIMER:-}" = yes ] && [ -f "$rec" ] && [ ! -e "$(hermes_watch_unchecked_marker)" ] &&
+    read -r r_fp r_id r_at r_want <"$rec" && [ "$r_id" = "$id" ] && [[ "$r_at" =~ ^[0-9]{1,12}$ ]] &&
+    [ $(($(date +%s) - r_at)) -ge 0 ] && [ $(($(date +%s) - r_at)) -lt "$VA_HERMES_WATCH_FULL_EVERY" ]; then
     out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
       /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py fingerprint </dev/null 2>/dev/null)" || out=""
     if [ "$(jq -r '"\(.guard) \(.fingerprint)"' <<<"$out" 2>/dev/null)" = "passed $r_fp" ]; then
@@ -1940,7 +1967,14 @@ hermes_handle_locked() {
     hermes_write_status failed "${msg:-The settings could not all be saved, so they may be partly applied. Send the form again.}" "$settings"
     return 1
   fi
-  if ! hermes_ctl check </dev/null >/dev/null 2>&1; then
+  # The check as the next start runs it (precheck: the lock-down keys written back first), so a
+  # lock-down key changed over SSH alone does not hold the restart back.
+  hermes_ctl precheck </dev/null >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq 70 ]; then
+    hermes_say "the $section settings were saved, they could not be checked, so the agent was not restarted"
+    hermes_write_status failed "${msg:-Saved.} The settings could not be checked right now, so the agent was not restarted and runs with the ones before. Send the form again in a few minutes; rc status says more." "$settings"
+    return 1
+  elif [ "$rc" -ne 0 ]; then
     hermes_say "the $section settings were saved, the agent would not start with them and was not restarted"
     hermes_write_status failed "${msg:-Saved.} Hermes Agent would not start with these settings, so it was not restarted and runs with the ones before. Change them and send the form again." "$settings"
     return 1

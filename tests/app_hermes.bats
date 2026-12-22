@@ -129,10 +129,14 @@ fake_host() {
 #   hermesctl.py describe  $F/describe.json, or a default; fails when $F/describe_fail exists.
 #                          With $F/describe.seq (one JSON a line), its next line at each call
 #                          (the last one again when none is left)
-#   hermesctl.py harden    logged in $F/order; check refuses (78), with a reason, when
-#   and check              $F/check_fail exists, cannot run (1) when $F/check_broken exists, and
+#   hermesctl.py harden,   logged in $F/order; check and precheck refuse (78), with a reason, when
+#   check and precheck     $F/check_fail exists, cannot run (1) when $F/check_broken exists, and
 #                          cannot check (70: Hermes's code is not what it knows) when
-#                          $F/check_unchecked exists; harden fails when $F/harden_fail exists
+#                          $F/check_unchecked exists; precheck fails in itself (70) when
+#                          $F/precheck_error exists; with $F/lockdown_drift (a lock-down key changed
+#                          over SSH) check refuses, and harden and precheck (harden first, as the
+#                          start) remove it; harden fails, and precheck cannot check (70), when
+#                          $F/harden_fail exists
 #   hermesctl.py watch     logged in $F/order: the guard's state ($F/watch_guard, or passed), then
 #                          as check does (check_fail: 78 with a reason, check_broken, check_unchecked),
 #                          the Webapp's mode and whether it is on from $F/describe.json, and when it
@@ -212,22 +216,35 @@ stub_agent() {
         fi
         [ ! -e "$F/model_changed" ] || echo "hermesctl: restored the model settings and the active provider"
         ;;
-      *"/hermesctl.py harden" | *"/hermesctl.py check")
+      *"/hermesctl.py harden" | *"/hermesctl.py check" | *"/hermesctl.py precheck")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo "${*: -1}" >>"$F/order"
-        if [ "${*: -1}" = check ] && [ -e "$F/check_broken" ]; then
+        if [ "${*: -1}" != check ]; then
+          # harden, and precheck, which runs harden first as the start does.
+          [ ! -e "$F/harden_fail" ] || return "$([ "${*: -1}" = precheck ] && echo 70 || echo 1)"
+          rm -f "$F/lockdown_drift"
+          [ "${*: -1}" = precheck ] || return 0
+        fi
+        if [ -e "$F/check_broken" ]; then
           echo "OCI runtime exec failed" >&2
           return 1
         fi
-        if [ "${*: -1}" = check ] && [ -e "$F/check_unchecked" ]; then
+        if [ -e "$F/check_unchecked" ]; then
           echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (ImportError: x)" >&2
           return 70
         fi
-        if [ "${*: -1}" = check ] && [ -e "$F/check_fail" ]; then
+        if [ "${*: -1}" = precheck ] && [ -e "$F/precheck_error" ]; then
+          echo "vps-apps: the settings could not be checked: the check failed (OSError)" >&2
+          return 70
+        fi
+        if [ -e "$F/check_fail" ]; then
           echo "vps-apps: refusing to start Hermes Agent: strangers get an answer (unauthorized_dm_behavior is not ignore)" >&2
           return 78
         fi
-        [ "${*: -1}" != harden ] || [ ! -e "$F/harden_fail" ]
+        if [ -e "$F/lockdown_drift" ]; then
+          echo "vps-apps: refusing to start Hermes Agent: a lock-down setting was changed: security.redact_secrets is not true (each start sets it back)" >&2
+          return 78
+        fi
         ;;
       *"/hermesctl.py webapp-ready")
         echo webapp-ready >>"$F/order"
@@ -605,18 +622,26 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   cmp "$DATA/.env" "$F/second"
 }
 
-@test "app_fill_env records the code the containers mount, so rc update's compose up recreates them when it changed, and only then" {
+@test "rc update records the code the containers mount with the images, so its compose up recreates them when it changed, and only then" {
   prepared
-  # A server installed before the code was recorded gets it.
+  # A server installed before the code was recorded gets it, with the image lines (app_apply_env),
+  # past every step that can stop rc update; app_fill_env, which runs before them, leaves it alone.
   grep -v '^HERMES_CODE=\|^PAGE_CODE=' "$DATA/.env" >"$F/old"
   cp "$F/old" "$DATA/.env"
   app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$F/old"
+  grep -E '^[A-Z_]+_IMAGE(_REF)?=' "$DATA/.env" >"$F/resolved"
+  app_apply_env "$DATA/.env" "$F/resolved"
   grep -qxF "HERMES_CODE=$(hermes_check_code)" "$DATA/.env"
   grep -qxF "PAGE_CODE=$(hermes_page_code)" "$DATA/.env"
   diff <(grep -v '^HERMES_CODE=\|^PAGE_CODE=' "$DATA/.env") "$F/old"
   # New code (the current link moved, then rc update): both recorded anew, each once.
   hermes_env_set "$DATA/.env" HERMES_CODE old PAGE_CODE old
   app_fill_env "$DATA/.env"
+  grep -qxF HERMES_CODE=old "$DATA/.env"
+  # Written even when no image line is (a resolved file without one).
+  : >"$F/none"
+  app_apply_env "$DATA/.env" "$F/none"
   [ "$(grep -c '^HERMES_CODE=' "$DATA/.env")" = 1 ]
   [ "$(grep -c '^PAGE_CODE=' "$DATA/.env")" = 1 ]
   grep -qxF "HERMES_CODE=$(hermes_check_code)" "$DATA/.env"
@@ -624,7 +649,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(stat -c %a "$DATA/.env")" = 600 ]
   # The same code: the .env is not written again.
   inode="$(stat -c %i "$DATA/.env")"
-  app_fill_env "$DATA/.env"
+  app_apply_env "$DATA/.env" "$F/none"
   [ "$(stat -c %i "$DATA/.env")" = "$inode" ]
 }
 
@@ -750,10 +775,14 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   refute_grep -q '^User=' "$svc"
   grep -qxF 'daemon-reload' "$STUB_TMP/systemctl.log"
   grep -qxF 'enable --now vps-apps-hermes-apply.path' "$STUB_TMP/systemctl.log"
-  # A change waits up to 15 minutes for the one before, and a Nous Portal sign-in up to 15 minutes for
-  # the customer, within the request's run.
-  grep -qxF 'TimeoutStartSec=45min' "$svc"
+  # The request's worst case fits its run with ten minutes to spare: the change before it (15
+  # minutes), a Nous Portal sign-in waiting for the customer (15) and for the lock again (5), the
+  # agent's restart (up to 10) and the Webapp's first answer (4).
+  grep -qxF 'TimeoutStartSec=60min' "$svc"
   [ "$VA_HERMES_LOCK_WAIT" = 900 ]
+  [ "$VA_HERMES_RELOCK_WAIT" = 300 ]
+  [ $((VA_HERMES_LOCK_WAIT + 900 + VA_HERMES_RELOCK_WAIT + 600 + VA_HERMES_WEBAPP_WAIT)) -le $((60 * 60 - 600)) ]
+  [ "$(awk '/^hermes_nous_wait\(\)/,/^}/' "$APP_DIR/app.sh" | grep -c 'flock -w "\$VA_HERMES_RELOCK_WAIT" 8')" = 1 ]
   [ -f "$APP_DIR/apply.sh" ]
 }
 
@@ -1184,8 +1213,9 @@ ready_curl() {
   # Into the agent that runs (no second container of a 6 GB image), stdin passed on.
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data hermes /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py apply" "$STUB_TMP/docker.log"
   refute_grep -qF -- "run --rm" "$STUB_TMP/docker.log"
-  # The settings are checked before the agent restarts, and the agent is seen running after.
-  [ "$(tr '\n' ' ' <"$F/order")" = "check restart " ]
+  # The settings are checked before the agent restarts (as its next start sees them, precheck), and
+  # the agent is seen running after.
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck restart " ]
   grep -qxF 'inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd' "$STUB_TMP/docker.log"
   [ "$(status_field state)" = done ]
   # No word from the gateway on Telegram within the wait (this describe has no connections).
@@ -1237,6 +1267,26 @@ ready_curl() {
   [ "$(status_field message)" = "Paste the Telegram token: none is saved yet." ]
   [ ! -e "$F/order" ]
   [ "$(status_field settings.provider.name)" = openrouter ]
+}
+
+@test "a lock-down key changed over SSH does not hold the page's change back; a check that failed in itself says so" {
+  prepared
+  queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  : >"$F/lockdown_drift"
+  run hermes_handle_request
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck restart " ]
+  [ "$(status_field state)" = done ]
+  # The check could not run this time (70): nothing restarted, and the page does not blame the settings.
+  rm -f "$F/order"
+  : >"$F/precheck_error"
+  queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  run hermes_handle_request
+  [ "$status" -eq 1 ]
+  [ "$(cat "$F/order")" = precheck ]
+  [ "$(status_field state)" = failed ]
+  [[ "$(status_field message)" == *"The settings could not be checked right now, so the agent was not restarted and runs with the ones before."* ]]
+  [[ "$(status_field message)" != *"would not start"* ]]
 }
 
 @test "an agent that does not restart is said on the page" {
@@ -1528,10 +1578,10 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   [ "$status" -eq 0 ]
   # In throwaway containers of the image the .env names now, the new one, with the agent's volume.
   # check and describe first, so a release that fails writes nothing; harden only once they pass.
-  [ "$(tr '\n' ' ' <"$F/order")" = "check harden " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck harden " ]
   [ "$(grep -n 'hermesctl.py describe$' "$STUB_TMP/docker.log" | cut -d: -f1)" -lt \
     "$(grep -n 'hermesctl.py harden$' "$STUB_TMP/docker.log" | cut -d: -f1)" ]
-  for cmd in harden check describe; do
+  for cmd in harden precheck describe; do
     grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py $cmd" "$STUB_TMP/docker.log"
   done
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
@@ -1540,7 +1590,7 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
 }
 
 @test "a new release that fails its check gets the image it replaced back, is remembered only when the check refused it, and lets rc update go on" {
-  for fail in check_fail check_unchecked check_broken describe_fail harden_fail; do
+  for fail in check_fail check_unchecked check_broken precheck_error describe_fail harden_fail; do
     rm -rf "$DATA" "${F:?}"/*
     prepared
     cp "$DATA/.env" "$F/before"
@@ -1571,16 +1621,34 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
       [ ! -e "$DATA/rejected-release" ]
     fi
   done
-  # A refused check writes nothing to the agent's settings: harden never ran.
-  [ "$(tr '\n' ' ' <"$F/order")" = "check harden " ]
+  # A lock-down that cannot be written fails the precheck, which writes it first as the start does
+  # (70: tried again, never held against the release), and nothing runs after it.
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck " ]
   rm -rf "$DATA" "${F:?}"/*
   prepared
   updated v1.0.8 v1.0.9
   rm -f "$F/order"
   : >"$F/check_fail"
   run app_update_config
-  [ "$(cat "$F/order")" = check ]
+  [ "$(cat "$F/order")" = precheck ]
   grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a lock-down key changed over SSH does not reject a new release: the pre-flight leaves out what the start's harden writes back" {
+  # Review, 22 Dec: security.redact_secrets: false set over SSH made the pre-flight (check, 78)
+  # reject the release for good, though its start would have written the key back two steps later.
+  prepared
+  updated v1.0.8 v1.0.9
+  rm -f "$F/order"
+  : >"$F/lockdown_drift"
+  run app_update_config
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck harden " ]
+  # harden wrote the key back before the start.
+  [ ! -e "$F/lockdown_drift" ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
+  [ ! -e "$(hermes_rejected_record)" ]
+  [ ! -e "$DATA/update-previous" ]
 }
 
 @test "rc update does not try a release this server refused again, only a newer one" {
@@ -1949,6 +2017,31 @@ sign-in: password" ]
   refute_grep -q '^webapp-ready$' "$F/order"
 }
 
+@test "the wait for the Webapp stops as soon as the agent is not running, and never starts a container of its image" {
+  prepared
+  : >"$F/route_up"
+  : >"$F/agent_down"
+  echo 1000 >"$F/webapp_ready_after"
+  rm -f "$F/order"
+  : >"$STUB_TMP/docker.log"
+  start=$SECONDS
+  note="$(VA_HERMES_WEBAPP_WAIT=6 VA_HERMES_POLL=1 hermes_webapp_note)"
+  [ $((SECONDS - start)) -lt 3 ]
+  [ "$note" = " The agent stopped after its restart: rc status says why." ]
+  refute_grep -q '^webapp-ready$' "$F/order"
+  refute_grep -qF 'run --rm' "$STUB_TMP/docker.log"
+  grep -qF "hermes: the agent stopped while its Webapp was starting" "$(p /var/log/vps-apps-install.log)"
+  # It stops when the agent goes down during the wait, too.
+  rm -f "$F/agent_down" "$F/order"
+  ( sleep 2; : >"$F/agent_down" ) &
+  start=$SECONDS
+  note="$(VA_HERMES_WEBAPP_WAIT=30 VA_HERMES_POLL=1 hermes_webapp_note)"
+  wait
+  [ $((SECONDS - start)) -lt 8 ]
+  [ "$note" = " The agent stopped after its restart: rc status says why." ]
+  grep -qx webapp-ready "$F/order"
+}
+
 @test "the page's root login is never opened again: no request, mode or rc command removes its marker" {
   refute_grep -nE '\b(rm|unlink|remove|rename|mv)\b[^#]*(root-login|ROOT_LOGIN|root_login_marker)' "$APP_DIR/app.sh" "$APP_DIR/page.py" "$ROOT_DIR/bin/rc.d/hermes.sh"
   # Named once (its definition) and used once (hermes_close_root_login, which only writes it).
@@ -2156,7 +2249,7 @@ nous_link() {
   [ "$(head -n 1 "$F/order")" = backup ]
   [ "$(tail -n 1 "$F/order")" = recreate ]
   pull="$(grep -n ' pull hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
-  check="$(grep -n 'hermesctl.py check$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
+  check="$(grep -n 'hermesctl.py precheck$' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
   recreate="$(grep -n ' up -d hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   [ "$pull" -lt "$check" ] && [ "$check" -lt "$recreate" ]
   grep -qF 'hermes: the daily update moved Hermes Agent from nousresearch/hermes-agent:v1.0.8 to nousresearch/hermes-agent:v1.0.9 (backed up first)' "$(p /var/log/vps-apps-install.log)"
@@ -2227,7 +2320,7 @@ nous_link() {
   run hermes_update_image
   [ "$status" -eq 0 ]
   grep -q ' pull hermes' "$STUB_TMP/docker.log"
-  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden recreate recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck backup harden recreate recreate " ]
   grep -qxF "$old" "$DATA/.env"
   grep -qF 'is tried again after its check could not run; its backup is made once its check passes' "$(p /var/log/vps-apps-install.log)"
   # The day it starts: moved, and the record gone.
@@ -2275,7 +2368,7 @@ nous_link() {
   : >"$F/backup_fail"
   run hermes_update_image
   [ "$status" -ne 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "check backup " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck backup " ]
   grep -qxF "$old" "$DATA/.env"
   grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 passed its check, but its backup failed; back on nousresearch/hermes-agent:v1.0.8' "$(p /var/log/vps-apps-install.log)"
   # The check ran, so the record is gone, and the next try is an ordinary one.
@@ -2288,7 +2381,7 @@ nous_link() {
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck backup harden recreate " ]
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
   [ ! -e "$(hermes_unchecked_record)" ]
@@ -2317,26 +2410,29 @@ nous_link() {
   refute_grep -qx backup "$F/order"
 }
 
-@test "rc hermes update: a release whose check could not run, then whose lock-down fails, fails the unit; the record is gone and the next try backs up first" {
+@test "rc hermes update: a release whose check could not run, then whose lock-down fails, is still unchecked: tried again daily, backed up once it passes" {
   prepared
   hub_tags v1.0.8 v1.0.9
   : >"$F/check_unchecked"
   run hermes_update_image
   [ "$status" -ne 0 ]
   rm -f "$F/check_unchecked" "$F/order"
+  # The precheck writes the lock-down first, as the start does: when that fails, the settings were
+  # not checked (70), so the release is neither held against nor backed up, and is tried again.
   : >"$F/harden_fail"
   : >"$(p /var/log/vps-apps-install.log)"
   run hermes_update_image
-  [ "$status" -ne 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden " ]
-  [ ! -e "$(hermes_unchecked_record)" ]
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck " ]
+  [ -e "$(hermes_unchecked_record)" ]
   [ ! -e "$(hermes_rejected_record)" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
-  refute_grep -q 'still could not run' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'still could not run' "$(p /var/log/vps-apps-install.log)"
   rm -f "$F/harden_fail" "$F/order"
   run hermes_update_image
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup check harden recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck backup harden recreate " ]
+  [ ! -e "$(hermes_unchecked_record)" ]
 }
 
 @test "rc update: a release whose check could not run is backed up once its check passes, and the record goes once it passed or the agent started" {
@@ -2355,7 +2451,7 @@ nous_link() {
   apply_env_images "$DATA/.env" "$F/out"
   run app_update_config
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "precheck backup harden " ]
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   [ ! -e "$(hermes_unchecked_record)" ]
   # A record that names the release the agent now runs goes once rc update saw it start.
@@ -2799,6 +2895,8 @@ nous_link() {
   rec="$(hermes_watch_record)"
   # What the watch ran in the agent (the route's container, made again, is in the order too).
   checks() { grep -vx route "$F/order"; }
+  # The timer's run (its unit sets VA_HERMES_WATCH_TIMER=yes); a run by hand is below.
+  export VA_HERMES_WATCH_TIMER=yes
   rm -f "$F/order"
   hermes_watch
   [ "$(checks)" = watch ]
@@ -2837,6 +2935,19 @@ nous_link() {
   rm -f "$F/order"
   hermes_watch
   [ "$(checks)" = watch ]
+  # A record from the future (the clock was set back): the full check.
+  read -r fp id at want <"$rec"
+  printf '%s %s %s %s\n' "$fp" "$id" "$((at + 3600))" "$want" >"$rec"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = watch ]
+  # rc hermes watch run by hand: the full check, whatever the record says.
+  rm -f "$F/order"
+  VA_HERMES_WATCH_TIMER= hermes_watch
+  [ "$(checks)" = watch ]
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(checks)" = fingerprint ]
   # Another container of the agent (a restart, an update, a reboot): the full check.
   read -r fp id at want <"$rec"
   printf '%s %s %s %s\n' "$fp" 4567cdef "$at" "$want" >"$rec"
