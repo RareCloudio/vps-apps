@@ -517,7 +517,8 @@ logs_of vps-apps-qdrant page'
   grep -qE '29\) echo check_29_hermes ;;' "$SMOKE"
   grep -qE '^check_29_hermes\(\) \{' "$SMOKE"
   grep -qE '^is_page_app\(\) \{.*"\$APP" = hermes' "$SMOKE"
-  grep -qF 'qdrant | ghrunner | glrunner | hermes) echo /healthz ;;' "$SMOKE"
+  grep -qF 'postgresql | mariadb | valkey | hermes) echo /_server/healthz ;;' "$SMOKE"
+  grep -qE '^case "\$APP" in qdrant \| postgresql \| mariadb \| valkey \| hermes\) PAGE_PREFIX=/_server ;; esac$' "$SMOKE"
 }
 
 @test "check 29 proves the page's threats: login, CSRF, a refused token and allow-list, the token in no log and no page" {
@@ -532,7 +533,7 @@ logs_of vps-apps-qdrant page'
   grep -qF 'grep -qF -f "$tok" "$BODY"' <<<"$body"
   # Nothing of the agent reachable: no published port, nothing beyond loopback, the web ports closed.
   grep -qF 'docker port "$c"' <<<"$body"
-  grep -qF '8642|9119|9120' <<<"$body"
+  grep -qF '8642|9119' <<<"$body"
   grep -qF 'for port in 8642 9119 9120 8080' <<<"$body"
   # From inside the agent's container: no cloud metadata, no port of the host by its bridge gateway or
   # its public address, the internet open (so a refused probe is the firewall, not a broken probe).
@@ -552,7 +553,8 @@ logs_of vps-apps-qdrant page'
   # The page's "Last change" after the POST, so the outcome before it is never read as this one's.
   [ "$(grep -c 'retry 300 5 hermes_settled_since "$since"' <<<"$body")" -eq 1 ]
   grep -qF 'retry 300 5 hermes_telegram_off "$since"' <<<"$body"
-  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 2 ]
+  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 3 ]
+  grep -qF 'retry 300 5 hermes_webapp_done "$since"' <<<"$body"
   sed -n '/^hermes_settled_since() {/,/^}/p' "$SMOKE" | grep -qF 'Last change: '
   # The gateway's own word: a made-up token is refused by Telegram.
   grep -qF 'Hermes could not connect to Telegram: the token was refused.' <<<"$body"
@@ -571,4 +573,30 @@ logs_of vps-apps-qdrant page'
   grep -qF 'systemctl restart docker' <<<"$body"
   grep -qF '/tmp/vps-apps-fence-probe' <<<"$body"
   grep -qF 'grep -c CONNECTED /tmp/vps-apps-fence-probe' <<<"$body"
+}
+
+@test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in through the proxy, a WebSocket, 9120 reachable through the proxy only" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # Without a sign-in the site's root leads to the page; with the OIDC one, to Hermes's own sign-in.
+  [ "$(grep -c 'hermes_root page' <<<"$body")" -eq 2 ]
+  sed -n '/^hermes_webapp_done() {/,/^}/p' "$SMOKE" | grep -qF 'hermes_root webapp'
+  grep -qF 'hermes_post oidc "$csrf"' <<<"$body"
+  grep -qF 'issuer=https://accounts.google.com' <<<"$body"
+  grep -qF 'provider=self-hosted' <<<"$body"
+  grep -qF '"auth_providers":["self-hosted"]' <<<"$body"
+  # A WebSocket handshake answered 101 through the proxy.
+  grep -qF -- "-H 'Upgrade: websocket'" <<<"$body"
+  grep -qF '"https://$HOST/api/display/ws"' <<<"$body"
+  grep -qF '[ "$code" = 101 ]' <<<"$body"
+  # On the server: the Webapp on its own internal network, the proxy at its trusted address, the
+  # bridge sealed, the page's container kept from 9120, nothing else of the agent listening.
+  grep -qF '"true 172.30.255.0/29 172.30.255.1 vps-hermes1"' <<<"$body"
+  grep -qF '= 172.30.255.3 ]' <<<"$body"
+  grep -qF 'grep -qx vps-hermes1 /etc/vps-apps/sealed-bridges' <<<"$body"
+  grep -qF 'iifname "vps-hermes1" oifname != "vps-hermes1" drop' <<<"$body"
+  grep -qF '("172.30.255.2", 9120)' <<<"$body"
+  grep -qF 'systemctl is-enabled --quiet vps-apps-hermes-update.timer' <<<"$body"
+  # The sign-in is taken away at the end, so the server is left as the check found it.
+  grep -qF 'hermes_post signin_remove "$csrf"' <<<"$body"
 }

@@ -443,8 +443,8 @@ curl_cred() {
 # app_health_path: the page Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant
 # and Coolify answer once they are up (Coolify's health endpoint, on its dashboard's name); nothing
 # for docker and n8n. Uptime
-# Kuma's / only redirects. The runner apps' page and Hermes Agent's setup page answer it without a
-# login (page_health_ok), and so does PostgreSQL's server page, under /_server.
+# Kuma's / only redirects. The runner apps' page answers it without a login (page_health_ok), and so
+# do the PostgreSQL, MariaDB, Valkey and Hermes Agent server pages, under /_server.
 app_health_path() {
   case "$APP" in
     nextcloud) echo /status.php ;;
@@ -453,8 +453,8 @@ app_health_path() {
     uptimekuma) echo /api/entry-page ;;
     grafana) echo /api/health ;;
     openwebui) echo /health ;;
-    qdrant | ghrunner | glrunner | hermes) echo /healthz ;;
-    postgresql | mariadb | valkey) echo /_server/healthz ;;
+    qdrant | ghrunner | glrunner) echo /healthz ;;
+    postgresql | mariadb | valkey | hermes) echo /_server/healthz ;;
     coolify) echo /api/health ;;
     nodejs | python) echo / ;;
   esac
@@ -463,7 +463,8 @@ app_health_path() {
 # app_health_ok <name>: https://<name><health path> loads with a valid certificate and says the app
 # is up: Nextcloud installed, Forgejo's health check passing, WordPress naming https://<host> as its
 # home, Uptime Kuma's entry page, Grafana's database, Open WebUI's status, Qdrant's health line. A
-# runner app's page and the PostgreSQL, MariaDB and Valkey server pages answer ok (page_health_ok).
+# runner app's page and the PostgreSQL, MariaDB, Valkey and Hermes Agent server pages answer ok
+# (page_health_ok).
 app_health_ok() {
   local out
   if is_runner_app || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ] || [ "$APP" = hermes ]; then
@@ -506,10 +507,11 @@ app_pw_file() {
 is_runner_app() { [ "$APP" = ghrunner ] || [ "$APP" = glrunner ]; }
 is_page_app() { is_runner_app || [ "$APP" = qdrant ] || [ "$APP" = postgresql ] || [ "$APP" = mariadb ] || [ "$APP" = valkey ] || [ "$APP" = hermes ]; }
 
-# The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest)
-# and on PostgreSQL, MariaDB and Valkey (where / sends every visitor to /_server/).
+# The page's path prefix: / on the runner apps, /_server/ on Qdrant (whose own routes take the rest),
+# on Hermes Agent (whose Webapp takes the rest once it has a sign-in) and on PostgreSQL, MariaDB and
+# Valkey (where / sends every visitor to /_server/).
 PAGE_PREFIX=""
-case "$APP" in qdrant | postgresql | mariadb | valkey) PAGE_PREFIX=/_server ;; esac
+case "$APP" in qdrant | postgresql | mariadb | valkey | hermes) PAGE_PREFIX=/_server ;; esac
 # PAGE_JAR keeps the page's cookies (the session and the login form's CSRF value): they are Secure,
 # so curl sends them back over HTTPS only, which is what these checks use.
 PAGE_JAR="$TMP/page.jar"
@@ -3873,13 +3875,31 @@ EOF
 hermes_post() {
   local section="$1"
   shift
-  page_post "/$section" "$@"
+  page_post "$PAGE_PREFIX/$section" "$@"
 }
 
 # hermes_settled: the page, logged in, shows the last request's outcome, done or failed (the page
 # is then in BODY).
 hermes_settled() {
-  [ "$(page_get /)" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+  [ "$(page_get "$PAGE_PREFIX/")" = 200 ] && grep -qE 'class="state-(done|failed)"' "$BODY"
+}
+
+# hermes_root <expected>: where https://$HOST/ sends a visitor without a cookie: "page" (a redirect
+# to /_server/) or "webapp" (Hermes's own redirect to its sign-in, /login).
+hermes_root() {
+  local head
+  head="$(curl -sS -o /dev/null -D - --max-time 15 "https://$HOST/" 2>/dev/null)" || return 1
+  case "$1" in
+    page) grep -qi '^location: /_server/'$'\r''\?$' <<<"$head" ;;
+    webapp) [[ "$head" =~ ^HTTP/[0-9.]+\ 30[0-9] ]] && grep -qi '^location: [^\r]*/login' <<<"$head" &&
+      ! grep -qi '^location: [^\r]*/_server' <<<"$head" ;;
+  esac
+}
+
+# hermes_webapp_done <time>: hermes_settled_since <time> with the request done, and the site's root
+# on the Webapp.
+hermes_webapp_done() {
+  hermes_settled_since "$1" && grep -qF 'class="state-done"' "$BODY" && hermes_root webapp
 }
 
 # hermes_settled_since <time>: hermes_settled, and the page's "Last change" is after <time> (the
@@ -3898,7 +3918,7 @@ hermes_telegram_off() {
   hermes_settled_since "$1" && grep -qF 'class="state-done"' "$BODY" && grep -qF 'Telegram is not set up.' "$BODY"
 }
 
-# check_29_hermes: the page's login (check_page_login); logged in, the setup page with its status,
+# check_29_hermes: the page's login (check_page_login) at /_server/; logged in, the setup page with its status,
 # the AI provider form and a form for Telegram, Discord and Slack, every secret field empty. A form
 # without the CSRF value or from another origin answers 403, a malformed token and an empty
 # allow-list 400, the token not echoed, and none of them queues a request. A Telegram bot with a
@@ -3907,28 +3927,39 @@ hermes_telegram_off() {
 # connect to Telegram because the token was refused (Telegram's own answer, read from the gateway's
 # record); the token is in no log (the apply unit's journal, the agent's and the page's container
 # logs), then Telegram is turned off from the page again. Each outcome read is the one of its own
-# request (hermes_settled_since). On the server: the apply path unit, the inbox and work directory; the agent's
-# container with no published port, on its own network only, without the Docker socket or a
-# label, nothing listening in it beyond loopback and nothing on 8642, 9119 or 9120, and
-# hermesctl.py check passing in it as the user hermes; its bridge vps-hermes0, its memory, process
+# request (hermes_settled_since). The Webapp: the site's root leads to the page while it has no
+# sign-in; an OIDC sign-in saved from the page (Google's issuer, a made-up client: nobody signs in, the
+# Webapp only has to offer it) turns it on, and then https://<host>/ is Hermes's own redirect to its
+# sign-in, /login is its sign-in page with the self-hosted provider, /api/status lists that provider
+# alone, and a WebSocket upgrade through the proxy is accepted (101: Hermes checks the Host, the Origin
+# and the visitor's address, which it reads from the proxy it trusts, before it accepts). On the
+# server: the apply path unit, the inbox and work directory, the daily update timer; the agent's
+# container with no published port, on its own network and the Webapp's (at 172.30.255.2) only,
+# without the Docker socket or a label, nothing listening in it beyond loopback but the Webapp on
+# 172.30.255.2:9120, nothing on 8642 or 9119, and hermesctl.py check passing in it as the user hermes;
+# the Webapp's network internal on 172.30.255.0/29 with the proxy at 172.30.255.3, its bridge
+# vps-hermes1 sealed in the host's nft table, and 9120 unreachable from the page's container; its
+# bridge vps-hermes0, its memory, process
 # and shared memory limits; from inside it, as hermes: the cloud metadata service (169.254.169.254:80)
 # and the host's SSH and 443, by the bridge's gateway and by the public address the runner reaches
 # the server on (a cloud VM's own route names its private one), unreachable, and 1.1.1.1:443
 # reachable, so a refused probe is the firewall and not a broken probe; the fence in the host's own
 # nft table, and the metadata service unreachable while Docker restarts (it rewrites FORWARD, and
 # for seconds its own chain came first), the agent trying it every 50 ms; 8642, 9119, 9120 and 8080
-# closed from outside; rc status names the agent.
+# closed from outside; rc status names the agent and the Webapp. Then the OIDC sign-in is taken away
+# from the page, and the site's root leads to the page again.
 check_29_hermes() {
   local code csrf r leak since tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
   ensure_ready || return 1
   check_page_login || return 1
   say "hermes: the login opens the setup page, with the status, the provider and each chat platform"
-  code="$(page_get /)"
+  code="$(page_get "$PAGE_PREFIX/")"
   { [ "$code" = 200 ] && grep -qF '<h1>Hermes Agent</h1>' "$BODY" && grep -qF '<h2>Status</h2>' "$BODY" &&
-    grep -qF 'action="/provider"' "$BODY" && grep -qF 'action="/telegram"' "$BODY" &&
-    grep -qF 'action="/discord"' "$BODY" && grep -qF 'action="/slack"' "$BODY"; } ||
-    { fail "GET / logged in answered HTTP $code without the setup page: $(head -c 200 "$BODY")"; return 1; }
+    grep -qF 'action="/_server/provider"' "$BODY" && grep -qF 'action="/_server/telegram"' "$BODY" &&
+    grep -qF 'action="/_server/discord"' "$BODY" && grep -qF 'action="/_server/slack"' "$BODY" &&
+    grep -qF 'action="/_server/webapp"' "$BODY" && grep -qF 'action="/_server/oidc"' "$BODY"; } ||
+    { fail "GET /_server/ logged in answered HTTP $code without the setup page: $(head -c 200 "$BODY")"; return 1; }
   if grep -qE 'type="password"[^>]* value="[^"]' "$BODY"; then
     fail "a secret field of the page has a value"
     return 1
@@ -3982,7 +4013,7 @@ logs_of vps-apps-hermes page")"
   [ "$leak" != leak ] || { fail "the apply unit's journal or a container's log holds the Telegram token"; return 1; }
   [ "$leak" = clean ] || { fail "the leak check could not read a log: $leak"; return 1; }
   say "hermes: Telegram is turned off from the page"
-  page_get / >/dev/null
+  page_get "$PAGE_PREFIX/" >/dev/null
   csrf="$(page_csrf)"
   since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
   code="$(hermes_post remove "$csrf" "https://$HOST" --data-urlencode "platform=telegram")"
@@ -3991,26 +4022,73 @@ logs_of vps-apps-hermes page")"
     fail "the page does not show Telegram turned off"
     return 1
   fi
+  say "hermes: the site's root leads to the page while the Webapp has no sign-in"
+  hermes_root page || { fail "https://$HOST/ does not lead to /_server/ while the Webapp has no sign-in"; return 1; }
+  say "hermes: an OIDC sign-in saved from the page turns the Webapp on at https://$HOST/"
+  page_get "$PAGE_PREFIX/" >/dev/null
+  csrf="$(page_csrf)"
+  since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
+  code="$(hermes_post oidc "$csrf" "https://$HOST" --data-urlencode "issuer=https://accounts.google.com" \
+    --data-urlencode "client_id=vps-apps-e2e-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n').apps.googleusercontent.com" \
+    --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")"
+  [ "$code" = 303 ] || { fail "the OIDC form answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  if ! retry 300 5 hermes_webapp_done "$since"; then
+    fail "the Webapp did not come on at https://$HOST/ after the OIDC sign-in: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
+    return 1
+  fi
+  : >"$BODY"
+  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/login" 2>/dev/null)" || code=000
+  { [ "$code" = 200 ] && grep -qiE '<title>[^<]*Sign in[^<]*Hermes Agent' "$BODY" && grep -qF 'provider=self-hosted' "$BODY"; } ||
+    { fail "https://$HOST/login is not Hermes's sign-in page with the OIDC provider (HTTP $code): $(head -c 200 "$BODY")"; return 1; }
+  : >"$BODY"
+  code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/api/status" 2>/dev/null)" || code=000
+  { [ "$code" = 200 ] && tr -d ' \n' <"$BODY" | grep -qF '"auth_providers":["self-hosted"]'; } ||
+    { fail "/api/status does not list the OIDC provider alone (HTTP $code): $(head -c 300 "$BODY")"; return 1; }
+  # A WebSocket handshake through the proxy: 101 once Hermes accepts it; the ticket it lacks is
+  # refused afterwards, in a close frame. curl stops at the timeout, after the 101.
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 --max-time 8 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H "Origin: https://$HOST" \
+    "https://$HOST/api/display/ws" 2>/dev/null)" || true
+  [ "$code" = 101 ] || { fail "a WebSocket upgrade to https://$HOST/api/display/ws answered HTTP ${code:-nothing}, expected 101"; return 1; }
   say "hermes: the apply unit, the inbox and the agent's container on the server, then the fence through a Docker restart"
   # The public address is the one this runner reaches the server on: on a cloud VM the server's own
   # route names its private address. About 70 s idle on 1 vCPU, plus the Docker restart's minute.
   r="$(vscript_t 420 hermes "$IP" <<'SCRIPT'
 systemctl is-enabled --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not enabled"; exit 1; }
 systemctl is-active --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not active"; exit 1; }
+systemctl is-enabled --quiet vps-apps-hermes-update.timer || { echo "the daily update timer is not enabled"; exit 1; }
+systemctl is-active --quiet vps-apps-hermes-update.timer || { echo "the daily update timer is not active"; exit 1; }
 [ "$(stat -c '%U %a' /run/vps-apps-hermes/inbox)" = "vps-apps-page 700" ] || { echo "inbox owner or mode"; exit 1; }
 [ "$(stat -c '%U %a' /run/vps-apps-hermes/work)" = "root 700" ] || { echo "work directory owner or mode"; exit 1; }
 c="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes | head -n 1)"
 [ -n "$c" ] || { echo "no hermes container running"; exit 1; }
 [ -z "$(docker port "$c")" ] || { echo "the agent publishes a port"; exit 1; }
-[ "$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c")" = "vps-apps-hermes_agent " ] ||
-  { echo "the agent is on another network than its own"; exit 1; }
+[ "$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c")" = "vps-apps-hermes-web vps-apps-hermes_agent " ] ||
+  { echo "the agent is on other networks than its own and the Webapp's: $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c")"; exit 1; }
+[ "$(docker inspect -f '{{(index .NetworkSettings.Networks "vps-apps-hermes-web").IPAddress}}' "$c")" = 172.30.255.2 ] ||
+  { echo "the agent is not at 172.30.255.2 on the Webapp's network"; exit 1; }
+[ "$(docker network inspect -f '{{.Internal}} {{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}} {{index .Options "com.docker.network.bridge.name"}}' vps-apps-hermes-web)" = \
+  "true 172.30.255.0/29 172.30.255.1 vps-hermes1" ] || { echo "the Webapp's network is not internal on 172.30.255.0/29 with the bridge vps-hermes1"; exit 1; }
+[ "$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' vps-apps-hermes-web | wc -w)" = 2 ] ||
+  { echo "the Webapp's network has other members than the agent and the proxy: $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' vps-apps-hermes-web)"; exit 1; }
+px="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-proxy --filter label=com.docker.compose.service=caddy | head -n 1)"
+[ "$(docker inspect -f '{{with index .NetworkSettings.Networks "vps-apps-hermes-web"}}{{.IPAddress}}{{end}}' "$px")" = 172.30.255.3 ] ||
+  { echo "the proxy is not at 172.30.255.3 on the Webapp's network"; exit 1; }
+grep -qx vps-hermes1 /etc/vps-apps/sealed-bridges || { echo "vps-hermes1 is not in /etc/vps-apps/sealed-bridges"; exit 1; }
+nft list chain inet vps_apps forward 2>/dev/null | grep -qF 'iifname "vps-hermes1" oifname != "vps-hermes1" drop' ||
+  { echo "the host's nft table does not seal vps-hermes1"; exit 1; }
+pg="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=page | head -n 1)"
+docker exec "$pg" python3 -I -c 'import socket; socket.create_connection(("172.30.255.2", 9120), timeout=5).close()' >/dev/null 2>&1 &&
+  { echo "the page's container reaches the Webapp (172.30.255.2:9120)"; exit 1; }
 docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$c" | grep -q 'docker\.sock' && { echo "the agent has the Docker socket"; exit 1; }
 [ -z "$(docker inspect -f '{{index .Config.Labels "caddy"}}' "$c")" ] || { echo "the agent has a caddy label"; exit 1; }
 [ "$(docker inspect -f '{{.HostConfig.Privileged}}' "$c")" = false ] || { echo "the agent is privileged"; exit 1; }
 pid="$(docker inspect -f '{{.State.Pid}}' "$c")"
 l="$(nsenter -t "$pid" -n ss -Hltn | awk '{print $4}')"
-printf '%s\n' "$l" | grep -vE '^(127\.[0-9.]+|\[::1\]):[0-9]+$' | grep -q . && { echo "the agent listens beyond loopback: $(printf '%s ' $l)"; exit 1; }
-printf '%s\n' "$l" | grep -qE ':(8642|9119|9120)$' && { echo "the agent's API server, dashboard or webapp listens: $(printf '%s ' $l)"; exit 1; }
+printf '%s\n' "$l" | grep -vE '^(127\.[0-9.]+|\[::1\]):[0-9]+$' | grep -vxF 172.30.255.2:9120 | grep -q . &&
+  { echo "the agent listens beyond loopback and the Webapp's address: $(printf '%s ' $l)"; exit 1; }
+printf '%s\n' "$l" | grep -qxF 172.30.255.2:9120 || { echo "the Webapp does not listen on 172.30.255.2:9120: $(printf '%s ' $l)"; exit 1; }
+printf '%s\n' "$l" | grep -qE ':(8642|9119)$' && { echo "the agent's API server or old dashboard listens: $(printf '%s ' $l)"; exit 1; }
 docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py check </dev/null >/dev/null 2>&1 ||
   { echo "hermesctl.py check refuses the agent's settings"; exit 1; }
 [ "$(docker inspect -f '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' "$c")" = "1024 1073741824" ] ||
@@ -4057,6 +4135,7 @@ hit="$(docker exec "$c" sh -c 'grep -c CONNECTED /tmp/vps-apps-fence-probe || tr
 [ "${n:-0}" -ge 100 ] 2>/dev/null || { echo "the probe made ${n:-no} tries while Docker restarted, so it proves nothing"; exit 1; }
 [ "${hit:-0}" = 0 ] || { echo "the agent reached the cloud metadata service while Docker restarted ($hit of $n tries)"; exit 1; }
 rc status 2>&1 | grep -q '^Hermes Agent' || { echo "rc status does not name Hermes Agent"; exit 1; }
+rc status 2>&1 | grep -qF "  Webapp: on at https://" || { echo "rc status does not say the Webapp is on"; exit 1; }
 echo ok
 SCRIPT
   )" || { fail "on the server: ${r:-no answer within 420 s (the step timed out, or ssh failed)}"; return 1; }
@@ -4068,7 +4147,13 @@ SCRIPT
     fi
   done
   [ "$PROBE_BROKEN" = no ] || { fail "the probe host gave no answer over ssh, so the ports were not really tested"; return 1; }
-  NOTE="the agent's settings applied and turned off from the page; no bot connected (made-up token)"
+  say "hermes: the OIDC sign-in is taken away from the page, and the site's root leads to the page again"
+  page_get "$PAGE_PREFIX/" >/dev/null
+  csrf="$(page_csrf)"
+  code="$(hermes_post signin_remove "$csrf" "https://$HOST" --data-urlencode "provider=oidc")"
+  [ "$code" = 303 ] || { fail "removing the OIDC sign-in answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
+  retry 300 5 hermes_root page || { fail "https://$HOST/ does not lead to /_server/ again once the Webapp has no sign-in"; return 1; }
+  NOTE="the agent's settings applied and turned off from the page; no bot connected (made-up token); the Webapp served with a made-up OIDC client, then taken off"
 }
 
 name_of() {
