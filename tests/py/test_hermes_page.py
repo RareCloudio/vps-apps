@@ -35,6 +35,10 @@ TG_TOKEN = "7123456789:" + "AAH" + "x" * 32
 OR_KEY = "sk-" + "or-v1-" + "c" * 40
 SLACK_BOT = "xo" + "xb-" + "1234-5678-" + "a" * 24
 SLACK_APP = "xa" + "pp-" + "1-A1B2-" + "b" * 24
+OIDC_SECRET = "GOCSPX-" + "s" * 28
+# The page's path on the server: the Webapp has the rest of the site.
+P = "/_server"
+WEBAPP_URL = "https://" + HOST
 
 
 class HermesPageTest(unittest.TestCase):
@@ -56,7 +60,8 @@ class HermesPageTest(unittest.TestCase):
         os.mkdir(self.inbox)
         hpage.STATUS = os.path.join(self.status_dir, "status.json")
         hpage.INBOX = self.inbox
-        self.server = pagelib.make_server(hpage.Page, "127.0.0.1", 0, auth_socket=self.sock)
+        hpage.WEBAPP_URL = WEBAPP_URL
+        self.server = pagelib.make_server(hpage.Page, "127.0.0.1", 0, prefix=hpage.PREFIX, auth_socket=self.sock)
         self.server.log_lines = []
         self.server.log = lambda line: self.server.log_lines.append(line)
         self.port = self.server.server_address[1]
@@ -96,12 +101,12 @@ class HermesPageTest(unittest.TestCase):
         return m.group(1) if m else ""
 
     def login(self):
-        _, page = self.request("GET", "/login")
-        resp, _ = self.request("POST", "/login", urlencode({"csrf": self.csrf_of(page), "password": "Root-pass-1"}))
+        _, page = self.request("GET", P + "/login")
+        resp, _ = self.request("POST", P + "/login", urlencode({"csrf": self.csrf_of(page), "password": "Root-pass-1"}))
         self.assertEqual(resp.status, 303)
 
     def page(self):
-        resp, page = self.request("GET", "/")
+        resp, page = self.request("GET", P + "/")
         self.assertEqual(resp.status, 200)
         return page
 
@@ -122,24 +127,24 @@ class HermesPageTest(unittest.TestCase):
 
 class TheLogin(HermesPageTest):
     def test_nothing_shows_without_a_session_but_the_login_for_the_root_password(self):
-        resp, page = self.request("GET", "/")
-        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/login"))
-        resp, page = self.request("GET", "/login")
+        resp, page = self.request("GET", P + "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/login"))
+        resp, page = self.request("GET", P + "/login")
         self.assertEqual(resp.status, 200)
         self.assertIn('name="password"', page)
         self.assertNotIn("AI provider", page)
-        self.assertNotIn('action="/telegram"', page)
+        self.assertNotIn(f'action="{P}/telegram"', page)
 
     def test_a_wrong_password_gets_no_session(self):
-        _, page = self.request("GET", "/login")
-        resp, _ = self.request("POST", "/login", urlencode({"csrf": self.csrf_of(page), "password": "wrong"}))
+        _, page = self.request("GET", P + "/login")
+        resp, _ = self.request("POST", P + "/login", urlencode({"csrf": self.csrf_of(page), "password": "wrong"}))
         self.assertNotEqual(resp.status, 303)
-        resp, _ = self.request("GET", "/")
+        resp, _ = self.request("GET", P + "/")
         self.assertEqual(resp.status, 303)
 
     def test_a_form_without_a_session_is_sent_to_the_login_and_writes_nothing(self):
-        resp, _ = self.request("POST", "/telegram", urlencode({"token": TG_TOKEN, "allowed_users": "12345"}))
-        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/login"))
+        resp, _ = self.request("POST", P + "/telegram", urlencode({"token": TG_TOKEN, "allowed_users": "12345"}))
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/login"))
         self.assertEqual(self.inbox_files(), [])
 
 
@@ -150,15 +155,17 @@ class WhatItShows(HermesPageTest):
         csrf = self.csrf_of(page)
         self.assertTrue(csrf)
         for action in ("/provider", "/telegram", "/discord", "/slack"):
-            self.assertIn(f'action="{action}"', page)
-        self.assertEqual(page.count(f'name="csrf" value="{csrf}"'), 5)
+            self.assertIn(f'action="{P}{action}"', page)
+        # The AI provider, three chat platforms, and the Webapp's mode, Nous and OIDC forms (the
+        # server's mode, public, while the status does not say).
+        self.assertEqual(page.count(f'name="csrf" value="{csrf}"'), 8)
         self.assertIn('<option value="openrouter" selected>OpenRouter</option>', page)
         self.assertIn("Allow only yourself and people you trust", page)
         self.assertIn("rc hermes setup", page)
         # The API address takes https, and http only on a private network.
         self.assertIn("https://, or http:// on a private address (10.x, 172.16 to 172.31, 192.168.x)", page)
         # Nothing set up: no "turn off" button.
-        self.assertNotIn('action="/remove"', page)
+        self.assertNotIn(f'action="{P}/remove"', page)
 
     def test_every_form_fits_the_shared_parser(self):
         self.login()
@@ -218,8 +225,8 @@ class WhatItShows(HermesPageTest):
 class TheRequests(HermesPageTest):
     def test_a_telegram_form_writes_one_0600_request_with_the_exact_values(self):
         self.login()
-        resp, _ = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "12345, 67890"})
-        self.assertEqual((resp.status, resp.getheader("Location")), (303, "/"))
+        resp, _ = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "12345, 67890"})
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/"))
         self.assertEqual(self.inbox_files(), ["request"])
         st = os.stat(os.path.join(self.inbox, "request"))
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
@@ -227,33 +234,33 @@ class TheRequests(HermesPageTest):
 
     def test_a_provider_and_a_slack_and_a_remove_form(self):
         self.login()
-        self.post("/provider", {"provider": "openrouter", "model": "anthropic/claude-sonnet-4", "base_url": "",
+        self.post(P + "/provider", {"provider": "openrouter", "model": "anthropic/claude-sonnet-4", "base_url": "",
                                 "api_key": OR_KEY})
         self.assertEqual(self.queued(), {"section": "provider", "provider": "openrouter",
                                          "model": "anthropic/claude-sonnet-4", "base_url": "", "api_key": OR_KEY})
         os.unlink(os.path.join(self.inbox, "request"))
-        self.post("/slack", {"bot_token": SLACK_BOT, "app_token": SLACK_APP, "allowed_users": "U012AB3CD4E"})
+        self.post(P + "/slack", {"bot_token": SLACK_BOT, "app_token": SLACK_APP, "allowed_users": "U012AB3CD4E"})
         self.assertEqual(self.queued()["allowed_users"], ["U012AB3CD4E"])
         os.unlink(os.path.join(self.inbox, "request"))
-        self.post("/remove", {"platform": "discord"})
+        self.post(P + "/remove", {"platform": "discord"})
         self.assertEqual(self.queued(), {"section": "remove", "platform": "discord"})
 
     def test_a_chat_platform_without_an_allowed_user_is_refused(self):
         self.login()
-        resp, page = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": ""})
+        resp, page = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": ""})
         self.assertEqual(resp.status, 400)
         self.assertIn("Enter your Telegram user id", page)
-        resp, page = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "*"})
+        resp, page = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "*"})
         self.assertEqual(resp.status, 400)
         self.assertEqual(self.inbox_files(), [])
 
     def test_an_invalid_value_is_refused_the_secret_never_echoed_the_rest_kept(self):
         self.login()
-        resp, page = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "12345, nope"})
+        resp, page = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "12345, nope"})
         self.assertEqual(resp.status, 400)
         self.assertNotIn(TG_TOKEN, page)
         self.assertIn('value="12345, nope"', page)
-        resp, page = self.post("/provider", {"provider": "custom", "model": "m", "base_url": "ftp://x", "api_key": OR_KEY})
+        resp, page = self.post(P + "/provider", {"provider": "custom", "model": "m", "base_url": "ftp://x", "api_key": OR_KEY})
         self.assertEqual(resp.status, 400)
         self.assertNotIn(OR_KEY, page)
         self.assertIn('<option value="custom" selected>', page)
@@ -261,38 +268,136 @@ class TheRequests(HermesPageTest):
 
     def test_a_form_without_the_csrf_value_or_from_another_origin_writes_nothing(self):
         self.login()
-        resp, _ = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "12345"}, csrf=False)
+        resp, _ = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "12345"}, csrf=False)
         self.assertEqual(resp.status, 403)
         page = self.page()
         body = urlencode({"csrf": self.csrf_of(page), "token": TG_TOKEN, "allowed_users": "12345"})
-        resp, _ = self.request("POST", "/telegram", body, headers={"Origin": "https://evil.example"})
+        resp, _ = self.request("POST", P + "/telegram", body, headers={"Origin": "https://evil.example"})
         self.assertEqual(resp.status, 403)
-        resp, _ = self.request("POST", "/telegram", body, headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
+        resp, _ = self.request("POST", P + "/telegram", body, headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"})
         self.assertEqual(resp.status, 403)
         self.assertEqual(self.inbox_files(), [])
 
     def test_one_change_at_a_time(self):
         self.login()
-        self.post("/remove", {"platform": "discord"})
-        resp, page = self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "12345"})
+        self.post(P + "/remove", {"platform": "discord"})
+        resp, page = self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "12345"})
         self.assertEqual(resp.status, 409)
         self.assertNotIn(TG_TOKEN, page)
         self.assertEqual(self.queued(), {"section": "remove", "platform": "discord"})
 
     def test_a_path_that_is_no_form_is_not_found(self):
         self.login()
-        resp, _ = self.post("/webapp", {"enabled": "true"})
+        resp, _ = self.post(P + "/api_server", {"enabled": "true"})
         self.assertEqual(resp.status, 404)
         self.assertEqual(self.inbox_files(), [])
 
     def test_the_log_has_no_secret(self):
         self.login()
-        self.post("/telegram", {"token": TG_TOKEN, "allowed_users": "12345"})
-        self.post("/provider", {"provider": "openrouter", "model": "x", "base_url": "", "api_key": OR_KEY})
+        self.post(P + "/telegram", {"token": TG_TOKEN, "allowed_users": "12345"})
+        self.post(P + "/provider", {"provider": "openrouter", "model": "x", "base_url": "", "api_key": OR_KEY})
         text = "\n".join(self.server.log_lines)
-        self.assertIn("POST /telegram", text)
+        self.assertIn(f"POST {P}/telegram", text)
         self.assertNotIn(TG_TOKEN, text)
         self.assertNotIn(OR_KEY, text)
+
+
+def webapp_status(mode="public", enabled=False, signin=(), issuer="", client_id="", **extra):
+    return dict({"state": "done", "message": "", "updated": "",
+                 "settings": {"webapp": {"mode": mode, "enabled": enabled, "signin": list(signin),
+                                         "oidc_issuer": issuer, "oidc_client_id": client_id}}}, **extra)
+
+
+class TheWebapp(HermesPageTest):
+    """The page at /_server/, the Webapp at the rest of the site, and the page's part in it: its mode,
+    the sign-in, signing everyone out."""
+
+    def test_the_site_root_sends_a_visitor_to_the_page(self):
+        resp, _ = self.request("GET", "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (302, P + "/"))
+        self.login()
+        resp, _ = self.request("GET", "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (302, P + "/"))
+        resp, _ = self.request("GET", "/other")
+        self.assertEqual(resp.status, 404)
+
+    def test_public_without_a_sign_in_says_what_opens_it(self):
+        self.write_status(webapp_status())
+        self.login()
+        page = self.page()
+        self.assertIn("needs a way to sign in", page)
+        self.assertIn(f'action="{P}/nous"', page)
+        self.assertIn(f'action="{P}/oidc"', page)
+        # The callback the customer gives their OIDC provider, and the warning about who it lets in.
+        self.assertIn(f"<code>{WEBAPP_URL}/auth/callback</code>", page)
+        self.assertIn("only your own account", page)
+        # No password on the public address.
+        self.assertNotIn(f'action="{P}/password"', page)
+        self.assertIn('<option value="public" selected>', page)
+
+    def test_public_and_on_says_where_and_offers_sign_out_and_each_removal(self):
+        self.write_status(webapp_status(enabled=True, signin=["nous", "oidc"], issuer="https://accounts.google.com",
+                                        client_id="123-abc.apps.googleusercontent.com"))
+        self.login()
+        page = self.page()
+        self.assertIn(f'<a href="{WEBAPP_URL}/">{WEBAPP_URL}/</a>', page)
+        self.assertIn(f'action="{P}/signout"', page)
+        self.assertIn('<input type="hidden" name="provider" value="nous">', page)
+        self.assertIn('<input type="hidden" name="provider" value="oidc">', page)
+        self.assertIn("https://accounts.google.com", page)
+        self.assertIn('value="123-abc.apps.googleusercontent.com"', page)
+
+    def test_private_offers_the_tunnel_and_a_password(self):
+        self.write_status(webapp_status(mode="private", enabled=True, signin=["password"]))
+        self.login()
+        page = self.page()
+        self.assertIn("ssh -N -L 9120:172.30.255.2:9120 root@" + HOST, page)
+        self.assertIn("http://localhost:9120", page)
+        self.assertIn(f'action="{P}/password"', page)
+        self.assertIn('<input type="hidden" name="provider" value="password">', page)
+
+    def test_a_nous_sign_in_waiting_shows_its_link_and_code_only_when_they_are_nous_portals(self):
+        link = "https://portal.nousresearch.com/device?user_code=ABCD-1234"
+        self.write_status(webapp_status(state="working", nous={"link": link, "code": "ABCD-1234"}))
+        self.login()
+        page = self.page()
+        self.assertIn(f'<a href="{link}"', page)
+        self.assertIn("<code>ABCD-1234</code>", page)
+        self.write_status(webapp_status(state="working", nous={"link": "https://evil.example/x", "code": "<b>"}))
+        page = self.page()
+        self.assertNotIn("evil.example", page)
+        self.assertNotIn("<code><b></code>", page)
+
+    def test_the_webapp_forms_write_their_requests(self):
+        self.login()
+        for path, fields, want in (
+                ("/webapp", {"mode": "private"}, {"section": "webapp", "mode": "private"}),
+                ("/nous", {}, {"section": "nous"}),
+                ("/signout", {}, {"section": "signout"}),
+                ("/oidc", {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com",
+                           "client_secret": OIDC_SECRET},
+                 {"section": "oidc", "issuer": "https://accounts.google.com",
+                  "client_id": "123-abc.apps.googleusercontent.com", "client_secret": OIDC_SECRET}),
+                ("/password", {"username": "admin", "password": "correct horse battery"},
+                 {"section": "password", "username": "admin", "password": "correct horse battery"}),
+                ("/signin_remove", {"provider": "oidc"}, {"section": "signin_remove", "provider": "oidc"})):
+            resp, _ = self.post(P + path, fields)
+            self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/"), path)
+            self.assertEqual(self.queued(), want)
+            os.unlink(os.path.join(self.inbox, "request"))
+        resp, page = self.post(P + "/oidc", {"issuer": "http://accounts.google.com", "client_id": "x", "client_secret": OIDC_SECRET})
+        self.assertEqual(resp.status, 400)
+        self.assertNotIn(OIDC_SECRET, page)
+        self.assertEqual(self.inbox_files(), [])
+
+    def test_the_ssh_section_says_how_and_changes_nothing(self):
+        self.login()
+        page = self.page()
+        self.assertIn("ssh-copy-id root@" + HOST, page)
+        self.assertIn("PasswordAuthentication no", page)
+        self.assertIn("PermitRootLogin prohibit-password", page)
+        self.assertIn("sshd -t &amp;&amp; systemctl try-reload-or-restart ssh", page)
+        self.assertIn("This page still takes the server's root password", page)
 
 
 if __name__ == "__main__":
