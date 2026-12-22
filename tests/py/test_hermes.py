@@ -55,6 +55,9 @@ class Fake:
         self.fail_on = None
         # gateway_state.json as the running gateway wrote it (Hermes.gateway_state), None when absent.
         self.gateway = None
+        # webapp/sign-in-registration.json as "hermes webapp register" wrote it, None when absent.
+        self.reg = None
+        self.passwords = []
 
     def gateway_state(self):
         return json.loads(json.dumps(self.gateway)) if self.gateway is not None else None
@@ -73,7 +76,21 @@ class Fake:
             return value == "true"
         if value.isdigit():
             return int(value)
+        if value.startswith("["):
+            return json.loads(value)
         return value
+
+    def registration(self):
+        return json.loads(json.dumps(self.reg)) if self.reg is not None else None
+
+    def remove_registration(self):
+        self.calls.append(("remove_registration",))
+        self.reg = None
+
+    def set_password(self, username, password):
+        self.calls.append(("set_password", username))
+        self.passwords.append((username, password))
+        self.raw_cfg.setdefault("dashboard", {})["basic_auth"] = {"username": username, "password_hash": "$scrypt$x"}
 
     def raw(self):
         return json.loads(json.dumps(self.raw_cfg))
@@ -221,10 +238,51 @@ class Rules(unittest.TestCase):
             self.assertIsNotNone(rules.check(bad)[1], bad)
 
 
+class WebappRules(unittest.TestCase):
+    def test_the_webapp_mode_is_one_of_three(self):
+        for mode in ("public", "private", "off"):
+            self.assertEqual(rules.from_form("webapp", {"mode": mode}), ({"section": "webapp", "mode": mode}, None))
+        for mode in ("", "on", "PUBLIC", "lan"):
+            self.assertIsNotNone(rules.from_form("webapp", {"mode": mode})[1], mode)
+
+    def test_nous_and_sign_out_take_no_field(self):
+        self.assertEqual(rules.from_form("nous", {}), ({"section": "nous"}, None))
+        self.assertEqual(rules.from_form("signout", {"x": "y"}), ({"section": "signout"}, None))
+        self.assertIsNotNone(rules.check({"section": "nous", "x": "y"})[1])
+
+    def test_oidc_takes_an_https_issuer_a_client_id_and_an_optional_secret(self):
+        ok = {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com", "client_secret": ""}
+        req, err = rules.from_form("oidc", dict(ok))
+        self.assertIsNone(err)
+        self.assertEqual(req, dict(ok, section="oidc"))
+        self.assertIsNone(rules.from_form("oidc", dict(ok, issuer="https://tenant.auth0.com/"))[1])
+        for issuer in ("http://accounts.google.com", "https://localhost", "https://127.0.0.1", "javascript:alert(1)",
+                       "https://a b.example", "https://x.example/?q=1", ""):
+            self.assertEqual(rules.from_form("oidc", dict(ok, issuer=issuer))[1], rules.MESSAGES["issuer"], issuer)
+        for client_id in ("", "true", "12345", "a b", "x" * 300, "<b>"):
+            self.assertEqual(rules.from_form("oidc", dict(ok, client_id=client_id))[1], rules.MESSAGES["client_id"], client_id)
+        self.assertEqual(rules.from_form("oidc", dict(ok, client_secret="short"))[1], rules.MESSAGES["client_secret"])
+
+    def test_a_password_sign_in_needs_a_user_name_and_12_characters(self):
+        self.assertIsNone(rules.from_form("password", {"username": "admin", "password": "correct horse battery"})[1])
+        self.assertEqual(rules.from_form("password", {"username": "ad min", "password": "x" * 12})[1], rules.MESSAGES["username"])
+        self.assertEqual(rules.from_form("password", {"username": "admin", "password": "x" * 11})[1], rules.MESSAGES["password"])
+        self.assertEqual(rules.from_form("password", {"username": "admin", "password": "x" * 12 + "\n"})[1], None)
+        self.assertEqual(rules.check({"section": "password", "username": "admin", "password": "x" * 12 + "\n"})[1],
+                         rules.MESSAGES["password"])
+
+    def test_a_sign_in_to_remove_is_one_the_page_knows(self):
+        for provider in ("nous", "oidc", "password"):
+            self.assertIsNone(rules.from_form("signin_remove", {"provider": provider})[1])
+        self.assertIsNotNone(rules.from_form("signin_remove", {"provider": "basic"})[1])
+
+
 class Harden(unittest.TestCase):
     def test_harden_writes_every_lock_down_key_into_config_yaml(self):
         f = hardened()
         raw = f.raw()
+        # The Webapp off on a server whose Webapp is off (no VPS_APPS_WEBAPP), and the API server off
+        # as long as nobody turned it on.
         self.assertIs(raw["webapp"]["enabled"], False)
         self.assertIs(raw["platforms"]["api_server"]["enabled"], False)
         self.assertIs(raw["updates"]["check"], False)
@@ -247,11 +305,18 @@ class Harden(unittest.TestCase):
     def test_harden_turns_off_what_rc_hermes_setup_turned_on(self):
         f = hardened()
         f.raw_cfg["webapp"]["enabled"] = True
-        f.raw_cfg["platforms"]["api_server"]["enabled"] = True
         f.raw_cfg["unauthorized_dm_behavior"] = "pair"
         f.raw_cfg["allow_all_users"] = True
         ctl.harden(f)
         self.assertEqual(ctl.check(f, {}), [])
+
+    def test_harden_leaves_an_api_server_turned_on_over_ssh_on(self):
+        # The image writes an API_SERVER_KEY by itself, which turns the API server on: harden writes
+        # false while nothing is set, and keeps what the customer set.
+        f = hardened()
+        f.raw_cfg["platforms"]["api_server"]["enabled"] = True
+        ctl.harden(f)
+        self.assertIs(f.raw()["platforms"]["api_server"]["enabled"], True)
 
 
 class Check(unittest.TestCase):
@@ -273,17 +338,15 @@ class Check(unittest.TestCase):
         # No allow-list: Hermes answers nobody (default deny), and pairing codes are off (ignore).
         self.assertEqual(self.reasons(env={"TELEGRAM_BOT_TOKEN": TG_TOKEN}), [])
 
-    def test_the_webapp_or_the_api_server_on_stops_the_start(self):
+    def test_the_webapp_on_a_server_whose_webapp_is_off_stops_the_start(self):
         self.assertTrue(self.reasons(webapp__enabled=True))
-        self.assertTrue(self.reasons(platforms__api_server__enabled=True))
-        f = Fake()
-        self.assertTrue(any("API server" in r for r in ctl.check(f, {})))
+        self.assertTrue(self.reasons(webapp__enabled=True, environ={"VPS_APPS_WEBAPP": "off"}))
 
     def test_letting_everyone_in_stops_the_start(self):
         for env in ({"GATEWAY_ALLOW_ALL_USERS": "true"}, {"TELEGRAM_ALLOW_ALL_USERS": "1"},
                     {"DISCORD_ALLOW_ALL_USERS": "yes"}, {"TELEGRAM_ALLOWED_USERS": "12345,*"},
                     {"GATEWAY_ALLOWED_USERS": "*"}, {"SLACK_ALLOWED_USERS": " * "},
-                    {"TELEGRAM_GROUP_ALLOWED_CHATS": "*"}, {"HERMES_DASHBOARD": "1"}, {"API_SERVER_ENABLED": "true"}):
+                    {"TELEGRAM_GROUP_ALLOWED_CHATS": "*"}, {"HERMES_DASHBOARD": "1"}):
             self.assertTrue(self.reasons(env=env), env)
             self.assertTrue(self.reasons(environ=env), env)
         self.assertTrue(self.reasons(gateway__allow_all_users=True))
@@ -321,7 +384,7 @@ class Check(unittest.TestCase):
 
     def test_a_web_door_turned_on_under_any_spelling_stops_the_start(self):
         for key in ("platforms__webhook__enabled", "platforms__msgraph_webhook__enabled", "webhook__enabled",
-                    "gateway__platforms__api_server__enabled", "api_server__enabled"):
+                    "gateway__platforms__webhook__enabled"):
             self.assertTrue(self.reasons(**{key: True}), key)
 
     def test_a_platform_whose_users_upstream_lets_in_without_an_allow_list_stops_the_start(self):
@@ -428,8 +491,17 @@ class Resolved(unittest.TestCase):
         self.assertTrue(any("set it to allowlist" in r for r in reasons), reasons)
 
     def test_a_web_door_hermes_turns_on_stops_the_start(self):
-        for name in ("api_server", "webhook", "msgraph_webhook"):
+        for name in ("webhook", "msgraph_webhook"):
             self.assertTrue(self.reasons(platforms={name: {"enabled": True, "unauthorized_dm_behavior": "ignore"}}), name)
+
+    def test_the_api_server_starts_only_on_loopback_with_a_key_of_32_characters(self):
+        ok = {"enabled": True, "unauthorized_dm_behavior": "ignore", "host": "127.0.0.1", "key_len": 64}
+        self.assertEqual(self.reasons(platforms={"api_server": dict(ok)}), [])
+        self.assertEqual(self.reasons(platforms={"api_server": dict(ok, host="localhost", key_len=32)}), [])
+        for bad in (dict(ok, host="0.0.0.0"), dict(ok, host="172.30.255.2"), dict(ok, host="::"),
+                    dict(ok, key_len=31), dict(ok, key_len=0)):
+            self.assertTrue(self.reasons(platforms={"api_server": bad}), bad)
+        self.assertEqual(self.reasons(platforms={"api_server": dict(ok, host="0.0.0.0", enabled=False)}), [])
 
     def test_settings_hermes_cannot_load_stop_the_start(self):
         f = hardened()
@@ -450,6 +522,171 @@ class Resolved(unittest.TestCase):
         f.profiles = [("work", ["everyone is allowed (GATEWAY_ALLOW_ALL_USERS)"])]
         reasons = ctl.check(f, {})
         self.assertTrue(any("profile work" in r and "GATEWAY_ALLOW_ALL_USERS" in r for r in reasons), reasons)
+
+
+PUBLIC = {"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_URL": "https://h1.example.net",
+          "VPS_APPS_WEBAPP_ADDRESS": "172.30.255.2", "VPS_APPS_WEBAPP_PROXY": "172.30.255.3"}
+PRIVATE = dict(PUBLIC, VPS_APPS_WEBAPP="private")
+NOUS_REG = {"own_client": True, "client_id": "agent:abc123", "portal": "https://portal.nousresearch.com"}
+OIDC = {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com"}
+
+
+def webapp(environ, reg=None, env=None, **raw):
+    """A hardened Fake for a server whose Webapp mode is environ's, after one more harden with the
+    sign-in set up as given (raw keys separated by __, as Check.reasons)."""
+    f = Fake(env=dict(env or {}))
+    f.reg = reg
+    for key, value in raw.items():
+        node = f.raw_cfg
+        parts = key.split("__")
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = value
+    ctl.harden(f, environ)
+    return f
+
+
+class Webapp(unittest.TestCase):
+    """The Webapp (port 9120) behind the server's proxy: public with Nous Portal or the customer's own
+    OIDC provider, private (an SSH tunnel) with any sign-in, or off."""
+
+    def test_public_with_nous_or_oidc_turns_the_webapp_on_behind_the_proxy_only(self):
+        for f in (webapp(PUBLIC, reg=NOUS_REG), webapp(PUBLIC, dashboard__oauth__self_hosted=dict(OIDC)),
+                  webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": OIDC["issuer"],
+                                      "HERMES_DASHBOARD_OIDC_CLIENT_ID": OIDC["client_id"]})):
+            raw = f.raw()
+            self.assertEqual(raw["webapp"], {"enabled": True, "host": "172.30.255.2", "port": 9120,
+                                             "public_url": "https://h1.example.net"})
+            # The proxy's own address only: never a network, never a wildcard.
+            self.assertEqual(raw["dashboard"]["trusted_proxies"], ["172.30.255.3"])
+            self.assertEqual(ctl.check(f, PUBLIC), [])
+
+    def test_public_without_a_sign_in_or_with_a_password_keeps_the_webapp_off(self):
+        for f in (webapp(PUBLIC), webapp(PUBLIC, reg=dict(NOUS_REG, own_client=False)),
+                  webapp(PUBLIC, reg=dict(NOUS_REG, client_id="dashboard-client")),
+                  webapp(PUBLIC, reg=NOUS_REG, dashboard__basic_auth__username="admin"),
+                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "x" * 16}),
+                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_SESSION_TOKEN": "t" * 64}),
+                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_DRAIN_SECRET": "d" * 64}),
+                  webapp(PUBLIC, dashboard__oauth__self_hosted={"issuer": OIDC["issuer"]})):
+            self.assertIs(f.raw()["webapp"]["enabled"], False)
+            self.assertEqual(ctl.check(f, PUBLIC), [])
+
+    def test_the_guard_refuses_a_public_webapp_with_a_password_or_a_token(self):
+        for env in ({"HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "admin"}, {"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "$x"},
+                    {"HERMES_DASHBOARD_SESSION_TOKEN": "t" * 64}, {"HERMES_DASHBOARD_DRAIN_SECRET": "d" * 64}):
+            f = webapp(PUBLIC, reg=NOUS_REG)
+            # Turned on by hand, after harden: the check alone must refuse it.
+            f.env_vals.update(env)
+            reasons = ctl.check(f, PUBLIC)
+            self.assertTrue(reasons, env)
+            self.assertTrue(any("public" in r for r in reasons), reasons)
+        f = webapp(PUBLIC, reg=NOUS_REG)
+        f.raw_cfg["dashboard"]["basic_auth"] = {"username": "admin", "password_hash": "$x"}
+        self.assertTrue(ctl.check(f, PUBLIC))
+        # The same from the container's environment.
+        f = webapp(PUBLIC, reg=NOUS_REG)
+        self.assertTrue(ctl.check(f, dict(PUBLIC, HERMES_DASHBOARD_BASIC_AUTH_USERNAME="admin")))
+
+    def test_the_guard_refuses_a_public_webapp_without_a_sign_in(self):
+        f = webapp(PUBLIC)
+        f.raw_cfg["webapp"]["enabled"] = True
+        self.assertTrue(any("Nous" in r for r in ctl.check(f, PUBLIC)))
+
+    def test_the_guard_takes_only_the_exact_proxy_address(self):
+        for proxies in ([], ["172.30.255.0/29"], ["172.30.255.3", "10.0.0.1"], ["0.0.0.0/0"], ["*"],
+                        "172.30.255.3", ["172.30.255.4"], None):
+            f = webapp(PUBLIC, reg=NOUS_REG)
+            if proxies is None:
+                del f.raw_cfg["dashboard"]["trusted_proxies"]
+            else:
+                f.raw_cfg["dashboard"]["trusted_proxies"] = proxies
+            self.assertTrue(any("trusted_proxies" in r for r in ctl.check(f, PUBLIC)), proxies)
+
+    def test_the_guard_takes_only_the_webapps_own_address_port_and_url(self):
+        for key, value in (("host", "0.0.0.0"), ("host", "127.0.0.1"), ("host", "172.30.255.3"), ("port", 9119),
+                           ("port", 8642), ("public_url", "https://evil.example"), ("public_url", "http://h1.example.net"),
+                           ("public_url", "")):
+            f = webapp(PUBLIC, reg=NOUS_REG)
+            f.raw_cfg["webapp"][key] = value
+            self.assertTrue(ctl.check(f, PUBLIC), (key, value))
+        f = webapp(PUBLIC, reg=NOUS_REG)
+        f.raw_cfg["webapp"]["public_url"] = "https://h1.example.net/"
+        self.assertEqual(ctl.check(f, PUBLIC), [])
+
+    def test_public_settings_the_server_did_not_give_keep_the_webapp_off(self):
+        for environ in (dict(PUBLIC, VPS_APPS_WEBAPP_URL="http://h1.example.net"), dict(PUBLIC, VPS_APPS_WEBAPP_URL=""),
+                        dict(PUBLIC, VPS_APPS_WEBAPP_ADDRESS="0.0.0.0"), dict(PUBLIC, VPS_APPS_WEBAPP_PROXY="172.30.255.0/29"),
+                        dict(PUBLIC, VPS_APPS_WEBAPP="everyone")):
+            f = webapp(environ, reg=NOUS_REG)
+            self.assertIs(f.raw()["webapp"]["enabled"], False, environ)
+            f.raw_cfg["webapp"]["enabled"] = True
+            self.assertTrue(ctl.check(f, environ), environ)
+
+    def test_private_takes_any_sign_in_and_no_public_address_or_proxy(self):
+        for f in (webapp(PRIVATE, dashboard__basic_auth__username="admin", dashboard__basic_auth__password_hash="$x"),
+                  webapp(PRIVATE, reg=NOUS_REG), webapp(PRIVATE, dashboard__oauth__self_hosted=dict(OIDC))):
+            raw = f.raw()
+            self.assertEqual(raw["webapp"], {"enabled": True, "host": "172.30.255.2", "port": 9120, "public_url": ""})
+            self.assertEqual(raw["dashboard"]["trusted_proxies"], [])
+            self.assertEqual(ctl.check(f, PRIVATE), [])
+        self.assertIs(webapp(PRIVATE).raw()["webapp"]["enabled"], False)
+        for block, key, value in (("webapp", "public_url", "https://h1.example.net"),
+                                  ("dashboard", "trusted_proxies", ["172.30.255.3"]), ("webapp", "host", "0.0.0.0")):
+            f = webapp(PRIVATE, reg=NOUS_REG)
+            f.raw_cfg[block][key] = value
+            self.assertTrue(ctl.check(f, PRIVATE), (block, key, value))
+
+    def test_off_turns_the_webapp_off_whatever_sign_in_is_set(self):
+        for environ in ({}, {"VPS_APPS_WEBAPP": "off"}):
+            f = webapp(environ, reg=NOUS_REG, dashboard__oauth__self_hosted=dict(OIDC))
+            self.assertIs(f.raw()["webapp"]["enabled"], False)
+            self.assertEqual(ctl.check(f, environ), [])
+
+    def test_a_second_harden_writes_nothing_in_any_mode(self):
+        for environ in (PUBLIC, PRIVATE, {"VPS_APPS_WEBAPP": "off"}):
+            f = webapp(environ, reg=NOUS_REG)
+            f.calls.clear()
+            ctl.harden(f, environ)
+            self.assertEqual(f.calls, [], environ)
+
+    def test_harden_turns_the_webapp_off_before_it_moves_it_and_on_after(self):
+        f = webapp(PRIVATE, dashboard__basic_auth__username="admin")
+        f.calls.clear()
+        f.raw_cfg["dashboard"].pop("basic_auth")
+        f.reg = NOUS_REG
+        ctl.harden(f, PUBLIC)
+        sets = [c[1] for c in f.calls if c[0] == "set"]
+        self.assertEqual(sets[-1], "webapp.enabled")
+        f = webapp(PUBLIC, reg=NOUS_REG)
+        f.calls.clear()
+        f.reg = None
+        ctl.harden(f, PRIVATE)
+        sets = [c[1] for c in f.calls if c[0] == "set"]
+        self.assertEqual(sets[0], "webapp.enabled")
+        self.assertIs(f.raw()["webapp"]["enabled"], False)
+
+    def test_the_legacy_dashboard_stays_refused(self):
+        f = webapp(PUBLIC, reg=NOUS_REG)
+        self.assertTrue(ctl.check(f, dict(PUBLIC, HERMES_DASHBOARD="1")))
+
+
+class ApiServer(unittest.TestCase):
+    """The API server (8642): off unless turned on over SSH, then on loopback with a long key only."""
+
+    def reasons(self, env=None, environ=None, **raw):
+        return Check.reasons(Check(), env=env, environ=environ, **raw)
+
+    def test_a_loopback_api_server_turned_on_over_ssh_starts(self):
+        self.assertEqual(self.reasons(platforms__api_server__enabled=True), [])
+        self.assertEqual(self.reasons(platforms__api_server__enabled=True, platforms__api_server__extra__host="127.0.0.1"), [])
+        self.assertEqual(self.reasons(env={"API_SERVER_HOST": "localhost", "API_SERVER_ENABLED": "true"}), [])
+
+    def test_an_api_server_bound_beyond_loopback_stops_the_start(self):
+        for kwargs in ({"platforms__api_server__extra__host": "0.0.0.0"}, {"platforms__api_server__host": "172.30.255.2"},
+                       {"api_server__extra__host": "::"}, {"gateway__platforms__api_server__extra__host": "10.0.0.5"},
+                       {"env": {"API_SERVER_HOST": "0.0.0.0"}}, {"environ": {"API_SERVER_HOST": "0.0.0.0"}}):
+            self.assertTrue(any("API server" in r for r in self.reasons(**kwargs)), kwargs)
 
 
 class Apply(unittest.TestCase):
@@ -591,6 +828,89 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["platforms"]["telegram"]["allowed_users"], ["12345"])
         self.assertEqual(d["provider"]["name"], "other")
         self.assertEqual(d["provider"]["model"], "")
+
+
+OIDC_SECRET = "GOCSPX-" + "s" * 28
+
+
+class SignIn(unittest.TestCase):
+    """The Webapp's sign-in from the page: the customer's own OIDC provider, a password in private
+    mode only, and taking one away. Nous Portal's registration runs on the host (app.sh)."""
+
+    def oidc(self, **kw):
+        return dict({"section": "oidc", "issuer": OIDC["issuer"], "client_id": OIDC["client_id"],
+                     "client_secret": OIDC_SECRET}, **kw)
+
+    def test_oidc_goes_into_config_and_its_secret_into_hermes_env(self):
+        f = webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": "https://old.example", "HERMES_DASHBOARD_OIDC_CLIENT_ID": "old"})
+        ok, msg = ctl.apply(f, self.oidc(), PUBLIC)
+        self.assertTrue(ok, msg)
+        self.assertEqual(f.raw()["dashboard"]["oauth"]["self_hosted"], OIDC)
+        self.assertEqual(f.env_vals["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"], OIDC_SECRET)
+        # The .env's own issuer would win over config.yaml (env first): it goes.
+        self.assertNotIn("HERMES_DASHBOARD_OIDC_ISSUER", f.env_vals)
+        self.assertNotIn("HERMES_DASHBOARD_OIDC_CLIENT_ID", f.env_vals)
+        self.assertNotIn(OIDC_SECRET, msg)
+        ctl.harden(f, PUBLIC)
+        self.assertIs(f.raw()["webapp"]["enabled"], True)
+        self.assertEqual(ctl.check(f, PUBLIC), [])
+
+    def test_an_empty_oidc_secret_keeps_the_saved_one_for_the_same_client_only(self):
+        f = webapp(PUBLIC)
+        ctl.apply(f, self.oidc(), PUBLIC)
+        ok, _ = ctl.apply(f, self.oidc(client_secret=""), PUBLIC)
+        self.assertTrue(ok)
+        self.assertEqual(f.env_vals["HERMES_DASHBOARD_OIDC_CLIENT_SECRET"], OIDC_SECRET)
+        ok, _ = ctl.apply(f, self.oidc(client_id="other-client", client_secret=""), PUBLIC)
+        self.assertTrue(ok)
+        self.assertNotIn("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", f.env_vals)
+
+    def test_a_password_is_taken_in_private_mode_only(self):
+        req = {"section": "password", "username": "admin", "password": "correct horse battery"}
+        for environ in (PUBLIC, {"VPS_APPS_WEBAPP": "off"}, {}):
+            f = webapp(environ)
+            ok, msg = ctl.apply(f, dict(req), environ)
+            self.assertFalse(ok, environ)
+            self.assertIn("private", msg)
+            self.assertEqual(f.passwords, [])
+        f = webapp(PRIVATE)
+        ok, msg = ctl.apply(f, dict(req), PRIVATE)
+        self.assertTrue(ok, msg)
+        self.assertEqual(f.passwords, [("admin", "correct horse battery")])
+        self.assertNotIn("correct horse", msg)
+        ctl.harden(f, PRIVATE)
+        self.assertIs(f.raw()["webapp"]["enabled"], True)
+
+    def test_removing_a_sign_in_takes_away_every_spelling_of_it(self):
+        f = webapp(PRIVATE, reg=NOUS_REG, dashboard__oauth__client_id="agent:x",
+                   dashboard__basic_auth={"username": "admin", "password_hash": "$x", "secret": "s"},
+                   dashboard__oauth__self_hosted=dict(OIDC, client_secret="c"),
+                   env={"HERMES_DASHBOARD_OAUTH_CLIENT_ID": "agent:y", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "p" * 12,
+                        "HERMES_DASHBOARD_OIDC_CLIENT_SECRET": OIDC_SECRET, "HERMES_DASHBOARD_OIDC_ISSUER": OIDC["issuer"]})
+        for provider in ("nous", "oidc", "password"):
+            ok, msg = ctl.apply(f, {"section": "signin_remove", "provider": provider}, PRIVATE)
+            self.assertTrue(ok, msg)
+        self.assertIsNone(f.reg)
+        self.assertEqual(ctl.signins(f, f.env()), set())
+        self.assertEqual([k for k in f.env_vals if k.startswith("HERMES_DASHBOARD")], [])
+        ctl.harden(f, PRIVATE)
+        self.assertIs(f.raw()["webapp"]["enabled"], False)
+
+    def test_the_host_sections_are_not_hermesctls(self):
+        for req in ({"section": "webapp", "mode": "public"}, {"section": "nous"}, {"section": "signout"}):
+            ok, _ = ctl.apply(webapp(PUBLIC), req, PUBLIC)
+            self.assertFalse(ok, req)
+
+    def test_describe_says_the_mode_and_the_sign_in_never_a_secret(self):
+        f = webapp(PUBLIC, reg=NOUS_REG, dashboard__oauth__self_hosted=dict(OIDC),
+                   env={"HERMES_DASHBOARD_OIDC_CLIENT_SECRET": OIDC_SECRET})
+        d = ctl.describe(f, PUBLIC)
+        self.assertEqual(d["webapp"], {"mode": "public", "enabled": True, "signin": ["nous", "oidc"],
+                                       "oidc_issuer": OIDC["issuer"], "oidc_client_id": OIDC["client_id"]})
+        self.assertNotIn(OIDC_SECRET, json.dumps(d))
+        f = webapp({}, dashboard__oauth__self_hosted={"issuer": "javascript:alert(1)", "client_id": "<b>"})
+        self.assertEqual(ctl.describe(f, {})["webapp"], {"mode": "off", "enabled": False, "signin": ["oidc"],
+                                                         "oidc_issuer": "", "oidc_client_id": ""})
 
 
 def gateway(start="1797904000.5", **platforms):

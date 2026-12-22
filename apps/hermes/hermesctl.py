@@ -12,12 +12,15 @@ Commands:
                    user hermes, then hands PID 1 to Hermes's own entrypoint with <args...> (exec).
                    When the check fails, Hermes never starts: the reasons go to the log and to
                    GUARD_FILE, it waits REFUSED_WAIT seconds, and the container exits 78 for Docker
-                   to try again. So the agent cannot run with a web UI, an API server, or a door
-                   for users nobody allowed, whatever was changed over SSH. GUARD_FILE, on a tmpfs
+                   to try again. So the agent cannot run with its Webapp open to anyone but the
+                   way this server serves it (webapp_reasons), an API server beyond loopback, or a
+                   door for users nobody allowed, whatever was changed over SSH. GUARD_FILE, on a tmpfs
                    that starts empty with every start of the container and that only root can write,
                    says "checking", "passed" or "refused" and the reasons: rc restart, rc status and
                    the root unit read it (app.sh, hermes_guard_state).
-  harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ.
+  harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ, the
+                   API server's off switch while nothing is set, and the Webapp's settings for the
+                   server's mode (webapp_target).
   check            Exits 0 when the settings are safe to run, else 1 with the reasons on stderr. Two
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
                    (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
@@ -71,14 +74,7 @@ STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 # the value (hermes_cli.config, v1.0.8).
 CUSTOM_KEY_ENV = "HERMES_MODEL_API_KEY"
 
-# The settings that keep the agent off the internet and stable, with the value each must have.
-#   webapp.enabled            the web app on port 9120, whose password login upstream says is not for
-#                             the public internet (website/docs/user-guide/features/webapp-auth.md)
-#   platforms.api_server.enabled
-#                             the OpenAI-compatible API server. The image turns it on by itself
-#                             (docker/stage2-hook.sh writes an API_SERVER_KEY, and a key of 16
-#                             characters enables it: gateway/config_env.py), on 127.0.0.1:8642 in the
-#                             container. Only an explicit false in config.yaml keeps it off.
+# The settings that keep the agent stable and its doors closed, with the value each must have.
 #   updates.check             Hermes looking for updates: rc update updates the image instead
 #   plugins.auto_update_check_hours, plugins.auto_apply
 #                             plugins updating themselves from the internet
@@ -92,8 +88,6 @@ CUSTOM_KEY_ENV = "HERMES_MODEL_API_KEY"
 #                             bridge_core_env_settings), so both are written.
 #   unauthorized_dm_behavior  "ignore": a stranger's message gets no answer, not even a pairing code
 LOCKDOWN = (
-    ("webapp.enabled", False),
-    ("platforms.api_server.enabled", False),
     ("updates.check", False),
     ("plugins.auto_update_check_hours", 0),
     ("plugins.auto_apply", False),
@@ -110,15 +104,59 @@ ALLOW_BOTS = re.compile(r"[A-Z0-9_]*_ALLOW_BOTS")
 DM_POLICY = re.compile(r"[A-Z0-9_]*_DM_POLICY")
 GROUP_POLICY = re.compile(r"[A-Z0-9_]*_GROUP_POLICY")
 DM_BEHAVIOR = re.compile(r"[A-Z0-9_]*UNAUTHORIZED_DM_BEHAVIOR")
-WEB_SERVICE = re.compile(r"HERMES_DASHBOARD|[A-Z0-9_]*(?:API_SERVER|WEBHOOK)_ENABLED")
+# HERMES_DASHBOARD starts the image's own dashboard (port 9119) beside the gateway; the webhook
+# platforms take requests authorized without an allow-list.
+WEB_SERVICE = re.compile(r"HERMES_DASHBOARD|[A-Z0-9_]*WEBHOOK_ENABLED")
 SHOWN_ID = re.compile(r"[A-Za-z0-9]{1,32}")
 # The platforms Hermes knows (gateway/config.py, Platform, v1.0.8): each may also have a block of its
 # own at the top of config.yaml.
 HERMES_PLATFORMS = ("local", "telegram", "discord", "whatsapp", "whatsapp_cloud", "slack", "signal", "mattermost",
                     "matrix", "email", "sms", "api_server", "webhook", "msgraph_webhook", "bluebubbles", "relay")
-# The platforms that take requests over HTTP: none may be on. Nothing of the container is published,
-# and a webhook platform's requests are authorized without an allow-list (gateway/authz_mixin.py).
-WEB_DOORS = ("api_server", "webhook", "msgraph_webhook")
+# The platforms that take requests over HTTP and may not be on: a webhook platform's requests are
+# authorized without an allow-list (gateway/authz_mixin.py). The API server (api_server) may be, on
+# loopback with a key of API_KEY_MIN characters (api_server_reasons).
+WEB_DOORS = ("webhook", "msgraph_webhook")
+# The API server (8642): the image turns it on by itself (docker/stage2-hook.sh writes a random
+# API_SERVER_KEY of 64 hex characters, and a usable key enables it: gateway/config_env.py), on
+# 127.0.0.1 in the container, where nothing outside the container reaches it. harden writes
+# platforms.api_server.enabled: false while nothing is set; a customer who turns it on over SSH keeps
+# it on loopback (extra.host or API_SERVER_HOST), with a key of at least this many characters.
+API_KEY_MIN = 32
+LOOPBACK = re.compile(r"127(?:\.[0-9]{1,3}){3}|localhost|::1|\[::1\]")
+
+# The Webapp (gateway/webapp_listener.py, v1.0.8): served by the gateway on webapp.host:webapp.port
+# from config.yaml. This server serves it one of three ways, which compose.yml gives the container
+# (app.sh, HERMES_WEBAPP):
+#   public   at https://<server> (VPS_APPS_WEBAPP_URL) through the server's proxy, which alone
+#            reaches it, on a network of their own (VPS_APPS_WEBAPP_ADDRESS, the proxy at
+#            VPS_APPS_WEBAPP_PROXY, the only trusted proxy). Signing in is through Nous Portal or the
+#            customer's own OIDC provider only: upstream says its password sign-in is not for the
+#            public internet (website/docs/user-guide/features/webapp-auth.md), and a bearer token
+#            (HERMES_DASHBOARD_SESSION_TOKEN, HERMES_DASHBOARD_DRAIN_SECRET) is no sign-in for people.
+#   private  on the same address, without the proxy (an SSH tunnel to it), with any sign-in.
+#   off      not served.
+WEBAPP_PORT = 9120
+WEBAPP_MODES = ("public", "private", "off")
+# A specific IPv4 address (not 0.0.0.0, not loopback: webapp_mode).
+IPV4 = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
+HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}")
+# The sign-in registration "hermes webapp register" writes (hermes_cli/webapp_access.py).
+REGISTRATION = os.path.join("webapp", "sign-in-registration.json")
+# Each way to sign in: the .env name and the config.yaml key upstream reads it from (the .env wins
+# when not empty: plugins/dashboard_auth/_shared.py, resolve_env_or_cfg).
+NOUS_SETTINGS = (("HERMES_DASHBOARD_OAUTH_CLIENT_ID", "dashboard.oauth.client_id"),)
+OIDC_SETTINGS = (("HERMES_DASHBOARD_OIDC_ISSUER", "dashboard.oauth.self_hosted.issuer"),
+                 ("HERMES_DASHBOARD_OIDC_CLIENT_ID", "dashboard.oauth.self_hosted.client_id"),
+                 ("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "dashboard.oauth.self_hosted.client_secret"),
+                 ("HERMES_DASHBOARD_OIDC_SCOPES", "dashboard.oauth.self_hosted.scopes"))
+PASSWORD_SETTINGS = (("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "dashboard.basic_auth.username"),
+                     ("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "dashboard.basic_auth.password_hash"),
+                     ("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "dashboard.basic_auth.password"),
+                     ("HERMES_DASHBOARD_BASIC_AUTH_SECRET", "dashboard.basic_auth.secret"),
+                     ("HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", "dashboard.basic_auth.session_ttl_seconds"))
+TOKEN_ENV = ("HERMES_DASHBOARD_SESSION_TOKEN", "HERMES_DASHBOARD_DRAIN_SECRET")
+# Hermes's own command line, which sets the password sign-in (hermes webapp password).
+HERMES_BIN = "/opt/hermes/bin/hermes"
 # The platforms whose users are authorized upstream, so Hermes checks no allow-list for them
 # (authorization_is_upstream: the relay, gateway/relay/adapter.py, and A2A, plugins/platforms/a2a).
 UPSTREAM_AUTHZ = ("relay", "a2a")
@@ -185,7 +223,13 @@ class Hermes:
             # A plugin platform registered trusted_inbound skips allow-lists and pairing; upstream asks
             # its registry entry the same way (gateway/authz_mixin.py, _registry_entry).
             entry["trusted_inbound"] = getattr(_registry_entry(platform), "trusted_inbound", False) is True
-            platforms[str(getattr(platform, "value", platform))] = entry
+            name = str(getattr(platform, "value", platform))
+            if name == "api_server":
+                # Where it listens and how long its key is, as gateway/platforms/api_server.py reads
+                # them (extra first, then the environment); never the key itself.
+                entry["host"] = str(extra.get("host") or os.environ.get("API_SERVER_HOST") or "127.0.0.1")
+                entry["key_len"] = len(str(extra.get("key") or os.environ.get("API_SERVER_KEY") or "").strip())
+            platforms[name] = entry
         from gateway.relay import relay_url
 
         return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms,
@@ -225,6 +269,24 @@ class Hermes:
         except (OSError, ValueError):
             return None
 
+    def registration(self):
+        """The Webapp's sign-in registration as "hermes webapp register" wrote it, None without one."""
+        try:
+            with open(os.path.join(HERMES_HOME, REGISTRATION), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def remove_registration(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(HERMES_HOME, REGISTRATION))
+
+    def set_password(self, username, password):
+        """The password sign-in set through Hermes's own command (it stores a hash), the password on
+        its stdin, never on a command line. Raises when the command fails."""
+        subprocess.run([HERMES_BIN, "webapp", "password", "--username", username, "--password-stdin"],
+                       input=password + "\n", text=True, capture_output=True, check=True)
+
 
 def backend():
     return Hermes()
@@ -252,13 +314,101 @@ def quiet(fn, *args):
         return fn(*args)
 
 
-def harden(b):
-    """Each LOCKDOWN key written into config.yaml unless config.yaml already has that value."""
+def same(current, value):
+    return type(current) is type(value) and current == value
+
+
+def harden(b, environ=None):
+    """Each LOCKDOWN key written into config.yaml unless config.yaml already has that value; the API
+    server's off switch while config.yaml has none; then the Webapp's settings for the server's mode
+    (webapp_target): turned off before it moves, turned on only after every other key is written."""
+    environ = environ or {}
     raw = b.raw()
     for key, value in LOCKDOWN:
-        current = get(raw, key)
-        if type(current) is not type(value) or current != value:
+        if not same(get(raw, key), value):
             quiet(b.set, key, text(value))
+    if get(raw, "platforms.api_server.enabled") is None:
+        quiet(b.set, "platforms.api_server.enabled", "false")
+    target = webapp_target(environ, signins(b, merged_env(b, environ)))
+    raw = b.raw()
+    enabled = target.pop("webapp.enabled")
+    changes = [(k, v) for k, v in target.items() if not same(get(raw, k), v)]
+    on = same(get(raw, "webapp.enabled"), True)
+    if on and (changes or not enabled) or not enabled and get(raw, "webapp.enabled") is not False:
+        quiet(b.set, "webapp.enabled", "false")
+        on = False
+    for key, value in changes:
+        quiet(b.set, key, json.dumps(value) if isinstance(value, list) else text(value))
+    if enabled and not on:
+        quiet(b.set, "webapp.enabled", "true")
+
+
+def merged_env(b, environ):
+    """The environment Hermes runs with: the container's, then its .env over it (override=True)."""
+    env = {k: v for k, v in environ.items() if isinstance(v, str)}
+    env.update({k: v for k, v in b.env().items() if isinstance(v, str)})
+    return env
+
+
+def setting(env, name, cfg):
+    """A sign-in setting as upstream reads it: the environment when not empty, else config.yaml."""
+    value = env.get(name, "")
+    return value.strip() if isinstance(value, str) and value.strip() else str(cfg if cfg is not None else "").strip()
+
+
+def signins(b, env):
+    """The ways to sign in to the Webapp the settings register: nous (the registration "hermes webapp
+    register" wrote, or a Nous client id), oidc (an issuer and a client id), password (any part of
+    the password sign-in) and token (a bearer token for scripts)."""
+    merged = b.merged()
+    found = set()
+    reg = b.registration()
+    if (isinstance(reg, dict) and reg.get("own_client") is True and isinstance(reg.get("client_id"), str)
+            and reg["client_id"].startswith("agent:") and isinstance(reg.get("portal"), str) and reg["portal"]):
+        found.add("nous")
+    if any(setting(env, name, get(merged, key)) for name, key in NOUS_SETTINGS):
+        found.add("nous")
+    if all(setting(env, name, get(merged, key)) for name, key in OIDC_SETTINGS[:2]):
+        found.add("oidc")
+    if any(setting(env, name, get(merged, key)) for name, key in PASSWORD_SETTINGS[:4]):
+        found.add("password")
+    if any(str(env.get(name, "")).strip() for name in TOKEN_ENV):
+        found.add("token")
+    return found
+
+
+def webapp_mode(environ):
+    """The server's Webapp mode, (mode, address, proxy, url); mode is "invalid" when the server gave
+    one this file does not know, or a public mode without a valid address, proxy or https URL."""
+    mode = environ.get("VPS_APPS_WEBAPP", "off") or "off"
+    address = environ.get("VPS_APPS_WEBAPP_ADDRESS", "")
+    proxy = environ.get("VPS_APPS_WEBAPP_PROXY", "")
+    url = environ.get("VPS_APPS_WEBAPP_URL", "")
+    def specific(ip):
+        return bool(IPV4.fullmatch(ip)) and ip != "0.0.0.0" and not ip.startswith("127.")
+
+    if mode not in WEBAPP_MODES:
+        return "invalid", address, proxy, url
+    if mode in ("public", "private") and not specific(address):
+        return "invalid", address, proxy, url
+    if mode == "public" and (not specific(proxy) or proxy == address or not HTTPS_URL.fullmatch(url)):
+        return "invalid", address, proxy, url
+    return mode, address, proxy, url
+
+
+def webapp_target(environ, found):
+    """The Webapp's settings for the server's mode, with webapp.enabled: on in public mode only with
+    Nous Portal or OIDC and neither a password nor a token, on in private mode with any sign-in, off
+    otherwise. Off alone for an off (or invalid) mode: the rest is left as it is."""
+    mode, address, proxy, url = webapp_mode(environ)
+    if mode == "public":
+        return {"webapp.host": address, "webapp.port": WEBAPP_PORT, "webapp.public_url": url,
+                "dashboard.trusted_proxies": [proxy],
+                "webapp.enabled": bool(found & {"nous", "oidc"}) and not found & {"password", "token"}}
+    if mode == "private":
+        return {"webapp.host": address, "webapp.port": WEBAPP_PORT, "webapp.public_url": "",
+                "dashboard.trusted_proxies": [], "webapp.enabled": bool(found & {"nous", "oidc", "password"})}
+    return {"webapp.enabled": False}
 
 
 def truthy(value):
@@ -333,10 +483,6 @@ def platform_blocks(raw):
 def raw_reasons(raw, merged):
     """config.yaml as written, under every spelling Hermes reads."""
     reasons = []
-    if get(raw, "platforms.api_server.enabled") is not False:
-        reasons.append("the API server is not turned off (platforms.api_server.enabled: false in config.yaml)")
-    if truthy(get(merged, "webapp.enabled")):
-        reasons.append("the web app is turned on (webapp.enabled)")
     for key in ("allow_all_users", "gateway.allow_all_users"):
         if truthy(get(merged, key)):
             reasons.append(f"everyone is allowed ({key})")
@@ -347,6 +493,8 @@ def raw_reasons(raw, merged):
     for where, name, conf in platform_blocks(raw):
         if name in WEB_DOORS and truthy(conf.get("enabled")):
             reasons.append(f"a web service is turned on ({where}.enabled)")
+        if name == "api_server" and conf.get("host") is not None and not LOOPBACK.fullmatch(str(conf.get("host")).strip()):
+            reasons.append(f"the API server would listen beyond loopback ({where}.host); remove it, or set it to 127.0.0.1")
         if name in UPSTREAM_AUTHZ and truthy(conf.get("enabled")):
             reasons.append(f"{name} is turned on ({where}.enabled): its users are let in without an allow-list")
         reasons += block_reasons(where, conf)
@@ -374,6 +522,8 @@ def env_reasons(env, where=""):
             reasons.append(f"{key} turns on a web service{where}")
         elif key == "GATEWAY_RELAY_URL" and value.strip():
             reasons.append(f"the gateway relay is set (GATEWAY_RELAY_URL{where}): its users are let in without an allow-list")
+        elif key == "API_SERVER_HOST" and value.strip() and not LOOPBACK.fullmatch(value.strip()):
+            reasons.append(f"the API server would listen beyond loopback (API_SERVER_HOST{where}); remove it, or set it to 127.0.0.1")
     return reasons
 
 
@@ -408,6 +558,9 @@ def resolved_reasons(resolved):
         if name in WEB_DOORS:
             reasons.append(f"a web service is turned on ({name}{where})")
             continue
+        if name == "api_server":
+            reasons += api_server_reasons(conf, where)
+            continue
         if name in UPSTREAM_AUTHZ or conf.get("trusted_inbound"):
             reasons.append(f"{name} is turned on{where}, and its users are let in without an allow-list; turn {name} off")
             continue
@@ -424,14 +577,66 @@ def resolved_reasons(resolved):
     return reasons
 
 
+def api_server_reasons(conf, where):
+    """The API server turned on: on loopback in the container, with a key of API_KEY_MIN characters."""
+    reasons = []
+    if not LOOPBACK.fullmatch(str(conf.get("host", "127.0.0.1")).strip()):
+        reasons.append(f"the API server would listen beyond loopback (api_server{where}); set its host to 127.0.0.1 "
+                       "(platforms.api_server.extra.host or API_SERVER_HOST)")
+    if not isinstance(conf.get("key_len"), int) or conf["key_len"] < API_KEY_MIN:
+        reasons.append(f"the API server's key is shorter than {API_KEY_MIN} characters (API_SERVER_KEY{where}); "
+                       "set one with openssl rand -hex 32")
+    return reasons
+
+
+def webapp_reasons(merged, env, environ, found):
+    """The Webapp turned on, as this server serves it (webapp_mode): its own address and port, in
+    public mode its public URL, the proxy as its only trusted proxy and Nous Portal or OIDC alone to
+    sign in; in private mode no public URL and no trusted proxy."""
+    if not truthy(get(merged, "webapp.enabled")):
+        return []
+    mode, address, proxy, url = webapp_mode(environ)
+    if mode in ("off", "invalid"):
+        return ["the Webapp is turned on (webapp.enabled), and this server serves it neither public nor private; "
+                "turn it on from the server page or with rc hermes webapp public, or set webapp.enabled to false"]
+    reasons = []
+    if str(get(merged, "webapp.host") or "").strip() != address:
+        reasons.append(f"the Webapp listens on another address than its network's (webapp.host must be {address})")
+    if str(get(merged, "webapp.port")).strip() != str(WEBAPP_PORT):
+        reasons.append(f"the Webapp listens on another port (webapp.port must be {WEBAPP_PORT})")
+    public_url = str(get(merged, "webapp.public_url") or "").strip().rstrip("/")
+    proxies = get(merged, "dashboard.trusted_proxies")
+    if mode == "public":
+        if public_url != url:
+            reasons.append(f"the Webapp's public address is not this server's (webapp.public_url must be {url})")
+        if proxies != [proxy]:
+            reasons.append(f"the Webapp trusts other proxies than this server's (dashboard.trusted_proxies must be [{proxy}])")
+        if not found & {"nous", "oidc"}:
+            reasons.append("the Webapp is on the public address without a sign-in through Nous Portal or your own "
+                           "OIDC provider; set one up on the server page")
+        if "password" in found:
+            reasons.append("a password sign-in is set (dashboard.basic_auth or HERMES_DASHBOARD_BASIC_AUTH_*), and the "
+                           "public address takes only Nous Portal or your own OIDC provider; remove it, or use the "
+                           "Webapp in private mode")
+        if "token" in found:
+            reasons.append("a token sign-in is set (HERMES_DASHBOARD_SESSION_TOKEN or HERMES_DASHBOARD_DRAIN_SECRET), and "
+                           "the public address takes only Nous Portal or your own OIDC provider; remove it")
+    else:
+        if public_url:
+            reasons.append("the Webapp has a public address in private mode (webapp.public_url must be empty)")
+        if proxies not in (None, []):
+            reasons.append("the Webapp trusts a proxy in private mode (dashboard.trusted_proxies must be empty)")
+    return reasons
+
+
 def check(b, environ):
     """The reasons the agent must not start, [] when there is none. environ is the container's
     environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
     written are checked first, then as Hermes's own loader resolves them, then every profile."""
-    env = {k: v for k, v in environ.items() if isinstance(v, str)}
-    env.update({k: v for k, v in b.env().items() if isinstance(v, str)})
+    env = merged_env(b, environ)
     try:
         reasons = raw_reasons(b.raw(), b.merged())
+        reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a file Hermes would run on defaults
         reasons = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
     reasons += env_reasons(env)
@@ -462,23 +667,70 @@ def page_provider(hermes_name):
     return None
 
 
-def apply(b, req):
+def apply(b, req, environ=None):
     """(True, message) once the request is applied, else (False, message). The request is checked
-    with rules.check first; a refused one changes nothing. When Hermes's own code fails between two
+    with rules.check first; a refused one changes nothing, and so does one of the sections the root
+    unit runs itself (rules.HOST_SECTIONS). environ is the container's (the Webapp's mode). When Hermes's own code fails between two
     writes (it may exit on a value it refuses), the message says the settings may be partly applied.
     The message never holds a secret."""
     req, err = rules.check(req)
     if err:
         return False, err
+    if req["section"] in rules.HOST_SECTIONS:
+        return False, rules.MESSAGES["request"]
     try:
-        return apply_checked(b, req)
+        return apply_checked(b, req, environ or {})
     except (Exception, SystemExit):  # noqa: BLE001 - whatever stopped it, say what it means
         return False, rules.MESSAGES["partial"]
 
 
-def apply_checked(b, req):
+def unset_present(b, env, pairs):
+    """Each (.env name, config.yaml key) of pairs taken away where it is set."""
+    raw = b.raw()
+    for name, key in pairs:
+        if name in env:
+            quiet(b.unset, name)
+        if get(raw, key) is not None:
+            quiet(b.unset, key)
+
+
+def apply_signin(b, req, env, environ):
+    section = req["section"]
+    if section == "oidc":
+        saved = setting(env, OIDC_SETTINGS[1][0], get(b.merged(), OIDC_SETTINGS[1][1]))
+        keep_secret = not req["client_secret"] and saved == req["client_id"]
+        secret = env.get("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "") or str(get(b.raw(), OIDC_SETTINGS[2][1]) or "")
+        # The .env's own spelling wins over config.yaml upstream, so it goes first; the secret is kept
+        # in the .env only.
+        unset_present(b, env, OIDC_SETTINGS)
+        quiet(b.set, OIDC_SETTINGS[0][1], req["issuer"])
+        quiet(b.set, OIDC_SETTINGS[1][1], req["client_id"])
+        secret = req["client_secret"] or (secret if keep_secret else "")
+        if secret:
+            quiet(b.set, "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", secret)
+        return True, "Sign-in through your OIDC provider is set up."
+    if section == "password":
+        if environ.get("VPS_APPS_WEBAPP") != "private":
+            return False, "A password sign-in works only in private mode, through an SSH tunnel: switch the Webapp to private first."
+        b.set_password(req["username"], req["password"])
+        return True, f"The password sign-in for {req['username']} is set."
+    provider = req["provider"]
+    if provider == "nous":
+        b.remove_registration()
+        unset_present(b, env, NOUS_SETTINGS)
+        return True, "Sign-in through Nous Portal is taken away."
+    if provider == "oidc":
+        unset_present(b, env, OIDC_SETTINGS)
+        return True, "Sign-in through your OIDC provider is taken away."
+    unset_present(b, env, PASSWORD_SETTINGS)
+    return True, "The password sign-in is taken away."
+
+
+def apply_checked(b, req, environ=None):
     env = b.env()
     section = req["section"]
+    if section in ("oidc", "password", "signin_remove"):
+        return apply_signin(b, req, env, environ or {})
     if section == "provider":
         name = req["provider"]
         spec = rules.PROVIDERS[name]
@@ -528,10 +780,12 @@ def apply_checked(b, req):
     return True, f"{rules.PLATFORM_LABELS[platform]} is turned off."
 
 
-def describe(b):
+def describe(b, environ=None):
     """The settings the page shows: the provider, the model, the custom address, which secrets are
-    set (never their value) and each allow-list. Values that are not of the expected shape are
-    left out, so the page has nothing to escape that Hermes did not write."""
+    set (never their value), each allow-list, and the Webapp: its mode, whether it is on, the ways to
+    sign in and the OIDC issuer and client id. Values that are not of the expected shape are left
+    out, so the page has nothing to escape that Hermes did not write."""
+    environ = environ or {}
     env, merged = b.env(), b.merged()
     name = page_provider(get(merged, "model.provider"))
     model = get(merged, "model.default")
@@ -555,6 +809,13 @@ def describe(b):
     gateway = b.gateway_state()
     out["connections"] = {p: connection(gateway, p) for p, e in out["platforms"].items()
                           if e.get("token_set") or e.get("bot_token_set")}
+    full = merged_env(b, environ)
+    issuer = setting(full, OIDC_SETTINGS[0][0], get(merged, OIDC_SETTINGS[0][1]))
+    client_id = setting(full, OIDC_SETTINGS[1][0], get(merged, OIDC_SETTINGS[1][1]))
+    out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": truthy(get(merged, "webapp.enabled")),
+                     "signin": sorted(signins(b, full)),
+                     "oidc_issuer": issuer if len(issuer) <= 300 and rules.ISSUER.fullmatch(issuer) else "",
+                     "oidc_client_id": client_id if rules.CLIENT_ID.fullmatch(client_id) else ""}
     return out
 
 
@@ -647,7 +908,7 @@ def main(argv):
     if cmd == "start":
         return start(argv[1:])
     if cmd == "harden":
-        quiet(harden, backend())
+        quiet(harden, backend(), dict(os.environ))
         return 0
     if cmd == "check":
         reasons = quiet(check, backend(), dict(os.environ))
@@ -663,12 +924,12 @@ def main(argv):
         if not isinstance(req, dict):
             print(f"hermesctl: {rules.MESSAGES['request']}")
             return 2
-        ok, msg = quiet(apply, backend(), req)
+        ok, msg = quiet(apply, backend(), req, dict(os.environ))
         # The one line the root unit shows on the page (app.sh, hermes_message).
         print(f"hermesctl: {msg}")
         return 0 if ok else 1
     if cmd == "describe":
-        settings = quiet(describe, backend())
+        settings = quiet(describe, backend(), dict(os.environ))
         print(json.dumps(settings, sort_keys=True))
         return 0
     print("usage: hermesctl.py start <args...> | harden | check | apply | describe", file=sys.stderr)

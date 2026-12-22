@@ -1359,6 +1359,30 @@ py_class() {
   py_class test_hermes.Check
 }
 
+@test "rules.py: the Webapp's mode and sign-in, as the page and the agent's container both accept them" {
+  py_class test_hermes.WebappRules
+}
+
+@test "hermesctl.py: the settings as Hermes's own loader resolves them, every platform and profile" {
+  py_class test_hermes.Resolved
+}
+
+@test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {
+  py_class test_hermes.Webapp
+}
+
+@test "hermesctl.py: the API server on loopback with a key of 32 characters only" {
+  py_class test_hermes.ApiServer
+}
+
+@test "hermesctl.py: the Webapp's sign-in set and taken away, a password in private mode only" {
+  py_class test_hermes.SignIn
+}
+
+@test "hermesctl.py: whether the running gateway connected each chat platform" {
+  py_class test_hermes.Connections
+}
+
 @test "hermesctl.py: a request applied through Hermes's own code, nothing of a refused one, no secret printed" {
   py_class test_hermes.Apply
 }
@@ -1381,4 +1405,14 @@ py_class() {
 
 @test "page.py: the requests it writes, CSRF, one at a time" {
   py_class test_hermes_page.TheRequests
+}
+
+@test "every Python test class of the app (each with a test of its own) runs here" {
+  local f cls missing=""
+  for f in test_hermes test_hermes_page; do
+    while IFS= read -r cls; do
+      grep -q "py_class $f\\.$cls\$" "$BATS_TEST_FILENAME" || missing+=" $f.$cls"
+    done < <(awk '/^class /{c=$2; sub(/[(:].*/, "", c)} /^    def test_/{print c}' "$ROOT_DIR/tests/py/$f.py" | uniq)
+  done
+  [ -z "$missing" ] || { echo "not run:$missing"; return 1; }
 }

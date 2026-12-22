@@ -11,6 +11,12 @@ A request is one JSON object with a "section" and the fields of that section, no
   discord    token, allowed_users                 the Discord bot and who may talk to it
   slack      bot_token, app_token, allowed_users  the Slack app (Socket Mode) and who may use it
   remove     platform                             one chat platform turned off again
+  webapp     mode                                 the Webapp public, private or off (the root unit)
+  nous       (none)                               sign-in through Nous Portal registered (the root unit)
+  signout    (none)                               every browser signed out of the Webapp (the root unit)
+  oidc       issuer, client_id, client_secret     sign-in through the customer's own OIDC provider
+  password   username, password                   a password sign-in, for private mode only
+  signin_remove  provider                         one way to sign in taken away (nous, oidc, password)
 An empty secret means "keep the one that is set" (the page never shows a secret back). A chat
 platform always comes with at least one allowed user: the agent answers nobody else.
 """
@@ -69,13 +75,34 @@ SLACK_APP = re.compile(r"xapp-[A-Za-z0-9-]{20,250}")
 SLACK_USER = re.compile(r"[UW][A-Z0-9]{8,12}")
 USER_RULES = {"telegram": TELEGRAM_USER, "discord": DISCORD_USER, "slack": SLACK_USER}
 
+# The Webapp's modes (app.sh, HERMES_WEBAPP): public at the server's HTTPS name behind its proxy,
+# private (no route from the proxy: an SSH tunnel), or off.
+WEBAPP_MODES = ("public", "private", "off")
+# The ways to sign in to the Webapp the page sets up and takes away.
+SIGNINS = ("nous", "oidc", "password")
+# An OIDC issuer: https only, a name (not this machine), an optional port and path, no query.
+ISSUER = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/-]*)?")
+LOCAL_HOST = re.compile(r"(?i:localhost)|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0")
+CLIENT_ID = re.compile(r"[A-Za-z0-9._:@/+=-]{1,256}")
+USERNAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
+# A password for the Webapp's password sign-in: printable ASCII, spaces too, 12 to 128 characters.
+PASSWORD = re.compile(r"[\x20-\x7e]{12,128}")
+
 FIELDS = {
     "provider": ("provider", "model", "base_url", "api_key"),
     "telegram": ("token", "allowed_users"),
     "discord": ("token", "allowed_users"),
     "slack": ("bot_token", "app_token", "allowed_users"),
     "remove": ("platform",),
+    "webapp": ("mode",),
+    "nous": (),
+    "signout": (),
+    "oidc": ("issuer", "client_id", "client_secret"),
+    "password": ("username", "password"),
+    "signin_remove": ("provider",),
 }
+# The sections the root unit runs itself (app.sh); hermesctl.py applies every other one.
+HOST_SECTIONS = ("webapp", "nous", "signout")
 
 MESSAGES = {
     "provider": "Choose an AI provider.",
@@ -93,6 +120,13 @@ MESSAGES = {
     "slack_users": "Enter your Slack member id, like U012AB3CD4E. Separate more than one with commas.",
     "too_many_users": f"The page takes at most {MAX_USERS} users. Add more over SSH with rc hermes setup.",
     "platform": "Choose a chat platform.",
+    "mode": "Choose public, private or off.",
+    "issuer": "Enter your provider's issuer, an https:// address like https://accounts.google.com.",
+    "client_id": "Enter the client ID your provider gave you for this app.",
+    "client_secret": "This is not a client secret: paste the one your provider gave you, or leave it empty.",
+    "username": "Enter a user name: letters, digits, dots, dashes or underscores, at most 32.",
+    "password": "Enter a password of 12 to 128 characters.",
+    "signin": "Choose a way to sign in.",
     "request": "The request is not valid.",
     "partial": "The settings could not all be saved, so they may be partly applied. Send the form again.",
 }
@@ -181,6 +215,26 @@ def check(req):
     elif section == "remove":
         if req["platform"] not in PLATFORMS:
             return None, MESSAGES["platform"]
+    elif section == "webapp":
+        if req["mode"] not in WEBAPP_MODES:
+            return None, MESSAGES["mode"]
+    elif section == "oidc":
+        issuer = req["issuer"]
+        host = re.match(r"https://([^/:]+)", issuer)
+        if len(issuer) > 300 or not ISSUER.fullmatch(issuer) or LOCAL_HOST.fullmatch(host.group(1)):
+            return None, MESSAGES["issuer"]
+        if not CLIENT_ID.fullmatch(req["client_id"]) or COERCED.fullmatch(req["client_id"]):
+            return None, MESSAGES["client_id"]
+        if req["client_secret"] and not API_KEY.fullmatch(req["client_secret"]):
+            return None, MESSAGES["client_secret"]
+    elif section == "password":
+        if not USERNAME.fullmatch(req["username"]):
+            return None, MESSAGES["username"]
+        if not PASSWORD.fullmatch(req["password"]):
+            return None, MESSAGES["password"]
+    elif section == "signin_remove":
+        if req["provider"] not in SIGNINS:
+            return None, MESSAGES["signin"]
     return dict(req), None
 
 
