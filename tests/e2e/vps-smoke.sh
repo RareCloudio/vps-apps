@@ -3975,7 +3975,8 @@ hermes_telegram_off() {
 # prefix (data-prefix="/app", its button at /app/auth/login), without a Cross-Origin-Opener-Policy or
 # Service-Worker-Allowed header; the sign-in's start sends the browser to Google with
 # https://<host>/app/auth/callback as its redirect_uri; /app/api/status lists that provider alone;
-# /app/notification-worker.js is the Webapp's worker while /notification-worker.js is not; and a
+# /app/notification-worker.js is the Webapp's worker while /notification-worker.js, /app%2f..., /APP/...
+# and //app/... are not; and a
 # WebSocket upgrade to /app/api/display/ws through the proxy is accepted (101: Hermes checks the
 # Host, the Origin and the visitor's address, which it reads from the proxy it trusts, before it
 # accepts). The page's
@@ -4133,6 +4134,13 @@ logs_of vps-apps-hermes page")"
   code="$(curl -sS -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST/notification-worker.js" 2>/dev/null)" || code=000
   [ "$code" = 200 ] && [ "$(sha256sum <"$BODY" | cut -d' ' -f1)" = "$worker" ] &&
     { fail "https://$HOST/notification-worker.js is the Webapp's worker: its scope would cover /_server/"; return 1; }
+  # Only the raw path counts: an escaped or capitalized /app never reaches the Webapp.
+  for r in /app%2fnotification-worker.js /APP/notification-worker.js //app/notification-worker.js; do
+    : >"$BODY"
+    code="$(curl -sS --path-as-is -o "$(winpath "$BODY")" -w '%{http_code}' --max-time 15 "https://$HOST$r" 2>/dev/null)" || code=000
+    [ "$code" = 200 ] && [ "$(sha256sum <"$BODY" | cut -d' ' -f1)" = "$worker" ] &&
+      { fail "https://$HOST$r is the Webapp's worker: only a raw /app/ path may reach the Webapp"; return 1; }
+  done
   # A WebSocket handshake through the proxy: 101 once Hermes accepts it; the ticket it lacks is
   # refused afterwards, in a close frame. curl stops at the timeout, after the 101. The handshake's
   # key is 16 random bytes in base64, as a browser makes it.

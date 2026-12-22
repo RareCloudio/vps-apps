@@ -620,6 +620,7 @@ logs_of vps-apps-qdrant page'
   grep -qF 'redirect_uri=https%3A%2F%2F$HOST%2Fapp%2Fauth%2Fcallback' <<<"$body"
   grep -qF '"https://$HOST/app/notification-worker.js"' <<<"$body"
   grep -qF '"https://$HOST/notification-worker.js"' <<<"$body"
+  grep -qF 'for r in /app%2fnotification-worker.js /APP/notification-worker.js //app/notification-worker.js; do' <<<"$body"
   grep -qF '(cross-origin-opener-policy|service-worker-allowed)' <<<"$body"
   # Every issuer needs the restricted box, not only Google's.
   grep -qF 'for r in https://accounts.google.com https://auth.example.org; do' <<<"$body"
