@@ -1308,6 +1308,59 @@ class Main(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ctl.main(["check"]), 78)
 
+    def test_a_dot_env_or_a_late_read_that_raises_is_a_refusal_or_unchecked_never_a_traceback(self):
+        # Hermes's .env loader, the watch's own read of the Webapp's state and anything else the check
+        # runs: a name that is gone is 70 (unchecked), anything else 78 with a reason, never exit 1
+        # with a traceback (app.sh, hermes_watch: anything but 0, 70 or 78 changes nothing).
+        class EnvRaises(Fake):
+            def env(self):
+                raise AttributeError("'int' object has no attribute 'strip'")
+
+        class EnvGone(Fake):
+            def env(self):
+                raise ctl.Unchecked("hermes_cli.config.load_env is gone")
+
+        class ProfilesRaise(Fake):
+            def profile_reasons(self):
+                raise RuntimeError("boom")
+
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+        old = (ctl.GUARD_FILE, ctl.check)
+        ctl.GUARD_FILE = guard
+        try:
+            for make, rc, said in ((EnvRaises, 78, "Hermes's .env cannot be read (AttributeError)"),
+                                   (EnvGone, ctl.EX_SOFTWARE, ctl.UNCHECKED),
+                                   (ProfilesRaise, 78, "the check failed (RuntimeError)")):
+                f = make()
+                ctl.backend = lambda: f
+                for cmd in ("check", "watch"):
+                    err, out = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                        self.assertEqual(ctl.main([cmd]), rc, (make, cmd))
+                    self.assertIn(said, err.getvalue(), (make, cmd))
+                    self.assertNotIn("Traceback", err.getvalue())
+                    if cmd == "watch":
+                        self.assertEqual(json.loads(out.getvalue())["guard"], "passed")
+            # The watch's second read of config.yaml (the Webapp's state, once the check passed).
+            class LateMerged(Fake):
+                def merged(self):
+                    raise AttributeError("'int' object has no attribute 'get'")
+
+            f = LateMerged()
+            ctl.backend = lambda: f
+            ctl.check = lambda b, environ: []
+            err, out = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                self.assertEqual(ctl.main(["watch"]), 78)
+            said = json.loads(out.getvalue())
+            self.assertEqual(said["reasons"], ["config.yaml cannot be read (AttributeError); Hermes would run on its defaults"])
+            self.assertEqual(said["webapp"], {"mode": "", "enabled": False})
+        finally:
+            ctl.GUARD_FILE, ctl.check = old
+
     def test_the_watch_checks_nothing_before_the_guard_passed(self):
         import tempfile
         guard = os.path.join(tempfile.mkdtemp(), "guard")

@@ -781,9 +781,15 @@ def check(b, environ):
     environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
     written are checked first, then as Hermes's own loader resolves them, then every profile. Run with
     every upstream name resolved (main: Hermes.resolve_all), so whatever Hermes's code raises while it
-    reads the settings (an AttributeError on "security: 5" included) is a refusal. Raises Unchecked
-    when a profile's own check could not run."""
-    env = merged_env(b, environ)
+    reads the settings (an AttributeError on "security: 5" included) is a refusal; so is an ImportError
+    raised inside one of Hermes's own functions (a lazy import in load_gateway_config): that fails
+    closed. Raises Unchecked when a name it uses is gone, or a profile's own check could not run."""
+    try:
+        env = merged_env(b, environ)
+    except Unchecked:
+        raise
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a .env Hermes cannot load is a refusal
+        return [f"Hermes's .env cannot be read ({type(e).__name__}), so the settings could not be checked"]
     try:
         reasons = raw_reasons(b.raw(), b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
@@ -823,8 +829,16 @@ def watch(b, environ):
     out = {"guard": "passed", "reasons": [], "webapp": {"mode": "", "enabled": False}}
     out["reasons"] = check(b, environ)
     if not out["reasons"]:
-        # Refused settings take the route down whatever the Webapp's state; read only once they pass.
-        out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": truthy(get(b.merged(), "webapp.enabled"))}
+        # Refused settings take the route down whatever the Webapp's state; read only once they pass,
+        # and a read that fails now is a refusal, as in check.
+        try:
+            enabled = truthy(get(b.merged(), "webapp.enabled"))
+        except Unchecked:
+            raise
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - as check: a refusal
+            out["reasons"] = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
+        else:
+            out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": enabled}
     return out
 
 
@@ -1116,6 +1130,9 @@ def main(argv):
                 print(json.dumps({"guard": "passed", "reasons": [], "unchecked": said,
                                   "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
             return EX_SOFTWARE
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - never a traceback the watch reads as "nothing changed"
+            reasons = [f"the check failed ({type(e).__name__}), so the settings are not known to be safe"]
+            out = {"guard": "passed", "reasons": reasons, "webapp": {"mode": "", "enabled": False}} if cmd == "watch" else reasons
         reasons = out["reasons"] if cmd == "watch" else out
         for r in reasons:
             print(f"{REFUSING}{r}", file=sys.stderr)
