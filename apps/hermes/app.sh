@@ -115,15 +115,21 @@ hermes_env_get() {
   sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# hermes_env_set <file> <key> <value>: every line of the key set to the value, the others kept,
-# the file replaced whole (write_atomic), mode 0600.
+# hermes_env_set <file> <key> <value> [<key> <value>...]: every line of each key set to its value,
+# the others kept, the file replaced whole in one write (write_atomic), mode 0600, so a reader
+# never sees one key changed and the next one not. Fails on an odd count of key and value.
 hermes_env_set() {
-  local line out=""
+  local file="$1" line out="" i
+  shift
+  [ $# -gt 0 ] && [ $(($# % 2)) -eq 0 ] || return 1
+  local -a kv=("$@")
   while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" != "$2="* ]] || line="$2=$3"
+    for ((i = 0; i < ${#kv[@]}; i += 2)); do
+      [[ "$line" != "${kv[i]}="* ]] || line="${kv[i]}=${kv[i + 1]}"
+    done
     out+="$line"$'\n'
-  done <"$1" || return 1
-  printf '%s' "$out" | write_atomic "$1" 0600
+  done <"$file" || return 1
+  printf '%s' "$out" | write_atomic "$file" 0600
 }
 
 # hermes_tags <repo>: the tags of the repository whose name has "v1." in it, one per line, from
@@ -421,16 +427,14 @@ app_update_env() {
   ref="$(hermes_env_get "$2" HERMES_IMAGE_REF)"
   if [[ "$ref" =~ ^.+:v1\.[0-9]+\.[0-9]+$ ]]; then
     found="$(hermes_newest "$ref")" || return 1
-    hermes_env_set "$2" HERMES_IMAGE_REF "${found%% *}" || return 1
-    hermes_env_set "$2" HERMES_IMAGE "${found#* }" || return 1
+    hermes_env_set "$2" HERMES_IMAGE_REF "${found%% *}" HERMES_IMAGE "${found#* }" || return 1
   fi
   cur="$(hermes_env_get "$1" HERMES_IMAGE)"
   new="$(hermes_env_get "$2" HERMES_IMAGE)"
   [ "$new" != "$cur" ] || return 0
   if [ -f "$rejected" ] && [ "$new" = "$(hermes_env_get "$rejected" HERMES_IMAGE)" ]; then
     echo "rc update: Hermes Agent's release $(hermes_env_get "$2" HERMES_IMAGE_REF) did not pass its check on this server before, so it stays on $(hermes_env_get "$1" HERMES_IMAGE_REF) until a newer release is out"
-    hermes_env_set "$2" HERMES_IMAGE "$cur" || return 1
-    hermes_env_set "$2" HERMES_IMAGE_REF "$(hermes_env_get "$1" HERMES_IMAGE_REF)" || return 1
+    hermes_env_set "$2" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$(hermes_env_get "$1" HERMES_IMAGE_REF)" || return 1
     return 0
   fi
   if ! hermes_backup; then
@@ -474,7 +478,7 @@ app_update_config() {
   old="$(hermes_env_get "$record" HERMES_IMAGE)"
   old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
-  if [ -z "$old" ] || ! hermes_env_set "$env" HERMES_IMAGE "$old" || ! hermes_env_set "$env" HERMES_IMAGE_REF "$old_ref"; then
+  if [ -z "$old" ] || ! hermes_env_set "$env" HERMES_IMAGE "$old" HERMES_IMAGE_REF "$old_ref"; then
     echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, and the image it replaced could not be put back in $env" >&2
     return 1
   fi

@@ -303,6 +303,27 @@ status_field() {
   refute_grep -q imagetools "$STUB_TMP/docker.log"
 }
 
+@test "hermes_env_set sets every key given in one write: never a .env with one image line new and the other old" {
+  printf 'A=1\nHERMES_IMAGE=old@sha256:1\nB=2\nHERMES_IMAGE_REF=old:v1.0.8\n' >"$F/env"
+  chmod 644 "$F/env"
+  inode="$(stat -c %i "$F/env")"
+  # Count the renames into place: one, so nothing ever reads the pair half written.
+  write_atomic() { echo x >>"$F/writes"; command cat >"$F/.w" && chmod "$2" "$F/.w" && mv -f "$F/.w" "$1"; }
+  hermes_env_set "$F/env" HERMES_IMAGE new@sha256:2 HERMES_IMAGE_REF new:v1.0.9
+  [ "$(wc -l <"$F/writes")" -eq 1 ]
+  [ "$(cat "$F/env")" = "A=1
+HERMES_IMAGE=new@sha256:2
+B=2
+HERMES_IMAGE_REF=new:v1.0.9" ]
+  [ "$(stat -c %a "$F/env")" = 600 ]
+  [ "$(stat -c %i "$F/env")" != "$inode" ]
+  # A value with a slash, an ampersand or a backslash is kept as it is; an odd count of arguments fails.
+  hermes_env_set "$F/env" B 'a/b&c\d'
+  grep -qxF 'B=a/b&c\d' "$F/env"
+  run hermes_env_set "$F/env" A 1 B
+  [ "$status" -ne 0 ]
+}
+
 @test "a new server gets the highest v1.x.y release Docker Hub lists, across its pages; never v2, a pre-release, latest or stable" {
   hub_tags latest stable v1.0.8 v1.0.10 v1.2.0-rc1 v2.0.0 v1.0.9 v1.1.3 v1.1.12 main v10.0.0 v1.1.12.1
   prepared
