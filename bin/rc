@@ -36,6 +36,8 @@ rc_usage() {
     echo "  rc vectordb qdrant <url>          Open WebUI only: keep them in a Qdrant (its API key on stdin)"
     echo "  rc vectordb chroma                Open WebUI only: keep them in its built-in database again"
     echo "  rc hermes setup                   Hermes Agent only: its own setup, for everything the page does not offer"
+    echo "  rc hermes webapp <mode|nous|password|sign-out|status>  Hermes Agent only: the Webapp (public, private, off) and its sign-in"
+    echo "  rc hermes update                  Hermes Agent only: its image to the newest v1 release (a timer runs it daily)"
     echo "  rc domain add <domain>            serve the app on one more domain"
     echo "  rc port open <port>[/tcp|/udp]    open a host or container port"
     echo "  rc port close <port>[/tcp|/udp]   close it again"

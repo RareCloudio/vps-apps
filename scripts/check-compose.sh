@@ -88,6 +88,8 @@ for rn in apps/ghrunner apps/glrunner; do
 done
 # Hermes Agent: the agent and its setup page from the start (no setup overlay), then the page's labels.
 # It needs the page's user and group, set above.
+# Hermes Agent: where the site's root goes (the page, or the Webapp once it is public).
+export HERMES_ROOT_UPSTREAM='{{upstreams 8080}}'
 check apps/hermes/compose.yml
 check apps/hermes/compose.yml apps/hermes/compose.expose.yml
 # Coolify: its installer runs Coolify itself; the stack here is the status server alone, from start to

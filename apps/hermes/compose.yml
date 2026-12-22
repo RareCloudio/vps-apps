@@ -3,10 +3,16 @@
 # file valid on its own. compose.expose.yml adds the proxy labels, to the page only.
 #
 # The agent (app.sh says why each line is there):
-#   - publishes no port, has no proxy label and is on a network of its own, "agent", whose bridge
-#     (vps-hermes0) the host firewall fences: it accepts no incoming connection, and connects out
-#     (the AI provider, the chat platforms, the web pages and services its tools use), never to the
-#     host's own ports or the cloud's metadata service;
+#   - publishes no port and has no proxy label. It is on two networks of its own:
+#       "agent", whose bridge (vps-hermes0) the host firewall fences: it connects out (the AI
+#       provider, the chat platforms, the web pages and services its tools use), never to the
+#       host's own ports or the cloud's metadata service, and accepts no incoming connection;
+#       "webapp", vps-apps-hermes-web (172.30.255.0/29, bridge vps-hermes1), which app.sh makes and
+#       the host firewall seals: its members reach each other and nothing else, and only the
+#       server's proxy (172.30.255.3) joins it, while the Webapp is public. The agent is at
+#       172.30.255.2, where its Webapp listens (port 9120) in public and private mode;
+#   - is told the Webapp's mode and addresses (VPS_APPS_WEBAPP*), which hermesctl.py writes into
+#     its settings and checks at every start;
 #   - has no Docker socket: the container is the boundary for the commands the agent runs;
 #   - starts as root because the image's init (s6-overlay) must, and runs every Hermes process as
 #     the user hermes (uid 10000). It keeps only the capabilities that init needs to set up the data
@@ -20,53 +26,74 @@
 #     with 1 GB of /dev/shm for the browser of its web tools: Chromium needs more than Docker's 64 MB
 #     (upstream's Docker troubleshooting asks for --shm-size=1g). What it writes there counts
 #     against the memory limit, so the limit holds whatever the size.
+# hermes-run is the same container for one-off commands (rc update's check of a new release, the
+# backup, rc hermes setup): on the agent's network only, so it never takes the agent's own address on
+# the Webapp's network, and started only by name (compose run).
 # The page runs as the host's unprivileged user vps-apps-page, as the runner apps' page does.
 name: vps-apps-hermes
 
+x-hermes: &hermes
+  image: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.8}
+  restart: unless-stopped
+  entrypoint: ["/opt/hermes/.venv/bin/python", "-I", "/opt/vps-apps/hermesctl.py", "start"]
+  command: ["gateway", "run"]
+  tmpfs:
+    - /opt/vps-apps-state:size=64k,mode=0755
+  cap_drop:
+    - ALL
+  cap_add:
+    - CHOWN
+    - DAC_OVERRIDE
+    - FOWNER
+    - SETUID
+    - SETGID
+    - KILL
+  security_opt:
+    - no-new-privileges:true
+  mem_limit: ${HERMES_MEM_LIMIT:-1536m}
+  pids_limit: 1024
+  shm_size: 1g
+  environment:
+    # No package installs at start or on first use (hermesctl.py, LOCKDOWN, says the same in
+    # config.yaml).
+    HERMES_DISABLE_LAZY_INSTALLS: "1"
+    # The Webapp: public, private or off (app.sh, HERMES_WEBAPP), its address at https://<server>,
+    # its own address on the webapp network and the proxy's there (hermesctl.py, webapp_target).
+    VPS_APPS_WEBAPP: ${HERMES_WEBAPP:-off}
+    VPS_APPS_WEBAPP_URL: ${HERMES_WEBAPP_URL:-}
+    VPS_APPS_WEBAPP_ADDRESS: 172.30.255.2
+    VPS_APPS_WEBAPP_PROXY: 172.30.255.3
+  volumes:
+    - type: volume
+      source: data
+      target: /opt/data
+    - type: bind
+      source: ./hermesctl.py
+      target: /opt/vps-apps/hermesctl.py
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ./rules.py
+      target: /opt/vps-apps/rules.py
+      read_only: true
+      bind:
+        create_host_path: false
+
 services:
   hermes:
-    image: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.8}
-    restart: unless-stopped
-    entrypoint: ["/opt/hermes/.venv/bin/python", "-I", "/opt/vps-apps/hermesctl.py", "start"]
-    command: ["gateway", "run"]
-    tmpfs:
-      - /opt/vps-apps-state:size=64k,mode=0755
-    cap_drop:
-      - ALL
-    cap_add:
-      - CHOWN
-      - DAC_OVERRIDE
-      - FOWNER
-      - SETUID
-      - SETGID
-      - KILL
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: ${HERMES_MEM_LIMIT:-1536m}
-    pids_limit: 1024
-    shm_size: 1g
-    environment:
-      # No package installs at start or on first use (hermesctl.py, LOCKDOWN, says the same in
-      # config.yaml).
-      HERMES_DISABLE_LAZY_INSTALLS: "1"
+    <<: *hermes
+    networks:
+      agent: {}
+      webapp:
+        ipv4_address: 172.30.255.2
+
+  hermes-run:
+    <<: *hermes
+    restart: "no"
+    profiles: ["run"]
     networks:
       - agent
-    volumes:
-      - type: volume
-        source: data
-        target: /opt/data
-      - type: bind
-        source: ./hermesctl.py
-        target: /opt/vps-apps/hermesctl.py
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./rules.py
-        target: /opt/vps-apps/rules.py
-        read_only: true
-        bind:
-          create_host_path: false
 
   page:
     image: ${PAGE_IMAGE:-python:3.14-alpine}
@@ -81,6 +108,8 @@ services:
     pids_limit: 32
     # -I: isolated mode, no PYTHON* variables, no user site, no script directory on sys.path.
     command: ["python3", "-I", "/app/hermes/page.py"]
+    environment:
+      VPS_APPS_WEBAPP_URL: ${HERMES_WEBAPP_URL:-}
     volumes:
       - type: bind
         source: ./page.py
@@ -120,7 +149,7 @@ services:
         bind:
           create_host_path: false
     healthcheck:
-      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      test: ["CMD", "python3", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/_server/healthz', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -130,6 +159,11 @@ networks:
     driver_opts:
       # The name the host firewall fences (app.sh, VA_HERMES_BRIDGE).
       com.docker.network.bridge.name: vps-hermes0
+  # Made by app.sh (hermes_web_network), never by compose, so its subnet and bridge are fixed and
+  # it outlives compose down; sealed by the host firewall (VA_HERMES_WEB_BRIDGE).
+  webapp:
+    external: true
+    name: vps-apps-hermes-web
 
 volumes:
   data: {}

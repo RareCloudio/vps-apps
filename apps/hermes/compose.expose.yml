@@ -1,19 +1,29 @@
-# After exposure: the caddy labels serve the setup page on the server's own name and every extra
-# domain (VA_SITE_ADDRS). The page has its own login (apps/_page-common/pagelib.py): without a session
-# it shows only the login form, which takes the server's root password. app_expose refuses to add
-# these labels until the page, asked in its own container, proves that. The page joins only the
-# proxy's network. The agent gets nothing here: it is never on the proxy's network.
+# After exposure: the caddy labels serve the site on the server's own name and every extra domain
+# (VA_SITE_ADDRS), all of them on the page's container, so one place says where each path goes. Caddy
+# runs handle before the catch-all reverse_proxy
+# (https://caddyserver.com/docs/caddyfile/directives#directive-order):
+#   - /_server* goes to the page, the setup page, with its own login (apps/_page-common/pagelib.py):
+#     without a session it shows only the login form, which takes the server's root password.
+#     app_expose refuses to add these labels until the page, asked in its own container, proves that.
+#     The proxy reads a request body (up to 16 KiB, the page takes 4) whole before it passes the
+#     request on, so a client that trickles its body holds a proxy goroutine, not one of the page's 16
+#     slots (apps/ghrunner/compose.expose.yml);
+#   - everything else goes to HERMES_ROOT_UPSTREAM: the page again (which sends / to /_server/), or,
+#     while the Webapp is public and has a way to sign in, the Webapp at 172.30.255.2:9120, over the
+#     webapp network the proxy alone joins (app.sh, hermes_sync_route). Caddy passes WebSocket
+#     upgrades and streams as they come. The page's own cookies are taken out of what goes there.
+# The page joins only the proxy's network. The agent is never on it.
 services:
   page:
     networks:
       - web
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
-      caddy.reverse_proxy: "{{upstreams 8080}}"
-      # The proxy reads a request body (up to 16 KiB, the page takes 4) whole before it passes the
-      # request on, so a client that trickles its body holds a proxy goroutine, not one of the page's
-      # 16 slots (apps/ghrunner/compose.expose.yml).
-      caddy.reverse_proxy.request_buffers: 16KiB
+      caddy.handle: /_server*
+      caddy.handle.reverse_proxy: "{{upstreams 8080}}"
+      caddy.handle.reverse_proxy.request_buffers: 16KiB
+      caddy.reverse_proxy: ${HERMES_ROOT_UPSTREAM:?HERMES_ROOT_UPSTREAM is not set}
+      caddy.reverse_proxy.header_up: 'Cookie "__Host-vps_[a-z]+=[^;]*(; )?" ""'
 
 networks:
   web:
