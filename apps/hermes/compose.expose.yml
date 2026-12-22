@@ -17,10 +17,18 @@
 #     (hermes_cli/dashboard_auth/prefix.py); its public_url is https://<server>/app, so its sign-in's
 #     callback is https://<server>/app/auth/callback. It goes over the webapp network the proxy alone
 #     joins (app.sh, hermes_sync_route). Caddy passes WebSocket upgrades and streams as they come.
-#     Every other path (/notification-worker.js, /sw.js, /chat) still goes to the page, so nothing
-#     the Webapp serves sits at a path whose service worker scope would cover /_server/: Hermes's own
+#     /favicon.ico goes to the Webapp too, as it is: the Webapp's sign-in page names no icon, so the
+#     browser asks for the root's, which the page would refuse (403, not a navigation), and Hermes
+#     serves it without a sign-in; an icon is no script, so it registers no service worker. Every
+#     other path (/notification-worker.js, /sw.js, /chat) still goes to the page, so nothing the
+#     Webapp serves sits at a path whose service worker scope would cover /_server/: Hermes's own
 #     notification worker registers as /app/notification-worker.js with the scope /app/. An extra
 #     domain (rc domain add) keeps the page: the Webapp's sign-in returns to VA_HOST alone.
+#     While the Webapp cannot answer, /app/* gets a small page that says Hermes Agent is starting and
+#     reloads itself every 10 seconds (a meta refresh, no script), with a 503 and none of what the
+#     Webapp sent: after a reboot the agent takes about two minutes, and the proxy answers 502 while
+#     nothing listens (handle_errors), then Hermes 503 while it starts (handle_response). The page's
+#     own errors, and every other one, pass as they are.
 # The route is a container of its own, with no network and nothing to serve, only labels: starting or
 # removing it (hermes_sync_route) moves the Webapp's paths without recreating the page, whose sessions
 # live in its memory. It is in the webapp profile, so docker compose up -d without it named (install,
@@ -70,11 +78,12 @@ services:
       caddy.@hermes_webapp_root.not: remote_ip 172.30.255.0/29
       caddy.redir: "@hermes_webapp_root /app/ 302"
       caddy.@hermes_webapp.host: ${VA_HOST:?VA_HOST is not set}
-      caddy.@hermes_webapp.path: /app/*
+      caddy.@hermes_webapp.path: /app/* /favicon.ico
       caddy.@hermes_webapp.not: remote_ip 172.30.255.0/29
       # The path as the client sent it (orig_uri: never unescaped, its case kept) starts with /app/
-      # too: the path matcher alone, which unescapes and ignores case, also takes /app%2f and /APP/.
-      caddy.@hermes_webapp.expression: "{http.request.orig_uri}.matches('^/app/')"
+      # too, or is /favicon.ico itself: the path matcher alone, which unescapes and ignores case,
+      # also takes /app%2f and /APP/.
+      caddy.@hermes_webapp.expression: "{http.request.orig_uri}.matches('^/app/') || {http.request.orig_uri} == '/favicon.ico'"
       caddy.handle: "@hermes_webapp"
       caddy.handle.uri: strip_prefix /app
       caddy.handle.reverse_proxy: 172.30.255.2:9120
@@ -85,6 +94,17 @@ services:
       caddy.handle.reverse_proxy.header_down_0: -Service-Worker-Allowed
       caddy.handle.reverse_proxy.header_down_1: 'Set-Cookie "^__Host-vps_.*$$()" "$$1"'
       caddy.handle.reverse_proxy.header_down_2: -Cross-Origin-Opener-Policy
+      caddy.handle.reverse_proxy.@hermes_starting.status: 502 503
+      caddy.handle.reverse_proxy.handle_response: "@hermes_starting"
+      caddy.handle.reverse_proxy.handle_response.header.Content-Type: '"text/html; charset=utf-8"'
+      caddy.handle.reverse_proxy.handle_response.header.Cache-Control: no-store
+      caddy.handle.reverse_proxy.handle_response.respond: &hermes_starting '`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="10"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hermes Agent is starting</title></head><body style="font-family: system-ui, sans-serif; max-width: 36em; margin: 4em auto; padding: 0 1em"><h1>Hermes Agent is starting</h1><p>This page reloads every 10 seconds and opens the Webapp once it answers. If it still shows after a few minutes, rc status on the server says why.</p></body></html>` 503'
+      caddy.handle_errors.@hermes_starting.host: ${VA_HOST:?VA_HOST is not set}
+      caddy.handle_errors.@hermes_starting.expression: "{err.status_code} in [502, 503] && {http.request.orig_uri}.matches('^/app/')"
+      caddy.handle_errors.handle: "@hermes_starting"
+      caddy.handle_errors.handle.header.Content-Type: '"text/html; charset=utf-8"'
+      caddy.handle_errors.handle.header.Cache-Control: no-store
+      caddy.handle_errors.handle.respond: *hermes_starting
 
 networks:
   web:

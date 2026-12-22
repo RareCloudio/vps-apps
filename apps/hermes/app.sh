@@ -263,7 +263,9 @@ hermes_tags() {
 # lists (a vX.Y.Z tag, so no pre-release, latest or stable), never lower than the one given, and
 # its digest-pinned image. Docker Hub has no tag that follows the v1 line. When the releases cannot
 # be listed, or the highest one cannot be resolved, it stays at the one given and says so on stderr.
-# Never v2. Fails only when the release it stays at cannot be resolved.
+# Never v2. Fails only when the release it stays at cannot be resolved. <image>, when given, is the
+# one the given release resolved to already in this run (rc update's resolve_env_images): it is not
+# asked of the registry again.
 hermes_newest() {
   local ref="$1" repo best tags image
   [[ "$ref" =~ ^(.+):(v1\.[0-9]+\.[0-9]+)$ ]] || return 1
@@ -278,7 +280,7 @@ hermes_newest() {
     best="${ref##*:}"
   fi
   if [ "$repo:$best" = "$ref" ]; then
-    image="$(resolve_image_digest "$ref")" || return 1
+    [ -n "${2:-}" ] && image="$2" || image="$(resolve_image_digest "$ref")" || return 1
   fi
   printf '%s:%s %s\n' "$repo" "$best" "$image"
 }
@@ -672,6 +674,38 @@ hermes_page_code() {
   cat "$VA_APP_DIR/page.py" "$VA_APP_DIR/rules.py" "$VA_APP_DIR/../_page-common/pagelib.py" | sha256sum | cut -d ' ' -f 1
 }
 
+# hermes_running_code <hermes|page>: the SHA-256 of the code the running container of the agent or
+# the page mounts, counted as hermes_check_code and hermes_page_code count this code's. Fails when it
+# cannot be read: the container does not run, or nothing came back (the empty input's SHA-256).
+hermes_running_code() {
+  local code
+  local -a files
+  case "$1" in
+    hermes) files=(/opt/vps-apps/hermesctl.py /opt/vps-apps/rules.py) ;;
+    page) files=(/app/hermes/page.py /app/hermes/rules.py /app/_page-common/pagelib.py) ;;
+    *) return 1 ;;
+  esac
+  code="$(
+    set -o pipefail
+    app_compose exec -T "$1" cat "${files[@]}" </dev/null 2>/dev/null | sha256sum | cut -d ' ' -f 1
+  )" || return 1
+  [[ "$code" =~ ^[0-9a-f]{64}$ ]] && [ "$code" != e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ] || return 1
+  printf '%s\n' "$code"
+}
+
+# hermes_stale_code: one line for each running container whose code is not this code's ("the
+# agent", "the server page"): the code link moved and the container was not made again since (an rc
+# update that stopped before its compose up). Nothing for one whose code cannot be read.
+hermes_stale_code() {
+  local code
+  if code="$(hermes_running_code hermes)" && [ "$code" != "$(hermes_check_code)" ]; then
+    echo "the agent"
+  fi
+  if code="$(hermes_running_code page)" && [ "$code" != "$(hermes_page_code)" ]; then
+    echo "the server page"
+  fi
+}
+
 # hermes_reject_release <image> <ref>: the release recorded as refused here (hermes_rejected_record).
 hermes_reject_release() {
   printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_CHECK_CODE=%s\n' "$1" "$2" "$(hermes_check_code)" |
@@ -773,6 +807,26 @@ app_apply_env() {
   hermes_env_set "$1" "${kv[@]}"
 }
 
+# app_update_code <env-file>: rc update's hook when it can change no image (a digest that could not
+# be resolved, as at Docker Hub's pull limit, or a release the app refused). A server moved to newer
+# code runs rc update right after the move, and the agent and the page would keep the hermesctl.py
+# and page.py they started with (app_apply_env says why) while rc status reads the new ones. So the
+# codes are written as app_apply_env writes them, and when they changed, or a running container's
+# code is not this code's (hermes_stale_code), the stack comes up on the images it has (nothing is
+# pulled), which makes those containers again, and app_update_check proves the page's login. A failure
+# of either fails the hook.
+app_update_code() {
+  local before
+  before="$(hermes_env_get "$1" HERMES_CODE) $(hermes_env_get "$1" PAGE_CODE)"
+  app_apply_env "$1" /dev/null || return 1
+  if [ "$(hermes_env_get "$1" HERMES_CODE) $(hermes_env_get "$1" PAGE_CODE)" = "$before" ] &&
+    [ -z "$(hermes_stale_code)" ]; then
+    return 0
+  fi
+  log "hermes: rc update changes no image; the agent and the page are made again on the images they have, for this server's code"
+  app_compose up -d && app_update_check
+}
+
 # app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
 # (lib/images.sh), then the newest v1 release of Hermes from the one the .env names (hermes_newest).
 # When Hermes's image changes, its backup is taken first, from the image it runs now: a backup that
@@ -790,7 +844,7 @@ app_update_env() {
   resolve_env_images "$1" "$2" || return 1
   ref="$(hermes_env_get "$2" HERMES_IMAGE_REF)"
   if [[ "$ref" =~ ^.+:v1\.[0-9]+\.[0-9]+$ ]]; then
-    found="$(hermes_newest "$ref")" || return 1
+    found="$(hermes_newest "$ref" "$(hermes_env_get "$2" HERMES_IMAGE)")" || return 1
     hermes_env_set "$2" HERMES_IMAGE_REF "${found%% *}" HERMES_IMAGE "${found#* }" || return 1
   fi
   cur="$(hermes_env_get "$1" HERMES_IMAGE)"
@@ -809,10 +863,10 @@ app_update_env() {
     # Its check could not run here last time: the backup waits until the check passes
     # (app_update_config), right before the start, so a check that keeps failing makes none and the
     # one made holds what the agent did on the old release meanwhile.
-    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run; its backup is made once its check passes"
+    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run; its backup is made right before its check"
     printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\nHERMES_BACKUP_PENDING=yes\n' \
       "$cur" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$new" | write_atomic "$record" 0600 || return 1
-    echo "rc update: Hermes Agent tries $(hermes_env_get "$2" HERMES_IMAGE_REF) again; its data is backed up once its check passes, before it starts"
+    echo "rc update: Hermes Agent tries $(hermes_env_get "$2" HERMES_IMAGE_REF) again; its data is backed up right before its check"
     return 0
   fi
   # Another release, or the same one by another check's code (a newer vps-apps): backed up now. The
@@ -830,28 +884,30 @@ app_update_env() {
 }
 
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
-# app_update_env moved Hermes to a new image (its record names the image the .env names now), the
-# check as the next start runs it (hermesctl.py precheck: the lock-down keys written back first, as
-# the start does, so one changed over SSH never refuses a release; a harden or a check that failed
-# in itself is 70, never 78) and the settings the page shows run in throwaway containers of the new
-# image with the agent's own volume; once both pass, the backup app_update_env left for this point when the release
-# is tried again after its check could not run (HERMES_BACKUP_PENDING, taken from the image it
-# replaces), then the lock-down (which writes config.yaml). Sets HERMES_PREFLIGHT_RC to the check's
-# exit (0 when it passed or did not run). When one fails:
+# app_update_env moved Hermes to a new image (its record names the image the .env names now), first
+# the backup app_update_env left for this point when the release is tried again after its check
+# could not run (HERMES_BACKUP_PENDING, taken from the image it replaces), before anything of the new
+# release writes the agent's volume; then the check as the next start runs it (hermesctl.py
+# precheck, in a throwaway container of the new image with the agent's own volume: the lock-down
+# keys written back first, as the start does, so one changed over SSH never refuses a release), and
+# the settings the page shows (describe). The precheck's harden is the start's, so nothing writes
+# the lock-down again here. Sets HERMES_PREFLIGHT_RC to the check's exit (0 when it passed or did not
+# run). When one fails:
 #   - the .env gets the image it replaced back, so the agent keeps running the old image and a later
 #     start uses it too;
-#   - when the check refused the settings (its exit 78), the new release is remembered
-#     (hermes_rejected_record), so it is not tried again; anything else (a container that could not
-#     run, a describe, backup or harden that failed) is tried again at the next update;
+#   - when the check refused the settings (its exit 78: a setting, or a config.yaml Hermes's writer
+#     refused), the new release is remembered (hermes_rejected_record), so it is not tried again;
+#     anything else (a container that could not run, a describe or backup that failed) is tried
+#     again at the next update;
 #   - what the check said goes to the install log (the reasons name settings, never a value);
 #   - it returns VA_UPDATE_KEPT: rc update goes on with everything else and fails at the end with
 #     its message.
-# A check that could not run at all (hermesctl.py exit 70, EX_SOFTWARE: Hermes's own code is not what
-# it knows) is recorded (hermes_mark_unchecked) and tried again at the next update; any other outcome
-# of the check drops that record, since the check did run.
+# A check that could not run at all (hermesctl.py exit 70, EX_SOFTWARE: a name of Hermes's own code
+# it uses does not resolve) is recorded (hermes_mark_unchecked) and tried again at the next update,
+# backed up again first; any other outcome of the check drops that record, since the check did run.
 # A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
-  local record env new new_ref old old_ref said="" ok=no check_rc=0 step=check
+  local record env new new_ref old old_ref said="" ok=no check_rc=0 step=backup
   HERMES_PREFLIGHT_RC=0
   record="$(hermes_update_record)"
   env="$(app_data_dir)/.env"
@@ -864,19 +920,18 @@ app_update_config() {
   old="$(hermes_env_get "$record" HERMES_IMAGE)"
   old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
-  said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
-  HERMES_PREFLIGHT_RC="$check_rc"
-  if [ "$check_rc" -eq 0 ] && hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
-    step=backup
-    if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_backup "$old"; then
-      step=harden
-      hermes_ctl_image harden </dev/null >/dev/null 2>&1 && ok=yes
+  if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_backup "$old"; then
+    step=check
+    said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
+    HERMES_PREFLIGHT_RC="$check_rc"
+    if [ "$check_rc" -eq 0 ] && hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
+      ok=yes
     fi
-  fi
-  if [ "$check_rc" -eq 70 ]; then
-    hermes_mark_unchecked "$new" "$new_ref" || true
-  else
-    rm -f -- "$(hermes_unchecked_record)"
+    if [ "$check_rc" -eq 70 ]; then
+      hermes_mark_unchecked "$new" "$new_ref" || true
+    else
+      rm -f -- "$(hermes_unchecked_record)"
+    fi
   fi
   if [ "$ok" = yes ]; then
     rm -f -- "$record" "$(hermes_rejected_record)"
@@ -888,13 +943,13 @@ app_update_config() {
   fi
   rm -f -- "$record"
   if [ "$step" = backup ]; then
-    log "hermes: the new release $new_ref passed its check, but its backup failed; back on $old_ref, and tried again at the next update"
+    log "hermes: the new release $new_ref was not tried again: its backup failed; back on $old_ref, and tried again at the next update"
     echo "rc update: Hermes Agent's backup (hermes backup) failed, so it stays on $old_ref; the next update tries $new_ref again. What it said is in $(p /var/log/vps-apps-install.log)" >&2
     return "$VA_UPDATE_KEPT"
   fi
   if [ "$check_rc" -ne 78 ]; then
     said="$(printf '%s\n' "$said" | tr -cd '[:print:]\n' | grep . | tail -n 5 | tr '\n' ' ')"
-    log "hermes: the new release $new_ref could not be checked (hermesctl.py precheck exit $check_rc, or describe or harden failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
+    log "hermes: the new release $new_ref could not be checked (hermesctl.py precheck exit $check_rc, or describe failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
     echo "rc update: Hermes Agent's new release $new_ref could not be checked against this server's settings, so it stays on $old_ref; the next update tries it again. What went wrong is in $(p /var/log/vps-apps-install.log)" >&2
     return "$VA_UPDATE_KEPT"
   fi
@@ -975,7 +1030,8 @@ app_restart_check() {
 
 # app_status: rc status's last lines: the agent's settings and whether the gateway connected each chat
 # platform, asked of the running agent once its start guard passed, else what the page last read
-# (without connections); and why the agent does not start, when its guard refused.
+# (without connections); a running container whose code is not this server's (hermes_stale_code);
+# and why the agent does not start, when its guard refused.
 app_status() {
   local f g settings="" held="" u
   f="$(hermes_status_file)"
@@ -1019,6 +1075,11 @@ app_status() {
     printf '  Update: %s is tried again every day; its check could not run on this server since %s\n' \
       "$(hermes_env_get "$u" HERMES_IMAGE_REF | tr -cd '[:print:]')" "$(hermes_env_get "$u" HERMES_SINCE | tr -cd '[:print:]')"
   fi
+  case "$(hermes_stale_code | paste -sd ' ' -)" in
+    "the agent the server page") echo "  Code: the agent and the server page run other code than this server's (/opt/vps-apps/current); run rc update" ;;
+    "the agent") echo "  Code: the agent runs other code than this server's (/opt/vps-apps/current); run rc update" ;;
+    "the server page") echo "  Code: the server page runs other code than this server's (/opt/vps-apps/current); run rc update" ;;
+  esac
   if [ "$(head -n 1 <<<"$g")" = refused ]; then
     hermes_refusal "$g"
   fi
@@ -1790,8 +1851,8 @@ hermes_update_image() {
     echo "rc hermes update: Hermes Agent stays on $cur_ref"
     return 0
   fi
-  # Its check could not run here the last time (hermes_unchecked_record): tried again, backed up only
-  # once its check passes, and the unit does not fail again while the check still cannot run.
+  # Its check could not run here the last time (hermes_unchecked_record): tried again, backed up right
+  # before its check, and the unit does not fail again while the check still cannot run.
   if hermes_retried_unchecked "$new"; then
     retry=yes
     since="$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)"
@@ -1808,7 +1869,7 @@ hermes_update_image() {
   if [ "$rc" -ne 0 ]; then
     log "hermes: the daily update: $new_ref did not pass its check, or it could not run; it stays on $cur_ref"
     # The check itself, not the record, says whether it still could not run: a refusal (78), or a
-    # backup, describe or harden that failed, fails the unit.
+    # backup or describe that failed, fails the unit.
     if [ "$retry" = yes ] && [ "${HERMES_PREFLIGHT_RC:-0}" -eq 70 ]; then
       log "hermes: the daily update: the check of $new_ref still could not run on this server; tried again tomorrow"
       return 0
@@ -1927,7 +1988,7 @@ hermes_handle_request() {
 }
 
 hermes_handle_locked() {
-  local rc=0 section out msg settings since conn label inbox note=""
+  local rc=0 section out msg settings since conn label inbox note="" said=""
   flock -w "$VA_HERMES_LOCK_WAIT" 8 || return 1
   # Working before the request leaves the inbox: the page shows a request waiting while it is there,
   # and would otherwise show the last outcome as this one's for a moment.
@@ -1969,14 +2030,16 @@ hermes_handle_locked() {
   fi
   # The check as the next start runs it (precheck: the lock-down keys written back first), so a
   # lock-down key changed over SSH alone does not hold the restart back.
-  hermes_ctl precheck </dev/null >/dev/null 2>&1 || rc=$?
+  # Its first reason goes on the page: the reasons name settings, never a value.
+  said="$(hermes_ctl precheck </dev/null 2>&1 >/dev/null)" || rc=$?
   if [ "$rc" -eq 70 ]; then
     hermes_say "the $section settings were saved, they could not be checked, so the agent was not restarted"
-    hermes_write_status failed "${msg:-Saved.} The settings could not be checked right now, so the agent was not restarted and runs with the ones before. Send the form again in a few minutes; rc status says more." "$settings"
+    hermes_write_status failed "${msg:-Saved.} The settings could not be checked (Hermes Agent's code is not what the check knows), so the agent was not restarted and runs with the ones before. rc status and rc logs hermes say more." "$settings"
     return 1
   elif [ "$rc" -ne 0 ]; then
+    said="$(printf '%s\n' "$said" | sed -n 's/^vps-apps: refusing to start Hermes Agent: //p' | head -n 1 | tr -cd '[:print:]')"
     hermes_say "the $section settings were saved, the agent would not start with them and was not restarted"
-    hermes_write_status failed "${msg:-Saved.} Hermes Agent would not start with these settings, so it was not restarted and runs with the ones before. Change them and send the form again." "$settings"
+    hermes_write_status failed "${msg:-Saved.} Hermes Agent would not start with these settings${said:+ ($said)}, so it was not restarted and runs with the ones before. Change them and send the form again." "$settings"
     return 1
   fi
   since="$(date -u +%Y-%m-%dT%H:%M:%S)"

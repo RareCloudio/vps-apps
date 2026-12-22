@@ -4,12 +4,16 @@
 # Webapp, and checks where each request goes and what reaches the Webapp:
 #   - without the route, the site's root is the page;
 #   - with it, on the server's own name, / and /app lead to /app/, and /app/* goes to the Webapp
-#     without /app (Hermes's notification worker, /app/notification-worker.js, too), while /_server*,
+#     without /app (Hermes's notification worker, /app/notification-worker.js, too), and /favicon.ico,
+#     which the Webapp's sign-in page has the browser ask for at the root, to the Webapp too, while /_server*,
 #     every other path (a root-level worker script such as /notification-worker.js or /sw.js
 #     included) and an extra domain go to the page;
 #   - the Webapp never sees the page's cookies (and keeps the others), Forwarded or X-Real-IP, gets
 #     X-Forwarded-Prefix: /app whatever the client sent, and cannot set the page's cookies,
 #     Service-Worker-Allowed or Cross-Origin-Opener-Policy;
+#   - while the Webapp cannot answer (it does not listen yet, or it answers 502 or 503 as it starts),
+#     /app/* gets a small page that says Hermes Agent is starting and reloads itself, with none of
+#     what the Webapp sent; the page's own 502 and 503, and every other error, pass as they are;
 #   - a client inside the Webapp's network (172.30.255.0/29) gets no answer at all;
 #   - once the route is removed, the root is the page again.
 # Needs Docker, docker compose, jq, curl, and network access to pull the images. The subnet
@@ -44,15 +48,16 @@ mapfile -t page_labels < <(labels page)
 mapfile -t route_labels < <(labels route)
 [ "${#route_labels[@]}" -gt 0 ] || { echo "the route has no labels" >&2; exit 1; }
 
-# The stand-ins answer with their name, the path and the request's headers. The Webapp's tries to set
-# the page's cookies and a service worker scope too.
+# The stand-ins answer with their name, the path and the request's headers, with the status a path
+# ending in /busy502 or /busy503 names. The Webapp's tries to set the page's cookies and a service
+# worker scope too.
 cat >"$tmp/stub.py" <<'PY'
 import http.server, sys
 NAME = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = (NAME + " " + self.path + "\n" + "".join(f"{k}: {v}\n" for k, v in self.headers.items())).encode()
-        self.send_response(200)
+        self.send_response(502 if self.path.endswith("/busy502") else 503 if self.path.endswith("/busy503") else 200)
         if NAME == "WEBAPP":
             self.send_header("Service-Worker-Allowed", "/")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -147,7 +152,7 @@ done
 ! grep -qF '$1' <<<"$out" || fail "a rewrite put its replacement text in a header: $(grep -F '$1' <<<"$out" | tr '\n' ' ')"
 grep -qi '^Set-Cookie: hermes_session=ok' <<<"$out" || fail "the Webapp's own cookie did not come back"
 
-echo "Hermes's notification worker is served under /app/; no root-level path reaches the Webapp"
+echo "Hermes's notification worker is served under /app/; no other root-level path reaches the Webapp"
 out="$(get app.example.com /app/notification-worker.js 'Service-Worker: script')"
 [ "$(body_line "$out")" = "WEBAPP /notification-worker.js" ] || fail "/app/notification-worker.js did not reach the Webapp: $out"
 for path in /notification-worker.js /sw.js /chat /api/status /auth/callback; do
@@ -155,11 +160,47 @@ for path in /notification-worker.js /sw.js /chat /api/status /auth/callback; do
   [ "$(body_line "$out")" = "PAGE $path" ] || fail "$path did not stay on the page: $out"
 done
 
-echo "only a path whose raw form starts with /app/ (or is /app) reaches the Webapp: escaped, cased or doubled spellings stay on the page"
-for path in '/app%2fx.js' '/app%2Fx.js' '/_server%2f..%2fapp/x' '/APP/x' '/App/x' '//app/x' '/%61pp/x' '/%2fapp/x' '/app%2f'; do
+echo "/favicon.ico, which the Webapp's sign-in page has the browser ask for at the root, is the Webapp's"
+out="$(get app.example.com /favicon.ico)"
+[ "$(body_line "$out")" = "WEBAPP /favicon.ico" ] || fail "/favicon.ico did not reach the Webapp: $out"
+[ "$(body_line "$(get extra.example.org /favicon.ico)")" = "PAGE /favicon.ico" ] || fail "an extra domain's /favicon.ico did not stay on the page"
+
+echo "only a path whose raw form starts with /app/ (or is /app, or /favicon.ico) reaches the Webapp: escaped, cased or doubled spellings stay on the page"
+for path in '/favicon.ico?x' '/FAVICON.ico' '/%66avicon.ico' '/favicon.ico/x' '//favicon.ico' '/app%2fx.js' '/app%2Fx.js' '/_server%2f..%2fapp/x' '/APP/x' '/App/x' '//app/x' '/%61pp/x' '/%2fapp/x' '/app%2f'; do
   out="$(get app.example.com "$path")"
   [[ "$(body_line "$out")" == "PAGE "* ]] || fail "$path did not stay on the page: $out"
 done
+
+echo "while the Webapp cannot answer, /app/* says Hermes Agent is starting and reloads; nothing else does"
+# starting <answer>: the answer is the starting page, with nothing the Webapp sent.
+starting() {
+  grep -q '^HTTP/1.1 503' <<<"$1" &&
+    grep -qi '^Content-Type: text/html; charset=utf-8$' <<<"$1" &&
+    grep -qi '^Cache-Control: no-store$' <<<"$1" &&
+    grep -qF '<meta http-equiv="refresh" content="10">' <<<"$1" &&
+    grep -qF '<title>Hermes Agent is starting</title>' <<<"$1" &&
+    ! grep -q 'WEBAPP' <<<"$1" &&
+    ! grep -qi '^Set-Cookie:' <<<"$1"
+}
+for path in /app/busy502 /app/busy503; do
+  out="$(get app.example.com "$path")"
+  starting "$out" || fail "$path did not give the starting page: $out"
+done
+for path in /_server/busy502 /_server/busy503; do
+  out="$(get app.example.com "$path")"
+  if [ "$(body_line "$out")" != "PAGE $path" ] || grep -qF 'Hermes Agent is starting' <<<"$out"; then
+    fail "the page's own $path did not pass as it is: $out"
+  fi
+done
+[ "$(body_line "$(get extra.example.org /app/busy503)")" = "PAGE /app/busy503" ] ||
+  fail "an extra domain's /app/busy503 did not pass as the page's"
+docker stop "$tag-webapp" >/dev/null
+for path in /app/ /app/chat; do
+  out="$(get app.example.com "$path")"
+  starting "$out" || fail "$path, with the Webapp down, did not give the starting page: $out"
+done
+docker start "$tag-webapp" >/dev/null
+until_body app.example.com /app/ "WEBAPP /"
 
 echo "/_server* and an extra domain stay on the page"
 for path in /_server/login /_server/ /_server/app/x; do
@@ -172,7 +213,7 @@ out="$(get app.example.com /_server/login)"
 grep -qi '^Cookie: .*__Host-vps_session=PAGESESSION' <<<"$out" || fail "the page lost its own cookie"
 
 echo "a client inside the Webapp's network gets no answer"
-for path in / /app /app/ /app/chat /_server/login /chat; do
+for path in / /app /app/ /app/chat /favicon.ico /_server/login /chat; do
   said="$(docker run --rm --network "$inner" --ip 172.30.255.4 "$py_image" python3 -I -c '
 import http.client, sys
 c = http.client.HTTPConnection("172.30.255.3", 80, timeout=5)
@@ -190,4 +231,5 @@ docker rm -f "$tag-route" >/dev/null
 echo "once the route is removed, the site's root and /app/ are the page's again"
 until_body app.example.com / "PAGE /"
 [ "$(body_line "$(get app.example.com /app/)")" = "PAGE /app/" ] || fail "/app/ did not go back to the page"
+[ "$(body_line "$(get app.example.com /favicon.ico)")" = "PAGE /favicon.ico" ] || fail "/favicon.ico did not go back to the page"
 echo "the Hermes Agent proxy routes hold"
