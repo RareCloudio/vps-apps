@@ -9,11 +9,21 @@
 # not for the public internet (website/docs/user-guide/features/webapp-auth.md, v1.0.8), and the
 # agent runs shell commands by default, so anyone who can talk to it can run commands. So:
 #   1. Nothing of Hermes faces the internet. Its container publishes no port and is on a network of
-#      its own (agent), with no proxy label; the gateway only connects out, to the AI provider and to
-#      the chat platforms. The web app (port 9120) and the OpenAI-compatible API server (8642) are
-#      off, and stay off: hermesctl.py, the container's entrypoint, writes the lock-down settings
-#      into config.yaml at every start and refuses to start Hermes when a setting turns either one
-#      on, lets everyone in, or answers strangers (hermesctl.py, LOCKDOWN and check).
+#      its own (agent, the bridge vps-hermes0), with no proxy label; it accepts no incoming
+#      connection and only connects out: to the AI provider, the chat platforms, and the web pages
+#      and services its tools use. The host firewall fences that bridge
+#      (fenced_bridges, base/50-firewall.sh): the agent reaches no port of the host itself (its SSH,
+#      the page, Docker's published ports) and no link-local address, so not the cloud's metadata
+#      service at 169.254.169.254 either; DNS there stays open, for the clouds that serve it there.
+#      The web app (port 9120) and the OpenAI-compatible API server (8642) are off, and stay off:
+#      hermesctl.py, the container's entrypoint, writes the lock-down settings into config.yaml at
+#      every start and refuses to start Hermes when a setting turns either one on, lets everyone
+#      in, or answers strangers. It reads the settings twice: config.yaml and .env as written, every
+#      spelling of a key it knows of (top level, gateway, platforms, a platform's extra, a
+#      top-level platform block, the environment), and the settings as Hermes's own loader
+#      resolves them (gateway.config.load_gateway_config), for every platform, in every profile
+#      (hermesctl.py, LOCKDOWN and check). What it does not judge is who the customer chose to let
+#      in: the users on an allow-list, Discord roles, a pairing an operator approved over SSH.
 #   2. Only allowed users. Hermes refuses everyone not on a platform's allow-list (default deny,
 #      gateway/authz_mixin.py), and with no allow-list it answers nobody, since allow-all stays off.
 #      Strangers get no pairing code either (unauthorized_dm_behavior: ignore). The page takes a chat
@@ -23,14 +33,19 @@
 #      hermes (uid 10000) and no new privileges. The image's own init (s6-overlay) must start as root:
 #      it sets up the data volume and then runs every Hermes process as hermes (docker/stage2-hook.sh;
 #      a non-root --user skips that setup). Its data lives in a named volume, mounted at /opt/data.
+#      It may use the server's RAM but 512 MB (HERMES_MEM_LIMIT) and 1024 processes, with 1 GB of
+#      /dev/shm for its browser (compose.yml says why).
 #   4. The page (page.py, the shared server page) takes the server's root password, like the runner
 #      apps' page. A form becomes one 0600 request in the page's inbox on /run; the root unit
 #      vps-apps-hermes-apply (apply.sh) hands it to hermesctl.py inside the agent's container on
 #      stdin, which checks it again and saves it through Hermes's own code, then restarts the agent.
+#      The settings are checked before the agent restarts, and the agent is seen running after.
 #      A secret is never on a command line, in a log, in the status file or on the page.
-#   5. Updates: rc update follows the v1 release line (vX.Y.Z tags; Docker Hub has no v1 tag that
-#      moves), takes a backup with Hermes's own "hermes backup" before the image changes, and never
-#      moves to v2. Hermes's own update check, plugin updates and installs at start are off.
+#   5. Updates: rc update follows the v1 release line (the highest vX.Y.Z tag Docker Hub lists;
+#      it has no v1 tag that moves), takes a backup with Hermes's own "hermes backup" before the
+#      image changes, checks the new release against the agent's own settings before the agent
+#      restarts (and stays on the old one when it does not pass), and never moves to v2 on its own.
+#      Hermes's own update check, plugin updates and installs at start are off.
 #
 # The minimum plan is 1 vCPU, 2 GB RAM and 25 GB of disk: the image is 4.2 GB unpacked, with a
 # browser for the agent's web tools, and upstream asks for at least 2 GB of RAM with those tools.
@@ -45,6 +60,11 @@ VA_HERMES_REPO="nousresearch/hermes-agent"
 VA_HERMES_IMAGE_REF="$VA_HERMES_REPO:v1.0.8"
 # The user the image runs Hermes as (Dockerfile, useradd -u 10000).
 VA_HERMES_UID=10000
+# The agent network's bridge (compose.yml, networks.agent), fenced by the host firewall.
+VA_HERMES_BRIDGE=vps-hermes0
+# What the host and the page keep of the RAM; the agent gets the rest, at least VA_HERMES_MIN_MEM_MB.
+VA_HERMES_HOST_MEM_MB=512
+VA_HERMES_MIN_MEM_MB=256
 VA_HERMES_MAX_REQUEST=4096
 # The sections a page request may have (rules.py, FIELDS).
 VA_HERMES_SECTIONS="provider telegram discord slack remove"
@@ -102,37 +122,55 @@ hermes_env_set() {
   printf '%s' "$out" >"$1"
 }
 
-# hermes_probe_digest <repo:tag>: like resolve_image_digest, but quiet: a tag that does not exist is
-# an expected answer here, not an error for the install log.
-hermes_probe_digest() {
-  local digest
-  digest="$(docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' 2>/dev/null | jq -r '.digest' 2>/dev/null)" ||
-    return 1
-  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  printf '%s@%s\n' "${1%:*}" "$digest"
+# hermes_tags <repo>: the tags of the repository whose name has "v1." in it, one per line, from
+# Docker Hub's tags API, every page (VA_HERMES_TAG_PAGES, 10, of 100 at most). Fails when a page
+# cannot be read or is not the API's answer, or a next page is not on Docker Hub.
+hermes_tags() {
+  local url="https://hub.docker.com/v2/repositories/$1/tags?page_size=100&name=v1." page i
+  for ((i = 0; i < ${VA_HERMES_TAG_PAGES:-10}; i++)); do
+    page="$(curl -fsS --max-time 20 "$url" 2>/dev/null)" || return 1
+    # shellcheck disable=SC2016 # a jq program, not shell
+    jq -r 'if (.results | type) == "array" then .results[].name | strings else error("not the tags API") end' \
+      <<<"$page" 2>/dev/null || return 1
+    url="$(jq -r '.next // "" | strings' <<<"$page" 2>/dev/null)" || return 1
+    [ -n "$url" ] || return 0
+    [[ "$url" == https://hub.docker.com/v2/* ]] || return 1
+  done
 }
 
-# hermes_newest <repo:v1.Y.Z>: print "<repo:v1.Y'.Z'> <image>", the newest v1 release the registry
-# has from this one on, and its digest-pinned image. Docker Hub has no tag that follows the v1 line,
-# so the lookup asks for the next patch (v1.Y.Z+1), then the next minor (v1.Y+1.0), and stops at the
-# first that does not resolve, after VA_HERMES_PROBES (40) steps at most. Never v2. Fails only when
-# the release it starts from cannot be resolved.
+# hermes_newest <repo:v1.Y.Z>: print "<repo:v1.Y'.Z'> <image>", the highest v1 release Docker Hub
+# lists (a vX.Y.Z tag, so no pre-release, latest or stable), never lower than the one given, and
+# its digest-pinned image. Docker Hub has no tag that follows the v1 line. When the releases cannot
+# be listed, or the highest one cannot be resolved, it stays at the one given and says so on stderr.
+# Never v2. Fails only when the release it stays at cannot be resolved.
 hermes_newest() {
-  local ref="$1" image repo minor patch found i
-  [[ "$ref" =~ ^(.+):v1\.([0-9]+)\.([0-9]+)$ ]] || return 1
-  repo="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
-  image="$(resolve_image_digest "$ref")" || return 1
-  for ((i = 0; i < ${VA_HERMES_PROBES:-40}; i++)); do
-    if found="$(hermes_probe_digest "$repo:v1.$minor.$((patch + 1))")"; then
-      patch=$((patch + 1))
-    elif found="$(hermes_probe_digest "$repo:v1.$((minor + 1)).0")"; then
-      minor=$((minor + 1)) patch=0
-    else
-      break
-    fi
-    ref="$repo:v1.$minor.$patch" image="$found"
-  done
-  printf '%s %s\n' "$ref" "$image"
+  local ref="$1" repo best tags image
+  [[ "$ref" =~ ^(.+):(v1\.[0-9]+\.[0-9]+)$ ]] || return 1
+  repo="${BASH_REMATCH[1]}" best="${BASH_REMATCH[2]}"
+  if tags="$(hermes_tags "$repo")"; then
+    best="$(printf '%s\n%s\n' "$best" "$tags" | grep -xE 'v1\.[0-9]+\.[0-9]+' | sort -t. -k2,2n -k3,3n | tail -n 1)"
+  else
+    echo "hermes: could not list Hermes Agent's releases on Docker Hub, so it stays at $ref" >&2
+  fi
+  if [ "$repo:$best" != "$ref" ] && ! image="$(resolve_image_digest "$repo:$best" 2>/dev/null)"; then
+    echo "hermes: Hermes Agent's release $repo:$best cannot be resolved, so it stays at $ref" >&2
+    best="${ref##*:}"
+  fi
+  if [ "$repo:$best" = "$ref" ]; then
+    image="$(resolve_image_digest "$ref")" || return 1
+  fi
+  printf '%s:%s %s\n' "$repo" "$best" "$image"
+}
+
+# hermes_mem_limit: the agent's memory limit for compose ("<n>m"): the server's RAM less
+# VA_HERMES_HOST_MEM_MB, at least VA_HERMES_MIN_MEM_MB. Fails when the RAM cannot be read.
+hermes_mem_limit() {
+  local kb mb
+  kb="$(awk '$1 == "MemTotal:" { print $2 }' "$(p /proc/meminfo)" 2>/dev/null)"
+  [[ "$kb" =~ ^[0-9]+$ ]] || return 1
+  mb=$((kb / 1024 - VA_HERMES_HOST_MEM_MB))
+  [ "$mb" -ge "$VA_HERMES_MIN_MEM_MB" ] || mb="$VA_HERMES_MIN_MEM_MB"
+  printf '%sm\n' "$mb"
 }
 
 # hermes_write_status <state> <message> [<settings-json>]: the status the page shows, replaced
@@ -207,24 +245,31 @@ UNIT
   systemctl enable --now vps-apps-hermes-apply.path
 }
 
-# hermes_prepare_page: the page user, the password check (page_auth_prepare) and the host side.
+# hermes_prepare_page: the page user, the password check (page_auth_prepare), the host side, and the
+# agent's bridge fenced by the host firewall (fence_bridge, then the rules written and loaded again;
+# they are kept across reboots and Docker restarts as every rule of base/50-firewall.sh).
 hermes_prepare_page() {
   local uid gid
   page_auth_prepare || return 1
   uid="$(id -u "$VA_PAGE_USER")" || return 1
   gid="$(id -g "$VA_PAGE_USER")" || return 1
-  hermes_prepare_host "$uid" "$gid"
+  hermes_prepare_host "$uid" "$gid" || return 1
+  if ! fence_bridge "$VA_HERMES_BRIDGE" || ! firewall_apply; then
+    log "hermes: cannot fence the agent's network ($VA_HERMES_BRIDGE) in the host firewall"
+    return 1
+  fi
 }
 
 # app_prepare: the page's user and host side, then the .env, created once, mode 0600: the newest v1
-# release of Hermes and the page's image, each pinned by digest, the page's user and the site names.
-# An existing .env is kept as it is, so a re-run resolves nothing.
+# release of Hermes and the page's image, each pinned by digest, the page's user, the site names and
+# the agent's memory limit. An existing .env is kept as it is, so a re-run resolves nothing.
 app_prepare() {
-  local data found page_image uid gid line key out=""
+  local data found page_image uid gid mem line key out=""
   data="$(app_data_dir)"
   mkdir -p "$data" || return 1
   hermes_prepare_page || return 1
   [ ! -f "$data/.env" ] || return 0
+  mem="$(hermes_mem_limit)" || return 1
   found="$(hermes_newest "$VA_HERMES_IMAGE_REF")" || return 1
   page_image="$(resolve_image_digest "$VA_PAGE_IMAGE_REF")" || return 1
   uid="$(id -u "$VA_PAGE_USER")" || return 1
@@ -232,7 +277,7 @@ app_prepare() {
   local -A vars=(
     [HERMES_IMAGE]="${found#* }" [HERMES_IMAGE_REF]="${found%% *}"
     [PAGE_IMAGE]="$page_image" [PAGE_IMAGE_REF]="$VA_PAGE_IMAGE_REF" [PAGE_UID]="$uid" [PAGE_GID]="$gid"
-    [VA_SITE_ADDRS]="$(app_site_addrs)"
+    [VA_SITE_ADDRS]="$(app_site_addrs)" [HERMES_MEM_LIMIT]="$mem"
   )
   while IFS= read -r line || [ -n "$line" ]; do
     for key in "${!vars[@]}"; do
@@ -329,19 +374,36 @@ app_domain_added() {
 # hermes_backup: "hermes backup" as the user hermes, from the image the agent runs now, with its
 # data volume: a zip of the whole of /opt/data (settings, secrets, sessions, skills) in /opt/data
 # itself (hermes-backup-<time>.zip, mode 0600), the newest three kept (-k 3). Restore with
-# "hermes import <zip>" (website/docs/user-guide/backup-and-transfer.md).
+# "hermes import <zip>" (website/docs/user-guide/backup-and-transfer.md). What it says (counts,
+# paths and an error, never a file's content: hermes_cli/backup.py, run_backup) goes to the install
+# log, its last 20 lines.
 hermes_backup() {
-  app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
-    --entrypoint /opt/hermes/.venv/bin/hermes hermes backup -k 3 </dev/null >/dev/null 2>&1
+  local out rc=0
+  out="$(app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
+    --entrypoint /opt/hermes/.venv/bin/hermes hermes backup -k 3 </dev/null 2>&1)" || rc=$?
+  out="$(printf '%s\n' "$out" | tr -cd '[:print:]\n' | grep . | tail -n 20 | tr '\n' ' ')"
+  if [ "$rc" -ne 0 ]; then
+    log "hermes: hermes backup failed (exit $rc): ${out% }"
+    return 1
+  fi
+  log "hermes: hermes backup: ${out% }"
+}
+
+hermes_update_record() {
+  printf '%s/update-previous\n' "$(app_data_dir)"
 }
 
 # app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
 # (lib/images.sh), then the newest v1 release of Hermes from the one the .env names (hermes_newest).
 # When Hermes's image changes, its backup is taken first, from the image it runs now: a backup that
-# fails refuses the update, so nothing changes. Says what it did on stdout. A tag that is not a v1
-# release (set by hand) stays as it resolved, and is never moved to another major.
+# fails refuses the update, so nothing changes. Then the image it replaces is recorded for
+# app_update_config (hermes_update_record, root's only). Says what it did on stdout. A tag that is
+# not a v1 release (latest or stable, set by hand) is re-resolved as it is, so it follows that tag,
+# to v2 too; app_update_config checks whatever it brings.
 app_update_env() {
-  local ref found cur new
+  local ref found cur new record
+  record="$(hermes_update_record)"
+  rm -f -- "$record"
   resolve_env_images "$1" "$2" || return 1
   ref="$(hermes_env_get "$2" HERMES_IMAGE_REF)"
   if [[ "$ref" =~ ^.+:v1\.[0-9]+\.[0-9]+$ ]]; then
@@ -353,10 +415,58 @@ app_update_env() {
   new="$(hermes_env_get "$2" HERMES_IMAGE)"
   [ "$new" != "$cur" ] || return 0
   if ! hermes_backup; then
-    echo "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; rc logs hermes says why" >&2
+    echo "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" >&2
     return 1
   fi
+  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\n' "$cur" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$new" |
+    write_atomic "$record" 0600 || return 1
   echo "rc update: Hermes Agent moves to $(hermes_env_get "$2" HERMES_IMAGE_REF); its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)"
+}
+
+# app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
+# app_update_env moved Hermes to a new image (its record names the image the .env names now), the
+# lock-down, the check and the settings the page shows run in throwaway containers of the new image
+# with the agent's own volume. When one fails, the .env gets the image it replaced back and rc update
+# fails: the agent keeps running the old image, and a later start uses it too. A record that names
+# another image (an update that stopped before the .env changed) is dropped.
+app_update_config() {
+  local record env old old_ref new_ref
+  record="$(hermes_update_record)"
+  env="$(app_data_dir)/.env"
+  [ -f "$record" ] || return 0
+  if [ "$(hermes_env_get "$record" HERMES_IMAGE_NEW)" != "$(hermes_env_get "$env" HERMES_IMAGE)" ]; then
+    rm -f -- "$record"
+    return 0
+  fi
+  if hermes_ctl harden </dev/null >/dev/null 2>&1 && hermes_ctl check </dev/null >/dev/null 2>&1 &&
+    hermes_ctl describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
+    rm -f -- "$record"
+    return 0
+  fi
+  old="$(hermes_env_get "$record" HERMES_IMAGE)"
+  old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
+  new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
+  if [ -z "$old" ] || ! hermes_env_set "$env" HERMES_IMAGE "$old" || ! hermes_env_set "$env" HERMES_IMAGE_REF "$old_ref"; then
+    echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, and the image it replaced could not be put back in $env" >&2
+    return 1
+  fi
+  rm -f -- "$record"
+  log "hermes: the new release $new_ref did not pass hermesctl.py harden, check or describe; back on $old_ref"
+  echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, so it stays on $old_ref; its pulled image is kept, unused" >&2
+  return 1
+}
+
+# app_fill_env <env-file>: rc update's hook for a server installed before the agent had a memory
+# limit: HERMES_MEM_LIMIT added, from the server's RAM, when missing. Every other line is kept.
+app_fill_env() {
+  local mem
+  ! grep -q '^HERMES_MEM_LIMIT=' "$1" || return 0
+  mem="$(hermes_mem_limit)" || return 1
+  {
+    cat "$1"
+    [ -z "$(tail -c 1 "$1")" ] || printf '\n'
+    printf 'HERMES_MEM_LIMIT=%s\n' "$mem"
+  } | write_atomic "$1" 0600
 }
 
 # app_update_host: rc update's first hook: the page's host side and the apply unit, as this code
@@ -394,19 +504,50 @@ app_status() {
 
 # hermes_setup: rc hermes setup. Hermes's own interactive setup in a container of its own as the user
 # hermes, then the lock-down settings again and the check (the setup may turn on what this app keeps
-# off), then the agent restarted and the page's status read again.
+# off, as WhatsApp's pairing default), then the agent restarted and the page's status read again.
+# Settings the check refuses are not restarted into: the agent keeps running with the ones it had,
+# the check's lines say what to change, and the page shows the failure.
 hermes_setup() {
   local rc=0
   app_compose run --rm --no-deps --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes setup || rc=$?
   hermes_ctl harden </dev/null || return 1
   if ! hermes_ctl check </dev/null; then
-    echo "rc hermes setup: Hermes Agent will not start with these settings (see above). Run rc hermes setup again" >&2
+    echo "rc hermes setup: Hermes Agent would not start with these settings, so it was not restarted and keeps running with the ones it had. The lines above say which setting to change and to what; run rc hermes setup again and change it there. Until then it would not start after a reboot either." >&2
+    hermes_write_status failed "Changed over SSH (rc hermes setup), to settings Hermes Agent would not start with; it keeps running with the ones before." \
+      "$(hermes_ctl describe </dev/null 2>/dev/null)"
+    return 1
+  fi
+  if ! hermes_restart_agent; then
+    echo "rc hermes setup: Hermes Agent did not keep running after its restart: rc logs hermes says why" >&2
     rc=1
   fi
-  app_compose restart hermes || rc=1
   hermes_refresh_status "Changed over SSH (rc hermes setup)."
   return "$rc"
+}
+
+# hermes_agent_state: "<running> <restarting> <restart count>" of the agent's container.
+hermes_agent_state() {
+  local id
+  id="$(app_compose ps -q hermes 2>/dev/null | head -n 1)"
+  [ -n "$id" ] || return 1
+  docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$id" 2>/dev/null
+}
+
+# hermes_restart_agent: the agent restarted, then, VA_HERMES_SETTLE seconds (20) later, its container
+# still running and not restarted by Docker since: a container that exits at once (hermesctl.py's
+# start guard refusing, the image's init failing) is restarted by its policy (unless-stopped) again
+# and again, and is running for a moment each time. The gateway inside is supervised by the image's
+# s6, which restarts it in place when it crashes (a wrong token), so that shows in rc logs hermes,
+# not here. 2 when the restart itself failed.
+hermes_restart_agent() {
+  local first state running restarting count
+  app_compose restart hermes >/dev/null 2>&1 || return 2
+  first="$(hermes_agent_state)" || return 1
+  sleep "${VA_HERMES_SETTLE:-20}"
+  state="$(hermes_agent_state)" || return 1
+  read -r running restarting count <<<"$state"
+  [ "$running" = true ] && [ "$restarting" = false ] && [ "$count" = "${first##* }" ]
 }
 
 # hermes_refresh_status <message>: the status written again from what the agent's settings are now.
@@ -513,22 +654,34 @@ hermes_handle_locked() {
   settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
   if [ "$rc" -ne 0 ]; then
     hermes_say "the $section settings were not applied (exit $rc)"
-    hermes_write_status failed "${msg:-The settings could not be saved. Details: journalctl -u vps-apps-hermes-apply}" "$settings"
+    hermes_write_status failed "${msg:-The settings could not all be saved, so they may be partly applied. Send the form again.}" "$settings"
     return 1
   fi
-  if ! app_compose restart hermes >/dev/null 2>&1; then
+  if ! hermes_ctl check </dev/null >/dev/null 2>&1; then
+    hermes_say "the $section settings were saved, the agent would not start with them and was not restarted"
+    hermes_write_status failed "${msg:-Saved.} Hermes Agent would not start with these settings, so it was not restarted and runs with the ones before. Change them and send the form again." "$settings"
+    return 1
+  fi
+  hermes_restart_agent || rc=$?
+  if [ "$rc" -eq 2 ]; then
     hermes_say "the $section settings were saved, the agent did not restart"
     hermes_write_status failed "${msg:-Saved.} The agent did not restart: rc status and rc logs hermes say why." "$settings"
+    return 1
+  elif [ "$rc" -ne 0 ]; then
+    hermes_say "the $section settings were saved, the agent did not keep running after its restart"
+    hermes_write_status failed "${msg:-Saved.} The agent did not keep running after its restart: rc status and rc logs hermes say why." "$settings"
     return 1
   fi
   hermes_say "the $section settings were applied and the agent restarted"
   hermes_write_status "done" "${msg:-Saved.} The agent restarted with it." "$settings"
 }
 
-# hermes_finish_interrupted: apply.sh's exit trap. A run that died while the status said "working"
-# says so, so the page does not wait for ever.
+# hermes_finish_interrupted: apply.sh's exit trap. Nothing of a request is left in the work
+# directory, and a run that died while the status said "working" says so, so the page does not
+# wait for ever.
 hermes_finish_interrupted() {
   local state
+  rm -f -- "$(hermes_run_dir)/work/request" "$(hermes_run_dir)/work/out"
   state="$(jq -r '.state // ""' "$(hermes_status_file)" 2>/dev/null)" || return 0
   if [ "$state" = working ]; then
     hermes_write_status failed "Applying the settings was interrupted. Send the form again."

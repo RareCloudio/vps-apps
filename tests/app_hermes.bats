@@ -34,8 +34,39 @@ setup() {
   TG_TOKEN="7123456789:AAH$(printf 'x%.0s' $(seq 32))"
   fake_host
   PAGE_HOST=hermes.example.com
-  # The tags the registry has past v1.0.8 by default: none.
-  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  # The releases Docker Hub lists by default: none past v1.0.8.
+  hub_tags v1.0.7 v1.0.8
+  # A server with 2 GB of RAM, as the smallest plan.
+  mkdir -p "$(p /proc)"
+  printf 'MemTotal:        2014856 kB\nMemFree:          912000 kB\n' >"$(p /proc)/meminfo"
+  export VA_HERMES_SETTLE=0
+}
+
+# hub_tags <tag...>: what Docker Hub's tags API lists for the agent's repository, two tags a page,
+# through the curl function below, which logs every call in curl.log. It fails with $F/hub_fail, and
+# answers $F/hub_body as it is when that file exists.
+hub_tags() {
+  printf '%s\n' "$@" >"$F/hub_tags"
+}
+
+curl() {
+  local url="${*: -1}" page=1 re='[?&]page=([0-9]+)'
+  printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
+  if [[ "$url" != https://hub.docker.com/* ]]; then
+    command curl "$@"
+    return
+  fi
+  [ ! -e "$F/hub_fail" ] || return 22
+  if [ -e "$F/hub_body" ]; then
+    cat "$F/hub_body"
+    return
+  fi
+  [[ ! "$url" =~ $re ]] || page="${BASH_REMATCH[1]}"
+  # shellcheck disable=SC2016 # a jq program, not shell
+  jq -Rn --argjson page "$page" --arg base "${url%%&page=*}" '[inputs] as $t
+    | {count: ($t | length),
+       next: (if $page * 2 < ($t | length) then "\($base)&page=\($page + 1)" else null end),
+       results: [$t[($page - 1) * 2:$page * 2][] | {name: .}]}' <"$F/hub_tags"
 }
 
 teardown() {
@@ -69,6 +100,11 @@ fake_host() {
   }
   usermod() { printf 'usermod %s\n' "$*" >>"$STUB_TMP/calls.log"; }
   chown() { printf 'chown %s\n' "$*" >>"$STUB_TMP/calls.log"; }
+  # The firewall itself is tested in tests/firewall.bats; here only that it is applied again.
+  firewall_apply() {
+    printf 'firewall_apply %s\n' "$*" >>"$STUB_TMP/calls.log"
+    [ ! -e "$F/firewall_fail" ]
+  }
   id() {
     if [ "$#" -eq 2 ] && { [ "$1" = -u ] || [ "$1" = -g ]; }; then
       [ -e "$USERS/$2" ] || return 1
@@ -83,12 +119,17 @@ fake_host() {
 # logged in docker.log like every call:
 #   hermesctl.py apply     its stdin saved in $F/apply_stdin; prints a line of Hermes's own output
 #                          with the request in it (which must go nowhere), then its message; fails
-#                          with a message when $F/apply_fail exists
-#   hermesctl.py describe  $F/describe.json, or a default
+#                          with a message when $F/apply_fail exists, without one when
+#                          $F/apply_silent exists
+#   hermesctl.py describe  $F/describe.json, or a default; fails when $F/describe_fail exists
 #   hermesctl.py harden    logged in $F/order; check fails when $F/check_fail exists
-#   hermes backup          logged in $F/order; fails when $F/backup_fail exists
+#   hermes backup          logged in $F/order; prints the archive's path; fails when
+#                          $F/backup_fail exists
 #   ps ... hermes          an id, unless $F/agent_down exists
 #   restart hermes         logged in $F/order; fails when $F/restart_fail exists
+#   inspect (the state)    "<running> <restarting> <restart count>": once the agent was restarted
+#                          and $F/state_after exists, its next line at each call (the last one
+#                          again when none is left), else "true false 0"
 stub_agent() {
   docker() {
     case "$*" in
@@ -96,6 +137,7 @@ stub_agent() {
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         cat >"$F/apply_stdin"
         printf 'hermes says: %s\n' "$(cat "$F/apply_stdin")"
+        [ ! -e "$F/apply_silent" ] || return 1
         if [ -e "$F/apply_fail" ]; then
           echo "hermesctl: Paste the Telegram token: none is saved yet."
           return 1
@@ -104,6 +146,7 @@ stub_agent() {
         ;;
       *"/hermesctl.py describe")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ ! -e "$F/describe_fail" ] || return 1
         cat "$F/describe.json" 2>/dev/null ||
           echo '{"provider":{"name":"openrouter","model":"m","base_url":"","key_set":true},"platforms":{"telegram":{"token_set":true,"allowed_users":["12345"]}}}'
         ;;
@@ -115,7 +158,24 @@ stub_agent() {
       *" hermes backup -k 3")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo backup >>"$F/order"
-        [ ! -e "$F/backup_fail" ]
+        if [ -e "$F/backup_fail" ]; then
+          echo "Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'"
+          return 1
+        fi
+        echo "Backup complete: /opt/data/hermes-backup-x.zip"
+        ;;
+      *" ps -q hermes")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ -e "$F/agent_down" ] || echo 0123abcd
+        ;;
+      "inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        if [ -e "$F/state_after" ] && grep -qx restart "$F/order" 2>/dev/null; then
+          echo x >>"$F/inspected"
+          sed -n "$(wc -l <"$F/inspected")p" "$F/state_after" | grep . || tail -n 1 "$F/state_after"
+        else
+          echo "true false 0"
+        fi
         ;;
       *" hermes setup")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -222,9 +282,11 @@ status_field() {
   grep -qxF "PAGE_UID=$ME_UID" "$DATA/.env"
   grep -qxF "PAGE_GID=$ME_GID" "$DATA/.env"
   grep -qxF 'VA_SITE_ADDRS="hermes-ab12cd.example.com"' "$DATA/.env"
+  # The agent's memory limit: the server's RAM (1967 MB) less 512 MB for the host and the page.
+  grep -qxF 'HERMES_MEM_LIMIT=1455m' "$DATA/.env"
   refute_grep -q '@[A-Z_]*@' "$DATA/.env"
   # No secret of any kind: the agent's own live in its volume.
-  [ "$(grep -c . "$DATA/.env")" = 7 ]
+  [ "$(grep -c . "$DATA/.env")" = 8 ]
 }
 
 @test "a second app_prepare keeps the .env byte for byte and resolves nothing" {
@@ -236,32 +298,57 @@ status_field() {
   refute_grep -q imagetools "$STUB_TMP/docker.log"
 }
 
-@test "a new server gets the newest v1 release: patches, then the next minor; never v2, latest or stable" {
-  printf 'agent:v1.0.11\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+@test "a new server gets the highest v1.x.y release Docker Hub lists, across its pages; never v2, a pre-release, latest or stable" {
+  hub_tags latest stable v1.0.8 v1.0.10 v1.2.0-rc1 v2.0.0 v1.0.9 v1.1.3 v1.1.12 main v10.0.0 v1.1.12.1
   prepared
-  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.10' "$DATA/.env"
-  want="$(printf '%s' nousresearch/hermes-agent:v1.0.10 | sha256sum | cut -d' ' -f1)"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.1.12' "$DATA/.env"
+  want="$(printf '%s' nousresearch/hermes-agent:v1.1.12 | sha256sum | cut -d' ' -f1)"
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$DATA/.env"
-  rm -f "$DATA/.env"
-  printf 'agent:v1.0.9\nagent:v1.1.3\nagent:v1.2.0\n' >"$STUB_TMP/inspect_fail_match_tags"
-  : >"$STUB_TMP/docker.log"
-  app_prepare
-  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.1.2' "$DATA/.env"
-  refute_grep -qE 'hermes-agent:(v?2|latest|stable|main|canary)' "$STUB_TMP/docker.log"
+  # The tags API, filtered to v1. names, every page read (six pages of two).
+  grep -qxF 'https://hub.docker.com/v2/repositories/nousresearch/hermes-agent/tags?page_size=100&name=v1.&page=6' \
+    <(sed 's/.* //' "$STUB_TMP/curl.log")
+  grep -qF -- '--max-time' "$STUB_TMP/curl.log"
+  refute_grep -qE 'hermes-agent:(v?2|v10|latest|stable|main|canary|v1\.2\.0-rc1)' "$STUB_TMP/docker.log"
   refute_grep -qE 'hermes-agent:(latest|stable)|:latest' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl" "$APP_DIR/app.sh"
   grep -qF 'image: ${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.8}' "$APP_DIR/compose.yml"
 }
 
-@test "the lookup stops after VA_HERMES_PROBES steps and fails only when the starting release cannot be resolved" {
-  rm -f "$STUB_TMP/inspect_fail_match_tags"
-  VA_HERMES_PROBES=3 run hermes_newest nousresearch/hermes-agent:v1.0.8
-  [ "$status" -eq 0 ]
-  [ "${output%% *}" = nousresearch/hermes-agent:v1.0.11 ]
+@test "the lookup never moves back, stays where it is and says so when Docker Hub cannot be listed, and fails off the v1 line" {
+  stub_agent
+  hub_tags v1.0.8 v1.0.9
+  out="$(hermes_newest nousresearch/hermes-agent:v1.1.0 2>"$F/err")"
+  [ "${out%% *}" = nousresearch/hermes-agent:v1.1.0 ]
+  [ ! -s "$F/err" ]
+  : >"$F/hub_fail"
+  out="$(hermes_newest nousresearch/hermes-agent:v1.0.8 2>"$F/err")"
+  [ "${out%% *}" = nousresearch/hermes-agent:v1.0.8 ]
+  [ "$(cat "$F/err")" = "hermes: could not list Hermes Agent's releases on Docker Hub, so it stays at nousresearch/hermes-agent:v1.0.8" ]
+  # A new server still installs, on the release this code names.
+  prepared
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
+  rm -f "$F/hub_fail"
+  # A page that is not the API's answer, or a next page off Docker Hub, is a listing that failed.
+  for body in 'not json' '{"results":"v1.9.9"}' '{"next":null}' \
+    '{"results":[{"name":"v1.9.9"}],"next":"https://example.com/v2/repositories/x/tags?page=2"}'; do
+    printf '%s\n' "$body" >"$F/hub_body"
+    out="$(hermes_newest nousresearch/hermes-agent:v1.0.8 2>"$F/err")"
+    [ "${out%% *}" = nousresearch/hermes-agent:v1.0.8 ]
+    grep -qF 'could not list' "$F/err"
+  done
+  run hermes_newest nousresearch/hermes-agent:v2.0.0
+  [ "$status" -ne 0 ]
   : >"$STUB_TMP/inspect_fail"
   run hermes_newest nousresearch/hermes-agent:v1.0.8
   [ "$status" -ne 0 ]
-  run hermes_newest nousresearch/hermes-agent:v2.0.0
-  [ "$status" -ne 0 ]
+}
+
+@test "a listed release whose digest does not resolve keeps the one there" {
+  stub_agent
+  hub_tags v1.0.8 v1.0.9
+  printf 'agent:v1.0.9\n' >"$STUB_TMP/inspect_fail_match_tags"
+  out="$(hermes_newest nousresearch/hermes-agent:v1.0.8 2>"$F/err")"
+  [ "${out%% *}" = nousresearch/hermes-agent:v1.0.8 ]
+  grep -qF 'nousresearch/hermes-agent:v1.0.9 cannot be resolved, so it stays at nousresearch/hermes-agent:v1.0.8' "$F/err"
 }
 
 @test "an image that cannot be resolved fails app_prepare and leaves no .env" {
@@ -270,6 +357,56 @@ status_field() {
   run app_prepare
   [ "$status" -ne 0 ]
   [ ! -e "$DATA/.env" ]
+}
+
+@test "the agent's memory limit is the server's RAM less 512 MB, at least 256 MB, with 1024 processes at most" {
+  printf 'MemTotal:         524288 kB\n' >"$(p /proc)/meminfo"
+  prepared
+  grep -qxF 'HERMES_MEM_LIMIT=256m' "$DATA/.env"
+  grep -qxF '    mem_limit: ${HERMES_MEM_LIMIT:-1536m}' "$APP_DIR/compose.yml"
+  [ "$(grep -c '^    pids_limit: 1024$' "$APP_DIR/compose.yml")" = 1 ]
+  # Chromium, for the agent's web tools, needs more shared memory than Docker's 64 MB.
+  [ "$(grep -c '^    shm_size: 1g$' "$APP_DIR/compose.yml")" = 1 ]
+  grep -qxF 'HERMES_MEM_LIMIT=@HERMES_MEM_LIMIT@' "$APP_DIR/env.tmpl"
+  # Without the RAM to go by, nothing is written.
+  rm -f "$DATA/.env" "$(p /proc)/meminfo"
+  run app_prepare
+  [ "$status" -ne 0 ]
+  [ ! -e "$DATA/.env" ]
+}
+
+@test "app_fill_env adds the memory limit to a server installed before it, keeps every other line, and changes nothing twice" {
+  prepared
+  grep -v '^HERMES_MEM_LIMIT=' "$DATA/.env" >"$F/old"
+  cp "$F/old" "$DATA/.env"
+  printf 'MemTotal:        4030000 kB\n' >"$(p /proc)/meminfo"
+  app_fill_env "$DATA/.env"
+  grep -qxF 'HERMES_MEM_LIMIT=3423m' "$DATA/.env"
+  diff <(grep -v '^HERMES_MEM_LIMIT=' "$DATA/.env") "$F/old"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  cp "$DATA/.env" "$F/second"
+  printf 'MemTotal:        8000000 kB\n' >"$(p /proc)/meminfo"
+  app_fill_env "$DATA/.env"
+  cmp "$DATA/.env" "$F/second"
+}
+
+@test "the agent's network is the bridge vps-hermes0, fenced by the host firewall at install and at every rc update" {
+  prepared
+  grep -qxF vps-hermes0 "$(p /etc/vps-apps/fenced-bridges)"
+  [ "$(grep -c '^firewall_apply' "$STUB_TMP/calls.log")" = 1 ]
+  grep -qxF '      com.docker.network.bridge.name: vps-hermes0' "$APP_DIR/compose.yml"
+  app_update_host
+  [ "$(grep -cx vps-hermes0 "$(p /etc/vps-apps/fenced-bridges)")" = 1 ]
+  [ "$(grep -c '^firewall_apply' "$STUB_TMP/calls.log")" = 2 ]
+  : >"$F/firewall_fail"
+  run app_update_host
+  [ "$status" -ne 0 ]
+  # The rules the record makes (tests/firewall.bats tests them whole): no cloud metadata, no port of
+  # the host, by its addresses or through Docker's published ports.
+  : >"$F/ports"
+  rules="$(. "$ROOT_DIR/base/50-firewall.sh" && render_docker_user eth0 "$F/ports")"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP' <<<"$rules"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP' <<<"$rules"
 }
 
 @test "app_prepare makes the page user and the password check's user, nobody with a login shell, no user for the agent" {
@@ -361,6 +498,10 @@ status_field() {
     [ "$(jq -r '.services.hermes.expose // [] | length' <<<"$cfg")" = 0 ]
     [ "$(jq -r '.services.hermes.labels // {} | length' <<<"$cfg")" = 0 ]
     [ "$(jq -r '.services.hermes.networks | keys | join(",")' <<<"$cfg")" = agent ]
+    [ "$(jq -r '.networks.agent.driver_opts["com.docker.network.bridge.name"]' <<<"$cfg")" = vps-hermes0 ]
+    [ "$(jq -r '.services.hermes.pids_limit' <<<"$cfg")" = 1024 ]
+    [ "$(jq -r '.services.hermes.shm_size' <<<"$cfg")" = "$((1024 * 1024 * 1024))" ]
+    [ "$(jq -r '.services.hermes.mem_limit' <<<"$cfg")" = "$((1455 * 1024 * 1024))" ]
     [ "$(jq -r '.services.hermes.network_mode // ""' <<<"$cfg")" = "" ]
     [ "$(jq -r '[.services.hermes.volumes[].source | select(test("docker"))] | length' <<<"$cfg")" = 0 ]
     [ "$(jq -r '.services.page.ports // [] | length' <<<"$cfg")" = 0 ]
@@ -590,7 +731,9 @@ ready_curl() {
   [ "$status" -eq 0 ]
   [ "$(cat "$F/apply_stdin")" = "$req" ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py apply" "$STUB_TMP/docker.log"
-  [ "$(cat "$F/order")" = restart ]
+  # The settings are checked before the agent restarts, and the agent is seen running after.
+  [ "$(tr '\n' ' ' <"$F/order")" = "check restart " ]
+  grep -qxF 'inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd' "$STUB_TMP/docker.log"
   [ "$(status_field state)" = done ]
   [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent restarted with it." ]
   [ "$(status_field settings.platforms.telegram.allowed_users[0])" = 12345 ]
@@ -623,6 +766,40 @@ ready_curl() {
   [ "$status" -ne 0 ]
   [ "$(status_field state)" = failed ]
   [[ "$(status_field message)" == *"The agent did not restart: rc status and rc logs hermes say why." ]]
+}
+
+@test "settings the agent would not start with are saved, the agent is not restarted, and the page says so" {
+  prepared
+  : >"$F/check_fail"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). Hermes Agent would not start with these settings, so it was not restarted and runs with the ones before. Change them and send the form again." ]
+  refute_grep -qx restart "$F/order"
+}
+
+@test "an agent that stops, or that Docker restarts again and again, after its restart is said on the page" {
+  prepared
+  for after in 'true false 2' 'false false 0' 'true true 0'; do
+    rm -f "$F/order" "$F/inspected"
+    printf 'true false 0\n%s\n' "$after" >"$F/state_after"
+    queue_request '{"section":"remove","platform":"slack"}'
+    run hermes_handle_request
+    [ "$status" -ne 0 ]
+    [ "$(status_field state)" = failed ]
+    [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why." ]
+  done
+}
+
+@test "a request that fails without a word from hermesctl.py says the settings may be partly applied" {
+  prepared
+  : >"$F/apply_silent"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field message)" = "The settings could not all be saved, so they may be partly applied. Send the form again." ]
+  [ ! -e "$F/order" ]
 }
 
 @test "requests that are not the page's are dropped before they reach the agent" {
@@ -685,6 +862,9 @@ ready_curl() {
   mkdir -p "$(p /etc/vps-apps)" "$BATS_TEST_TMPDIR/bin"
   printf 'APP=hermes\nMODE=\nVA_HOST=%s\nVA_IP=203.0.113.9\nADMIN_EMAIL=\n' "$VA_HOST" >"$(p /etc/vps-apps/app.env)"
   hermes_write_status working "Applying the telegram settings."
+  # What a run leaves in the work directory while it works: the request and hermesctl.py's output.
+  printf '{"section":"telegram","token":"%s"}' "$TG_TOKEN" >"$RUN/work/request"
+  printf 'hermes says: %s\n' "$TG_TOKEN" >"$RUN/work/out"
   printf '#!/bin/sh\n: >"%s/hung"\nexec sleep 30\n' "$F" >"$BATS_TEST_TMPDIR/bin/flock"
   chmod +x "$BATS_TEST_TMPDIR/bin/flock"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$APP_DIR/apply.sh" 3>&- &
@@ -699,6 +879,9 @@ ready_curl() {
   wait "$pid" || true
   [ "$(status_field state)" = failed ]
   [ "$(status_field message)" = "Applying the settings was interrupted. Send the form again." ]
+  # Nothing of the request is left behind on the tmpfs.
+  [ ! -e "$RUN/work/request" ]
+  [ ! -e "$RUN/work/out" ]
 }
 
 @test "hermes_message keeps hermesctl.py's own line only, printable and short" {
@@ -712,9 +895,18 @@ ready_curl() {
 
 # --- rc update, rc status, rc hermes setup ----------------------------------------------------------
 
+# updated <tag...>: rc update up to app_update_config, with Docker Hub listing these tags: the .env
+# resolved by app_update_env, then applied.
+updated() {
+  hub_tags "$@"
+  app_update_env "$DATA/.env" "$F/out" >/dev/null
+  apply_env_images "$DATA/.env" "$F/out"
+}
+
 @test "rc update moves to the newest v1 release, after a backup taken from the image that runs now" {
   prepared
-  printf 'agent:v1.0.10\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  hub_tags v1.0.8 v1.0.9
+  old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
   : >"$STUB_TMP/docker.log"
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
@@ -724,38 +916,102 @@ ready_curl() {
   [[ "$output" == *"Hermes Agent moves to nousresearch/hermes-agent:v1.0.9; its data was backed up first"* ]]
   [ "$(cat "$F/order")" = backup ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes backup -k 3" "$STUB_TMP/docker.log"
+  # What the backup said (paths only) is in the install log.
+  grep -qF 'hermes: hermes backup: Backup complete: /opt/data/hermes-backup-x.zip' "$(p /var/log/vps-apps-install.log)"
+  # The image it replaces, for app_update_config, root's only.
+  [ "$(cat "$DATA/update-previous")" = "$old
+HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8
+HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
+  [ "$(stat -c %a "$DATA/update-previous")" = 600 ]
   # The .env itself is not written by the hook, and every line but the images stays.
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
   diff <(grep -v '_IMAGE=\|_IMAGE_REF=' "$DATA/.env") <(grep -v '_IMAGE=\|_IMAGE_REF=' "$F/out")
 }
 
-@test "a backup that fails refuses the update, and no new image means no backup" {
+@test "a backup that fails refuses the update and says where its output is; no new image means no backup" {
   prepared
-  printf 'agent:v1.0.10\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  hub_tags v1.0.8 v1.0.9
   : >"$F/backup_fail"
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -ne 0 ]
-  [[ "$output" == *"Hermes Agent's backup (hermes backup) failed, so its image stays as it is"* ]]
+  [ "$output" = "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" ]
+  grep -qF "hermes: hermes backup failed (exit 1): Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'" "$(p /var/log/vps-apps-install.log)"
+  [ ! -e "$DATA/update-previous" ]
   rm -f "$F/backup_fail" "$F/order"
-  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  hub_tags v1.0.8
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
   [ ! -e "$F/order" ]
+  [ ! -e "$DATA/update-previous" ]
   cmp <(grep HERMES "$DATA/.env") <(grep HERMES "$F/out")
 }
 
-@test "rc update never moves Hermes to v2, and a tag set by hand stays as it resolves" {
+@test "rc update never moves Hermes to v2 on its own; a tag set by hand resolves as it is" {
   prepared
-  printf 'agent:v1.0.9\nagent:v1.1.0\n' >"$STUB_TMP/inspect_fail_match_tags"
+  hub_tags v1.0.8 v2.0.0 v2.1.0
   : >"$STUB_TMP/docker.log"
   run app_update_env "$DATA/.env" "$F/out"
   [ "$status" -eq 0 ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$F/out"
   refute_grep -qE 'hermes-agent:v2' "$STUB_TMP/docker.log"
-  sed -i 's#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:v2.0.0#' "$DATA/.env"
+  for tag in v2.0.0 latest; do
+    sed -i "s#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:$tag#" "$DATA/.env"
+    : >"$STUB_TMP/docker.log"
+    run app_update_env "$DATA/.env" "$F/out"
+    [ "$status" -eq 0 ]
+    grep -qxF "HERMES_IMAGE_REF=nousresearch/hermes-agent:$tag" "$F/out"
+    want="$(printf '%s' "nousresearch/hermes-agent:$tag" | sha256sum | cut -d' ' -f1)"
+    grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
+    refute_grep -qE 'hermes-agent:v2\.0\.1|hermes-agent:v2\.1\.0|hermes-agent:v3' "$STUB_TMP/docker.log"
+  done
+}
+
+@test "app_update_config checks the new release against the agent's own data before anything restarts" {
+  prepared
+  updated v1.0.8 v1.0.9
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
+  rm -f "$F/order"
   : >"$STUB_TMP/docker.log"
-  run app_update_env "$DATA/.env" "$F/out"
-  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v2.0.0' "$F/out"
-  refute_grep -qE 'hermes-agent:v2\.0\.1|hermes-agent:v2\.1\.0|hermes-agent:v3' "$STUB_TMP/docker.log"
+  run app_update_config
+  [ "$status" -eq 0 ]
+  # In throwaway containers of the image the .env names now, the new one, with the agent's volume.
+  [ "$(tr '\n' ' ' <"$F/order")" = "harden check " ]
+  for cmd in harden check describe; do
+    grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py $cmd" "$STUB_TMP/docker.log"
+  done
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
+  [ ! -e "$DATA/update-previous" ]
+}
+
+@test "a new release that fails its check gets the image it replaced back and fails rc update, with the agent not restarted" {
+  for fail in check_fail describe_fail; do
+    rm -rf "$DATA" "${F:?}"/*
+    prepared
+    cp "$DATA/.env" "$F/before"
+    updated v1.0.8 v1.0.9
+    rm -f "$F/order"
+    : >"$F/$fail"
+    run app_update_config
+    [ "$status" -ne 0 ]
+    [ "${lines[-1]}" = "rc update: Hermes Agent's new release nousresearch/hermes-agent:v1.0.9 does not pass its check with this server's settings, so it stays on nousresearch/hermes-agent:v1.0.8; its pulled image is kept, unused" ]
+    cmp "$DATA/.env" "$F/before"
+    [ "$(stat -c %a "$DATA/.env")" = 600 ]
+    refute_grep -qx restart "$F/order"
+    [ ! -e "$DATA/update-previous" ]
+  done
+}
+
+@test "without a new image app_update_config runs nothing, and a record of an update that stopped earlier is dropped" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  app_update_config
+  [ ! -s "$STUB_TMP/docker.log" ]
+  printf 'HERMES_IMAGE=a\nHERMES_IMAGE_REF=b\nHERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:%064d\n' 0 >"$DATA/update-previous"
+  cp "$DATA/.env" "$F/before"
+  app_update_config
+  [ ! -s "$STUB_TMP/docker.log" ]
+  [ ! -e "$DATA/update-previous" ]
+  cmp "$DATA/.env" "$F/before"
 }
 
 @test "rc update keeps the agent's settings and secrets: its volume is never removed or recreated" {
@@ -800,11 +1056,15 @@ ready_curl() {
   [ "$(tr '\n' ' ' <"$F/order")" = "setup harden check restart " ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes setup" "$STUB_TMP/docker.log"
   [ "$(status_field message)" = "Changed over SSH (rc hermes setup)." ]
+  # Settings the agent would not start with: the agent keeps running with the ones it has, and the
+  # customer reads what to change (hermesctl.py check's lines, before this one).
   rm -f "$F/order"
   : >"$F/check_fail"
   run hermes_setup
   [ "$status" -ne 0 ]
-  [[ "$output" == *"Hermes Agent will not start with these settings"* ]]
+  [ "${lines[-1]}" = "rc hermes setup: Hermes Agent would not start with these settings, so it was not restarted and keeps running with the ones it had. The lines above say which setting to change and to what; run rc hermes setup again and change it there. Until then it would not start after a reboot either." ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden check " ]
+  [ "$(status_field state)" = failed ]
 }
 
 @test "rc hermes setup is Hermes Agent's alone, takes setup only, and needs a terminal" {
