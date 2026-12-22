@@ -1681,6 +1681,110 @@ class Main(unittest.TestCase):
         with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
             self.assertEqual(ctl.file_reasons(), [])
 
+    def test_a_fifo_the_loaders_read_is_refused_before_any_code_of_hermes_is_loaded(self):
+        # Live test 3 on bef71fb: a FIFO at /opt/data/gateway.json held the watch in fifo_open inside
+        # Hermes's own loader, for the unit's 15 minutes and past them. check, watch and precheck
+        # refuse it by name before the backend is made or any upstream module imported; harden
+        # writes nothing in that home.
+        import tempfile
+        import threading
+        home = tempfile.mkdtemp()
+        os.mkfifo(os.path.join(home, "gateway.json"))
+        guard = os.path.join(home, "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+
+        def never():
+            raise AssertionError("the backend was made")
+
+        got = {}
+
+        def run():
+            for cmd in ("check", "watch", "precheck", "harden"):
+                err, out = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                    got[cmd] = (ctl.main([cmd]), err.getvalue(), out.getvalue())
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                unittest.mock.patch.object(ctl, "backend", never), unittest.mock.patch.dict(os.environ):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            t.join(20)
+        self.assertFalse(t.is_alive())
+        said = ctl.REFUSING + "gateway.json is not a regular file"
+        for cmd in ("check", "watch", "precheck"):
+            self.assertEqual(got[cmd][0], 78, cmd)
+            self.assertIn(said, got[cmd][1], cmd)
+        watched = json.loads(got["watch"][2])
+        self.assertEqual(watched["webapp"], {"mode": "", "enabled": False})
+        self.assertTrue(watched["reasons"][0].startswith("gateway.json is not a regular file"))
+        self.assertEqual(got["harden"][0], 0)
+
+    def test_a_checked_file_over_the_cap_is_refused_by_name(self):
+        import tempfile
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "auth.json"), "w", encoding="utf-8") as fh:
+            fh.write("x" * 9)
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "FINGERPRINT_MAX", 8):
+            reasons = ctl.file_reasons()
+        self.assertEqual(len(reasons), 1)
+        self.assertTrue(reasons[0].startswith("auth.json is larger than"), reasons)
+
+    def test_the_gateway_state_registration_snapshot_and_guard_never_block_on_a_fifo(self):
+        import tempfile
+        import threading
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "webapp"))
+        for rel in (ctl.GATEWAY_STATE, ctl.REGISTRATION, ".vps-apps-model.json", "guard"):
+            os.mkfifo(os.path.join(home, rel))
+        got = []
+        b = object.__new__(ctl.Hermes)
+
+        def run():
+            got.extend([b.gateway_state(), b.registration(), ctl.read_snapshot(), ctl.guard_state()])
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), \
+                unittest.mock.patch.object(ctl, "MODEL_SNAPSHOT", os.path.join(home, ".vps-apps-model.json")), \
+                unittest.mock.patch.object(ctl, "GUARD_FILE", os.path.join(home, "guard")):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(got, [None, None, None, ""])
+
+    def test_a_check_that_takes_too_long_stops_itself_and_is_a_refusal(self):
+        # Live test 3: killing the watch's unit left the check running inside the agent's container
+        # (docker exec does not pass the kill on). The process bounds itself (VPS_APPS_CHECK_TIMEOUT,
+        # an alarm), well under the unit's 15 minutes, and says so as a refusal.
+        import signal
+        import time
+
+        class Slow(Fake):
+            def resolved(self):
+                time.sleep(30)
+                return super().resolved()
+
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+        for cmd in ("check", "watch", "precheck"):
+            f = Slow()
+            ctl.harden(f)
+            err, out = io.StringIO(), io.StringIO()
+            started = time.monotonic()
+            with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                    unittest.mock.patch.dict(os.environ, {"VPS_APPS_CHECK_TIMEOUT": "1"}), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                rc = ctl.main([cmd])
+            self.assertLess(time.monotonic() - started, 10, cmd)
+            self.assertEqual(rc, 78, cmd)
+            self.assertIn(ctl.REFUSING + "the check took longer than 1 seconds", err.getvalue(), cmd)
+            self.assertEqual(signal.alarm(0), 0, cmd)
+            if cmd == "watch":
+                self.assertTrue(json.loads(out.getvalue())["reasons"][0].startswith("the check took longer"))
+        self.assertEqual(ctl.CHECK_TIMEOUT, 300)
+
     def test_hermes_raw_reads_no_fifo_device_or_huge_config(self):
         # The same reading as the fingerprint's: opened without blocking, a regular file of
         # FINGERPRINT_MAX bytes at most, so even a FIFO put there after the check looked never holds it.
