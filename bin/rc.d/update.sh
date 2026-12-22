@@ -28,6 +28,12 @@
 #      between; a failure (another change holds it too long) stops rc update before anything. An
 #      app with an app_apply_env hook writes the resolved images to its .env itself (only the image
 #      lines, so a setting another change wrote meanwhile is kept), in place of apply_env_images.
+#   7. An app with an app_update_code hook is brought to this code when no image can change (step 2
+#      failed: a digest that could not be resolved, as at Docker Hub's pull limit, or a release the
+#      app refused): a server moved to newer code runs rc update right after the move, and the
+#      containers that mount the code (Hermes Agent's) would keep the code they started with. The
+#      hook makes them again on the images they have, nothing pulled; rc update still fails, saying
+#      no image changed.
 #   5. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
 #      ports from the base proxy) leaves the base proxy alone: its image is not resolved, pulled or
 #      started, so it never comes back up against the app's proxy. An app with an app_self_update
@@ -73,6 +79,9 @@ rc_update() {
     echo "rc update: could not resolve every image digest, or the app refused the update; no image changed" >&2
     cat "$tmp/why" >&2
     rm -rf "$tmp"
+    if declare -F app_update_code >/dev/null && ! app_update_code "$app_env"; then
+      echo "rc update: $VA_APP could not move to this server's code either; run rc update again" >&2
+    fi
     exit 1
   fi
   if declare -F app_apply_env >/dev/null; then

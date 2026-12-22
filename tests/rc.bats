@@ -689,6 +689,101 @@ APP
   grep -qE '^B_IMAGE=repo/b@sha256:[0-9a-f]{64}$' "$BATS_TEST_TMPDIR/e.env"
 }
 
+@test "resolve_image_digest reads the digest a tag points to from a HEAD with an anonymous token, and GETs no manifest" {
+  local hex
+  : >"$STUB_TMP/registry"
+  hex() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -eq 0 ]
+  [ "$output" = "python@sha256:$(hex registry-1.docker.io/library/python:3.14-alpine)" ]
+  run resolve_image_digest nousresearch/hermes-agent:v1.0.8
+  [ "$output" = "nousresearch/hermes-agent@sha256:$(hex registry-1.docker.io/nousresearch/hermes-agent:v1.0.8)" ]
+  run resolve_image_digest ghcr.io/owner/image:1
+  [ "$output" = "ghcr.io/owner/image@sha256:$(hex ghcr.io/owner/image:1)" ]
+  run resolve_image_digest docker.io/library/caddy:2
+  [ "$output" = "docker.io/library/caddy@sha256:$(hex registry-1.docker.io/library/caddy:2)" ]
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+  # Every manifest request is a HEAD (Docker Hub counts GETs of a manifest as pulls, not HEADs), it
+  # accepts an index and a single manifest, and the token is asked for the scope the challenge named.
+  [ "$(grep -c '/manifests/' "$STUB_TMP/registry.log")" -eq 8 ]
+  [ "$(grep -c -- '-I .*/manifests/' "$STUB_TMP/registry.log")" -eq 8 ]
+  grep -qF 'application/vnd.oci.image.index.v1+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.docker.distribution.manifest.list.v2+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.docker.distribution.manifest.v2+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.oci.image.manifest.v1+json' "$STUB_TMP/registry.log"
+  grep -qF 'https://registry-1.docker.io/v2/library/python/manifests/3.14-alpine' "$STUB_TMP/registry.log"
+  grep -qF 'scope=repository:library/python:pull https://auth.example/token' "$STUB_TMP/registry.log"
+  [ ! -e "$STUB_TMP/curl.log" ]
+}
+
+@test "resolve_image_digest asks nothing of the registry for a ref pinned by digest already" {
+  local pinned="ghcr.io/owner/image@sha256:$(printf 'a%.0s' $(seq 64))"
+  : >"$STUB_TMP/registry"
+  run resolve_image_digest "$pinned"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$pinned" ]
+  [ ! -e "$STUB_TMP/registry.log" ]
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+  run resolve_image_digest "python@sha256:short"
+  [ "$status" -ne 0 ]
+}
+
+@test "resolve_image_digest falls back to buildx when the registry gives no usable digest" {
+  local want
+  want="python@sha256:$(printf '%s' python:3.14-alpine | sha256sum | cut -d' ' -f1)"
+  # The registry cannot be reached.
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -eq 0 ]
+  [ "$output" = "$want" ]
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 1 ]
+  # It answers a digest that is not one.
+  : >"$STUB_TMP/registry"
+  printf 'sha256:nothex' >"$STUB_TMP/registry_digest"
+  run resolve_image_digest python:3.14-alpine
+  [ "$output" = "$want" ]
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 2 ]
+  # Its challenge names a token service that is not https: no token is asked for.
+  rm "$STUB_TMP/registry_digest"
+  printf 'http://auth.example/token' >"$STUB_TMP/registry_realm"
+  : >"$STUB_TMP/registry.log"
+  run resolve_image_digest python:3.14-alpine
+  [ "$output" = "$want" ]
+  refute_grep -q 'auth.example/token$' "$STUB_TMP/registry.log"
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 3 ]
+  # Both fail: so does the resolution.
+  : >"$STUB_TMP/inspect_fail"
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -ne 0 ]
+}
+
+@test "rc update brings the app to this server's code even when no image could be resolved (app_update_code)" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_code() { printf '%s\n' "$1" >>"$STUB_TMP/code.log"; [ ! -e "$STUB_TMP/code_fail" ]; }
+APP
+  : >"$STUB_TMP/inspect_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no image changed"* ]]
+  [ "$(cat "$STUB_TMP/code.log")" = "$DATA/.env" ]
+  refute_grep -qF 'could not move' <<<"$output"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+  : >"$STUB_TMP/code_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: n8n could not move to this server's code either; run rc update again"* ]]
+  # It runs only when the update cannot go on: an update that resolves leaves it to the app's own
+  # hooks.
+  rm "$STUB_TMP/inspect_fail" "$STUB_TMP/code.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ ! -e "$STUB_TMP/code.log" ]
+}
+
 @test "the motd reads the status at login: link, status line and login hint" {
   mkdir -p "$(p /etc/update-motd.d)"
   printf 'keep' >"$(p /etc/update-motd.d/50-landscape-sysinfo)"
