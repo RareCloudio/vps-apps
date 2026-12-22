@@ -33,6 +33,8 @@ apt_wait_lock() {
 # SIGTERM included), else the after-finish step's (lib/after-finish.sh), for an install killed past
 # its timeout. The units are stopped, never disabled or masked, so a reboot brings them back too.
 VA_APT_PAUSED=/var/lib/vps-apps/apt-paused
+# The transient timer (and its service) that starts them later after ready (apt_resume_auto_upgrades).
+VA_APT_RESUME_UNIT=vps-apps-apt-resume
 
 # apt_pause_auto_upgrades: the marker, then the two timers stopped (nothing new starts), then the
 # three services asked to stop without waiting for them: apt-daily (the package lists),
@@ -65,12 +67,19 @@ apt_pause_auto_upgrades() {
 # no upgrade run is started for it. Every start is queued without waiting (--no-block): the install
 # never waits on a unit. The marker goes only once every start was queued; when one failed, it stays
 # for the next resume and this fails. An app may have them started later after ready
-# (VA_APT_RESUME_DELAY, below).
+# (VA_APT_RESUME_DELAY, below): the marker then says "delayed" and stays until the transient timer's
+# service started them, so while that timer is there every other resume (install.sh's on_exit, the
+# after-finish step) leaves them to it, and once it is gone (a reboot, a stop) the next resume starts
+# them at once. They are never left paused: the units stay enabled for a boot.
 apt_resume_auto_upgrades() {
-  local marker unit kick=no failed=0 delay="${VA_APT_RESUME_DELAY:-0}"
+  local marker unit kick=no failed=0 delay="${VA_APT_RESUME_DELAY:-0}" cmd
   local -a units=()
   marker="$(p "$VA_APT_PAUSED")"
   [ -e "$marker" ] || return 0
+  if [ "$(cat "$marker" 2>/dev/null)" = delayed ] &&
+    [ "$(systemctl is-active "$VA_APT_RESUME_UNIT.timer" 2>/dev/null)" = active ]; then
+    return 0
+  fi
   for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
     case "$(systemctl is-enabled "$unit" 2>/dev/null || true)" in
       disabled | masked | masked-runtime | not-found) continue ;;
@@ -80,15 +89,18 @@ apt_resume_auto_upgrades() {
   done
   [ "${1:-}" != upgrade ] || [ "$kick" != yes ] || units+=(apt-daily-upgrade.service)
   # An app whose first minutes after ready are its customer's busiest (VA_APT_RESUME_DELAY, seconds,
-  # set by its app.sh) has them all started that much later, by a transient timer of systemd's. The
-  # units stay enabled, so a reboot before then starts them at boot. A timer that cannot be made
-  # falls back to starting them now.
-  if [ "${1:-}" = upgrade ] && [[ "$delay" =~ ^[1-9][0-9]*$ ]] && [ "${#units[@]}" -gt 0 ]; then
-    if systemd-run --unit=vps-apps-apt-resume --on-active="${delay}s" \
+  # set by its app.sh) has them all started that much later, by a transient timer of systemd's. Its
+  # service removes the marker only once every start was queued, and starts again five minutes after
+  # a failure. The units stay enabled, so a reboot before then starts them at boot. A timer that
+  # cannot be made falls back to starting them now.
+  if [ "${1:-}" = upgrade ] && [[ "$delay" =~ ^[1-9][0-9]*$ ]] && [ "${#units[@]}" -gt 0 ] &&
+    printf 'delayed\n' >"$marker"; then
+    printf -v cmd '%q ' "${units[@]}"
+    cmd="systemctl start --no-block ${cmd}&& rm -f -- $(printf '%q' "$marker")"
+    if systemd-run --unit="$VA_APT_RESUME_UNIT" --on-active="${delay}s" -p Restart=on-failure -p RestartSec=300 \
       --description="vps-apps: the automatic upgrades started again after the app's first use" \
-      systemctl start --no-block "${units[@]}" >/dev/null 2>&1; then
-      rm -f "$marker"
-      log "apt: automatic upgrades resume in $delay seconds (vps-apps-apt-resume.timer)"
+      /bin/sh -c "$cmd" >/dev/null 2>&1; then
+      log "apt: automatic upgrades resume in $delay seconds ($VA_APT_RESUME_UNIT.timer)"
       return 0
     fi
     log "apt: could not start the automatic upgrades later (systemd-run), so they start now"
