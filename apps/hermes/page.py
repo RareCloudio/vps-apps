@@ -196,7 +196,8 @@ def render(session, error=None, section=None, form=None):
               '<label for="model">Model</label>',
               f'<input id="model" name="model" required maxlength="128" placeholder="anthropic/claude-sonnet-4" '
               f'value="{esc(value("provider", "model", prov["model"]))}">',
-              '<label for="base_url">API address (only for an OpenAI-compatible API)</label>',
+              '<label for="base_url">API address (only for an OpenAI-compatible API): https://, or http:// on a '
+              'private address (10.x, 172.16 to 172.31, 192.168.x)</label>',
               f'<input id="base_url" name="base_url" type="url" maxlength="300" placeholder="https://llm.example.com/v1" '
               f'value="{esc(value("provider", "base_url", prov["base_url"]))}">',
               '<label for="api_key">API key</label>',

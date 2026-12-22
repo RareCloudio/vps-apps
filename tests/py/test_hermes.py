@@ -46,6 +46,21 @@ class Fake:
         self.raw_cfg = raw or {}
         self.env_vals = env or {}
         self.calls = []
+        # What Hermes's own gateway loader makes of the settings (Hermes.resolved): the environment
+        # after it loaded them and each platform as it reads it. A safe default.
+        self.resolved_cfg = {"env": {}, "platforms": {}}
+        self.resolved_error = None
+        # Each profile under /opt/data/profiles with the reasons its own check gave.
+        self.profiles = []
+        self.fail_on = None
+
+    def resolved(self):
+        if self.resolved_error:
+            raise self.resolved_error
+        return json.loads(json.dumps(self.resolved_cfg))
+
+    def profile_reasons(self):
+        return list(self.profiles)
 
     @staticmethod
     def coerce(value):
@@ -71,6 +86,9 @@ class Fake:
 
     def set(self, key, value):
         self.calls.append(("set", key))
+        if key == self.fail_on:
+            # hermes_cli.config refuses some values with sys.exit (_exit_invalid).
+            raise SystemExit(1)
         if key.isupper():
             self.env_vals[key] = value
             return
@@ -120,6 +138,23 @@ class Rules(unittest.TestCase):
         _, err = rules.check({"section": "provider", "provider": "openai", "model": "m",
                               "base_url": "https://x.example", "api_key": ""})
         self.assertEqual(err, rules.MESSAGES["no_base_url"])
+
+    def test_a_model_name_hermes_would_read_as_a_boolean_a_number_or_null_is_refused(self):
+        base = {"section": "provider", "provider": "openai", "model": "gpt-5", "base_url": "", "api_key": ""}
+        for bad in ("true", "False", "null", "None", "yes", "off", "nan", "inf", "12345", "4.1", "1e5", "0x1f", "1_000"):
+            self.assertEqual(rules.check(dict(base, model=bad))[1], rules.MESSAGES["model"], bad)
+        for good in ("gpt-5", "o3", "4o-mini", "anthropic/claude-sonnet-4", "llama3.1:8b", "nonesuch"):
+            self.assertIsNone(rules.check(dict(base, model=good))[1], good)
+
+    def test_a_custom_address_is_https_or_http_on_a_private_address_only(self):
+        base = {"section": "provider", "provider": "custom", "model": "m", "api_key": "k" * 10}
+        for good in ("https://llm.example.com/v1", "http://10.0.0.5:11434/v1", "http://172.16.1.2/v1",
+                     "http://172.31.255.1:8000", "http://192.168.1.10:8080/v1", "http://127.0.0.1:8000/v1",
+                     "http://localhost:11434/v1"):
+            self.assertIsNone(rules.check(dict(base, base_url=good))[1], good)
+        for bad in ("http://llm.example.com/v1", "http://8.8.8.8/v1", "http://172.32.0.1/v1", "http://10.0.0.5.example.com",
+                    "http://192.169.1.1", "http://169.254.169.254/latest", "http://localhost.example.com"):
+            self.assertEqual(rules.check(dict(base, base_url=bad))[1], rules.MESSAGES["base_url"], bad)
 
     def test_unknown_providers_models_and_keys_are_refused(self):
         base = {"section": "provider", "provider": "openai", "model": "gpt-5", "base_url": "", "api_key": ""}
@@ -193,6 +228,8 @@ class Harden(unittest.TestCase):
         self.assertIs(raw["security"]["allow_lazy_installs"], False)
         self.assertIs(raw["security"]["redact_secrets"], True)
         self.assertIs(raw["gateway"]["allow_all_users"], False)
+        # Hermes reads the top-level key first (gateway/config_loader.py, bridge_core_env_settings).
+        self.assertIs(raw["allow_all_users"], False)
         self.assertEqual(raw["unauthorized_dm_behavior"], "ignore")
         self.assertEqual(ctl.check(f, {}), [])
 
@@ -207,6 +244,7 @@ class Harden(unittest.TestCase):
         f.raw_cfg["webapp"]["enabled"] = True
         f.raw_cfg["platforms"]["api_server"]["enabled"] = True
         f.raw_cfg["unauthorized_dm_behavior"] = "pair"
+        f.raw_cfg["allow_all_users"] = True
         ctl.harden(f)
         self.assertEqual(ctl.check(f, {}), [])
 
@@ -252,6 +290,122 @@ class Check(unittest.TestCase):
         self.assertTrue(self.reasons(platforms__telegram__dm_policy="pairing"))
         self.assertTrue(self.reasons(platforms__discord__dm_policy="open"))
         self.assertEqual(self.reasons(platforms__telegram__dm_policy="allowlist"), [])
+
+    def test_the_top_level_allow_all_users_stops_the_start(self):
+        # gateway/config_loader.py reads allow_all_users at the top of config.yaml before
+        # gateway.allow_all_users, and bridges it to GATEWAY_ALLOW_ALL_USERS.
+        for value in (True, "true", "yes", "1"):
+            self.assertTrue(any("allow_all_users" in r for r in self.reasons(allow_all_users=value)), value)
+        self.assertEqual(self.reasons(allow_all_users=False), [])
+
+    def test_every_spelling_of_a_platform_block_is_checked(self):
+        # A platform's settings may sit under platforms.<p>, platforms.<p>.extra, gateway.platforms.<p>
+        # or a top-level <p>: block (gateway/config_loader.py, merge_platform_sections).
+        for prefix in ("platforms__telegram__", "platforms__telegram__extra__", "gateway__platforms__telegram__",
+                       "gateway__platforms__telegram__extra__", "telegram__", "telegram__extra__", "matrix__"):
+            for key, value in (("dm_policy", "open"), ("dm_policy", "pairing"), ("group_policy", "open"),
+                               ("unauthorized_dm_behavior", "pair"), ("unauthorized_dm_behavior", "decline"),
+                               ("allow_all_users", True), ("allow_bots", "all"), ("allow_bots", "mentions"),
+                               ("allow_from", ["12345", "*"]), ("group_allow_from", "*"), ("allowed_users", "*"),
+                               ("group_allowed_chats", "*")):
+                self.assertTrue(self.reasons(**{prefix + key: value}), (prefix, key, value))
+            for key, value in (("dm_policy", "allowlist"), ("group_policy", "allowlist"), ("allow_bots", "none"),
+                               ("unauthorized_dm_behavior", "ignore"), ("allow_from", ["12345"])):
+                self.assertEqual(self.reasons(**{prefix + key: value}), [], (prefix, key, value))
+
+    def test_a_web_door_turned_on_under_any_spelling_stops_the_start(self):
+        for key in ("platforms__webhook__enabled", "platforms__msgraph_webhook__enabled", "webhook__enabled",
+                    "gateway__platforms__api_server__enabled", "api_server__enabled"):
+            self.assertTrue(self.reasons(**{key: True}), key)
+
+    def test_env_policies_that_open_the_agent_stop_the_start(self):
+        for env in ({"TELEGRAM_ALLOW_BOTS": "all"}, {"DISCORD_ALLOW_BOTS": "mentions"}, {"WHATSAPP_DM_POLICY": "open"},
+                    {"WEIXIN_DM_POLICY": "pairing"}, {"SLACK_GROUP_POLICY": "open"},
+                    {"TELEGRAM_UNAUTHORIZED_DM_BEHAVIOR": "pair"}, {"WEBHOOK_ENABLED": "true"}):
+            self.assertTrue(self.reasons(env=env), env)
+            self.assertTrue(self.reasons(environ=env), env)
+        for env in ({"DISCORD_ALLOW_BOTS": "none"}, {"WHATSAPP_DM_POLICY": "allowlist"}, {"SLACK_GROUP_POLICY": "disabled"}):
+            self.assertEqual(self.reasons(env=env), [], env)
+
+
+class Resolved(unittest.TestCase):
+    """The second layer: the settings as Hermes's own gateway loader resolves them (load_gateway_config),
+    which sees every spelling the raw check may not know."""
+
+    def reasons(self, env=None, platforms=None):
+        f = hardened()
+        f.resolved_cfg = {"env": env or {}, "platforms": platforms or {}}
+        return ctl.check(f, {})
+
+    def test_a_safe_resolved_config_starts(self):
+        self.assertEqual(self.reasons(), [])
+        self.assertEqual(self.reasons(env={"GATEWAY_ALLOW_ALL_USERS": "false", "TELEGRAM_ALLOWED_USERS": "12345"},
+                                      platforms={"telegram": {"enabled": True, "unauthorized_dm_behavior": "ignore",
+                                                              "dm_policy": "allowlist"},
+                                                 "api_server": {"enabled": False, "unauthorized_dm_behavior": "pair"}}), [])
+
+    def test_everyone_allowed_after_hermes_loaded_its_settings_stops_the_start(self):
+        # The loader bridges config.yaml's allow_all_users into the environment.
+        self.assertTrue(self.reasons(env={"GATEWAY_ALLOW_ALL_USERS": "true"}))
+        self.assertTrue(self.reasons(env={"MATRIX_ALLOW_ALL_USERS": "1"}))
+        self.assertTrue(self.reasons(env={"SLACK_ALLOW_BOTS": "all"}))
+
+    def test_a_platform_hermes_answers_strangers_on_stops_the_start(self):
+        for entry in ({"unauthorized_dm_behavior": "pair"}, {"unauthorized_dm_behavior": "decline"},
+                      {"unauthorized_dm_behavior": "ignore", "dm_policy": "open"},
+                      {"unauthorized_dm_behavior": "ignore", "dm_policy": "pairing"},
+                      {"unauthorized_dm_behavior": "ignore", "group_policy": "open"},
+                      {"unauthorized_dm_behavior": "ignore", "allow_from": ["*"]},
+                      {"unauthorized_dm_behavior": "ignore", "allow_bots": "all"}):
+            self.assertTrue(self.reasons(platforms={"matrix": dict(entry, enabled=True)}), entry)
+            # A platform that is off answers nobody.
+            self.assertEqual(self.reasons(platforms={"matrix": dict(entry, enabled=False)}), [], entry)
+
+    def test_whatsapp_left_on_its_own_default_policy_stops_the_start_with_the_fix(self):
+        # WhatsApp's adapter defaults to dm_policy pairing, WhatsApp Cloud's to open without allow_from:
+        # what rc hermes setup leaves when the customer adds WhatsApp there.
+        ok = {"enabled": True, "unauthorized_dm_behavior": "ignore"}
+        for name in ("whatsapp", "whatsapp_cloud"):
+            reasons = self.reasons(platforms={name: dict(ok)})
+            self.assertTrue(reasons, name)
+            self.assertTrue(any(f"platforms.{name}.extra.dm_policy" in r and "allowlist" in r for r in reasons), reasons)
+            self.assertEqual(self.reasons(platforms={name: dict(ok, dm_policy="allowlist")}), [], name)
+            self.assertEqual(self.reasons(platforms={name: dict(ok, dm_policy="disabled")}), [], name)
+            self.assertEqual(self.reasons(platforms={name: dict(ok, enabled=False)}), [], name)
+        # The environment's policy counts as Hermes reads it, and is checked on its own.
+        self.assertEqual(self.reasons(env={"WHATSAPP_DM_POLICY": "allowlist"}, platforms={"whatsapp": dict(ok)}), [])
+        self.assertTrue(self.reasons(env={"WHATSAPP_DM_POLICY": "pairing"}, platforms={"whatsapp": dict(ok)}))
+        # WhatsApp Cloud with its own allow-list defaults to allowlist.
+        self.assertEqual(self.reasons(platforms={"whatsapp_cloud": dict(ok, allow_from=["4912345"])}), [])
+
+    def test_a_reason_about_a_policy_says_what_to_set(self):
+        reasons = self.reasons(platforms={"matrix": {"enabled": True, "unauthorized_dm_behavior": "ignore",
+                                                     "dm_policy": "pairing"}})
+        self.assertTrue(any("set it to allowlist" in r for r in reasons), reasons)
+
+    def test_a_web_door_hermes_turns_on_stops_the_start(self):
+        for name in ("api_server", "webhook", "msgraph_webhook"):
+            self.assertTrue(self.reasons(platforms={name: {"enabled": True, "unauthorized_dm_behavior": "ignore"}}), name)
+
+    def test_settings_hermes_cannot_load_stop_the_start(self):
+        f = hardened()
+        f.resolved_error = ValueError("config.yaml: bad")
+        self.assertTrue(any("could not" in r for r in ctl.check(f, {})))
+
+    def test_a_config_yaml_that_cannot_be_read_stops_the_start_with_a_reason(self):
+        class Broken(Fake):
+            def raw(self):
+                raise ValueError("found duplicate key")
+
+        f = Broken()
+        reasons = ctl.check(f, {})
+        self.assertTrue(any("config.yaml cannot be read" in r for r in reasons), reasons)
+
+    def test_a_profile_with_unsafe_settings_stops_the_start(self):
+        f = hardened()
+        f.profiles = [("work", ["everyone is allowed (GATEWAY_ALLOW_ALL_USERS)"])]
+        reasons = ctl.check(f, {})
+        self.assertTrue(any("profile work" in r and "GATEWAY_ALLOW_ALL_USERS" in r for r in reasons), reasons)
 
 
 class Apply(unittest.TestCase):
@@ -346,6 +500,14 @@ class Apply(unittest.TestCase):
             ok, _ = self.apply(f, bad)
             self.assertFalse(ok)
         self.assertEqual(f.calls, [])
+
+    def test_a_save_that_fails_midway_says_the_settings_may_be_partly_applied(self):
+        f = hardened()
+        f.fail_on = "TELEGRAM_ALLOWED_USERS"
+        ok, msg = self.apply(f, {"section": "telegram", "token": TG_TOKEN, "allowed_users": ["12345"]})
+        self.assertFalse(ok)
+        self.assertEqual(msg, rules.MESSAGES["partial"])
+        self.assertNotIn(TG_TOKEN, msg)
 
     def test_hermes_prints_nothing_of_a_secret(self):
         class Loud(Fake):

@@ -43,9 +43,18 @@ MAX_REQUEST = 4096
 MAX_USERS = 20
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}")
+# What Hermes's "config set" would store as something other than the text typed: a boolean, null, a
+# number (hermes_cli/config.py, _coerce_config_set_value, v1.0.8). Such a model name is refused, so the
+# model Hermes reads is the one the page showed.
+COERCED = re.compile(r"(?i:true|false|yes|no|on|off|null|none|nil|inf|infinity|nan)"
+                     r"|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9]+)?|0[xXoObB][0-9A-Fa-f_]+")
 # An API key: printable ASCII without spaces. Providers' keys differ too much for more.
 API_KEY = re.compile(r"[\x21-\x7e]{8,512}")
 BASE_URL = re.compile(r"https?://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/-]*)?")
+# http:// is taken only for an address on a private network or this machine, where there may be no
+# certificate to check; anywhere else the key would cross the internet in clear text.
+PRIVATE_HOST = re.compile(r"localhost|127(?:\.[0-9]{1,3}){3}|10(?:\.[0-9]{1,3}){3}"
+                          r"|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.[0-9]{1,3}){2}|192\.168(?:\.[0-9]{1,3}){2}")
 # A bot token from BotFather: the bot's numeric id, a colon, and 35 characters today.
 TELEGRAM_TOKEN = re.compile(r"[0-9]{8,15}:[A-Za-z0-9_-]{30,64}")
 # A Telegram user id, the number @userinfobot shows.
@@ -71,7 +80,8 @@ FIELDS = {
 MESSAGES = {
     "provider": "Choose an AI provider.",
     "model": "Enter the model's name as your provider writes it, like anthropic/claude-sonnet-4.",
-    "base_url": "Enter the API's address, like https://llm.example.com/v1.",
+    "base_url": "Enter the API's address, like https://llm.example.com/v1. http:// works only for a private "
+                "address (10.x, 172.16 to 172.31, 192.168.x).",
     "no_base_url": "Only a custom provider takes an address.",
     "api_key": "This is not an API key: paste the key your provider gave you.",
     "telegram_token": "This is not a Telegram bot token. BotFather gives it as digits, a colon and 35 characters.",
@@ -84,6 +94,7 @@ MESSAGES = {
     "too_many_users": f"The page takes at most {MAX_USERS} users. Add more over SSH with rc hermes setup.",
     "platform": "Choose a chat platform.",
     "request": "The request is not valid.",
+    "partial": "The settings could not all be saved, so they may be partly applied. Send the form again.",
 }
 
 
@@ -115,8 +126,14 @@ def _valid_base_url(url):
     m = BASE_URL.fullmatch(url) if len(url) <= 300 else None
     if not m:
         return False
-    port = re.match(r"https?://[^/:]+:([0-9]+)", url)
-    return port is None or 1 <= int(port.group(1)) <= 65535
+    host = re.match(r"https?://([^/:]+)(?::([0-9]+))?", url)
+    if host.group(2) is not None and not 1 <= int(host.group(2)) <= 65535:
+        return False
+    if url.startswith("http://"):
+        name = host.group(1)
+        if not PRIVATE_HOST.fullmatch(name) or any(int(o) > 255 for o in re.findall(r"[0-9]+", name)):
+            return False
+    return True
 
 
 def check(req):
@@ -138,7 +155,7 @@ def check(req):
     if section == "provider":
         if req["provider"] not in PROVIDERS:
             return None, MESSAGES["provider"]
-        if not MODEL.fullmatch(req["model"]):
+        if not MODEL.fullmatch(req["model"]) or COERCED.fullmatch(req["model"]):
             return None, MESSAGES["model"]
         if req["provider"] == "custom":
             if not _valid_base_url(req["base_url"]):

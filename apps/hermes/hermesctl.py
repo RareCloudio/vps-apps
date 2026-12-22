@@ -14,7 +14,11 @@ Commands:
                    tries again later. So the agent cannot run with a web UI, an API server, or a
                    door for users nobody allowed, whatever was changed over SSH.
   harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ.
-  check            Exits 0 when the settings are safe to run, else 1 with the reasons on stderr.
+  check            Exits 0 when the settings are safe to run, else 1 with the reasons on stderr. Two
+                   layers: config.yaml and the .env as written, under every spelling Hermes reads
+                   (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
+                   resolves them (Hermes.resolved, resolved_reasons). Each profile under
+                   /opt/data/profiles is checked the same way, in a process of its own.
   apply            One request from the server page (rules.py), as JSON on stdin, applied. Never
                    from argv: a secret on a command line shows in every process list. Prints one
                    line, "hermesctl: <message>", which the page shows.
@@ -60,7 +64,10 @@ CUSTOM_KEY_ENV = "HERMES_MODEL_API_KEY"
 #                             packages installed at start or on first use; the image already has the
 #                             Telegram, Discord and Slack libraries
 #   security.redact_secrets   API keys and tokens masked in logs and tool output (Hermes's default)
-#   gateway.allow_all_users   everyone allowed when no allow-list is set (Hermes's default: false)
+#   gateway.allow_all_users, allow_all_users
+#                             everyone allowed when no allow-list is set (Hermes's default: false).
+#                             The top-level key wins over gateway's (gateway/config_loader.py,
+#                             bridge_core_env_settings), so both are written.
 #   unauthorized_dm_behavior  "ignore": a stranger's message gets no answer, not even a pairing code
 LOCKDOWN = (
     ("webapp.enabled", False),
@@ -71,12 +78,30 @@ LOCKDOWN = (
     ("security.allow_lazy_installs", False),
     ("security.redact_secrets", True),
     ("gateway.allow_all_users", False),
+    ("allow_all_users", False),
     ("unauthorized_dm_behavior", "ignore"),
 )
 TRUTHY = ("1", "true", "yes", "on")
 ALLOW_ALL = re.compile(r"[A-Z0-9_]*ALLOW_ALL_USERS")
 ALLOW_LIST = re.compile(r"[A-Z0-9_]*_ALLOWED_(?:USERS|CHATS|ROLES)")
+ALLOW_BOTS = re.compile(r"[A-Z0-9_]*_ALLOW_BOTS")
+DM_POLICY = re.compile(r"[A-Z0-9_]*_DM_POLICY")
+GROUP_POLICY = re.compile(r"[A-Z0-9_]*_GROUP_POLICY")
+DM_BEHAVIOR = re.compile(r"[A-Z0-9_]*UNAUTHORIZED_DM_BEHAVIOR")
+WEB_SERVICE = re.compile(r"HERMES_DASHBOARD|[A-Z0-9_]*(?:API_SERVER|WEBHOOK)_ENABLED")
 SHOWN_ID = re.compile(r"[A-Za-z0-9]{1,32}")
+# The platforms Hermes knows (gateway/config.py, Platform, v1.0.8): each may also have a block of its
+# own at the top of config.yaml.
+HERMES_PLATFORMS = ("local", "telegram", "discord", "whatsapp", "whatsapp_cloud", "slack", "signal", "mattermost",
+                    "matrix", "email", "sms", "api_server", "webhook", "msgraph_webhook", "bluebubbles", "relay")
+# The platforms that take requests over HTTP: none may be on. Nothing of the container is published,
+# and a webhook platform's requests are authorized without an allow-list (gateway/authz_mixin.py).
+WEB_DOORS = ("api_server", "webhook", "msgraph_webhook")
+# The allow_bots values that let no other bot in (none|mentions|all, Discord, Slack, Mattermost).
+NO_BOTS = ("", "none", "false", "0", "no", "off")
+# The settings in a platform block that decide who gets in (gateway/authz_mixin.py).
+POLICY_KEYS = ("unauthorized_dm_behavior", "dm_policy", "group_policy", "allow_all_users", "allow_bots",
+               "allow_from", "group_allow_from", "allowed_users", "group_allowed_chats")
 
 
 class Hermes:
@@ -109,6 +134,54 @@ class Hermes:
 
     def unset(self, key):
         self.c.unset_config_value(key)
+
+    def resolved(self):
+        """The settings as Hermes's gateway resolves them when it starts: its .env loaded into the
+        environment (as Hermes does, override=True), then gateway.config.load_gateway_config, which
+        merges every spelling (platforms.<p>, its extra, gateway.platforms.<p>, a top-level <p> block,
+        the top-level allow_all_users) and bridges some of them into the environment. Returns the
+        environment after the load and, for each platform, whether it is on, its unauthorized DM
+        behaviour as Hermes resolves it, and its POLICY_KEYS. Raises when Hermes cannot load them."""
+        for key, value in self.env().items():
+            if isinstance(value, str):
+                os.environ[key] = value
+        from gateway.config import load_gateway_config
+
+        cfg = load_gateway_config(strict=True)
+        platforms = {}
+        for platform, conf in cfg.platforms.items():
+            extra = conf.extra if isinstance(conf.extra, dict) else {}
+            entry = {k: extra[k] for k in POLICY_KEYS if k in extra}
+            entry["enabled"] = bool(conf.enabled)
+            entry["unauthorized_dm_behavior"] = cfg.get_unauthorized_dm_behavior(platform)
+            platforms[str(getattr(platform, "value", platform))] = entry
+        return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms}
+
+    def profile_reasons(self):
+        """[(profile, reasons)] for each profile under <home>/profiles whose own check fails, each
+        checked by this file in a process of its own with that profile as its home (Hermes's gateway
+        serves every profile; gateway/config.py, multiplex_profiles)."""
+        if os.environ.get("VPS_APPS_PROFILE"):
+            return []
+        root = os.path.join(HERMES_HOME, "profiles")
+        try:
+            names = sorted(os.listdir(root))
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return [("(all)", [f"the profiles in {root} cannot be read"])]
+        out = []
+        for name in names:
+            path = os.path.join(root, name)
+            if name.startswith(".") or not os.path.isdir(path):
+                continue
+            env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
+            r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "check"], env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            if r.returncode != 0:
+                lines = [line.split(REFUSING, 1)[1] for line in r.stderr.splitlines() if REFUSING in line]
+                out.append((name, lines or ["its settings could not be checked"]))
+        return out
 
 
 def backend():
@@ -147,41 +220,172 @@ def harden(b):
 
 
 def truthy(value):
-    return value is True or (isinstance(value, str) and value.strip().lower() in TRUTHY)
+    return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in TRUTHY)
 
 
-def check(b, environ):
-    """The reasons the agent must not start, [] when there is none. environ is the container's
-    environment; Hermes's .env overrides it, as Hermes loads it (override=True)."""
+def word(value):
+    return str(value).strip().lower() if value is not None else ""
+
+
+def allow_set(value):
+    """An allow-list as Hermes parses it (gateway/authz_mixin.py, _coerce_allow_set): a YAML list, a
+    JSON list in a string, or text separated by commas."""
+    if isinstance(value, str) and value.strip().startswith("["):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            pass
+    if isinstance(value, (list, tuple, set)):
+        return {str(v).strip() for v in value}
+    return {v.strip() for v in str(value).split(",")} if value is not None else set()
+
+
+# The text before each reason on stderr; a profile's check is read back by it.
+REFUSING = "vps-apps: refusing to start Hermes Agent: "
+
+
+def block_reasons(where, conf):
+    """The reasons a platform block (as written, or as Hermes resolved it) lets someone in that
+    nobody allowed, or answers strangers."""
     reasons = []
-    raw, merged = b.raw(), b.merged()
-    env = {k: v for k, v in environ.items() if isinstance(v, str)}
-    env.update({k: v for k, v in b.env().items() if isinstance(v, str)})
+    dm = conf.get("unauthorized_dm_behavior")
+    if dm is not None and word(dm) != "ignore":
+        reasons.append(f"strangers get an answer ({where}: unauthorized_dm_behavior is {word(dm)})")
+    if word(conf.get("dm_policy")) in ("open", "pairing"):
+        reasons.append(f"strangers can start a chat ({where}: dm_policy is {word(conf.get('dm_policy'))}); "
+                       "set it to allowlist, with the allowed users in allow_from, or turn the platform off")
+    if word(conf.get("group_policy")) == "open":
+        reasons.append(f"anyone in a group can use the agent ({where}: group_policy is open)")
+    if truthy(conf.get("allow_all_users")):
+        reasons.append(f"everyone is allowed ({where}: allow_all_users)")
+    if "allow_bots" in conf and word(conf.get("allow_bots")) not in NO_BOTS:
+        reasons.append(f"other bots are let in ({where}: allow_bots is {word(conf.get('allow_bots'))})")
+    for key in ("allow_from", "group_allow_from", "allowed_users", "group_allowed_chats"):
+        if "*" in allow_set(conf.get(key)):
+            reasons.append(f"an allow-list lets everyone in ({where}: {key} has *)")
+    return reasons
+
+
+def platform_blocks(raw):
+    """(where, block) for every place config.yaml may hold a platform's settings: platforms.<p> and
+    gateway.platforms.<p> (any name), the top-level <p> blocks (the names Hermes knows), and the extra
+    inside each."""
+    blocks = []
+    for section in ("platforms", "gateway.platforms"):
+        entries = get(raw, section)
+        for name, conf in sorted((entries if isinstance(entries, dict) else {}).items(), key=lambda kv: str(kv[0])):
+            if isinstance(conf, dict):
+                blocks.append((f"{section}.{name}", str(name), conf))
+    for name in HERMES_PLATFORMS:
+        if isinstance(raw.get(name), dict):
+            blocks.append((name, name, raw[name]))
+    out = []
+    for where, name, conf in blocks:
+        out.append((where, name, conf))
+        if isinstance(conf.get("extra"), dict):
+            out.append((f"{where}.extra", name, conf["extra"]))
+    return out
+
+
+def raw_reasons(raw, merged):
+    """config.yaml as written, under every spelling Hermes reads."""
+    reasons = []
     if get(raw, "platforms.api_server.enabled") is not False:
         reasons.append("the API server is not turned off (platforms.api_server.enabled: false in config.yaml)")
     if truthy(get(merged, "webapp.enabled")):
         reasons.append("the web app is turned on (webapp.enabled)")
-    if truthy(get(merged, "gateway.allow_all_users")):
-        reasons.append("everyone is allowed (gateway.allow_all_users)")
-    if get(merged, "unauthorized_dm_behavior") != "ignore":
+    for key in ("allow_all_users", "gateway.allow_all_users"):
+        if truthy(get(merged, key)):
+            reasons.append(f"everyone is allowed ({key})")
+    if word(get(merged, "unauthorized_dm_behavior")) != "ignore":
         reasons.append("strangers get an answer (unauthorized_dm_behavior is not ignore)")
-    platforms = get(merged, "platforms")
-    for name, conf in sorted((platforms if isinstance(platforms, dict) else {}).items()):
-        if not isinstance(conf, dict):
-            continue
-        if conf.get("unauthorized_dm_behavior") not in (None, "ignore"):
-            reasons.append(f"strangers get an answer on {name} (platforms.{name}.unauthorized_dm_behavior)")
-        if conf.get("dm_policy") in ("pairing", "open"):
-            reasons.append(f"strangers can start a chat on {name} (platforms.{name}.dm_policy)")
+    for where, name, conf in platform_blocks(raw):
+        if name in WEB_DOORS and truthy(conf.get("enabled")):
+            reasons.append(f"a web service is turned on ({where}.enabled)")
+        reasons += block_reasons(where, conf)
+    return reasons
+
+
+def env_reasons(env, where=""):
+    """The environment Hermes runs with (the container's, then its .env over it)."""
+    reasons = []
     for key in sorted(env):
         value = env[key]
         if ALLOW_ALL.fullmatch(key) and truthy(value):
-            reasons.append(f"everyone is allowed ({key})")
-        elif ALLOW_LIST.fullmatch(key) and "*" in [v.strip() for v in value.split(",")]:
-            reasons.append(f"an allow-list lets everyone in ({key} has *)")
-        elif key in ("HERMES_DASHBOARD", "API_SERVER_ENABLED") and truthy(value):
-            reasons.append(f"{key} turns on a web service")
+            reasons.append(f"everyone is allowed ({key}{where})")
+        elif ALLOW_LIST.fullmatch(key) and "*" in allow_set(value):
+            reasons.append(f"an allow-list lets everyone in ({key} has *{where})")
+        elif ALLOW_BOTS.fullmatch(key) and word(value) not in NO_BOTS:
+            reasons.append(f"other bots are let in ({key}{where})")
+        elif DM_POLICY.fullmatch(key) and word(value) in ("open", "pairing"):
+            reasons.append(f"strangers can start a chat ({key}{where})")
+        elif GROUP_POLICY.fullmatch(key) and word(value) == "open":
+            reasons.append(f"anyone in a group can use the agent ({key}{where})")
+        elif DM_BEHAVIOR.fullmatch(key) and word(value) not in ("", "ignore"):
+            reasons.append(f"strangers get an answer ({key}{where})")
+        elif WEB_SERVICE.fullmatch(key) and truthy(value):
+            reasons.append(f"{key} turns on a web service{where}")
     return reasons
+
+
+def adapter_dm_policy(name, conf, env):
+    """The dm_policy a platform's own adapter falls back to when config.yaml sets none, for the
+    platforms that gate DMs themselves (v1.0.8): WhatsApp reads WHATSAPP_DM_POLICY, else pairing
+    (plugins/platforms/whatsapp/adapter.py); WhatsApp Cloud reads WHATSAPP_CLOUD_DM_POLICY, then
+    WHATSAPP_DM_POLICY, else allowlist with an allow_from and open without one
+    (plugins/platforms/whatsapp_cloud/adapter.py). None for every other platform."""
+    if name == "whatsapp":
+        return word(env.get("WHATSAPP_DM_POLICY")) or "pairing"
+    if name == "whatsapp_cloud":
+        return (word(env.get("WHATSAPP_CLOUD_DM_POLICY")) or word(env.get("WHATSAPP_DM_POLICY"))
+                or ("allowlist" if allow_set(conf.get("allow_from")) - {""} else "open"))
+    return None
+
+
+def resolved_reasons(resolved):
+    """The settings as Hermes's gateway loader resolved them: what it will really do."""
+    where = " as Hermes reads its settings"
+    env = resolved.get("env") or {}
+    reasons = env_reasons(env, where)
+    for name, conf in sorted((resolved.get("platforms") or {}).items()):
+        if not isinstance(conf, dict) or not conf.get("enabled"):
+            continue
+        if name in WEB_DOORS:
+            reasons.append(f"a web service is turned on ({name}{where})")
+            continue
+        if name == "local":
+            continue
+        reasons += block_reasons(f"{name}{where}", conf)
+        default = None if "dm_policy" in conf else adapter_dm_policy(name, conf, env)
+        if default in ("open", "pairing"):
+            reasons.append(f"strangers can start a chat ({name}{where}: no dm_policy is set, and {name} then uses "
+                           f"{default}); set platforms.{name}.extra.dm_policy to allowlist, with the allowed users "
+                           f"in allow_from, or turn {name} off")
+    return reasons
+
+
+def check(b, environ):
+    """The reasons the agent must not start, [] when there is none. environ is the container's
+    environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
+    written are checked first, then as Hermes's own loader resolves them, then every profile."""
+    env = {k: v for k, v in environ.items() if isinstance(v, str)}
+    env.update({k: v for k, v in b.env().items() if isinstance(v, str)})
+    try:
+        reasons = raw_reasons(b.raw(), b.merged())
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a file Hermes would run on defaults
+        reasons = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
+    reasons += env_reasons(env)
+    try:
+        reasons += resolved_reasons(b.resolved())
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - any failure to load is a refusal
+        reasons.append(f"Hermes could not load its gateway settings, so they could not be checked ({type(e).__name__})")
+    for name, found in b.profile_reasons():
+        reasons += [f"in the profile {name}: {r}" for r in found]
+    out = []
+    for r in reasons:
+        if r not in out:
+            out.append(r)
+    return out
 
 
 def key_set(b, env, provider):
@@ -200,10 +404,19 @@ def page_provider(hermes_name):
 
 def apply(b, req):
     """(True, message) once the request is applied, else (False, message). The request is checked
-    with rules.check first; a refused one changes nothing. The message never holds a secret."""
+    with rules.check first; a refused one changes nothing. When Hermes's own code fails between two
+    writes (it may exit on a value it refuses), the message says the settings may be partly applied.
+    The message never holds a secret."""
     req, err = rules.check(req)
     if err:
         return False, err
+    try:
+        return apply_checked(b, req)
+    except (Exception, SystemExit):  # noqa: BLE001 - whatever stopped it, say what it means
+        return False, rules.MESSAGES["partial"]
+
+
+def apply_checked(b, req):
     env = b.env()
     section = req["section"]
     if section == "provider":
@@ -313,7 +526,7 @@ def main(argv):
     if cmd == "check":
         reasons = quiet(check, backend(), dict(os.environ))
         for r in reasons:
-            print(f"vps-apps: refusing to start Hermes Agent: {r}", file=sys.stderr)
+            print(f"{REFUSING}{r}", file=sys.stderr)
         return 1 if reasons else 0
     if cmd == "apply":
         data = sys.stdin.read(rules.MAX_REQUEST + 1)

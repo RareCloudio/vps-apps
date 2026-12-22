@@ -155,6 +155,8 @@ class WhatItShows(HermesPageTest):
         self.assertIn('<option value="openrouter" selected>OpenRouter</option>', page)
         self.assertIn("Allow only yourself and people you trust", page)
         self.assertIn("rc hermes setup", page)
+        # The API address takes https, and http only on a private network.
+        self.assertIn("https://, or http:// on a private address (10.x, 172.16 to 172.31, 192.168.x)", page)
         # Nothing set up: no "turn off" button.
         self.assertNotIn('action="/remove"', page)
 
