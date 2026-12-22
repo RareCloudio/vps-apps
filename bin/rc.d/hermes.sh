@@ -4,14 +4,17 @@
 rc_hermes_usage() {
   {
     echo "usage: rc hermes setup                Hermes Agent's own setup, for what the server page does not offer"
+    echo "       rc hermes page                 a single-use link that opens the server page (10 minutes)"
     echo "       rc hermes webapp public        the Webapp at https://<server>/, once a sign-in through Nous Portal or OIDC is set up"
     echo "       rc hermes webapp private       the Webapp through an SSH tunnel only"
     echo "       rc hermes webapp off           no Webapp"
     echo "       rc hermes webapp nous          sign in to the Webapp with Nous Portal (public mode)"
+    echo "       rc hermes webapp cancel        stop a Nous Portal sign-in that waits for you"
     echo "       rc hermes webapp password      a password sign-in (private mode only)"
     echo "       rc hermes webapp sign-out      sign every browser out of the Webapp"
     echo "       rc hermes webapp status        the Webapp's mode and sign-in"
     echo "       rc hermes update               Hermes Agent's image to the newest v1 release (daily, by a timer)"
+    echo "       rc hermes watch                the start guard's check on the running agent (every five minutes, by a timer)"
   } >&2
   exit 2
 }
@@ -24,6 +27,10 @@ rc_hermes_usage() {
 # Hermes Agent server, once it serves, and in a terminal: the setup asks questions.
 # rc_hermes webapp ...: the Webapp's mode and sign-in, as the server page sets them (app.sh), one
 # change at a time with the page's (hermes_with_lock). rc_hermes update: app.sh, hermes_update_image.
+# rc_hermes page: a single-use link to the server page (app.sh, hermes_page_link), the way in once the
+# Webapp has been on the internet (the page no longer takes the root password then).
+# rc_hermes watch: the timer's check (app.sh, hermes_watch), quiet and successful while the install
+# runs or before the app serves: there is nothing to watch yet.
 rc_hermes() {
   local status=""
   rc_load_env
@@ -32,11 +39,14 @@ rc_hermes() {
     exit 2
   fi
   case "${1:-} ${2:-} $#" in
-    "setup  1" | "update  1" | "webapp public 2" | "webapp private 2" | "webapp off 2" | "webapp nous 2" | \
-      "webapp password 2" | "webapp sign-out 2" | "webapp status 2") ;;
+    "setup  1" | "update  1" | "page  1" | "watch  1" | "webapp public 2" | "webapp private 2" | "webapp off 2" | \
+      "webapp nous 2" | "webapp cancel 2" | "webapp password 2" | "webapp sign-out 2" | "webapp status 2") ;;
     *) rc_hermes_usage ;;
   esac
   status="$(status_read)"
+  if [ "$1" = watch ] && { [ "$status" = installing ] || [ "$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" != app ]; }; then
+    exit 0
+  fi
   if [ "$status" = installing ]; then
     echo "rc hermes: the install is still running; use it once rc status says ready" >&2
     exit 1
@@ -52,6 +62,11 @@ rc_hermes() {
       hermes_setup || exit 1
       ;;
     update) hermes_with_lock hermes_update_image || exit 1 ;;
+    page)
+      hermes_page_link || exit 1
+      echo "Open it within 10 minutes; it works once, in one browser. Run rc hermes page again for another."
+      ;;
+    watch) hermes_with_lock_now hermes_watch || exit 1 ;;
     webapp) rc_hermes_webapp "$2" ;;
   esac
 }
@@ -83,6 +98,15 @@ rc_hermes_webapp() {
       hermes_with_lock rc_hermes_password || rc=$?
       ;;
     nous) hermes_with_lock rc_hermes_nous || rc=$? ;;
+    cancel)
+      # No lock: the sign-in's wait holds none, and watches for this marker.
+      if ! jq -e '.nous' >/dev/null 2>&1 "$(hermes_status_file)"; then
+        echo "No Nous Portal sign-in is waiting."
+        return 0
+      fi
+      : >"$(hermes_nous_cancel_marker)" || exit 1
+      echo "The Nous Portal sign-in stops within a few seconds."
+      ;;
     sign-out)
       hermes_with_lock hermes_signout || rc=$?
       echo "$HERMES_MESSAGE"

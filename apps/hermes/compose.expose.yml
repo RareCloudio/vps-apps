@@ -1,17 +1,30 @@
 # After exposure: the caddy labels serve the site on the server's own name and every extra domain
-# (VA_SITE_ADDRS), all of them on the page's container, so one place says where each path goes. Caddy
-# runs handle before the catch-all reverse_proxy
-# (https://caddyserver.com/docs/caddyfile/directives#directive-order):
-#   - /_server* goes to the page, the setup page, with its own login (apps/_page-common/pagelib.py):
-#     without a session it shows only the login form, which takes the server's root password.
-#     app_expose refuses to add these labels until the page, asked in its own container, proves that.
-#     The proxy reads a request body (up to 16 KiB, the page takes 4) whole before it passes the
-#     request on, so a client that trickles its body holds a proxy goroutine, not one of the page's 16
-#     slots (apps/ghrunner/compose.expose.yml);
-#   - everything else goes to HERMES_ROOT_UPSTREAM: the page again (which sends / to /_server/), or,
-#     while the Webapp is public and has a way to sign in, the Webapp at 172.30.255.2:9120, over the
-#     webapp network the proxy alone joins (app.sh, hermes_sync_route). Caddy passes WebSocket
-#     upgrades and streams as they come. The page's own cookies are taken out of what goes there.
+# (VA_SITE_ADDRS). The proxy merges the labels of every container that names the same sites into one
+# site block, so the page's labels (always there) and the route's (only while the Webapp is public
+# and on) make one site:
+#   - a request from inside the Webapp's network (172.30.255.0/29: the agent, or anything it runs) is
+#     cut off with no answer, so the agent never reaches the page, its login, or the Webapp through
+#     the proxy;
+#   - /_server* goes to the page, the setup page, with its own login (apps/_page-common/pagelib.py).
+#     app_expose refuses to add these labels until the page, asked in its own container, proves that
+#     it shows only its login without a session. The proxy reads a request body (up to 16 KiB, the
+#     page takes 4) whole before it passes the request on, so a client that trickles its body holds a
+#     proxy goroutine, not one of the page's 16 slots (apps/ghrunner/compose.expose.yml);
+#   - everything else goes to the page (which sends / to /_server/), unless the route runs: then a
+#     request for the server's own name (VA_HOST, the Webapp's public_url, which its sign-in's
+#     callback is registered for) outside /_server* goes to the Webapp at 172.30.255.2:9120, over the
+#     webapp network the proxy alone joins (app.sh, hermes_sync_route). Caddy puts a reverse_proxy
+#     with a matcher before the one without, and passes WebSocket upgrades and streams as they come.
+#     An extra domain (rc domain add) keeps the page: the Webapp's sign-in returns to VA_HOST alone.
+# The route is a container of its own, with no network and nothing to serve, only labels: starting or
+# removing it (hermes_sync_route) moves the site's root without recreating the page, whose sessions
+# live in its memory. It is in the webapp profile, so docker compose up -d without it named (install,
+# rc update, rc domain add) leaves it as it is.
+# What goes to the Webapp loses the page's own cookies (__Host-vps_*), whatever the Webapp's pages
+# run, and the headers that would tell it another address or path (X-Forwarded-Prefix, Forwarded,
+# X-Real-IP). What comes back cannot set the page's cookies or widen a service worker's scope
+# (Service-Worker-Allowed). The proxy drops an empty "" in a label, so each rewrite matches an empty
+# group at its end and puts that ($1, written $$1 for compose) in place of what it removes.
 # The page joins only the proxy's network. The agent is never on it.
 services:
   page:
@@ -19,11 +32,40 @@ services:
       - web
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.@hermes_inside.remote_ip: 172.30.255.0/29
+      caddy.abort: "@hermes_inside"
       caddy.handle: /_server*
+      caddy.handle.abort: "@hermes_inside"
       caddy.handle.reverse_proxy: "{{upstreams 8080}}"
       caddy.handle.reverse_proxy.request_buffers: 16KiB
-      caddy.reverse_proxy: ${HERMES_ROOT_UPSTREAM:?HERMES_ROOT_UPSTREAM is not set}
-      caddy.reverse_proxy.header_up: 'Cookie "__Host-vps_[a-z]+=[^;]*(; )?" ""'
+      caddy.reverse_proxy: "{{upstreams 8080}}"
+
+  route:
+    profiles: ["webapp"]
+    image: ${PAGE_IMAGE:-python:3.14-alpine}
+    restart: unless-stopped
+    network_mode: none
+    user: "${PAGE_UID:?PAGE_UID is not set}:${PAGE_GID:?PAGE_GID is not set}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 16m
+    pids_limit: 4
+    # Waits, and ends at once on docker stop.
+    command: ["python3", "-I", "-c", "import signal, sys; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); signal.pause()"]
+    labels:
+      caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.@hermes_webapp.host: ${VA_HOST:?VA_HOST is not set}
+      caddy.@hermes_webapp.not: path /_server*
+      caddy.reverse_proxy: "@hermes_webapp 172.30.255.2:9120"
+      caddy.reverse_proxy.header_up_0: 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$$1"'
+      caddy.reverse_proxy.header_up_1: -X-Forwarded-Prefix
+      caddy.reverse_proxy.header_up_2: -Forwarded
+      caddy.reverse_proxy.header_up_3: -X-Real-IP
+      caddy.reverse_proxy.header_down_0: -Service-Worker-Allowed
+      caddy.reverse_proxy.header_down_1: 'Set-Cookie "^__Host-vps_.*$$()" "$$1"'
 
 networks:
   web:

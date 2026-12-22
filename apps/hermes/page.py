@@ -10,7 +10,17 @@ sign-in (Nous Portal, their own OIDC provider, or a password in private mode), s
 out of it, and how to tighten the server's own SSH login.
 
 The login, the sessions and CSRF are the shared server page's (apps/_page-common/pagelib.py):
-nothing shows without a session, and a session needs the server's root password. The page runs as
+nothing shows without a session. A session needs the server's root password only until the Webapp is
+first served at this address: the page and the Webapp share one origin, so from then on a page in the
+Webapp (content the agent was talked into serving, or a script that got into it) could show a login
+form that looks like this one, or register a service worker that answers for /_server/, and catch
+the root password. The root unit then writes ROOT_LOGIN_CLOSED, which nothing takes away, and the
+page takes no password any more: it opens with a single-use link that root makes over SSH
+(rc hermes page, app.sh: hermes_page_link), 32 random bytes, good for LINK_TTL seconds, used up by
+the first visit that opens a session with it. The page also refuses any request a browser marks as
+made from a script or for a frame (Sec-Fetch-Mode other than navigate, Sec-Fetch-Dest other than
+document), so a script in the Webapp cannot read it or send its forms; what stays possible for such a
+script is a page session of the customer's own browser, never the root password. The page runs as
 the unprivileged user vps-apps-page on a read-only root filesystem, with no capabilities and no
 Docker socket, and does three things only:
   - it shows the settings the root unit on the host last read from the agent (/status/status.json,
@@ -25,12 +35,16 @@ A secret goes from the form to that file only: the page never shows one back, no
 error. Standard library only. No JavaScript.
 """
 
+import hashlib
 import html
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
+import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The shared page library, mounted beside this file's directory (apps/_page-common), as in the repo,
@@ -42,6 +56,16 @@ import rules  # noqa: E402
 
 INBOX = os.environ.get("HERMES_PAGE_INBOX", "/inbox")
 STATUS = os.environ.get("HERMES_PAGE_STATUS", "/status/status.json")
+# The marker the root unit writes beside the status the first time the site's root goes to the
+# Webapp (app.sh, hermes_close_root_login): from then on the root password is never taken here.
+ROOT_LOGIN_CLOSED = "root-login-closed"
+# The single-use links rc hermes page makes: a file per link, named by the SHA-256 of its token,
+# holding when it expires (seconds since the epoch). The directory is the page user's (0700), so the
+# page can use a link up; only root writes one there.
+LINKS = os.environ.get("HERMES_PAGE_LINKS", "/links")
+# How long a link is good for, as app.sh writes it (VA_HERMES_LINK_TTL); one that says longer is
+# refused.
+LINK_TTL = 600
 BIND = os.environ.get("HERMES_PAGE_BIND", "0.0.0.0")
 # The page's path: the Webapp has the rest of the site (app.sh, hermes_sync_route).
 PREFIX = "/_server"
@@ -98,8 +122,9 @@ SSH_HOW = (
     "sshd -t &amp;&amp; systemctl try-reload-or-restart ssh</pre></li></ol>"
     "<p>Keep this terminal open and try a new login before you close it; <code>sshd -T | grep -i "
     "password</code> shows what applies. If you gave an SSH key when you ordered the server, password "
-    "login is off already. This page still takes the server's root password: it checks it against the "
-    "server, so keep that password long and unique.</p>"
+    "login is off already. Until the Webapp is first served at this address, this page takes the "
+    "server's root password too, so keep that password long and unique; from then on it opens only "
+    "with a link from <code>rc hermes page</code>.</p>"
 )
 WARNING = (
     "Everyone you allow can make the agent run commands and programs on this server, inside the agent's "
@@ -162,6 +187,51 @@ def read_status():
     out["nous"] = {"link": link, "code": code} if isinstance(link, str) and NOUS_LINK.fullmatch(link) and \
         isinstance(code, str) and NOUS_CODE.fullmatch(code) else None
     return out
+
+
+def root_login_closed():
+    """Whether the root password is no longer taken here: the marker is beside the status, or the
+    status directory cannot be read to tell (closed, then, rather than open)."""
+    folder = os.path.dirname(STATUS)
+    try:
+        os.stat(folder)
+        os.lstat(os.path.join(folder, ROOT_LOGIN_CLOSED))
+    except FileNotFoundError as e:
+        return e.filename != os.path.join(folder, ROOT_LOGIN_CLOSED)
+    except OSError:
+        return True
+    return True
+
+
+def take_link(token):
+    """Whether token is a link rc hermes page made that has not expired. The link's file is moved
+    aside before it is read, so of two visits with the same link only one can have it, and it is
+    deleted whatever it held: a link is used up by its first try."""
+    if not isinstance(token, str) or not pagelib.TOKEN.fullmatch(token):
+        return False
+    path = os.path.join(LINKS, hashlib.sha256(token.encode("ascii")).hexdigest())
+    taken = os.path.join(LINKS, ".used-" + secrets.token_hex(8))
+    try:
+        os.rename(path, taken)
+    except OSError:
+        return False
+    try:
+        fd = os.open(taken, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(32)
+    except OSError:
+        raw = b""
+    finally:
+        try:
+            os.unlink(taken)
+        except OSError:
+            pass
+    try:
+        expires = int(raw.decode("ascii").strip())
+    except (UnicodeDecodeError, ValueError):
+        return False
+    now = time.time()
+    return now < expires <= now + LINK_TTL
 
 
 def pending():
@@ -326,27 +396,38 @@ def webapp_section(web, nous, csrf, value):
 
     if mode == "public":
         if nous:
-            lines.append(f'<p>To sign in with Nous Portal, open <a href="{esc(nous["link"])}">{esc(nous["link"])}</a> '
-                         f'and enter the code <code>{esc(nous["code"])}</code>. This page reloads by itself.</p>')
+            lines += [f'<p>To sign in with Nous Portal, open <a href="{esc(nous["link"])}">{esc(nous["link"])}</a> '
+                      f'and enter the code <code>{esc(nous["code"])}</code>. This page reloads by itself.</p>',
+                      f'<form method="post" action="{PREFIX}/nous_cancel">', csrf,
+                      '<button type="submit" class="secondary">Stop the Nous Portal sign-in</button></form>']
         lines += ["<h3>Nous Portal</h3>",
                   "<p>Sign in to the Webapp with your Nous Portal account: this registers the Webapp's address there.</p>",
                   f'<form method="post" action="{PREFIX}/nous">', csrf,
                   f'<button type="submit">{"Register again" if "nous" in signin else "Sign in with Nous Portal"}</button></form>']
         lines += ["<h3>Your own OIDC provider</h3>",
-                  f"<p>Create a web application with your provider (Google, Microsoft Entra, Okta, Authentik, Keycloak) "
-                  f"and give it this redirect address: <code>{esc(url)}/auth/callback</code>. Let it sign in only your "
-                  "own account, or the people you trust: everyone it signs in gets the Webapp, and the agent runs "
-                  "commands for them.</p>",
+                  f"<p>Create a web application with the identity provider you run for yourself or your team "
+                  f"(Authentik, Keycloak, an Okta or Auth0 tenant of your own) and give it this redirect address: "
+                  f"<code>{esc(url)}/auth/callback</code>. Let it sign in only your own account, or the people you "
+                  "trust: everyone it signs in gets the Webapp, and the agent runs commands for them.</p>",
                   f'<form method="post" action="{PREFIX}/oidc">', csrf,
                   '<label for="oidc-issuer">Issuer</label>',
                   f'<input id="oidc-issuer" name="issuer" type="url" required maxlength="300" '
-                  f'placeholder="https://accounts.google.com" value="{esc(value("oidc", "issuer", web["oidc_issuer"]))}">',
+                  f'placeholder="https://auth.example.com/realms/home" '
+                  f'value="{esc(value("oidc", "issuer", web["oidc_issuer"]))}">',
                   '<label for="oidc-client">Client ID</label>',
                   f'<input id="oidc-client" name="client_id" required maxlength="256" '
                   f'value="{esc(value("oidc", "client_id", web["oidc_client_id"]))}">',
                   '<label for="oidc-secret">Client secret (empty for a public client)</label>',
                   f'<input id="oidc-secret" name="client_secret" type="password" maxlength="512" autocomplete="off" '
                   f'placeholder="{"Saved. Leave empty to keep it." if "oidc" in signin else ""}">',
+                  '<label for="oidc-restricted"><input id="oidc-restricted" name="restricted" type="checkbox" '
+                  f'value="yes"{" checked" if value("oidc", "restricted", "") == "yes" else ""}>'
+                  "I restricted this client to my own account(s)</label>",
+                  '<p class="hint">Needed for Google or Microsoft, which sign in anyone with an account unless you '
+                  "restrict the client. Google: set the OAuth consent screen to Internal (Google Workspace), or keep "
+                  "it in Testing with only your own accounts as test users. Microsoft Entra: register the app for "
+                  "your organization only (single tenant, so its issuer names your tenant's id, not common), and "
+                  "turn on Assignment required with only your own accounts assigned.</p>",
                   '<button type="submit">Save</button></form>']
     if mode == "private":
         lines += ["<h3>Password</h3>",
@@ -377,17 +458,123 @@ def ssh_section():
 
 
 class Page(pagelib.Handler):
-    """The setup page at /_server/, behind the shared login. The site's own root sends a visitor
-    here while the Webapp is not served there (app.sh, hermes_sync_route)."""
+    """The setup page at /_server/, behind the shared login, which takes the root password until the
+    Webapp is first served here (root_login_closed) and a link from rc hermes page always (/link).
+    The site's own root sends a visitor here while the Webapp is not served there (app.sh,
+    hermes_sync_route)."""
 
     title = "Hermes Agent"
     post_paths = tuple("/" + s for s in rules.FIELDS)
 
+    def navigation(self):
+        """Whether the browser says this request is a page of its own: a navigation (Sec-Fetch-Mode)
+        to a document (Sec-Fetch-Dest), a form's POST included. A script's fetch, a frame, an image
+        or a service worker's own request says otherwise and is refused. A client that sends neither
+        header (an old browser, curl, the container's health check) is let through: every browser
+        this page supports sends both over HTTPS, and a script cannot take them away."""
+        modes = self.headers.get_all("Sec-Fetch-Mode") or []
+        dests = self.headers.get_all("Sec-Fetch-Dest") or []
+        if len(modes) > 1 or len(dests) > 1:
+            return False
+        return (not modes or modes[0] == "navigate") and (not dests or dests[0] == "document")
+
+    def refuse_script(self):
+        if self.command == "POST":
+            self.discard(self.content_length())
+        self.text(403, "This page opens only as a page of its own, not from a script or in a frame.")
+
     def do_GET(self):
-        if self.path.split("?", 1)[0] == "/":
+        if not self.navigation():
+            self.refuse_script()
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/":
             self.send(302, "", "text/plain; charset=utf-8", headers=[("Location", PREFIX + "/")])
             return
+        if path == PREFIX + "/link":
+            self.link_form()
+            return
         super().do_GET()
+
+    def do_POST(self):
+        if not self.navigation():
+            self.refuse_script()
+            return
+        split = urllib.parse.urlsplit(self.path)
+        if split.path == PREFIX + "/link" and not split.query:
+            self.link_login()
+            return
+        super().do_POST()
+
+    # --- The root password, until the Webapp is first served here.
+    def login_form(self, code, error=None):
+        if root_login_closed():
+            self.closed_login(code, error)
+            return
+        super().login_form(code, error)
+
+    def login(self):
+        if root_login_closed():
+            # Refused unread: the password is never taken in once the login is closed.
+            self.discard(self.content_length())
+            self.closed_login(403, "This page no longer takes the root password.")
+            return
+        super().login()
+
+    def closed_login(self, code, error=None):
+        esc = html.escape
+        body = []
+        if error:
+            body.append(f'<section class="error"><p>{esc(error)}</p></section>')
+        body.append(
+            '<section id="root-login-closed"><h2>Log in</h2>'
+            "<p>Open this page with a link from the server: log in over SSH as root and run "
+            f"<code>rc hermes page</code>. It prints a link that opens this page once, within {pagelib.minutes(LINK_TTL)}."
+            "</p><p class=\"hint\">This page took the server's root password until the Webapp was first served at "
+            "this address. A page in the Webapp could show a login form that looks like this one, so the root "
+            "password is no longer typed here. Your everyday settings are in the Webapp, and getting back in "
+            "goes over SSH anyway.</p></section>")
+        self.send(code, self.layout("\n".join(body)))
+
+    # --- The single-use link from rc hermes page: GET shows a button, the POST uses the link up. A
+    # GET alone never does, so a link preview that fetches it leaves it working.
+    def link_form(self):
+        esc = html.escape
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, max_num_fields=4)
+        token = (query.get("t") or [""])[0]
+        if not pagelib.TOKEN.fullmatch(token):
+            self.link_refused(400, "This link is not complete. Copy the whole link that rc hermes page printed.")
+            return
+        csrf = self.cookies().get(pagelib.CSRF_COOKIE, "")
+        if not pagelib.TOKEN.fullmatch(csrf):
+            csrf = secrets.token_urlsafe(32)
+        body = (f'<section><h2>Open the setup page</h2><form method="post" action="{PREFIX}/link">'
+                f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+                f'<input type="hidden" name="t" value="{esc(token)}">'
+                '<button type="submit">Open the setup page</button></form>'
+                "<p class=\"hint\">The link opens the page once. Make a new one over SSH with "
+                "<code>rc hermes page</code>.</p></section>")
+        self.send(200, self.layout(body),
+                  headers=[("Set-Cookie", f"{pagelib.CSRF_COOKIE}={csrf}; {pagelib.COOKIE_FLAGS}")])
+
+    def link_login(self):
+        form = self.read_form()
+        if isinstance(form, int):
+            self.text(form, "The form could not be read.")
+            return
+        sent = self.cookies().get(pagelib.CSRF_COOKIE, "")
+        if set(form) != {"csrf", "t"} or not (pagelib.TOKEN.fullmatch(sent) and self.same_origin()
+                                               and secrets.compare_digest(form["csrf"].encode(), sent.encode())):
+            self.link_refused(403, "The form has expired. Open the link again.")
+            return
+        if not take_link(form["t"]):
+            self.link_refused(403, "This link was used already or has expired. Make a new one over SSH with rc hermes page.")
+            return
+        token = self.server.sessions.create(None)
+        self.redirect(PREFIX + "/", headers=[("Set-Cookie", f"{pagelib.SESSION_COOKIE}={token}; {pagelib.COOKIE_FLAGS}")])
+
+    def link_refused(self, code, message):
+        self.send(code, self.layout(f'<section class="error"><p>{html.escape(message)}</p></section>'))
 
     def show(self, code, session, error=None, section=None, form=None):
         body, refresh = render(session, error, section, form)

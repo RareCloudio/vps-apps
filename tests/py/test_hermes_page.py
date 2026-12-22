@@ -1,6 +1,7 @@
 """Unit tests of apps/hermes/page.py, the Hermes Agent setup page: the login in front of it, what it
 shows, and the requests it hands to the host. Run by tests/app_hermes.bats."""
 
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from urllib.parse import urlencode
 
@@ -56,10 +58,13 @@ class HermesPageTest(unittest.TestCase):
         threading.Thread(target=auth.serve, args=(self.listener, svc), daemon=True).start()
         self.status_dir = os.path.join(d, "status")
         self.inbox = os.path.join(d, "inbox")
+        self.links = os.path.join(d, "links")
         os.mkdir(self.status_dir)
         os.mkdir(self.inbox)
+        os.mkdir(self.links, 0o700)
         hpage.STATUS = os.path.join(self.status_dir, "status.json")
         hpage.INBOX = self.inbox
+        hpage.LINKS = self.links
         hpage.WEBAPP_URL = WEBAPP_URL
         self.server = pagelib.make_server(hpage.Page, "127.0.0.1", 0, prefix=hpage.PREFIX, auth_socket=self.sock)
         self.server.log_lines = []
@@ -116,6 +121,26 @@ class HermesPageTest(unittest.TestCase):
         if csrf:
             body["csrf"] = self.csrf_of(page)
         return self.request("POST", path, urlencode(body))
+
+    def close_root_login(self):
+        """What the root unit does the first time the site's root goes to the Webapp."""
+        with open(os.path.join(self.status_dir, "root-login-closed"), "w", encoding="ascii") as f:
+            f.write("2026-12-22T00:00:00Z\n")
+
+    def make_link(self, ttl=600, token=None):
+        """A link as rc hermes page makes it (app.sh, hermes_page_link): its token's SHA-256 names a
+        file holding when it expires."""
+        token = token or pagelib.secrets.token_urlsafe(32)
+        with open(os.path.join(self.links, hashlib.sha256(token.encode()).hexdigest()), "w", encoding="ascii") as f:
+            f.write(f"{int(time.time()) + ttl}\n")
+        return token
+
+    def open_link(self, token):
+        """A browser following the link: the page with its button, then the button's POST."""
+        resp, page = self.request("GET", f"{P}/link?t={token}")
+        if resp.status != 200:
+            return resp, page
+        return self.request("POST", P + "/link", urlencode({"csrf": self.csrf_of(page), "t": token}))
 
     def inbox_files(self):
         return sorted(os.listdir(self.inbox))
@@ -336,16 +361,16 @@ class TheWebapp(HermesPageTest):
         self.assertIn('<option value="public" selected>', page)
 
     def test_public_and_on_says_where_and_offers_sign_out_and_each_removal(self):
-        self.write_status(webapp_status(enabled=True, signin=["nous", "oidc"], issuer="https://accounts.google.com",
-                                        client_id="123-abc.apps.googleusercontent.com"))
+        self.write_status(webapp_status(enabled=True, signin=["nous", "oidc"], issuer="https://auth.example.com/realms/home",
+                                        client_id="hermes-webapp"))
         self.login()
         page = self.page()
         self.assertIn(f'<a href="{WEBAPP_URL}/">{WEBAPP_URL}/</a>', page)
         self.assertIn(f'action="{P}/signout"', page)
         self.assertIn('<input type="hidden" name="provider" value="nous">', page)
         self.assertIn('<input type="hidden" name="provider" value="oidc">', page)
-        self.assertIn("https://accounts.google.com", page)
-        self.assertIn('value="123-abc.apps.googleusercontent.com"', page)
+        self.assertIn('value="https://auth.example.com/realms/home"', page)
+        self.assertIn('value="hermes-webapp"', page)
 
     def test_private_offers_the_tunnel_and_a_password(self):
         self.write_status(webapp_status(mode="private", enabled=True, signin=["password"]))
@@ -374,10 +399,15 @@ class TheWebapp(HermesPageTest):
                 ("/webapp", {"mode": "private"}, {"section": "webapp", "mode": "private"}),
                 ("/nous", {}, {"section": "nous"}),
                 ("/signout", {}, {"section": "signout"}),
-                ("/oidc", {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com",
+                ("/oidc", {"issuer": "https://auth.example.com/realms/home", "client_id": "hermes-webapp",
                            "client_secret": OIDC_SECRET},
+                 {"section": "oidc", "issuer": "https://auth.example.com/realms/home",
+                  "client_id": "hermes-webapp", "client_secret": OIDC_SECRET, "restricted": ""}),
+                ("/oidc", {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com",
+                           "client_secret": OIDC_SECRET, "restricted": "yes"},
                  {"section": "oidc", "issuer": "https://accounts.google.com",
-                  "client_id": "123-abc.apps.googleusercontent.com", "client_secret": OIDC_SECRET}),
+                  "client_id": "123-abc.apps.googleusercontent.com", "client_secret": OIDC_SECRET, "restricted": "yes"}),
+                ("/nous_cancel", {}, {"section": "nous_cancel"}),
                 ("/password", {"username": "admin", "password": "correct horse battery"},
                  {"section": "password", "username": "admin", "password": "correct horse battery"}),
                 ("/signin_remove", {"provider": "oidc"}, {"section": "signin_remove", "provider": "oidc"})):
@@ -385,10 +415,41 @@ class TheWebapp(HermesPageTest):
             self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/"), path)
             self.assertEqual(self.queued(), want)
             os.unlink(os.path.join(self.inbox, "request"))
-        resp, page = self.post(P + "/oidc", {"issuer": "http://accounts.google.com", "client_id": "x", "client_secret": OIDC_SECRET})
+        resp, page = self.post(P + "/oidc", {"issuer": "http://auth.example.com", "client_id": "x", "client_secret": OIDC_SECRET})
         self.assertEqual(resp.status, 400)
         self.assertNotIn(OIDC_SECRET, page)
         self.assertEqual(self.inbox_files(), [])
+
+    def test_an_issuer_that_signs_in_anyone_is_refused_until_the_box_says_the_client_is_restricted(self):
+        self.login()
+        for issuer in ("https://accounts.google.com", "https://login.microsoftonline.com/common/v2.0"):
+            resp, page = self.post(P + "/oidc", {"issuer": issuer, "client_id": "123-abc", "client_secret": OIDC_SECRET})
+            self.assertEqual(resp.status, 400, issuer)
+            self.assertIn("Google and Microsoft sign in anyone with an account", page)
+            self.assertNotIn(OIDC_SECRET, page)
+            # What was typed stays, the box unticked, so the customer only ticks it.
+            self.assertIn(f'value="{issuer}"', page)
+            self.assertIn('name="restricted" type="checkbox" value="yes">', page)
+            self.assertEqual(self.inbox_files(), [])
+
+    def test_the_oidc_form_shows_a_provider_of_your_own_and_how_to_restrict_google_or_microsoft(self):
+        self.write_status(webapp_status())
+        self.login()
+        page = self.page()
+        self.assertIn("Authentik, Keycloak", page)
+        self.assertNotIn("accounts.google.com", page)
+        self.assertIn('placeholder="https://auth.example.com/realms/home"', page)
+        self.assertIn("I restricted this client to my own account(s)", page)
+        self.assertIn("Testing with only your own accounts as test users", page)
+        self.assertIn("Assignment required", page)
+
+    def test_a_nous_sign_in_waiting_can_be_stopped_from_the_page(self):
+        link = "https://portal.nousresearch.com/device?user_code=ABCD-1234"
+        self.write_status(webapp_status(state="working", nous={"link": link, "code": "ABCD-1234"}))
+        self.login()
+        self.assertIn(f'action="{P}/nous_cancel"', self.page())
+        self.write_status(webapp_status())
+        self.assertNotIn(f'action="{P}/nous_cancel"', self.page())
 
     def test_the_ssh_section_says_how_and_changes_nothing(self):
         self.login()
@@ -397,7 +458,168 @@ class TheWebapp(HermesPageTest):
         self.assertIn("PasswordAuthentication no", page)
         self.assertIn("PermitRootLogin prohibit-password", page)
         self.assertIn("sshd -t &amp;&amp; systemctl try-reload-or-restart ssh", page)
-        self.assertIn("This page still takes the server's root password", page)
+        self.assertIn("this page takes the server's root password too", page)
+        self.assertIn("<code>rc hermes page</code>", page)
+
+
+class TheClosedLogin(HermesPageTest):
+    """Once the Webapp was served at this address (the root unit's marker), the page never takes the
+    root password again: a page in the Webapp, on the same origin, could fake this login."""
+
+    def test_the_login_shows_how_to_open_the_page_and_no_password_field(self):
+        self.close_root_login()
+        resp, page = self.request("GET", P + "/")
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/login"))
+        resp, page = self.request("GET", P + "/login")
+        self.assertEqual(resp.status, 200)
+        self.assertIn('id="root-login-closed"', page)
+        self.assertIn("<code>rc hermes page</code>", page)
+        self.assertNotIn('name="password"', page)
+        self.assertNotIn("<form", page)
+
+    def test_the_root_password_is_refused_unread_even_with_a_valid_form(self):
+        _, page = self.request("GET", P + "/login")
+        csrf = self.csrf_of(page)
+        self.close_root_login()
+        resp, page = self.request("POST", P + "/login", urlencode({"csrf": csrf, "password": "Root-pass-1"}))
+        self.assertEqual(resp.status, 403)
+        self.assertIn('id="root-login-closed"', page)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+        self.assertEqual(self.request("GET", P + "/")[0].status, 303)
+
+    def test_a_status_directory_that_cannot_be_read_closes_the_login(self):
+        hpage.STATUS = os.path.join(self.status_dir, "gone", "status.json")
+        self.assertTrue(hpage.root_login_closed())
+        resp, page = self.request("GET", P + "/login")
+        self.assertIn('id="root-login-closed"', page)
+        hpage.STATUS = os.path.join(self.status_dir, "status.json")
+        self.assertFalse(hpage.root_login_closed())
+
+    def test_a_session_from_before_stays_until_it_ends(self):
+        self.login()
+        self.close_root_login()
+        self.assertIn("AI provider", self.page())
+
+
+class TheLink(HermesPageTest):
+    """The single-use link rc hermes page prints: it opens one session, once, within ten minutes."""
+
+    def test_a_link_opens_one_session_once(self):
+        self.close_root_login()
+        token = self.make_link()
+        resp, page = self.request("GET", f"{P}/link?t={token}")
+        self.assertEqual(resp.status, 200)
+        # The GET alone uses nothing up (a link preview leaves it working).
+        self.assertEqual(len(os.listdir(self.links)), 1)
+        self.assertIn(f'action="{P}/link"', page)
+        resp, _ = self.request("POST", P + "/link", urlencode({"csrf": self.csrf_of(page), "t": token}))
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/"))
+        self.assertIn("AI provider", self.page())
+        self.assertEqual(os.listdir(self.links), [])
+        # Used up: a second visit with it opens nothing.
+        self.cookies.pop("__Host-vps_session")
+        resp, page = self.open_link(token)
+        self.assertEqual(resp.status, 403)
+        self.assertIn("used already or has expired", page)
+        self.assertNotIn("__Host-vps_session", self.cookies)
+
+    def test_an_expired_a_made_up_or_a_too_long_link_opens_nothing_and_is_used_up(self):
+        for token, expect in ((self.make_link(ttl=-1), 403), (pagelib.secrets.token_urlsafe(32), 403),
+                              (self.make_link(ttl=3600), 403)):
+            resp, _ = self.open_link(token)
+            self.assertEqual(resp.status, expect)
+            self.assertNotIn("__Host-vps_session", self.cookies)
+        self.assertEqual(os.listdir(self.links), [])
+        resp, page = self.request("GET", f"{P}/link?t=short")
+        self.assertEqual(resp.status, 400)
+        self.assertNotIn("<form", page)
+
+    def test_the_link_form_needs_its_csrf_value_and_this_origin(self):
+        token = self.make_link()
+        resp, page = self.request("GET", f"{P}/link?t={token}")
+        csrf = self.csrf_of(page)
+        resp, _ = self.request("POST", P + "/link", urlencode({"csrf": "x" * 43, "t": token}))
+        self.assertEqual(resp.status, 403)
+        resp, _ = self.request("POST", P + "/link", urlencode({"csrf": csrf, "t": token}),
+                               headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(resp.status, 403)
+        # Neither used the link up.
+        self.assertEqual(len(os.listdir(self.links)), 1)
+        resp, _ = self.request("POST", P + "/link", urlencode({"csrf": csrf, "t": token}))
+        self.assertEqual(resp.status, 303)
+
+    def test_a_link_session_does_not_ask_the_password_check_and_logs_out(self):
+        self.close_root_login()
+        self.open_link(self.make_link())
+        self.listener.close()
+        page = self.page()
+        resp, _ = self.request("POST", P + "/logout", urlencode({"csrf": self.csrf_of(page)}))
+        self.assertEqual((resp.status, resp.getheader("Location")), (303, P + "/login"))
+        self.assertEqual(self.request("GET", P + "/")[0].status, 303)
+
+    def test_two_visits_with_one_link_get_one_session(self):
+        token = self.make_link()
+        results = []
+        pages = [self.request("GET", f"{P}/link?t={token}")[1] for _ in range(2)]
+
+        def go(page):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+            conn.request("POST", P + "/link", body=urlencode({"csrf": self.csrf_of(page), "t": token}).encode(),
+                         headers={"Host": HOST, "Content-Type": "application/x-www-form-urlencoded",
+                                  "Origin": "https://" + HOST,
+                                  "Cookie": f"__Host-vps_csrf={self.csrf_of(page)}"})
+            results.append(conn.getresponse().status)
+            conn.close()
+        threads = [threading.Thread(target=go, args=(p,)) for p in pages]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(results), [303, 403])
+
+
+class TheFetchMetadata(HermesPageTest):
+    """A request the browser marks as a script's, a frame's or anything but a page of its own is
+    refused before anything else, logged in or not: a script in the Webapp cannot read the page or
+    send its forms."""
+
+    def test_a_scripts_request_or_a_frame_is_refused_and_a_navigation_is_not(self):
+        self.login()
+        for headers in ({"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"},
+                        {"Sec-Fetch-Mode": "same-origin", "Sec-Fetch-Dest": "empty"},
+                        {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
+                        {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"},
+                        {"Sec-Fetch-Dest": "serviceworker"}):
+            for path in (P + "/", P + "/login", P + "/link?t=" + "a" * 43, "/"):
+                resp, page = self.request("GET", path, headers=headers)
+                self.assertEqual(resp.status, 403, (path, headers))
+                self.assertNotIn("AI provider", page)
+        resp, page = self.request("GET", P + "/", headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"})
+        self.assertEqual(resp.status, 200)
+        self.assertIn("AI provider", page)
+
+    def test_a_scripts_post_is_refused_and_queues_nothing(self):
+        self.login()
+        csrf = self.csrf_of(self.page())
+        body = urlencode({"csrf": csrf, "mode": "off"})
+        resp, _ = self.request("POST", P + "/webapp", body, headers={"Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"})
+        self.assertEqual(resp.status, 403)
+        self.assertEqual(self.inbox_files(), [])
+        resp, _ = self.request("POST", P + "/webapp", body, headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"})
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(self.queued(), {"section": "webapp", "mode": "off"})
+
+    def test_two_values_of_a_header_are_refused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.putrequest("GET", P + "/healthz", skip_host=True)
+        conn.putheader("Host", HOST)
+        conn.putheader("Sec-Fetch-Mode", "navigate")
+        conn.putheader("Sec-Fetch-Mode", "cors")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+        # The container's health check sends neither.
+        self.assertEqual(self.request("GET", P + "/healthz")[0].status, 200)
 
 
 if __name__ == "__main__":

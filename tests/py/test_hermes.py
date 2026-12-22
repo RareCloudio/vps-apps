@@ -247,21 +247,50 @@ class WebappRules(unittest.TestCase):
 
     def test_nous_and_sign_out_take_no_field(self):
         self.assertEqual(rules.from_form("nous", {}), ({"section": "nous"}, None))
+        self.assertEqual(rules.from_form("nous_cancel", {}), ({"section": "nous_cancel"}, None))
         self.assertEqual(rules.from_form("signout", {"x": "y"}), ({"section": "signout"}, None))
         self.assertIsNotNone(rules.check({"section": "nous", "x": "y"})[1])
 
     def test_oidc_takes_an_https_issuer_a_client_id_and_an_optional_secret(self):
-        ok = {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com", "client_secret": ""}
+        ok = {"issuer": "https://auth.example.com/realms/home", "client_id": "hermes-webapp", "client_secret": "",
+              "restricted": ""}
         req, err = rules.from_form("oidc", dict(ok))
         self.assertIsNone(err)
         self.assertEqual(req, dict(ok, section="oidc"))
         self.assertIsNone(rules.from_form("oidc", dict(ok, issuer="https://tenant.auth0.com/"))[1])
-        for issuer in ("http://accounts.google.com", "https://localhost", "https://127.0.0.1", "javascript:alert(1)",
+        for issuer in ("http://auth.example.com", "https://localhost", "https://127.0.0.1", "javascript:alert(1)",
                        "https://a b.example", "https://x.example/?q=1", ""):
             self.assertEqual(rules.from_form("oidc", dict(ok, issuer=issuer))[1], rules.MESSAGES["issuer"], issuer)
         for client_id in ("", "true", "12345", "a b", "x" * 300, "<b>"):
             self.assertEqual(rules.from_form("oidc", dict(ok, client_id=client_id))[1], rules.MESSAGES["client_id"], client_id)
         self.assertEqual(rules.from_form("oidc", dict(ok, client_secret="short"))[1], rules.MESSAGES["client_secret"])
+
+    def test_an_issuer_that_signs_in_anyone_needs_the_customer_to_say_the_client_is_restricted(self):
+        # Google's and Microsoft Entra's multi-tenant issuers sign in anyone with an account: everyone
+        # they sign in would get the Webapp, where the agent runs commands for them.
+        ok = {"client_id": "123-abc.apps.googleusercontent.com", "client_secret": "", "restricted": ""}
+        for issuer in ("https://accounts.google.com", "https://ACCOUNTS.google.com/", "https://accounts.google.com.",
+                       "https://login.microsoftonline.com/common/v2.0", "https://login.microsoftonline.com/organizations/v2.0",
+                       "https://login.microsoftonline.com/consumers/v2.0", "https://login.microsoftonline.com/Common",
+                       "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"):
+            self.assertTrue(rules.open_issuer(issuer), issuer)
+            self.assertEqual(rules.from_form("oidc", dict(ok, issuer=issuer))[1], rules.MESSAGES["open_issuer"], issuer)
+            self.assertEqual(rules.check(dict(ok, section="oidc", issuer=issuer))[1], rules.MESSAGES["open_issuer"], issuer)
+            req, err = rules.from_form("oidc", dict(ok, issuer=issuer, restricted="yes"))
+            self.assertIsNone(err, issuer)
+            self.assertEqual(req["restricted"], "yes")
+        # A single-tenant Entra app, and a provider of the customer's own, need no box.
+        for issuer in ("https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0",
+                       "https://auth.example.com/application/o/hermes/", "https://dev-123.okta.com/oauth2/default",
+                       "https://accounts.google.com.evil.example", "https://login.microsoftonline.com.example/common"):
+            self.assertFalse(rules.open_issuer(issuer), issuer)
+            self.assertIsNone(rules.from_form("oidc", dict(ok, issuer=issuer))[1], issuer)
+        # The box says yes or nothing; a request without it is not the page's.
+        self.assertEqual(rules.check(dict(ok, section="oidc", issuer="https://auth.example.com", restricted="no"))[1],
+                         rules.MESSAGES["request"])
+        no_box = dict(ok, section="oidc", issuer="https://auth.example.com")
+        del no_box["restricted"]
+        self.assertEqual(rules.check(no_box)[1], rules.MESSAGES["request"])
 
     def test_a_password_sign_in_needs_a_user_name_and_12_characters(self):
         self.assertIsNone(rules.from_form("password", {"username": "admin", "password": "correct horse battery"})[1])
@@ -528,7 +557,7 @@ PUBLIC = {"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_URL": "https://h1.exampl
           "VPS_APPS_WEBAPP_ADDRESS": "172.30.255.2", "VPS_APPS_WEBAPP_PROXY": "172.30.255.3"}
 PRIVATE = dict(PUBLIC, VPS_APPS_WEBAPP="private")
 NOUS_REG = {"own_client": True, "client_id": "agent:abc123", "portal": "https://portal.nousresearch.com"}
-OIDC = {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com"}
+OIDC = {"issuer": "https://auth.example.com/realms/home", "client_id": "hermes-webapp"}
 
 
 def webapp(environ, reg=None, env=None, **raw):
@@ -839,7 +868,7 @@ class SignIn(unittest.TestCase):
 
     def oidc(self, **kw):
         return dict({"section": "oidc", "issuer": OIDC["issuer"], "client_id": OIDC["client_id"],
-                     "client_secret": OIDC_SECRET}, **kw)
+                     "client_secret": OIDC_SECRET, "restricted": ""}, **kw)
 
     def test_oidc_goes_into_config_and_its_secret_into_hermes_env(self):
         f = webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": "https://old.example", "HERMES_DASHBOARD_OIDC_CLIENT_ID": "old"})
@@ -896,8 +925,19 @@ class SignIn(unittest.TestCase):
         ctl.harden(f, PRIVATE)
         self.assertIs(f.raw()["webapp"]["enabled"], False)
 
+    def test_an_open_issuer_is_refused_by_the_agent_too_unless_restricted(self):
+        f = webapp(PUBLIC)
+        ok, msg = ctl.apply(f, self.oidc(issuer="https://accounts.google.com"), PUBLIC)
+        self.assertFalse(ok)
+        self.assertEqual(msg, rules.MESSAGES["open_issuer"])
+        self.assertNotIn("oauth", f.raw().get("dashboard", {}))
+        ok, msg = ctl.apply(f, self.oidc(issuer="https://accounts.google.com", restricted="yes"), PUBLIC)
+        self.assertTrue(ok, msg)
+        self.assertEqual(f.raw()["dashboard"]["oauth"]["self_hosted"]["issuer"], "https://accounts.google.com")
+
     def test_the_host_sections_are_not_hermesctls(self):
-        for req in ({"section": "webapp", "mode": "public"}, {"section": "nous"}, {"section": "signout"}):
+        for req in ({"section": "webapp", "mode": "public"}, {"section": "nous"}, {"section": "nous_cancel"},
+                    {"section": "signout"}):
             ok, _ = ctl.apply(webapp(PUBLIC), req, PUBLIC)
             self.assertFalse(ok, req)
 
@@ -1017,14 +1057,19 @@ class Main(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(err.getvalue(), "hermesctl: The request is not valid.\n")
 
-    def test_check_exits_1_with_the_reasons(self):
+    def test_check_exits_78_with_the_reasons(self):
+        # 78 (EX_CONFIG), so the daily update and the watch tell a refusal from a check that could
+        # not run (app.sh: app_update_config, hermes_watch).
         f = hardened(GATEWAY_ALLOW_ALL_USERS="true")
         ctl.backend = lambda: f
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc = ctl.main(["check"])
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 78)
         self.assertIn("GATEWAY_ALLOW_ALL_USERS", err.getvalue())
+        ctl.backend = lambda: hardened()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ctl.main(["check"]), 0)
 
     def start(self, fail=None, stderr=""):
         """main(["start", ...]) with the steps, execv, sleep and signal faked; fail is the step that
@@ -1122,6 +1167,91 @@ class Main(unittest.TestCase):
         rc, _, _, _, seen, _, _ = self.start(fail="check", stderr=why)
         self.assertEqual(len(seen[-1]), 21)
         self.assertTrue(all(len(line) <= 500 for line in seen[-1]))
+
+
+
+
+class ModelSnapshot(unittest.TestCase):
+    """The agent's AI provider kept before a Nous Portal sign-in for the Webapp and put back after it
+    (app.sh, hermes_nous_signin): the Webapp's sign-in never changes who answers the chat platforms."""
+
+    class Store(Fake):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.active = None
+
+        def model_state(self):
+            return {"model": json.loads(json.dumps(self.raw_cfg.get("model"))), "active_provider": self.active}
+
+        def restore_model_state(self, state):
+            changed = []
+            if self.raw_cfg.get("model") != state["model"]:
+                if state["model"] is None:
+                    self.raw_cfg.pop("model", None)
+                else:
+                    self.raw_cfg["model"] = state["model"]
+                changed.append("the model settings")
+            if self.active != state["active_provider"]:
+                self.active = state["active_provider"]
+                changed.append("the active provider")
+            return changed
+
+    def setUp(self):
+        import tempfile
+        self.snapshot = ctl.MODEL_SNAPSHOT
+        ctl.MODEL_SNAPSHOT = os.path.join(tempfile.mkdtemp(), ".vps-apps-model.json")
+
+    def tearDown(self):
+        ctl.MODEL_SNAPSHOT = self.snapshot
+
+    def test_a_sign_in_that_switched_the_provider_is_put_back_and_the_snapshot_dropped(self):
+        f = self.Store(raw={"model": {"provider": "openrouter", "default": "anthropic/claude-sonnet-4"}})
+        f.active = "openrouter"
+        ctl.model_save(f)
+        self.assertEqual(os.stat(ctl.MODEL_SNAPSHOT).st_mode & 0o777, 0o600)
+        # What "hermes auth add nous" writes when a model is picked after the sign-in.
+        f.raw_cfg["model"] = {"provider": "nous", "default": "Hermes-4-405B", "base_url": "https://inference.example"}
+        f.active = "nous"
+        self.assertEqual(ctl.model_restore(f), ["the model settings", "the active provider"])
+        self.assertEqual(f.raw_cfg["model"], {"provider": "openrouter", "default": "anthropic/claude-sonnet-4"})
+        self.assertEqual(f.active, "openrouter")
+        self.assertFalse(os.path.exists(ctl.MODEL_SNAPSHOT))
+
+    def test_nothing_changed_nothing_restored_and_no_snapshot_is_no_change(self):
+        f = self.Store(raw={"model": {"provider": "anthropic", "default": "claude-sonnet-4"}})
+        ctl.model_save(f)
+        self.assertEqual(ctl.model_restore(f), [])
+        self.assertEqual(ctl.model_restore(f), [])
+        # A server with no provider set yet goes back to none.
+        f = self.Store()
+        ctl.model_save(f)
+        f.raw_cfg["model"] = {"provider": "nous"}
+        f.active = "nous"
+        self.assertEqual(ctl.model_restore(f), ["the model settings", "the active provider"])
+        self.assertNotIn("model", f.raw_cfg)
+        self.assertIsNone(f.active)
+
+    def test_a_snapshot_of_another_shape_is_dropped_unused(self):
+        f = self.Store(raw={"model": {"provider": "nous"}})
+        with open(ctl.MODEL_SNAPSHOT, "w", encoding="utf-8") as fh:
+            fh.write('{"model": null}')
+        self.assertEqual(ctl.model_restore(f), [])
+        self.assertEqual(f.raw_cfg["model"], {"provider": "nous"})
+        self.assertFalse(os.path.exists(ctl.MODEL_SNAPSHOT))
+
+    def test_main_says_what_it_restored(self):
+        f = self.Store(raw={"model": {"provider": "openrouter"}})
+        backend = ctl.backend
+        ctl.backend = lambda: f
+        try:
+            self.assertEqual(ctl.main(["model-save"]), 0)
+            f.raw_cfg["model"] = {"provider": "nous"}
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(ctl.main(["model-restore"]), 0)
+        finally:
+            ctl.backend = backend
+        self.assertEqual(out.getvalue(), "hermesctl: restored the model settings\n")
 
 
 if __name__ == "__main__":

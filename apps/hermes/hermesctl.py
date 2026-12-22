@@ -21,7 +21,8 @@ Commands:
   harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ, the
                    API server's off switch while nothing is set, and the Webapp's settings for the
                    server's mode (webapp_target).
-  check            Exits 0 when the settings are safe to run, else 1 with the reasons on stderr. Two
+  check            Exits 0 when the settings are safe to run, else 78 (EX_CONFIG) with the reasons on
+                   stderr, so a caller tells a refusal from a check that could not run. Two
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
                    (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
                    resolves them (Hermes.resolved, resolved_reasons). Each profile under
@@ -32,6 +33,12 @@ Commands:
   describe         The settings, without any secret, as JSON on stdout, for the page and rc status,
                    with whether the running gateway connected each chat platform set up
                    (connections; never Hermes's own message, which can quote part of a token).
+  model-save       The agent's AI provider as it is now (config.yaml's model block and the auth
+  model-restore    store's active provider) kept in MODEL_SNAPSHOT, then put back as it was: a Nous
+                   Portal sign-in for the Webapp ("hermes auth add nous") may switch the agent to
+                   Nous Portal's models, and the Webapp's sign-in must not change who answers the
+                   chat platforms (app.sh, hermes_nous_signin). model-restore prints
+                   "hermesctl: restored <what>" when it changed something, and drops the snapshot.
 
 Every command but start runs as the user hermes (uid 10000), which owns /opt/data. Nothing here
 prints a secret: whatever Hermes's own code prints while it loads or saves goes to /dev/null.
@@ -66,6 +73,8 @@ REFUSED_WAIT = 300
 # The reasons kept in GUARD_FILE: at most this many, each at most REASON_LEN characters.
 MAX_REASONS = 20
 REASON_LEN = 500
+# model-save's snapshot of the agent's AI provider, in its data volume, the user hermes's only.
+MODEL_SNAPSHOT = os.path.join(HERMES_HOME, ".vps-apps-model.json")
 # The gateway's own record of its state, platforms included (gateway/status.py, v1.0.8).
 GATEWAY_STATE = "gateway_state.json"
 # A time as Hermes writes it, to the second.
@@ -280,6 +289,40 @@ class Hermes:
     def remove_registration(self):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(os.path.join(HERMES_HOME, REGISTRATION))
+
+    def model_state(self):
+        """The agent's AI provider: config.yaml's model block as written (None without one) and the
+        auth store's active provider (None without one)."""
+        from hermes_cli.auth import _auth_store_lock, _load_auth_store
+
+        with _auth_store_lock():
+            active = _load_auth_store().get("active_provider")
+        return {"model": self.raw().get("model"), "active_provider": active}
+
+    def restore_model_state(self, state):
+        """config.yaml's model block and the auth store's active provider put back to state, through
+        Hermes's own writers, each only where it differs. Returns what changed."""
+        from hermes_cli import auth
+
+        changed = []
+        config = auth.read_raw_config()
+        if config.get("model") != state.get("model"):
+            if state.get("model") is None:
+                config.pop("model", None)
+            else:
+                config["model"] = state["model"]
+            auth.atomic_config_replace(auth.get_config_path(), config)
+            changed.append("the model settings")
+        with auth._auth_store_lock():
+            store = auth._load_auth_store()
+            if store.get("active_provider") != state.get("active_provider"):
+                if state.get("active_provider"):
+                    store["active_provider"] = state["active_provider"]
+                else:
+                    store.pop("active_provider", None)
+                auth._save_auth_store(store)
+                changed.append("the active provider")
+        return changed
 
     def set_password(self, username, password):
         """The password sign-in set through Hermes's own command (it stores a hash), the password on
@@ -629,6 +672,33 @@ def webapp_reasons(merged, env, environ, found):
     return reasons
 
 
+def model_save(b):
+    """The agent's AI provider (Hermes.model_state) kept in MODEL_SNAPSHOT, 0600, written whole."""
+    state = b.model_state()
+    tmp = MODEL_SNAPSHOT + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, MODEL_SNAPSHOT)
+
+
+def model_restore(b):
+    """The AI provider model_save kept, put back where it changed since; the snapshot is dropped.
+    Returns what changed, [] when nothing did or there is no snapshot."""
+    try:
+        with open(MODEL_SNAPSHOT, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return []
+    try:
+        if not isinstance(state, dict) or set(state) != {"model", "active_provider"}:
+            return []
+        return b.restore_model_state(state)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(MODEL_SNAPSHOT)
+
+
 def check(b, environ):
     """The reasons the agent must not start, [] when there is none. environ is the container's
     environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
@@ -914,7 +984,7 @@ def main(argv):
         reasons = quiet(check, backend(), dict(os.environ))
         for r in reasons:
             print(f"{REFUSING}{r}", file=sys.stderr)
-        return 1 if reasons else 0
+        return EX_CONFIG if reasons else 0
     if cmd == "apply":
         data = sys.stdin.read(rules.MAX_REQUEST + 1)
         try:
@@ -932,7 +1002,16 @@ def main(argv):
         settings = quiet(describe, backend(), dict(os.environ))
         print(json.dumps(settings, sort_keys=True))
         return 0
-    print("usage: hermesctl.py start <args...> | harden | check | apply | describe", file=sys.stderr)
+    if cmd == "model-save":
+        quiet(model_save, backend())
+        return 0
+    if cmd == "model-restore":
+        changed = quiet(model_restore, backend())
+        if changed:
+            print(f"hermesctl: restored {' and '.join(changed)}")
+        return 0
+    print("usage: hermesctl.py start <args...> | harden | check | apply | describe | model-save | model-restore",
+          file=sys.stderr)
     return 2
 
 

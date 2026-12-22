@@ -54,10 +54,13 @@
 #      It may use the server's RAM but 512 MB (HERMES_MEM_LIMIT) and 1024 processes, with 1 GB of
 #      /dev/shm for its browser (compose.yml says why).
 #   4. The page (page.py, the shared server page, at /_server/) takes the server's root password,
-#      like the runner apps' page; it is also how the customer gets back in when the Webapp does not
-#      let them (its mode, its sign-in, signing every browser out). The site's root and the page share
-#      one origin, so the page's own cookies are taken out of every request the proxy passes to the
-#      Webapp (compose.expose.yml). A form becomes one 0600 request in the page's inbox on /run; the root unit
+#      like the runner apps' page, until the Webapp is first served at the server's address: the
+#      two share one origin, so a page in the Webapp could fake the page's login. From then on
+#      (hermes_close_root_login, a marker nothing takes away) it opens only with a single-use link
+#      root makes over SSH (rc hermes page, hermes_page_link). It is also how the customer gets back
+#      in when the Webapp does not let them (its mode, its sign-in, signing every browser out). The
+#      page's own cookies are taken out of every request the proxy passes to the Webapp, and the
+#      Webapp's answers cannot set them (compose.expose.yml). A form becomes one 0600 request in the page's inbox on /run; the root unit
 #      vps-apps-hermes-apply (apply.sh) hands it to hermesctl.py in the agent's running container
 #      (docker exec, as hermes) on stdin, which checks it again and saves it through Hermes's own
 #      code, then restarts the agent. The settings are checked before the agent restarts, the agent
@@ -74,6 +77,11 @@
 #      restarts (and stays on the old one when it does not pass, skipping that release until a newer
 #      one is out, while rc update goes on with the rest), and never moves to v2 on its own.
 #      Hermes's own update check, plugin updates and installs at start are off.
+#   6. A watch every five minutes (rc hermes watch, vps-apps-hermes-watch.timer) runs the start
+#      guard's check in the running agent: settings changed behind the guard's back (over SSH, or
+#      by the agent itself in its own data) take the Webapp off the internet at once and restart
+#      the agent, whose guard then refuses them; otherwise it puts the site's root where it belongs
+#      (hermes_sync_route).
 #
 # The minimum plan is 1 vCPU, 2 GB RAM and 25 GB of disk: the image is 4.2 GB unpacked, with a
 # browser for the agent's web tools, and upstream asks for at least 2 GB of RAM with those tools. With
@@ -97,8 +105,8 @@ VA_HERMES_MIN_MEM_MB=256
 VA_HERMES_MAX_REQUEST=4096
 # The sections a page request may have (rules.py, FIELDS), and those the root unit runs itself
 # (rules.py, HOST_SECTIONS).
-VA_HERMES_SECTIONS="provider telegram discord slack remove webapp nous signout oidc password signin_remove"
-VA_HERMES_HOST_SECTIONS="webapp nous signout"
+VA_HERMES_SECTIONS="provider telegram discord slack remove webapp nous nous_cancel signout oidc password signin_remove"
+VA_HERMES_HOST_SECTIONS="webapp nous nous_cancel signout"
 # The Webapp's network (compose.yml, networks.webapp): made here, sealed by the host firewall. Its
 # subnet holds the bridge (.1), the agent (.2) and the proxy (.3).
 VA_HERMES_WEB_NETWORK=vps-apps-hermes-web
@@ -110,7 +118,8 @@ VA_HERMES_WEB_PROXY=172.30.255.3
 VA_HERMES_WEBAPP_PORT=9120
 # The page's path; the site's root goes to the Webapp or to the page (hermes_sync_route).
 VA_HERMES_PAGE_PREFIX=/_server
-VA_HERMES_PAGE_UPSTREAM='"{{upstreams 8080}}"'
+# How long a link from rc hermes page opens the page (page.py, LINK_TTL, takes no longer one).
+VA_HERMES_LINK_TTL=600
 # The base proxy's container (base/proxy/compose.yml).
 VA_HERMES_PROXY_PROJECT=vps-apps-proxy
 VA_HERMES_PROXY_SERVICE=caddy
@@ -125,6 +134,26 @@ hermes_run_dir() {
 
 hermes_status_file() {
   printf '%s/status/status.json\n' "$(app_data_dir)"
+}
+
+# hermes_root_login_marker: the marker beside the status (page.py, ROOT_LOGIN_CLOSED): once it
+# exists the page never takes the root password again.
+hermes_root_login_marker() {
+  printf '%s/status/root-login-closed\n' "$(app_data_dir)"
+}
+
+# hermes_close_root_login: the marker written, once, before the site's root first goes to the
+# Webapp; nothing removes it, turning the Webapp off included: a service worker or a cookie the
+# Webapp left in a browser outlives it.
+hermes_close_root_login() {
+  local f
+  f="$(hermes_root_login_marker)"
+  [ ! -e "$f" ] || return 0
+  if ! { mkdir -p "$(dirname "$f")" && date -u +%Y-%m-%dT%H:%M:%SZ | write_atomic "$f" 0644; }; then
+    log "hermes: cannot write $f, so the site's root stays on the page"
+    return 1
+  fi
+  log "hermes: the Webapp is served at this address from now on, so the page no longer takes the root password (rc hermes page makes a link that opens it)"
 }
 
 app_compose_files() {
@@ -159,19 +188,27 @@ hermes_env_get() {
 }
 
 # hermes_env_set <file> <key> <value> [<key> <value>...]: every line of each key set to its value,
-# the others kept, the file replaced whole in one write (write_atomic), mode 0600, so a reader
-# never sees one key changed and the next one not. Fails on an odd count of key and value.
+# a key without a line added at the end, the others kept, the file replaced whole in one write
+# (write_atomic), mode 0600, so a reader never sees one key changed and the next one not. Fails on an
+# odd count of key and value.
 hermes_env_set() {
   local file="$1" line out="" i
   shift
   [ $# -gt 0 ] && [ $(($# % 2)) -eq 0 ] || return 1
   local -a kv=("$@")
+  local -A seen=()
   while IFS= read -r line || [ -n "$line" ]; do
     for ((i = 0; i < ${#kv[@]}; i += 2)); do
-      [[ "$line" != "${kv[i]}="* ]] || line="${kv[i]}=${kv[i + 1]}"
+      if [[ "$line" == "${kv[i]}="* ]]; then
+        line="${kv[i]}=${kv[i + 1]}"
+        seen["${kv[i]}"]=1
+      fi
     done
     out+="$line"$'\n'
   done <"$file" || return 1
+  for ((i = 0; i < ${#kv[@]}; i += 2)); do
+    [ -n "${seen[${kv[i]}]+x}" ] || out+="${kv[i]}=${kv[i + 1]}"$'\n'
+  done
   printf '%s' "$out" | write_atomic "$file" 0600
 }
 
@@ -245,18 +282,20 @@ hermes_write_status() {
 }
 
 # hermes_prepare_host <page-uid> <page-gid>: what the host keeps for the page and the root unit.
-#   - /run/vps-apps-hermes/inbox, the page user's (0700), and /run/vps-apps-hermes/work, root's
-#     (0700), made now and at every boot by tmpfiles.d (before Docker starts the page);
+#   - /run/vps-apps-hermes/inbox and /run/vps-apps-hermes/links, the page user's (0700), and
+#     /run/vps-apps-hermes/work, root's (0700), made now and at every boot by tmpfiles.d (before
+#     Docker starts the page);
 #   - the status directory (root, 0755, mounted read-only into the page) with "nothing set up yet";
-#   - the path unit and the root service that applies a request, enabled.
+#   - the path unit and the root service that applies a request, the daily update's timer and the
+#     watch's (every five minutes), enabled.
 # Rewritten whole on every run; an existing status is kept. Every step checks its result, since the
 # callers run it inside a condition, where errexit is off.
 hermes_prepare_host() {
   local uid="$1" gid="$2" run unit_dir tmpfiles status_dir
   run="$(hermes_run_dir)"
   status_dir="$(dirname "$(hermes_status_file)")"
-  if ! { mkdir -p "$run/inbox" "$run/work" "$status_dir" && chmod 0755 "$run" "$status_dir" &&
-    chown "$uid:$gid" "$run/inbox" && chmod 0700 "$run/inbox" "$run/work"; }; then
+  if ! { mkdir -p "$run/inbox" "$run/links" "$run/work" "$status_dir" && chmod 0755 "$run" "$status_dir" &&
+    chown "$uid:$gid" "$run/inbox" "$run/links" && chmod 0700 "$run/inbox" "$run/links" "$run/work"; }; then
     log "hermes: cannot make the page's inbox and status directories"
     return 1
   fi
@@ -267,9 +306,10 @@ hermes_prepare_host() {
   unit_dir="$(p /etc/systemd/system)"
   mkdir -p "$tmpfiles" "$unit_dir" || return 1
   write_atomic "$tmpfiles/vps-apps-hermes.conf" 0644 <<CONF || return 1
-# vps-apps hermes: the setup page's inbox and the root unit's work directory (tmpfs).
+# vps-apps hermes: the setup page's inbox and links, and the root unit's work directory (tmpfs).
 d /run/vps-apps-hermes 0755 root root -
 d /run/vps-apps-hermes/inbox 0700 $VA_PAGE_USER $VA_PAGE_USER -
+d /run/vps-apps-hermes/links 0700 $VA_PAGE_USER $VA_PAGE_USER -
 d /run/vps-apps-hermes/work 0700 root root -
 CONF
   write_atomic "$unit_dir/vps-apps-hermes-apply.path" 0644 <<UNIT || return 1
@@ -323,9 +363,32 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+  # The watch (hermes_watch): the start guard's check in the running agent, every five minutes.
+  write_atomic "$unit_dir/vps-apps-hermes-watch.service" 0644 <<UNIT || return 1
+[Unit]
+Description=vps-apps: Hermes Agent's settings checked while it runs (rc hermes watch)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vps-apps/current/bin/rc hermes watch
+TimeoutStartSec=15min
+UNIT
+  write_atomic "$unit_dir/vps-apps-hermes-watch.timer" 0644 <<UNIT || return 1
+[Unit]
+Description=vps-apps: Hermes Agent's settings checked while it runs, every five minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
   systemctl daemon-reload || return 1
   systemctl enable --now vps-apps-hermes-apply.path || return 1
-  systemctl enable --now vps-apps-hermes-update.timer
+  systemctl enable --now vps-apps-hermes-update.timer || return 1
+  systemctl enable --now vps-apps-hermes-watch.timer
 }
 
 # hermes_prepare_page: the page user, the password check (page_auth_prepare), the host side, the
@@ -465,6 +528,7 @@ app_expose() {
     return 1
   fi
   rm -f "$(app_data_dir)/exposed"
+  hermes_route_down
   if ! app_compose up -d; then
     log "hermes: cannot bring the setup stack up before exposing"
     return 1
@@ -477,6 +541,7 @@ app_expose() {
   set_site_mode app
   if ! app_compose up -d; then
     log "hermes: starting the exposed stack failed"
+    hermes_route_down
     app_compose down || true
     rm -f "$(app_data_dir)/exposed"
     set_site_mode failed
@@ -486,8 +551,10 @@ app_expose() {
 }
 
 # app_ready_check: over HTTPS on the server's own name, the page answers /_server/healthz and shows a
-# visitor without a session the login and nothing else, the password check answers, and the agent's
-# start guard passed (its container running alone says nothing: the guard checks for about 15 s).
+# visitor without a session the login and nothing else (its password form, or once the Webapp was
+# served here the closed login that names rc hermes page: page_closed_answer), the password check
+# answers, and the agent's start guard passed (its container running alone says nothing: the guard
+# checks for about 15 s).
 app_ready_check() {
   local body
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST$VA_HERMES_PAGE_PREFIX/healthz")" || return 1
@@ -497,7 +564,10 @@ app_ready_check() {
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains and
-# recreate the page with the new labels.
+# recreate the page with the new labels, then the root's route (hermes_sync_route), whose labels name
+# the same sites: the proxy merges the two only while both list the same names. The Webapp stays on
+# the server's own name alone (its public_url, which its sign-in's callback is registered for); an
+# extra domain serves the page, whose / leads to /_server/.
 app_domain_added() {
   local env_file line out=""
   env_file="$(app_data_dir)/.env"
@@ -506,7 +576,8 @@ app_domain_added() {
     out+="$line"$'\n'
   done <"$env_file"
   printf '%s' "$out" | write_atomic "$env_file" 0600
-  app_compose up -d
+  app_compose up -d || return 1
+  hermes_sync_route || log "hermes: the site's root stays on the page for now (hermes_sync_route)"
 }
 
 # hermes_backup: "hermes backup" as the user hermes, from the image the agent runs now, with its
@@ -535,6 +606,37 @@ hermes_update_record() {
 # by digest, and its tag), so app_update_env does not move to it again; a newer one is tried.
 hermes_rejected_record() {
   printf '%s/rejected-release\n' "$(app_data_dir)"
+}
+
+# app_update_lock: rc update's first hook: the lock every change of this app takes (hermes_with_lock,
+# the apply unit, the watch), held on fd 8 until rc update ends, so no page request, rc hermes command
+# or timer changes the .env or the agent while rc update reads and writes them. Nothing rc update runs
+# takes the lock again. Fails when another change does not end within VA_HERMES_LOCK_WAIT seconds.
+app_update_lock() {
+  local work
+  work="$(hermes_run_dir)/work"
+  mkdir -p "$work" && chmod 0700 "$work" || return 1
+  exec 8>"$work/.lock" || return 1
+  if ! flock -w "${VA_HERMES_LOCK_WAIT:-300}" 8; then
+    echo "rc update: another change of Hermes Agent is being applied (the server page, rc hermes or its timers); run rc update again when it is done" >&2
+    return 1
+  fi
+}
+
+# app_apply_env <env-file> <resolved-file>: rc update's hook in place of apply_env_images: only the
+# image lines (<NAME>_IMAGE and <NAME>_IMAGE_REF) of the resolved file go into the .env, each set in
+# one write (hermes_env_set); every other line stays as the .env has it now, never as it was when
+# rc update read it.
+app_apply_env() {
+  local line
+  local -a kv=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)=(.*)$ ]]; then
+      kv+=("${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}")
+    fi
+  done <"$2"
+  [ "${#kv[@]}" -gt 0 ] || return 0
+  hermes_env_set "$1" "${kv[@]}"
 }
 
 # app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
@@ -580,12 +682,15 @@ app_update_env() {
 # agent's own volume, then, once both pass, the lock-down (which writes config.yaml). When one fails:
 #   - the .env gets the image it replaced back, so the agent keeps running the old image and a later
 #     start uses it too;
-#   - the new release is remembered (hermes_rejected_record), so rc update does not try it again;
+#   - when the check refused the settings (its exit 78), the new release is remembered
+#     (hermes_rejected_record), so it is not tried again; anything else (a container that could not
+#     run, a describe or harden that failed) is tried again at the next update;
 #   - what the check said goes to the install log (the reasons name settings, never a value);
-#   - it returns 3: rc update goes on with everything else and fails at the end with its message.
+#   - it returns VA_UPDATE_KEPT: rc update goes on with everything else and fails at the end with
+#     its message.
 # A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
-  local record env new new_ref old old_ref said="" ok=no
+  local record env new new_ref old old_ref said="" ok=no check_rc=0
   record="$(hermes_update_record)"
   env="$(app_data_dir)/.env"
   [ -f "$record" ] || return 0
@@ -594,7 +699,8 @@ app_update_config() {
     rm -f -- "$record"
     return 0
   fi
-  if said="$(hermes_ctl_image check </dev/null 2>&1)" &&
+  said="$(hermes_ctl_image check </dev/null 2>&1)" || check_rc=$?
+  if [ "$check_rc" -eq 0 ] &&
     hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1 &&
     hermes_ctl_image harden </dev/null >/dev/null 2>&1; then
     ok=yes
@@ -611,26 +717,36 @@ app_update_config() {
     return 1
   fi
   rm -f -- "$record"
+  if [ "$check_rc" -ne 78 ]; then
+    said="$(printf '%s\n' "$said" | tr -cd '[:print:]\n' | grep . | tail -n 5 | tr '\n' ' ')"
+    log "hermes: the new release $new_ref could not be checked (hermesctl.py check exit $check_rc, or describe or harden failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
+    echo "rc update: Hermes Agent's new release $new_ref could not be checked against this server's settings, so it stays on $old_ref; the next update tries it again. What went wrong is in $(p /var/log/vps-apps-install.log)" >&2
+    return "$VA_UPDATE_KEPT"
+  fi
   printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\n' "$new" "$new_ref" | write_atomic "$(hermes_rejected_record)" 0600 || true
   said="$(printf '%s\n' "$said" | grep '^vps-apps: ' | tr -cd '[:print:]\n' | tail -n 20 | tr '\n' ' ')"
-  log "hermes: the new release $new_ref did not pass: ${said:-hermesctl.py check, describe or harden failed}; back on $old_ref"
+  log "hermes: the new release $new_ref did not pass: ${said:-hermesctl.py check refused}; back on $old_ref"
   echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, so it stays on $old_ref; rc update tries it again only once a newer release is out. What the check said is in $(p /var/log/vps-apps-install.log)" >&2
-  return 3
+  return "$VA_UPDATE_KEPT"
 }
 
 # app_fill_env <env-file>: rc update's hook for a server installed before these keys: the agent's
-# memory limit (HERMES_MEM_LIMIT, from the server's RAM), the Webapp's mode (public), its address and
-# where the site's root goes (the page, until hermes_sync_route moves it), each added when missing.
-# Every other line is kept.
+# memory limit (HERMES_MEM_LIMIT, from the server's RAM), the Webapp's mode (public) and its address,
+# each added when missing, and VA_HOST, which the root's route names. Every other line is kept. A
+# server whose .env still says the site's root went to the Webapp (HERMES_ROOT_UPSTREAM, before the
+# route had a container of its own) served it here already, so the page's root login is closed.
 app_fill_env() {
   local mem add=""
+  if grep -qxF "HERMES_ROOT_UPSTREAM=$VA_HERMES_WEB_ADDRESS:$VA_HERMES_WEBAPP_PORT" "$1"; then
+    hermes_close_root_login || return 1
+  fi
   if ! grep -q '^HERMES_MEM_LIMIT=' "$1"; then
     mem="$(hermes_mem_limit)" || return 1
     add+="HERMES_MEM_LIMIT=$mem"$'\n'
   fi
   grep -q '^HERMES_WEBAPP=' "$1" || add+="HERMES_WEBAPP=public"$'\n'
   grep -q '^HERMES_WEBAPP_URL=' "$1" || add+="HERMES_WEBAPP_URL=https://$VA_HOST"$'\n'
-  grep -q '^HERMES_ROOT_UPSTREAM=' "$1" || add+="HERMES_ROOT_UPSTREAM=$VA_HERMES_PAGE_UPSTREAM"$'\n'
+  grep -q '^VA_HOST=' "$1" || add+="VA_HOST=$VA_HOST"$'\n'
   [ -n "$add" ] || return 0
   {
     cat "$1"
@@ -648,23 +764,24 @@ app_update_host() {
 # app_update_check: rc update's last hook: the proxy back on the Webapp's network and the site's root
 # where it belongs (rc update may have made a new proxy container: hermes_sync_route), then the page's
 # login proven over HTTPS (page_retry, while the proxy reads the new labels). When it cannot be
-# proven, the page is stopped, so it stays closed.
+# proven, the page is stopped and the Webapp's route taken away, so the site stays closed.
 app_update_check() {
   hermes_sync_route || log "hermes: the site's root stays on the page for now (hermes_sync_route)"
   page_retry app_ready_check && return 0
   log "hermes: the page login cannot be proven after rc update, or the agent does not run; the page is stopped"
+  hermes_route_down || true
   app_compose stop page || true
   return 1
 }
 
 # app_restart_check: rc restart waits for the page and the agent, as app_ready_check; a start guard
-# that refused ends the wait at once (3), with its reasons.
+# that refused ends the wait at once (VA_RESTART_REFUSED), with its reasons.
 app_restart_check() {
   local g
   g="$(hermes_guard_state)" || g=""
   if [ "$(head -n 1 <<<"$g")" = refused ]; then
     echo "rc restart: $(hermes_refusal "$g")" >&2
-    return 3
+    return "$VA_RESTART_REFUSED"
   fi
   app_ready_check
 }
@@ -856,32 +973,58 @@ hermes_guard_settled() {
   printf '%s\n' "$g"
 }
 
+# hermes_route_running: the root's route container (compose.expose.yml, route) runs.
+hermes_route_running() {
+  [ -n "$(docker ps -q --filter "label=com.docker.compose.project=vps-apps-hermes" \
+    --filter label=com.docker.compose.service=route 2>/dev/null)" ]
+}
+
+# hermes_route_down: the root's route container removed, by its compose labels, so whichever compose
+# files apply now (before exposure, the service does not exist), its labels leave the proxy at once.
+hermes_route_down() {
+  local -a ids=()
+  mapfile -t ids < <(docker ps -aq --filter "label=com.docker.compose.project=vps-apps-hermes" \
+    --filter label=com.docker.compose.service=route 2>/dev/null)
+  [ "${#ids[@]}" -eq 0 ] || docker rm -f "${ids[@]}" >/dev/null
+}
+
 # hermes_sync_route: the proxy joined or left as the Webapp's mode wants (hermes_proxy_join), then
 # the site's root: the Webapp when it is public and on (the agent's start guard passed and hermesctl.py
-# describe says so: a sign-in through Nous Portal or OIDC is set up), the page otherwise. A change
-# rewrites HERMES_ROOT_UPSTREAM and recreates the page with its new labels. Fails when the proxy could
-# not join; the root then stays on the page.
+# describe says so: a sign-in through Nous Portal or OIDC is set up), the page otherwise. The Webapp
+# is served by the labels of a container of its own (compose.expose.yml, route), started or removed
+# here: the page and its sessions are never recreated for it. Before the root first goes to the
+# Webapp, the page's root login is closed for good (hermes_close_root_login). Fails when the proxy
+# could not join or the route could not change; the root then stays on the page.
 hermes_sync_route() {
-  local env mode want cur settings rc=0
+  local env mode want=page settings rc=0
   env="$(app_data_dir)/.env"
   mode="$(hermes_env_get "$env" HERMES_WEBAPP)"
   hermes_proxy_join "${mode:-off}" || rc=1
-  want="$VA_HERMES_PAGE_UPSTREAM"
   if [ "$mode" = public ] && [ "$rc" -eq 0 ] && [ "$(hermes_guard_settled)" = passed ]; then
     settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
     if jq -e '.webapp.mode == "public" and .webapp.enabled == true' >/dev/null 2>&1 <<<"$settings"; then
-      want="$VA_HERMES_WEB_ADDRESS:$VA_HERMES_WEBAPP_PORT"
+      want=webapp
     fi
   fi
-  cur="$(hermes_env_get "$env" HERMES_ROOT_UPSTREAM)"
-  if [ "$cur" != "$want" ]; then
-    hermes_env_set "$env" HERMES_ROOT_UPSTREAM "$want" || return 1
-    if [ -f "$(app_data_dir)/exposed" ] && ! app_compose up -d page >/dev/null 2>&1; then
-      log "hermes: cannot recreate the page with the site's new root ($want)"
-      return 1
+  if [ "$want" = page ] || [ ! -f "$(app_data_dir)/exposed" ]; then
+    if hermes_route_running; then
+      hermes_route_down || { log "hermes: cannot take the Webapp's route away"; return 1; }
+      log "hermes: the site's root goes to the page"
     fi
-    log "hermes: the site's root goes to $([ "$want" = "$VA_HERMES_PAGE_UPSTREAM" ] && echo "the page" || echo "the Webapp")"
+    return "$rc"
   fi
+  hermes_close_root_login || return 1
+  if hermes_route_running; then
+    # Made again only when its labels changed (the site's names, the page's image).
+    app_compose up -d route >/dev/null 2>&1 || { log "hermes: cannot update the Webapp's route"; return 1; }
+    return "$rc"
+  fi
+  if ! app_compose up -d route >/dev/null 2>&1; then
+    log "hermes: cannot start the Webapp's route, so the site's root stays on the page"
+    hermes_route_down || true
+    return 1
+  fi
+  log "hermes: the site's root goes to the Webapp"
   return "$rc"
 }
 
@@ -928,13 +1071,60 @@ hermes_signout() {
   return 1
 }
 
+# The script hermes_stop_nous runs in the agent's container: every process whose command line has
+# "auth add nous" in it is stopped, never the script's own shell (its pid, $$), nor the grep that
+# looks, whose pattern ([a]uth) does not match its own command line.
+# shellcheck disable=SC2016 # a script for the container's shell
+VA_HERMES_STOP_NOUS_SH='for p in /proc/[0-9]*; do n="${p#/proc/}"; [ "$n" = "$$" ] && continue; tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -q "[a]uth add nous" && kill "$n" 2>/dev/null; done; true'
+
 # hermes_stop_nous: the Nous Portal sign-in that waits in the agent's container (its own process, which
 # outlives the docker exec that started it), stopped.
 hermes_stop_nous() {
-  # shellcheck disable=SC2016 # a script for the container's shell
-  app_compose exec -T --user "$VA_HERMES_UID:$VA_HERMES_UID" hermes sh -c \
-    'for p in /proc/[0-9]*; do tr "\0" " " <"$p/cmdline" 2>/dev/null | grep -q "auth add nous" && kill "${p#/proc/}"; done; true' \
+  app_compose exec -T --user "$VA_HERMES_UID:$VA_HERMES_UID" hermes sh -c "$VA_HERMES_STOP_NOUS_SH" \
     >/dev/null 2>&1 || true
+}
+
+# hermes_nous_cancel_marker: rc hermes webapp cancel's word to a Nous Portal sign-in that waits.
+hermes_nous_cancel_marker() {
+  printf '%s/work/nous-cancel\n' "$(hermes_run_dir)"
+}
+
+# hermes_nous_wait <pid>: waits, without the lock, until the sign-in's process <pid> ends, at most
+# VA_HERMES_NOUS_WAIT seconds (900). It ends early, with the process stopped, when rc hermes webapp
+# cancel asked (its marker) or a request from the page is waiting (the page's Stop button, or any
+# other change: the agent may restart for it). Prints why it ended: finished, timeout, cancelled or
+# request. The lock (fd 8) is released while it waits, so the page's other requests, rc and the
+# timers are not held up for a quarter of an hour, and taken again before it returns; "lock" when it
+# cannot be had again.
+hermes_nous_wait() {
+  local pid="$1" i why=timeout inbox
+  inbox="$(hermes_run_dir)/inbox/request"
+  flock -u 8 2>/dev/null || true
+  for ((i = 0; i < ${VA_HERMES_NOUS_WAIT:-900}; i += 3)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      why=finished
+      break
+    fi
+    if [ -e "$(hermes_nous_cancel_marker)" ]; then
+      why=cancelled
+      break
+    fi
+    if [ -e "$inbox" ] || [ -L "$inbox" ]; then
+      why=request
+      break
+    fi
+    sleep "${VA_HERMES_NOUS_POLL:-3}"
+  done
+  rm -f -- "$(hermes_nous_cancel_marker)"
+  if [ "$why" != finished ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    hermes_stop_nous
+  fi
+  if ! flock -w "${VA_HERMES_LOCK_WAIT:-300}" 8; then
+    echo lock
+    return
+  fi
+  echo "$why"
 }
 
 # hermes_nous_signin: the Webapp's sign-in through Nous Portal, in two steps of Hermes's own:
@@ -946,8 +1136,13 @@ hermes_stop_nous() {
 #      client on Nous Portal, with https://<server>/auth/callback, and writes the registration.
 # Then the agent restarts (the start guard turns the Webapp on) and the route follows. Hermes's own
 # words go to the install log only, printable and short. Public mode only. Sets HERMES_MESSAGE.
+# The sign-in signs the agent itself in to Nous Portal, and Hermes may then switch the agent's AI
+# provider to Nous Portal's models: the provider as it was is kept before (hermesctl.py model-save)
+# and put back after (model-restore), whatever the outcome, so the Webapp's sign-in never changes who
+# answers the chat platforms. The wait (hermes_nous_wait) holds no lock, and can be stopped from the
+# page or rc hermes webapp cancel. Run with the lock held on fd 8.
 hermes_nous_signin() {
-  local env url out pid i alive link="" code="" rc=0 said
+  local env url out pid i alive link="" code="" rc=0 said why
   env="$(app_data_dir)/.env"
   url="$(hermes_env_get "$env" HERMES_WEBAPP_URL)"
   if [ "$(hermes_env_get "$env" HERMES_WEBAPP)" != public ]; then
@@ -958,8 +1153,12 @@ hermes_nous_signin() {
     HERMES_MESSAGE="The agent is not running, so it cannot sign in to Nous Portal: rc status says why."
     return 1
   fi
+  if ! hermes_ctl model-save </dev/null >/dev/null 2>&1; then
+    HERMES_MESSAGE="The agent's AI provider could not be kept aside before the Nous Portal sign-in, so it did not start. Try again in a minute."
+    return 1
+  fi
   out="$(hermes_run_dir)/work/nous"
-  rm -f -- "$out"
+  rm -f -- "$out" "$(hermes_nous_cancel_marker)"
   hermes_cli auth add nous --type oauth --no-browser </dev/null >"$out" 2>&1 &
   pid=$!
   for ((i = 1; ; i++)); do
@@ -980,27 +1179,42 @@ hermes_nous_signin() {
     hermes_stop_nous
     said="$(tr -cd '[:print:]\n' <"$out" 2>/dev/null | grep . | tail -n 5 | tr '\n' ' ')"
     rm -f -- "$out"
+    hermes_restore_model
     log "hermes: Nous Portal gave no sign-in link: ${said:-nothing}"
     HERMES_MESSAGE="Nous Portal did not start a sign-in. Try again in a few minutes."
     return 1
   fi
   hermes_write_status working "Waiting for you to sign in to Nous Portal." "" \
     "$(jq -cn --arg l "$link" --arg c "$code" '{nous: {link: $l, code: $c}}')"
-  for ((i = 0; i < ${VA_HERMES_NOUS_WAIT:-900}; i += 3)); do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 3
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
-    hermes_stop_nous
-    rm -f -- "$out"
-    HERMES_MESSAGE="The Nous Portal sign-in was not finished in time. Start it again when you are ready."
-    return 1
-  fi
+  why="$(hermes_nous_wait "$pid")"
   # Its exit code is not the verdict: it may ask a question after the sign-in, on a stdin that is
   # empty. The registration says whether the account is signed in.
-  wait "$pid" || true
+  wait "$pid" 2>/dev/null || true
   rm -f -- "$out"
+  case "$why" in
+    finished) ;;
+    lock)
+      hermes_restore_model
+      HERMES_MESSAGE="The Nous Portal sign-in ended, but another change held the agent for too long. Start the sign-in again."
+      return 1
+      ;;
+    cancelled | request)
+      hermes_restore_model
+      HERMES_MESSAGE="The Nous Portal sign-in was stopped."
+      return 1
+      ;;
+    *)
+      hermes_restore_model
+      HERMES_MESSAGE="The Nous Portal sign-in was not finished in time. Start it again when you are ready."
+      return 1
+      ;;
+  esac
+  hermes_restore_model
+  # The lock was free while it waited: the Webapp's mode may have changed meanwhile.
+  if [ "$(hermes_env_get "$env" HERMES_WEBAPP)" != public ]; then
+    HERMES_MESSAGE="The Webapp left public mode during the Nous Portal sign-in, so its sign-in was not registered."
+    return 1
+  fi
   hermes_write_status working "Registering the Webapp's sign-in on Nous Portal."
   said="$(hermes_cli webapp register --public-url "$url" </dev/null 2>&1)" || rc=$?
   said="$(printf '%s\n' "$said" | tr -cd '[:print:]\n' | grep . | tail -n 5 | tr '\n' ' ')"
@@ -1024,9 +1238,17 @@ hermes_nous_signin() {
   HERMES_MESSAGE="Sign-in through Nous Portal is set up: open $url/ and sign in."
 }
 
+# hermes_restore_model: the agent's AI provider put back as model-save kept it, and said in the install
+# log when the Nous Portal sign-in had changed it.
+hermes_restore_model() {
+  local said
+  said="$(hermes_ctl model-restore </dev/null 2>/dev/null | sed -n 's/^hermesctl: //p' | tr -cd '[:print:]' | head -c 200)" || said=""
+  [ -z "$said" ] || log "hermes: the Nous Portal sign-in had changed the agent's AI provider; $said"
+}
+
 # hermes_host_request <section>: a request of the sections the root unit runs itself
-# (VA_HERMES_HOST_SECTIONS): the Webapp's mode, the Nous Portal sign-in, signing everyone out. Writes
-# the outcome to the page's status.
+# (VA_HERMES_HOST_SECTIONS): the Webapp's mode, the Nous Portal sign-in and stopping it, signing
+# everyone out. Writes the outcome to the page's status.
 hermes_host_request() {
   local mode="" rc=0
   if [ "$1" = webapp ]; then
@@ -1045,6 +1267,12 @@ hermes_host_request() {
   case "$1" in
     webapp) hermes_set_mode "$mode" || rc=$? ;;
     nous) hermes_nous_signin || rc=$? ;;
+    nous_cancel)
+      # The sign-in that waited has ended by now (a request in the inbox ends its wait); one still
+      # running in the agent is stopped too.
+      hermes_stop_nous
+      HERMES_MESSAGE="The Nous Portal sign-in is stopped."
+      ;;
     signout) hermes_signout || rc=$? ;;
   esac
   hermes_say "the $1 request: ${HERMES_MESSAGE:-done}"
@@ -1061,12 +1289,88 @@ hermes_with_lock() {
   work="$(hermes_run_dir)/work"
   mkdir -p "$work" && chmod 0700 "$work" || return 1
   {
-    if ! flock -w 300 8; then
+    if ! flock -w "${VA_HERMES_LOCK_WAIT:-300}" 8; then
       echo "hermes: another change is being applied; try again when it is done" >&2
       return 1
     fi
     "$@"
   } 8>"$work/.lock"
+}
+
+# hermes_with_lock_now <command...>: the command with the lock, or nothing (0) when another change
+# holds it: the watch runs again in five minutes.
+hermes_with_lock_now() {
+  local work
+  work="$(hermes_run_dir)/work"
+  mkdir -p "$work" && chmod 0700 "$work" || return 1
+  {
+    flock -n 8 || return 0
+    "$@"
+  } 8>"$work/.lock"
+}
+
+# hermes_page_link: rc hermes page. A single-use link that opens the server page (page.py, /link):
+# a token of 32 random bytes, of which only its SHA-256 is kept, as a file in the page's links
+# directory holding when it expires (VA_HERMES_LINK_TTL seconds from now). The page uses it up at the
+# first visit that opens a session with it. Expired links are cleared first. Prints the link. A later
+# "Open setup page" button of the RareCloud console would make its link here too (not built: the
+# console has no way into the server today).
+hermes_page_link() {
+  local dir token name now f
+  dir="$(hermes_run_dir)/links"
+  if [ ! -d "$dir" ]; then
+    echo "rc hermes page: $dir is missing; rc update makes it again" >&2
+    return 1
+  fi
+  now="$(date +%s)"
+  for f in "$dir"/*; do
+    # The directory is the page user's: what is not a plain file of root's is not a link of ours.
+    if [ -L "$f" ] || ! [ -f "$f" ] || ! [ -O "$f" ]; then
+      rm -f -- "$f" 2>/dev/null || true
+      continue
+    fi
+    if ! [[ "$(head -c 32 "$f" 2>/dev/null)" =~ ^([0-9]+) ]] || [ "${BASH_REMATCH[1]}" -le "$now" ]; then
+      rm -f -- "$f"
+    fi
+  done
+  token="$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+  if ! [[ "$token" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+    echo "rc hermes page: could not make a link" >&2
+    return 1
+  fi
+  name="$(printf '%s' "$token" | sha256sum | cut -d ' ' -f 1)"
+  printf '%s\n' "$((now + VA_HERMES_LINK_TTL))" | write_atomic "$dir/$name" 0644 || return 1
+  printf 'https://%s%s/link?t=%s\n' "$VA_HOST" "$VA_HERMES_PAGE_PREFIX" "$token"
+}
+
+# hermes_watch: rc hermes watch, every five minutes (vps-apps-hermes-watch.timer), with the lock when it
+# is free. The start guard's check (hermesctl.py check) in the running agent, by docker exec. When it
+# refuses (78), settings changed while the agent ran that it must not run with: the site's root goes
+# to the page and the proxy leaves the Webapp's network at once, the agent restarts (its start guard
+# then refuses to start it and says why), and the reasons go to the install log and the page. When
+# it passes, the site's root is put where it belongs (hermes_sync_route: after a reboot, a new proxy
+# container or a guard that settled late). A check that could not run changes nothing.
+hermes_watch() {
+  local said rc=0 why
+  if ! hermes_running; then
+    hermes_sync_route || true
+    return 0
+  fi
+  said="$(hermes_ctl check </dev/null 2>&1)" || rc=$?
+  if [ "$rc" -eq 78 ]; then
+    why="$(printf '%s\n' "$said" | grep '^vps-apps: ' | tr -cd '[:print:]\n' | head -n 5 | tr '\n' ' ')"
+    hermes_route_down || true
+    hermes_proxy_join off || true
+    log "hermes: the watch found settings Hermes Agent must not run with: ${why:-hermesctl.py check refused}; the site's root is on the page, the proxy left the Webapp's network, and the agent restarts"
+    hermes_restart_agent || true
+    hermes_write_status failed "Settings changed while the agent ran that it must not run with, so the Webapp is off the internet and the agent stopped. rc status says what to change."
+    return 1
+  fi
+  if [ "$rc" -ne 0 ]; then
+    log "hermes: the watch could not run the start guard's check (exit $rc); nothing changed"
+    return 1
+  fi
+  hermes_sync_route
 }
 
 # hermes_update_image: rc hermes update, run daily by vps-apps-hermes-update.timer: Hermes's image alone
@@ -1105,18 +1409,28 @@ hermes_update_image() {
   fi
   app_update_config || rc=$?
   if [ "$rc" -ne 0 ]; then
-    log "hermes: the daily update: $new_ref did not pass its check; it stays on $cur_ref"
+    log "hermes: the daily update: $new_ref did not pass its check, or it could not run; it stays on $cur_ref"
     return 1
   fi
   hermes_restart_agent recreate || rc=$?
   if [ "$rc" -ne 0 ]; then
-    said="$(head -n 1 <<<"${HERMES_REFUSED:-did not keep running}")"
+    said="$(head -n 1 <<<"$HERMES_REFUSED")"
     hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || true
-    printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\n' "$new" "$new_ref" | write_atomic "$(hermes_rejected_record)" 0600 || true
+    if [ "$rc" -eq 3 ]; then
+      # Its start guard refused this server's settings: that release is not tried again.
+      printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\n' "$new" "$new_ref" | write_atomic "$(hermes_rejected_record)" 0600 || true
+    fi
     hermes_restart_agent recreate || true
     hermes_sync_route || true
-    log "hermes: the daily update: $new_ref did not start (guard: $said); back on $cur_ref"
-    echo "rc hermes update: $new_ref did not start with this server's settings, so Hermes Agent is back on $cur_ref" >&2
+    if [ "$rc" -eq 3 ]; then
+      log "hermes: the daily update: $new_ref did not start (guard: $said); back on $cur_ref"
+      echo "rc hermes update: $new_ref did not start with this server's settings, so Hermes Agent is back on $cur_ref" >&2
+    else
+      # Not started by Docker, or stopped after its start: maybe the server, not the release. Tried
+      # again at the next run.
+      log "hermes: the daily update: $new_ref did not keep running (restart result $rc); back on $cur_ref, and tried again tomorrow"
+      echo "rc hermes update: $new_ref did not keep running, so Hermes Agent is back on $cur_ref; the next run tries it again" >&2
+    fi
     return 1
   fi
   hermes_sync_route || true
@@ -1195,7 +1509,7 @@ hermes_handle_request() {
 
 hermes_handle_locked() {
   local rc=0 section out msg settings since conn label inbox
-  flock -w 300 8 || return 1
+  flock -w "${VA_HERMES_LOCK_WAIT:-300}" 8 || return 1
   # Working before the request leaves the inbox: the page shows a request waiting while it is there,
   # and would otherwise show the last outcome as this one's for a moment.
   inbox="$(hermes_run_dir)/inbox/request"
