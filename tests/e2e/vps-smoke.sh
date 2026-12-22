@@ -4045,9 +4045,10 @@ logs_of vps-apps-hermes page")"
   { [ "$code" = 200 ] && tr -d ' \n' <"$BODY" | grep -qF '"auth_providers":["self-hosted"]'; } ||
     { fail "/api/status does not list the OIDC provider alone (HTTP $code): $(head -c 300 "$BODY")"; return 1; }
   # A WebSocket handshake through the proxy: 101 once Hermes accepts it; the ticket it lacks is
-  # refused afterwards, in a close frame. curl stops at the timeout, after the 101.
+  # refused afterwards, in a close frame. curl stops at the timeout, after the 101. The handshake's
+  # key is 16 random bytes in base64, as a browser makes it.
   code="$(curl -sS -o /dev/null -w '%{http_code}' --http1.1 --max-time 8 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -H "Origin: https://$HOST" \
+    -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(head -c 16 /dev/urandom | base64)" -H "Origin: https://$HOST" \
     "https://$HOST/api/display/ws" 2>/dev/null)" || true
   [ "$code" = 101 ] || { fail "a WebSocket upgrade to https://$HOST/api/display/ws answered HTTP ${code:-nothing}, expected 101"; return 1; }
   say "hermes: the apply unit, the inbox and the agent's container on the server, then the fence through a Docker restart"
