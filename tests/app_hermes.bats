@@ -39,7 +39,12 @@ setup() {
   # A server with 2 GB of RAM, as the smallest plan.
   mkdir -p "$(p /proc)"
   printf 'MemTotal:        2014856 kB\nMemFree:          912000 kB\n' >"$(p /proc)/meminfo"
-  export VA_HERMES_SETTLE=0
+  export VA_HERMES_SETTLE=0 VA_HERMES_POLL=0 VA_HERMES_START_TRIES=5 VA_HERMES_CONNECT_INTERVAL=0 VA_HERMES_CONNECT_TRIES=4
+}
+
+# connections <telegram-json>: a describe answer with Telegram set up and this connection.
+connections() {
+  printf '{"provider":{"name":"openrouter","model":"m","base_url":"","key_set":true},"platforms":{"telegram":{"token_set":true,"allowed_users":["12345"]}},"connections":{"telegram":%s}}\n' "$1"
 }
 
 # hub_tags <tag...>: what Docker Hub's tags API lists for the agent's repository, two tags a page,
@@ -121,12 +126,17 @@ fake_host() {
 #                          with the request in it (which must go nowhere), then its message; fails
 #                          with a message when $F/apply_fail exists, without one when
 #                          $F/apply_silent exists
-#   hermesctl.py describe  $F/describe.json, or a default; fails when $F/describe_fail exists
+#   hermesctl.py describe  $F/describe.json, or a default; fails when $F/describe_fail exists.
+#                          With $F/describe.seq (one JSON a line), its next line at each call
+#                          (the last one again when none is left)
 #   hermesctl.py harden    logged in $F/order; check fails, with a reason, when $F/check_fail
 #   and check              exists, harden when $F/harden_fail exists
 #   hermes backup          logged in $F/order; prints the archive's path; fails when
 #                          $F/backup_fail exists
 #   ps ... hermes          an id, unless $F/agent_down exists
+#   cat of the guard file  $F/guard (one state a line, the next one at each call, the last one
+#                          again when none is left; refused is followed by $F/guard_reasons),
+#                          or "passed"
 #   restart hermes         logged in $F/order; fails when $F/restart_fail exists
 #   inspect (the state)    "<running> <restarting> <restart count>": once the agent was restarted
 #                          and $F/state_after exists, its next line at each call (the last one
@@ -148,6 +158,11 @@ stub_agent() {
       *"/hermesctl.py describe")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         [ ! -e "$F/describe_fail" ] || return 1
+        if [ -e "$F/describe.seq" ]; then
+          echo x >>"$F/described"
+          sed -n "$(wc -l <"$F/described")p" "$F/describe.seq" | grep . || tail -n 1 "$F/describe.seq"
+          return 0
+        fi
         cat "$F/describe.json" 2>/dev/null ||
           echo '{"provider":{"name":"openrouter","model":"m","base_url":"","key_set":true},"platforms":{"telegram":{"token_set":true,"allowed_users":["12345"]}}}'
         ;;
@@ -168,6 +183,20 @@ stub_agent() {
           return 1
         fi
         echo "Backup complete: /opt/data/hermes-backup-x.zip"
+        ;;
+      *" exec -T hermes cat /opt/vps-apps-state/guard")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ ! -e "$F/agent_down" ] || return 1
+        if [ -e "$F/guard" ]; then
+          echo x >>"$F/guarded"
+          local state
+          state="$(sed -n "$(wc -l <"$F/guarded")p" "$F/guard")"
+          [ -n "$state" ] || state="$(tail -n 1 "$F/guard")"
+          echo "$state"
+          [ "$state" != refused ] || cat "$F/guard_reasons" 2>/dev/null
+          return 0
+        fi
+        echo passed
         ;;
       *" ps -q hermes")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -546,6 +575,8 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(jq -r '.services.hermes.privileged // false' <<<"$cfg")" = false ]
   [ "$(jq -r '.services.hermes.entrypoint | join(" ")' <<<"$cfg")" = "/opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py start" ]
   [ "$(jq -r '.services.hermes.command | join(" ")' <<<"$cfg")" = "gateway run" ]
+  # The start guard's state: a tmpfs, empty at every start of the container, root's.
+  [ "$(jq -r '.services.hermes.tmpfs | join(" ")' <<<"$cfg")" = "/opt/vps-apps-state:size=64k,mode=0755" ]
   [ "$(jq -r '.services.hermes.environment.HERMES_DISABLE_LAZY_INSTALLS' <<<"$cfg")" = 1 ]
   [ "$(jq -r '.services.hermes.environment.HERMES_DASHBOARD // "unset"' <<<"$cfg")" = unset ]
   want="$(printf '%s' nousresearch/hermes-agent:v1.0.8 | sha256sum | cut -d' ' -f1)"
@@ -703,6 +734,37 @@ ready_curl() {
   }
 }
 
+@test "the agent is ready once its start guard passed: never while it checks, or when it refused" {
+  prepared
+  ready_curl
+  start_auth "$(p /run/vps-apps-auth/auth.sock)"
+  app_ready_check
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T hermes cat /opt/vps-apps-state/guard" "$STUB_TMP/docker.log"
+  for state in checking refused ''; do
+    printf '%s\n' "$state" >"$F/guard"
+    rm -f "$F/guarded"
+    run app_ready_check
+    [ "$status" -ne 0 ]
+  done
+  # rc restart: a refusal ends the wait at once (3), with the reasons; a check still running waits.
+  printf 'refused\n' >"$F/guard"
+  printf 'strangers get an answer (unauthorized_dm_behavior is not ignore)\nGATEWAY_ALLOW_ALL_USERS is true\n' >"$F/guard_reasons"
+  rm -f "$F/guarded"
+  run app_restart_check
+  [ "$status" -eq 3 ]
+  [ "${lines[0]}" = "rc restart: Hermes Agent does not start with its settings; change them (rc hermes setup, or the server page), then run rc restart:" ]
+  [ "${lines[1]}" = "  - strangers get an answer (unauthorized_dm_behavior is not ignore)" ]
+  [ "${lines[2]}" = "  - GATEWAY_ALLOW_ALL_USERS is true" ]
+  printf 'checking\n' >"$F/guard"
+  rm -f "$F/guarded"
+  run app_restart_check
+  [ "$status" -eq 1 ]
+  rm -f "$F/guard"
+  run app_restart_check
+  [ "$status" -eq 0 ]
+  stop_auth
+}
+
 @test "app_ready_check needs the page's login over HTTPS, the password check, and the agent running" {
   prepared
   ready_curl
@@ -756,20 +818,50 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -eq 0 ]
   [ "$(cat "$F/apply_stdin")" = "$req" ]
-  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py apply" "$STUB_TMP/docker.log"
+  # Into the agent that runs (no second container of a 6 GB image), stdin passed on.
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data hermes /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py apply" "$STUB_TMP/docker.log"
+  refute_grep -qF -- "run --rm" "$STUB_TMP/docker.log"
   # The settings are checked before the agent restarts, and the agent is seen running after.
   [ "$(tr '\n' ' ' <"$F/order")" = "check restart " ]
   grep -qxF 'inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd' "$STUB_TMP/docker.log"
   [ "$(status_field state)" = done ]
-  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent restarted with it." ]
+  # No word from the gateway on Telegram within the wait (this describe has no connections).
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent restarted with it; it has not connected to Telegram yet (rc status says when it does)." ]
   [ "$(status_field settings.platforms.telegram.allowed_users[0])" = 12345 ]
   # The secret is on no command line, in no line the unit logs, in no file left behind.
   refute_grep -qF "$TG_TOKEN" "$STUB_TMP/docker.log"
   [[ "$output" != *"$TG_TOKEN"* ]]
-  [[ "$output" == "hermes: applying the telegram settings"*"hermes: the telegram settings were applied and the agent restarted" ]]
+  [[ "$output" == "hermes: applying the telegram settings"*"hermes: the telegram settings were applied and the agent restarted; not connected yet" ]]
   refute_grep -rqF "$TG_TOKEN" "$DATA" "$RUN"
   [ -z "$(ls -A "$RUN/inbox")" ]
   [ -z "$(ls "$RUN/work")" ]
+}
+
+@test "hermesctl.py runs in the agent that runs, and in a container of its own from the image only when it is down" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  hermes_ctl describe >/dev/null
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data hermes /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py describe" "$STUB_TMP/docker.log"
+  refute_grep -qF -- "run --rm" "$STUB_TMP/docker.log"
+  : >"$F/agent_down"
+  : >"$STUB_TMP/docker.log"
+  hermes_ctl describe >/dev/null
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py describe" "$STUB_TMP/docker.log"
+  refute_grep -qF -- " exec " "$STUB_TMP/docker.log"
+}
+
+@test "the status says working before the request leaves the inbox, so the page never shows the last outcome as the new one" {
+  prepared
+  hermes_write_status "done" "The last change."
+  queue_request '{"section":"remove","platform":"slack"}'
+  # The rename out of the inbox, with the status the page reads at that moment.
+  mv() {
+    if [ "$1" = -fT ]; then jq -r .state "$DATA/status/status.json" >>"$F/state_at_take"; fi
+    command mv "$@"
+  }
+  hermes_handle_request
+  [ "$(cat "$F/state_at_take")" = working ]
+  [ "$(status_field state)" = done ]
 }
 
 @test "a request hermesctl.py refuses fails with its message alone, and the agent is not restarted" {
@@ -818,6 +910,33 @@ ready_curl() {
   done
 }
 
+@test "after its restart the agent is waited for until its start guard passed, and a refusal is said with its reason" {
+  prepared
+  printf 'checking\nchecking\npassed\n' >"$F/guard"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$F/guarded")" -eq 3 ]
+  [ "$(status_field state)" = done ]
+  # Refused at its start (changed by hand while the request ran): the first reason on the page.
+  rm -f "$F/guarded" "$F/order"
+  printf 'checking\nrefused\n' >"$F/guard"
+  printf 'strangers get an answer\nthe second reason\n' >"$F/guard_reasons"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). Hermes Agent refuses to start with these settings: strangers get an answer. rc status lists every reason." ]
+  # A check that never ends within the wait.
+  rm -f "$F/guarded" "$F/order"
+  printf 'checking\n' >"$F/guard"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(wc -l <"$F/guarded")" -eq "$VA_HERMES_START_TRIES" ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why." ]
+}
+
 @test "a request that fails without a word from hermesctl.py says the settings may be partly applied" {
   prepared
   : >"$F/apply_silent"
@@ -826,6 +945,45 @@ ready_curl() {
   [ "$status" -ne 0 ]
   [ "$(status_field message)" = "The settings could not all be saved, so they may be partly applied. Send the form again." ]
   [ ! -e "$F/order" ]
+}
+
+@test "after a chat platform's change the page says whether Hermes connected it, never Hermes's own words" {
+  prepared
+  req="{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  base="Telegram is set up for 1 allowed user(s)."
+  # outcome <connection-json...>: describe answers these in turn after the request.
+  outcome() {
+    rm -f "$F/described" "$F/order"
+    : >"$F/describe.seq"
+    for c in "$@"; do connections "$c" >>"$F/describe.seq"; done
+    queue_request "$req"
+    run hermes_handle_request
+  }
+  outcome '{"state":"connecting","reason":"","at":""}' '{"state":"connecting","reason":"","at":""}' \
+    '{"state":"failed","reason":"token","at":"2099-01-01T00:00:00"}'
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "$base The agent restarted, but Hermes could not connect to Telegram: the token was refused. Paste the bot's token again." ]
+  [ "$(status_field settings.connections.telegram.reason)" = token ]
+  outcome '{"state":"connected","reason":"","at":"2099-01-01T00:00:00"}'
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "$base The agent restarted with it and is connected to Telegram." ]
+  outcome '{"state":"failed","reason":"missing","at":"2099-01-01T00:00:00"}'
+  [ "$(status_field message)" = "$base The agent restarted, but Hermes could not connect to Telegram: a token it needs is not saved." ]
+  outcome '{"state":"failed","reason":"other","at":"2099-01-01T00:00:00"}'
+  [ "$(status_field message)" = "$base The agent restarted, but Hermes could not connect to Telegram: rc logs hermes says why." ]
+  # What an earlier gateway wrote, or nothing yet, within the wait: said as not yet connected.
+  outcome '{"state":"failed","reason":"token","at":"2000-01-01T00:00:00"}'
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "$base The agent restarted with it; it has not connected to Telegram yet (rc status says when it does)." ]
+  [ "$(wc -l <"$F/described")" -eq $((VA_HERMES_CONNECT_TRIES + 1)) ]
+  # A provider change or a platform turned off waits for no connection.
+  rm -f "$F/described"
+  queue_request '{"section":"remove","platform":"slack"}'
+  run hermes_handle_request
+  [ "$(wc -l <"$F/described")" -eq 1 ]
 }
 
 @test "requests that are not the page's are dropped before they reach the agent" {
@@ -1112,11 +1270,34 @@ HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9" ]
 
 @test "rc status names the model and each chat platform set up, with its number of allowed users" {
   prepared
+  # The agent down: what the page last read.
+  : >"$F/agent_down"
   hermes_write_status "done" "Saved." '{"provider":{"name":"openrouter","model":"anthropic/claude-sonnet-4"},"platforms":{"telegram":{"token_set":true,"allowed_users":["1","2"]},"discord":{"token_set":false,"allowed_users":[]}}}'
   run app_status
   [ "${lines[0]}" = "Hermes Agent: model anthropic/claude-sonnet-4 (openrouter)" ]
   [ "${lines[1]}" = "  telegram: 2 allowed user(s)" ]
   [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "rc status asks the running agent whether each chat platform is connected, and says why it does not start" {
+  prepared
+  connections '{"state":"failed","reason":"token","at":"2099-01-01T00:00:00"}' >"$F/describe.json"
+  run app_status
+  [ "${lines[0]}" = "Hermes Agent: model m (openrouter)" ]
+  [ "${lines[1]}" = "  telegram: 1 allowed user(s), could not connect: the token was refused" ]
+  for c in connected:', connected' 'connecting:, connecting' 'retrying:, not connected yet, retrying' \
+    'failed/missing:, could not connect: a token it needs is not saved' 'failed/other:, could not connect (rc logs hermes says why)'; do
+    st="${c%%:*}"
+    connections "{\"state\":\"${st%%/*}\",\"reason\":\"$([[ "$st" == */* ]] && echo "${st#*/}")\",\"at\":\"\"}" >"$F/describe.json"
+    run app_status
+    [ "${lines[1]}" = "  telegram: 1 allowed user(s)${c#*:}" ]
+  done
+  printf 'refused\n' >"$F/guard"
+  printf 'strangers get an answer\nGATEWAY_ALLOW_ALL_USERS is true\n' >"$F/guard_reasons"
+  run app_status
+  [ "${lines[-3]}" = "Hermes Agent does not start with its settings; change them (rc hermes setup, or the server page), then run rc restart:" ]
+  [ "${lines[-2]}" = "  - strangers get an answer" ]
+  [ "${lines[-1]}" = "  - GATEWAY_ALLOW_ALL_USERS is true" ]
 }
 
 @test "hermes_setup runs Hermes's setup as hermes, then the lock-down and the check, restarts the agent and reads its settings" {

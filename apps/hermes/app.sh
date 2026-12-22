@@ -39,10 +39,15 @@
 #      /dev/shm for its browser (compose.yml says why).
 #   4. The page (page.py, the shared server page) takes the server's root password, like the runner
 #      apps' page. A form becomes one 0600 request in the page's inbox on /run; the root unit
-#      vps-apps-hermes-apply (apply.sh) hands it to hermesctl.py inside the agent's container on
-#      stdin, which checks it again and saves it through Hermes's own code, then restarts the agent.
-#      The settings are checked before the agent restarts, and the agent is seen running after.
-#      A secret is never on a command line, in a log, in the status file or on the page.
+#      vps-apps-hermes-apply (apply.sh) hands it to hermesctl.py in the agent's running container
+#      (docker exec, as hermes) on stdin, which checks it again and saves it through Hermes's own
+#      code, then restarts the agent. The settings are checked before the agent restarts, the agent
+#      is waited for until its start guard passed, and after a chat platform's change the page says
+#      whether Hermes connected it (the gateway's own record, never its words). A secret is never on
+#      a command line, in a log, in the status file or on the page.
+#      A start guard that refuses says why in the container's /opt/vps-apps-state/guard, and waits a
+#      few minutes before Docker starts it again: rc restart stops waiting and says why, rc status
+#      says why too.
 #   5. Updates: rc update follows the v1 release line (the highest vX.Y.Z tag Docker Hub lists;
 #      it has no v1 tag that moves), takes a backup with Hermes's own "hermes backup" before the
 #      image changes, checks the new release against the agent's own settings before the agent
@@ -315,12 +320,38 @@ hermes_page_exec() {
   app_compose exec -T page "$@"
 }
 
-# hermes_ctl <command>: hermesctl.py <command> in a container of its own from the agent's image, as
-# the user hermes, with the agent's data volume, whether or not the agent runs. stdin is passed on
-# (apply reads its request there).
+# hermes_ctl <command>: hermesctl.py <command> as the user hermes, in the agent's running container
+# (docker exec), or, when it is down, in a container of its own from the agent's image with its data
+# volume. stdin is passed on (apply reads its request there). In the running agent it starts in
+# seconds and needs no second copy of the agent in memory; the agent already holds every secret it
+# would read.
 hermes_ctl() {
+  if hermes_running; then
+    app_compose exec -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data hermes \
+      /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py "$1"
+  else
+    hermes_ctl_image "$1"
+  fi
+}
+
+# hermes_ctl_image <command>: hermesctl.py <command> in a container of its own from the image the
+# .env names now, as the user hermes, with the agent's data volume (rc update checks a new release
+# so, before the agent runs it).
+hermes_ctl_image() {
   app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py "$1"
+}
+
+# hermes_guard_state: the start guard's state (hermesctl.py, start): checking, passed, or refused and
+# its reasons, one a line. Fails when the agent's container does not run.
+hermes_guard_state() {
+  app_compose exec -T hermes cat /opt/vps-apps-state/guard 2>/dev/null
+}
+
+# hermes_refusal <guard-state>: the refusal's reasons as rc says them.
+hermes_refusal() {
+  echo "Hermes Agent does not start with its settings; change them (rc hermes setup, or the server page), then run rc restart:"
+  printf '%s\n' "$1" | sed -n '2,$s/^/  - /p'
 }
 
 # hermes_running: the agent's container runs.
@@ -359,13 +390,13 @@ app_expose() {
 
 # app_ready_check: over HTTPS on the server's own name, the page answers /healthz and shows a
 # visitor without a session the login and nothing else, the password check answers, and the agent's
-# container runs.
+# start guard passed (its container running alone says nothing: the guard checks for about 15 s).
 app_ready_check() {
   local body
   body="$(curl -fsS --max-time 10 --resolve "$VA_HOST:443:127.0.0.1" "https://$VA_HOST/healthz")" || return 1
   [ "$body" = ok ] || return 1
   page_login_enforced_https "" || return 1
-  hermes_running
+  [ "$(hermes_guard_state | head -n 1)" = passed ]
 }
 
 # app_domain_added <domain>: rewrite the address list from the host and /etc/vps-apps/domains and
@@ -466,9 +497,9 @@ app_update_config() {
     rm -f -- "$record"
     return 0
   fi
-  if said="$(hermes_ctl check </dev/null 2>&1)" &&
-    hermes_ctl describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1 &&
-    hermes_ctl harden </dev/null >/dev/null 2>&1; then
+  if said="$(hermes_ctl_image check </dev/null 2>&1)" &&
+    hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1 &&
+    hermes_ctl_image harden </dev/null >/dev/null 2>&1; then
     ok=yes
   fi
   if [ "$ok" = yes ]; then
@@ -518,22 +549,52 @@ app_update_check() {
   return 1
 }
 
-# app_restart_check: rc restart waits for the page and the agent, as app_ready_check.
+# app_restart_check: rc restart waits for the page and the agent, as app_ready_check; a start guard
+# that refused ends the wait at once (3), with its reasons.
 app_restart_check() {
+  local g
+  g="$(hermes_guard_state)" || g=""
+  if [ "$(head -n 1 <<<"$g")" = refused ]; then
+    echo "rc restart: $(hermes_refusal "$g")" >&2
+    return 3
+  fi
   app_ready_check
 }
 
-# app_status: rc status's last lines: what the page last read from the agent.
+# app_status: rc status's last lines: the agent's settings and whether the gateway connected each chat
+# platform, asked of the running agent once its start guard passed, else what the page last read
+# (without connections); and why the agent does not start, when its guard refused.
 app_status() {
-  local f
+  local f g settings=""
   f="$(hermes_status_file)"
-  [ -r "$f" ] || return 0
-  jq -r '
-    (.settings.provider // {}) as $p
-    | "Hermes Agent: " + (if ($p.model // "") != "" then "model " + $p.model + " (" + ($p.name // "") + ")" else "no AI provider set" end),
-      ((.settings.platforms // {}) | to_entries[]
-        | select(.value | to_entries | map(select(.key | endswith("_set")) | .value) | any)
-        | "  " + .key + ": " + ((.value.allowed_users // []) | length | tostring) + " allowed user(s)")' "$f" 2>/dev/null || true
+  g="$(hermes_guard_state)" || g=""
+  if [ "$(head -n 1 <<<"$g")" = passed ]; then
+    settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$settings" || settings=""
+  fi
+  if [ -z "$settings" ] && [ -r "$f" ]; then
+    settings="$(jq -c '.settings // {} | del(.connections)' "$f" 2>/dev/null)" || settings=""
+  fi
+  if [ -n "$settings" ]; then
+    # shellcheck disable=SC2016 # a jq program, not shell
+    jq -r '
+      (.provider // {}) as $p | (.connections // {}) as $c
+      | "Hermes Agent: " + (if ($p.model // "") != "" then "model " + $p.model + " (" + ($p.name // "") + ")" else "no AI provider set" end),
+        ((.platforms // {}) | to_entries[]
+          | select(.value | to_entries | map(select(.key | endswith("_set")) | .value) | any)
+          | "  " + .key + ": " + ((.value.allowed_users // []) | length | tostring) + " allowed user(s)"
+            + (($c[.key] // {}) as $k
+               | if $k.state == "connected" then ", connected"
+                 elif $k.state == "connecting" then ", connecting"
+                 elif $k.state == "retrying" then ", not connected yet, retrying"
+                 elif $k.state == "failed" and $k.reason == "token" then ", could not connect: the token was refused"
+                 elif $k.state == "failed" and $k.reason == "missing" then ", could not connect: a token it needs is not saved"
+                 elif $k.state == "failed" then ", could not connect (rc logs hermes says why)"
+                 else "" end))' <<<"$settings" 2>/dev/null || true
+  fi
+  if [ "$(head -n 1 <<<"$g")" = refused ]; then
+    hermes_refusal "$g"
+  fi
 }
 
 # hermes_setup: rc hermes setup. Hermes's own interactive setup in a container of its own as the user
@@ -552,7 +613,11 @@ hermes_setup() {
       "$(hermes_ctl describe </dev/null 2>/dev/null)"
     return 1
   fi
-  if ! hermes_restart_agent; then
+  hermes_restart_agent || rc=$?
+  if [ "$rc" -eq 3 ]; then
+    echo "rc hermes setup: $(hermes_refusal "refused"$'\n'"$HERMES_REFUSED")" >&2
+    rc=1
+  elif [ "$rc" -ne 0 ]; then
     echo "rc hermes setup: Hermes Agent did not keep running after its restart: rc logs hermes says why" >&2
     rc=1
   fi
@@ -568,20 +633,55 @@ hermes_agent_state() {
   docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$id" 2>/dev/null
 }
 
-# hermes_restart_agent: the agent restarted, then, VA_HERMES_SETTLE seconds (20) later, its container
-# still running and not restarted by Docker since: a container that exits at once (hermesctl.py's
-# start guard refusing, the image's init failing) is restarted by its policy (unless-stopped) again
-# and again, and is running for a moment each time. The gateway inside is supervised by the image's
-# s6, which restarts it in place when it crashes (a wrong token), so that shows in rc logs hermes,
-# not here. 2 when the restart itself failed.
+# hermes_restart_agent: the agent restarted, its start guard waited for (VA_HERMES_START_TRIES checks,
+# 60, every VA_HERMES_POLL seconds, 3) until it passed, then, VA_HERMES_SETTLE seconds (10) later,
+# its container still running and not restarted by Docker since (the image's init failing exits at
+# once, and Docker starts it again and again). The gateway inside is supervised by the image's s6,
+# which restarts it in place when it crashes, so that shows in rc logs hermes, not here; a chat
+# platform it cannot connect to is parked (hermes_wait_connection). 2 when the restart itself failed;
+# 3 when the guard refused, its reasons in HERMES_REFUSED; 1 otherwise.
 hermes_restart_agent() {
-  local first state running restarting count
+  local i g="" first state running restarting count
+  HERMES_REFUSED=""
   app_compose restart hermes >/dev/null 2>&1 || return 2
+  for ((i = 0; i < ${VA_HERMES_START_TRIES:-60}; i++)); do
+    [ "$i" -eq 0 ] || sleep "${VA_HERMES_POLL:-3}"
+    g="$(hermes_guard_state)" || g=""
+    case "$(head -n 1 <<<"$g")" in
+      passed) break ;;
+      refused)
+        HERMES_REFUSED="$(sed -n '2,$p' <<<"$g")"
+        return 3
+        ;;
+    esac
+  done
+  [ "$(head -n 1 <<<"$g")" = passed ] || return 1
   first="$(hermes_agent_state)" || return 1
-  sleep "${VA_HERMES_SETTLE:-20}"
+  sleep "${VA_HERMES_SETTLE:-10}"
   state="$(hermes_agent_state)" || return 1
   read -r running restarting count <<<"$state"
   [ "$running" = true ] && [ "$restarting" = false ] && [ "$count" = "${first##* }" ]
+}
+
+# hermes_wait_connection <platform> <since>: whether the gateway connected the platform, from its own
+# record (hermesctl.py describe, connections): asked every VA_HERMES_CONNECT_INTERVAL seconds (5), at
+# most VA_HERMES_CONNECT_TRIES times (18), until an entry written at or after <since> (UTC,
+# YYYY-MM-DDTHH:MM:SS) says connected or failed. Sets HERMES_CONNECTION to "<state> <reason>"
+# (connecting when none came) and HERMES_SETTINGS to the last settings read, when one was.
+hermes_wait_connection() {
+  local i out="connecting " s
+  for ((i = 0; i < ${VA_HERMES_CONNECT_TRIES:-18}; i++)); do
+    [ "$i" -eq 0 ] || sleep "${VA_HERMES_CONNECT_INTERVAL:-5}"
+    s="$(hermes_ctl describe </dev/null 2>/dev/null)" || continue
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$s" || continue
+    HERMES_SETTINGS="$s"
+    # shellcheck disable=SC2016 # a jq program, not shell
+    out="$(jq -r --arg p "$1" --arg t "$2" '.connections[$p] // {} | select((.at // "") >= $t)
+      | select(.state == "connected" or .state == "failed") | .state + " " + (.reason // "")' <<<"$s" 2>/dev/null)"
+    [ -z "$out" ] || break
+    out="connecting "
+  done
+  HERMES_CONNECTION="$out"
 }
 
 # hermes_refresh_status <message>: the status written again from what the agent's settings are now.
@@ -661,8 +761,14 @@ hermes_handle_request() {
 }
 
 hermes_handle_locked() {
-  local rc=0 section out msg settings
+  local rc=0 section out msg settings since conn label inbox
   flock -w 300 8 || return 1
+  # Working before the request leaves the inbox: the page shows a request waiting while it is there,
+  # and would otherwise show the last outcome as this one's for a moment.
+  inbox="$(hermes_run_dir)/inbox/request"
+  if [ -e "$inbox" ] || [ -L "$inbox" ]; then
+    hermes_write_status working "Applying the settings."
+  fi
   hermes_take_request || rc=$?
   case "$rc" in
     1) return 0 ;;
@@ -696,18 +802,61 @@ hermes_handle_locked() {
     hermes_write_status failed "${msg:-Saved.} Hermes Agent would not start with these settings, so it was not restarted and runs with the ones before. Change them and send the form again." "$settings"
     return 1
   fi
+  since="$(date -u +%Y-%m-%dT%H:%M:%S)"
   hermes_restart_agent || rc=$?
   if [ "$rc" -eq 2 ]; then
     hermes_say "the $section settings were saved, the agent did not restart"
     hermes_write_status failed "${msg:-Saved.} The agent did not restart: rc status and rc logs hermes say why." "$settings"
+    return 1
+  elif [ "$rc" -eq 3 ]; then
+    hermes_say "the $section settings were saved, the agent's start guard refused them"
+    hermes_write_status failed "${msg:-Saved.} Hermes Agent refuses to start with these settings: $(head -n 1 <<<"$HERMES_REFUSED"). rc status lists every reason." "$settings"
     return 1
   elif [ "$rc" -ne 0 ]; then
     hermes_say "the $section settings were saved, the agent did not keep running after its restart"
     hermes_write_status failed "${msg:-Saved.} The agent did not keep running after its restart: rc status and rc logs hermes say why." "$settings"
     return 1
   fi
-  hermes_say "the $section settings were applied and the agent restarted"
-  hermes_write_status "done" "${msg:-Saved.} The agent restarted with it." "$settings"
+  case "$section" in
+    telegram | discord | slack) ;;
+    *)
+      hermes_say "the $section settings were applied and the agent restarted"
+      hermes_write_status "done" "${msg:-Saved.} The agent restarted with it." "$settings"
+      return 0
+      ;;
+  esac
+  # A chat platform Hermes cannot connect to (a wrong token) is parked while the agent keeps running:
+  # the page says so, in words of its own.
+  label="${section^}"
+  HERMES_SETTINGS="$settings"
+  hermes_wait_connection "$section" "$since"
+  conn="$HERMES_CONNECTION"
+  settings="$HERMES_SETTINGS"
+  case "$conn" in
+    "connected "*)
+      hermes_say "the $section settings were applied, the agent restarted and connected"
+      hermes_write_status "done" "${msg:-Saved.} The agent restarted with it and is connected to $label." "$settings"
+      ;;
+    "failed token")
+      hermes_say "the $section settings were applied; Hermes could not connect: the token was refused"
+      hermes_write_status failed "${msg:-Saved.} The agent restarted, but Hermes could not connect to $label: the token was refused. Paste the bot's token again." "$settings"
+      return 1
+      ;;
+    "failed missing")
+      hermes_say "the $section settings were applied; Hermes could not connect: a token is missing"
+      hermes_write_status failed "${msg:-Saved.} The agent restarted, but Hermes could not connect to $label: a token it needs is not saved." "$settings"
+      return 1
+      ;;
+    "failed "*)
+      hermes_say "the $section settings were applied; Hermes could not connect"
+      hermes_write_status failed "${msg:-Saved.} The agent restarted, but Hermes could not connect to $label: rc logs hermes says why." "$settings"
+      return 1
+      ;;
+    *)
+      hermes_say "the $section settings were applied and the agent restarted; not connected yet"
+      hermes_write_status "done" "${msg:-Saved.} The agent restarted with it; it has not connected to $label yet (rc status says when it does)." "$settings"
+      ;;
+  esac
 }
 
 # hermes_finish_interrupted: apply.sh's exit trap. Nothing of a request is left in the work

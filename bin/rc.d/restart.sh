@@ -3,14 +3,15 @@
 
 # rc_restart: restart the app's containers (docker compose stop, then start: the same containers
 # with the same settings, so nothing is pulled or recreated) and wait, bounded, until
-# rc_restart_check passes. Stop and start, not restart: stop takes the services down in dependency
-# order, the app before its database, so a running execution is not cut off by its database going
-# away first; restart stops them all at once. An app with an app_restart hook (Coolify, whose own
+# rc_restart_check passes, or until it returns 3: the app will not start as it is (Hermes Agent's
+# start guard refusing its settings), and what the check printed says why. Stop and start, not
+# restart: stop takes the services down in dependency order, the app before its database, so a
+# running execution is not cut off by its database going away first; restart stops them all at once. An app with an app_restart hook (Coolify, whose own
 # containers are outside its compose stack) restarts itself instead. Refused while the install still
 # runs, and before the app serves on its domain.
 # RC_RESTART_WAIT is the wait in seconds (default 300, digits only).
 rc_restart() {
-  local status="" wait="${RC_RESTART_WAIT:-300}" deadline
+  local status="" wait="${RC_RESTART_WAIT:-300}" deadline out rc
   [ "$#" -eq 0 ] || rc_usage
   if ! [[ "$wait" =~ ^[0-9]+$ ]]; then
     echo "rc restart: RC_RESTART_WAIT must be a number of seconds" >&2
@@ -40,14 +41,25 @@ rc_restart() {
     echo "the runner service itself was not restarted: systemctl restart ${VA_GH_RUNNER_UNIT:-vps-apps-ghrunner.service} restarts it"
   fi
   deadline=$((SECONDS + wait))
-  # In a subshell, as install.sh runs its check: a check may exit or set options.
-  until (rc_restart_check) >/dev/null 2>&1; do
+  out="$(mktemp)"
+  while :; do
+    # In a subshell, as install.sh runs its check: a check may exit or set options.
+    rc=0
+    (rc_restart_check) >"$out" 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || break
+    if [ "$rc" -eq 3 ]; then
+      cat "$out" >&2
+      rm -f "$out"
+      exit 1
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
+      rm -f "$out"
       echo "rc restart: the app does not answer on https://$VA_HOST after $wait seconds (rc logs shows why)" >&2
       exit 1
     fi
     sleep "${RC_RESTART_INTERVAL:-5}"
   done
+  rm -f "$out"
   echo "ready"
 }
 

@@ -53,6 +53,11 @@ class Fake:
         # Each profile under /opt/data/profiles with the reasons its own check gave.
         self.profiles = []
         self.fail_on = None
+        # gateway_state.json as the running gateway wrote it (Hermes.gateway_state), None when absent.
+        self.gateway = None
+
+    def gateway_state(self):
+        return json.loads(json.dumps(self.gateway)) if self.gateway is not None else None
 
     def resolved(self):
         if self.resolved_error:
@@ -588,6 +593,63 @@ class Describe(unittest.TestCase):
         self.assertEqual(d["provider"]["model"], "")
 
 
+def gateway(start="1797904000.5", **platforms):
+    """A gateway_state.json of the gateway started at start, with platforms written by it unless an
+    entry names another writer_start_time."""
+    out = {"pid": 300, "start_time": start, "gateway_state": "running", "platforms": {}}
+    for name, entry in platforms.items():
+        out["platforms"][name] = dict({"writer_start_time": start, "updated_at": "2026-12-22T02:00:59.513+00:00"},
+                                      **entry)
+    return out
+
+
+class Connections(unittest.TestCase):
+    def setUp(self):
+        self.f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345",
+                          DISCORD_BOT_TOKEN=DC_TOKEN, DISCORD_ALLOWED_USERS="12345",
+                          SLACK_BOT_TOKEN=SLACK_BOT, SLACK_ALLOWED_USERS="U123")
+
+    def test_each_platform_set_up_says_whether_the_running_gateway_connected_it(self):
+        self.f.gateway = gateway(
+            telegram={"state": "fatal", "error_code": "telegram_auth_error",
+                      "error_message": f"Telegram bot token rejected: The token `{TG_TOKEN[:10]}:***` was rejected"},
+            discord={"state": "connected", "error_code": None, "error_message": None},
+            slack={"state": "fatal", "error_code": "missing_slack_app_token", "error_message": "SLACK_APP_TOKEN not configured"})
+        c = ctl.describe(self.f)["connections"]
+        self.assertEqual(c["telegram"], {"state": "failed", "reason": "token", "at": "2026-12-22T02:00:59"})
+        self.assertEqual(c["discord"], {"state": "connected", "reason": "", "at": "2026-12-22T02:00:59"})
+        self.assertEqual(c["slack"], {"state": "failed", "reason": "missing", "at": "2026-12-22T02:00:59"})
+        # Never Hermes's own message: it names the token's first part.
+        self.assertNotIn(TG_TOKEN[:10], json.dumps(ctl.describe(self.f)))
+
+    def test_other_failures_retries_and_unknown_states_are_said_without_upstream_text(self):
+        self.f.gateway = gateway(
+            telegram={"state": "fatal", "error_code": "telegram_connect_error", "error_message": "<b>x</b>"},
+            discord={"state": "retrying", "error_code": "discord_connect_timeout"},
+            slack={"state": "something-new"})
+        c = ctl.describe(self.f)["connections"]
+        self.assertEqual(c["telegram"]["state"], "failed")
+        self.assertEqual(c["telegram"]["reason"], "other")
+        self.assertEqual(c["discord"], {"state": "retrying", "reason": "other", "at": "2026-12-22T02:00:59"})
+        self.assertEqual(c["slack"]["state"], "connecting")
+        self.assertNotIn("<b>", json.dumps(c))
+
+    def test_a_record_of_an_earlier_gateway_or_none_at_all_is_still_connecting(self):
+        # The file is merged across the gateway's lives: an entry another gateway wrote says nothing now.
+        self.f.gateway = gateway(start="1797905000.0", telegram={"state": "connected", "writer_start_time": "1797904000.5"})
+        self.assertEqual(ctl.describe(self.f)["connections"]["telegram"], {"state": "connecting", "reason": "", "at": ""})
+        self.f.gateway = None
+        self.assertEqual(ctl.describe(self.f)["connections"]["discord"], {"state": "connecting", "reason": "", "at": ""})
+        for junk in ([], "x", {"platforms": "x"}, {"start_time": 1, "platforms": {"telegram": []}}):
+            self.f.gateway = junk
+            self.assertEqual(ctl.describe(self.f)["connections"]["telegram"]["state"], "connecting")
+
+    def test_a_platform_not_set_up_has_no_connection(self):
+        f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345")
+        f.gateway = gateway(discord={"state": "connected"})
+        self.assertEqual(sorted(ctl.describe(f)["connections"]), ["telegram"])
+
+
 class Main(unittest.TestCase):
     def setUp(self):
         self.backend = ctl.backend
@@ -644,43 +706,102 @@ class Main(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("GATEWAY_ALLOW_ALL_USERS", err.getvalue())
 
-    def test_start_hardens_and_checks_as_hermes_then_runs_hermes_own_entrypoint(self):
-        runs, execs = [], []
+    def start(self, fail=None, stderr=""):
+        """main(["start", ...]) with the steps, execv, sleep and signal faked; fail is the step that
+        fails. Returns (exit code, steps run, execs, sleeps, the guard file's lines when each step
+        ran and at exec, the SIGTERM handler, what went to stderr)."""
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        guard = os.path.join(tmp, "guard")
+        runs, execs, sleeps, seen, handlers = [], [], [], [], {}
+
+        def read():
+            with open(guard, encoding="utf-8") as fh:
+                return fh.read().splitlines()
 
         class R:
-            returncode = 0
+            def __init__(self, rc, err):
+                self.returncode, self.stderr = rc, err
 
         def run(argv, **kw):
+            seen.append(read())
             runs.append((argv[-1], kw.get("user"), kw.get("group"), kw.get("extra_groups")))
-            return R()
+            failed = argv[-1] == fail
+            return R(1 if failed else 0, stderr if failed else "")
 
-        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids)
-        ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = run, lambda p, a: execs.append((p, a)), lambda: (10000, 10000)
+        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE, ctl.time.sleep, ctl.signal.signal)
+        ctl.subprocess.run, ctl.hermes_ids, ctl.GUARD_FILE = run, lambda: (10000, 10000), guard
+        ctl.os.execv = lambda p, a: (seen.append(read()), execs.append((p, a)))
+        ctl.time.sleep = sleeps.append
+        ctl.signal.signal = lambda sig, fn: handlers.__setitem__(sig, fn)
+        err = io.StringIO()
         try:
-            ctl.main(["start", "gateway", "run"])
+            with contextlib.redirect_stderr(err):
+                rc = ctl.main(["start", "gateway", "run"])
         finally:
-            ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = old
+            (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE, ctl.time.sleep,
+             ctl.signal.signal) = old
+        return rc, runs, execs, sleeps, seen + [read()], handlers, err.getvalue()
+
+    def test_start_hardens_and_checks_as_hermes_then_runs_hermes_own_entrypoint(self):
+        rc, runs, execs, sleeps, seen, _, _ = self.start()
         self.assertEqual(runs, [("harden", 10000, 10000, []), ("check", 10000, 10000, [])])
         self.assertEqual(execs, [(ctl.ENTRYPOINT, [ctl.ENTRYPOINT, "gateway", "run"])])
+        self.assertEqual(sleeps, [])
+        # The guard says it is checking while it checks, and passed before Hermes starts.
+        self.assertEqual(seen, [["checking"], ["checking"], ["passed"], ["passed"]])
 
-    def test_start_refuses_to_run_hermes_when_the_check_fails(self):
+    def test_start_refuses_to_run_hermes_when_the_check_fails_and_says_why_then_waits(self):
+        why = (f"{ctl.REFUSING}strangers get an answer (unauthorized_dm_behavior is not ignore)\n"
+               "some other line of Hermes\n"
+               f"{ctl.REFUSING}GATEWAY_ALLOW_ALL_USERS is true\x1b[31m\n")
+        rc, runs, execs, sleeps, seen, handlers, err = self.start(fail="check", stderr=why)
+        self.assertEqual(rc, 78)
+        self.assertEqual(execs, [])
+        # The reasons, printable, for rc status and rc restart; the log keeps what the check said.
+        self.assertEqual(seen[-1], ["refused", "strangers get an answer (unauthorized_dm_behavior is not ignore)",
+                                    "GATEWAY_ALLOW_ALL_USERS is true[31m"])
+        self.assertIn("some other line of Hermes", err)
+        self.assertIn("rc hermes setup", err)
+        # One check every few minutes, not one after another: Docker starts it again after the wait.
+        self.assertEqual(sleeps, [ctl.REFUSED_WAIT])
+        self.assertGreaterEqual(ctl.REFUSED_WAIT, 120)
+        # docker stop does not wait out the pause: SIGTERM ends it with 78.
+        import signal
+        with self.assertRaises(SystemExit) as e:
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        self.assertEqual(e.exception.code, 78)
+
+    def test_a_failed_harden_is_a_refusal_too_and_the_check_does_not_run(self):
+        rc, runs, execs, sleeps, seen, _, _ = self.start(fail="harden", stderr="Traceback\n")
+        self.assertEqual(rc, 78)
+        self.assertEqual([r[0] for r in runs], ["harden"])
+        self.assertEqual(seen[-1], ["refused", "the lock-down settings could not be written into config.yaml"])
+
+    def test_a_guard_file_that_cannot_be_written_never_stops_the_start(self):
+        # A container made before the tmpfs existed (rc update recreates it a little later).
+        import tempfile
+        blocker = os.path.join(tempfile.mkdtemp(), "file")
+        open(blocker, "w").close()
         execs = []
 
         class R:
-            def __init__(self, rc):
-                self.returncode = rc
+            returncode, stderr = 0, ""
 
-        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids)
-        ctl.subprocess.run = lambda argv, **kw: R(1 if argv[-1] == "check" else 0)
-        ctl.os.execv = lambda p, a: execs.append(p)
-        ctl.hermes_ids = lambda: (10000, 10000)
+        old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE)
+        ctl.subprocess.run, ctl.hermes_ids = (lambda argv, **kw: R()), (lambda: (10000, 10000))
+        ctl.os.execv, ctl.GUARD_FILE = (lambda p, a: execs.append(p)), os.path.join(blocker, "guard")
         try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc = ctl.main(["start", "gateway", "run"])
+            ctl.main(["start", "gateway", "run"])
         finally:
-            ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids = old
-        self.assertEqual(rc, 78)
-        self.assertEqual(execs, [])
+            ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE = old
+        self.assertEqual(execs, [ctl.ENTRYPOINT])
+
+    def test_the_reasons_kept_are_few_and_short(self):
+        why = "".join(f"{ctl.REFUSING}{'x' * 900} {i}\n" for i in range(40))
+        rc, _, _, _, seen, _, _ = self.start(fail="check", stderr=why)
+        self.assertEqual(len(seen[-1]), 21)
+        self.assertTrue(all(len(line) <= 500 for line in seen[-1]))
 
 
 if __name__ == "__main__":

@@ -10,9 +10,13 @@ secrets in /opt/data/.env (0600), the rest in /opt/data/config.yaml.
 Commands:
   start <args...>  The container's entrypoint, as root (PID 1). Runs "harden" then "check" as the
                    user hermes, then hands PID 1 to Hermes's own entrypoint with <args...> (exec).
-                   When the check fails, Hermes never starts: the container exits 78 and Docker
-                   tries again later. So the agent cannot run with a web UI, an API server, or a
-                   door for users nobody allowed, whatever was changed over SSH.
+                   When the check fails, Hermes never starts: the reasons go to the log and to
+                   GUARD_FILE, it waits REFUSED_WAIT seconds, and the container exits 78 for Docker
+                   to try again. So the agent cannot run with a web UI, an API server, or a door
+                   for users nobody allowed, whatever was changed over SSH. GUARD_FILE, on a tmpfs
+                   that starts empty with every start of the container and that only root can write,
+                   says "checking", "passed" or "refused" and the reasons: rc restart, rc status and
+                   the root unit read it (app.sh, hermes_guard_state).
   harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ.
   check            Exits 0 when the settings are safe to run, else 1 with the reasons on stderr. Two
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
@@ -22,7 +26,9 @@ Commands:
   apply            One request from the server page (rules.py), as JSON on stdin, applied. Never
                    from argv: a secret on a command line shows in every process list. Prints one
                    line, "hermesctl: <message>", which the page shows.
-  describe         The settings, without any secret, as JSON on stdout, for the page.
+  describe         The settings, without any secret, as JSON on stdout, for the page and rc status,
+                   with whether the running gateway connected each chat platform set up
+                   (connections; never Hermes's own message, which can quote part of a token).
 
 Every command but start runs as the user hermes (uid 10000), which owns /opt/data. Nothing here
 prints a secret: whatever Hermes's own code prints while it loads or saves goes to /dev/null.
@@ -33,8 +39,10 @@ import json
 import os
 import pwd
 import re
+import signal
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rules  # noqa: E402
@@ -45,6 +53,20 @@ ENTRYPOINT = "/opt/hermes/docker/entrypoint-dispatch.sh"
 HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
 # The exit code when the settings are not safe: EX_CONFIG.
 EX_CONFIG = 78
+# The start guard's state, on a tmpfs of the container's own (compose.yml): "checking", "passed", or
+# "refused" and one reason a line.
+GUARD_FILE = "/opt/vps-apps-state/guard"
+# How long a refused start waits before the container exits 78 and Docker starts it again: the check
+# takes about 15 s of CPU, so one after another would keep a small server busy for nothing, and a
+# setting fixed by hand is still picked up within this wait without anyone running rc restart.
+REFUSED_WAIT = 300
+# The reasons kept in GUARD_FILE: at most this many, each at most REASON_LEN characters.
+MAX_REASONS = 20
+REASON_LEN = 500
+# The gateway's own record of its state, platforms included (gateway/status.py, v1.0.8).
+GATEWAY_STATE = "gateway_state.json"
+# A time as Hermes writes it, to the second.
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 # Where Hermes keeps a custom provider's key: config.yaml holds ${HERMES_MODEL_API_KEY}, the .env
 # the value (hermes_cli.config, v1.0.8).
 CUSTOM_KEY_ENV = "HERMES_MODEL_API_KEY"
@@ -194,6 +216,14 @@ class Hermes:
                 lines = [line.split(REFUSING, 1)[1] for line in r.stderr.splitlines() if REFUSING in line]
                 out.append((name, lines or ["its settings could not be checked"]))
         return out
+
+    def gateway_state(self):
+        """gateway_state.json as the gateway wrote it, None when it cannot be read."""
+        try:
+            with open(os.path.join(HERMES_HOME, GATEWAY_STATE), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
 
 
 def backend():
@@ -522,7 +552,43 @@ def describe(b):
             entry["token_set"] = bool(env.get(names["secrets"][0], "").strip())
         entry["allowed_users"] = [u for u in users if SHOWN_ID.fullmatch(u)][: rules.MAX_USERS * 5]
         out["platforms"][platform] = entry
+    gateway = b.gateway_state()
+    out["connections"] = {p: connection(gateway, p) for p, e in out["platforms"].items()
+                          if e.get("token_set") or e.get("bot_token_set")}
     return out
+
+
+def connection(gateway, platform):
+    """Whether the running gateway connected the platform: {"state", "reason", "at"}. state is
+    connected, failed, retrying or connecting (nothing from this gateway yet); reason is token (the
+    token was refused), missing (a token it needs is not saved), other, or empty; at is when the
+    gateway wrote it, to the second. The record is merged across the gateway's lives, so only an entry
+    the gateway that runs now wrote counts. Hermes's own message is never read: it can quote part of
+    a token."""
+    none = {"state": "connecting", "reason": "", "at": ""}
+    if not isinstance(gateway, dict) or not isinstance(gateway.get("platforms"), dict):
+        return none
+    entry = gateway["platforms"].get(platform)
+    start = gateway.get("start_time")
+    if not isinstance(entry, dict) or start is None or entry.get("writer_start_time") != start:
+        return none
+    at = entry.get("updated_at")
+    at = at[:19] if isinstance(at, str) and STAMP.match(at) else ""
+    state, code = entry.get("state"), entry.get("error_code")
+    code = code if isinstance(code, str) else ""
+    if code.endswith("_auth_error"):
+        reason = "token"
+    elif code.startswith("missing_"):
+        reason = "missing"
+    else:
+        reason = "other"
+    if state == "connected":
+        return {"state": "connected", "reason": "", "at": at}
+    if state == "retrying":
+        return {"state": "retrying", "reason": reason, "at": at}
+    if state in ("fatal", "disabled", "paused"):
+        return {"state": "failed", "reason": reason, "at": at}
+    return none
 
 
 def hermes_ids():
@@ -530,18 +596,48 @@ def hermes_ids():
     return pw.pw_uid, pw.pw_gid
 
 
+def guard(state, reasons=()):
+    """GUARD_FILE replaced whole: the state, then each reason on a line of its own, printable. Best
+    effort: a container made before its tmpfs existed still starts (rc update recreates it)."""
+    lines = [state] + ["".join(c for c in r if c.isprintable())[:REASON_LEN] for r in reasons][:MAX_REASONS]
+    tmp = GUARD_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, GUARD_FILE)
+    except OSError:
+        pass
+
+
+def refused(_sig, _frame):
+    """SIGTERM while a refused start waits: docker stop does not wait out the pause."""
+    raise SystemExit(EX_CONFIG)
+
+
 def start(args):
     """PID 1: harden and check as hermes, then exec Hermes's entrypoint with args."""
     uid, gid = hermes_ids()
     env = dict(os.environ, HOME=HERMES_HOME, USER="hermes", LOGNAME="hermes")
     me = os.path.abspath(__file__)
+    guard("checking")
     for step in ("harden", "check"):
         r = subprocess.run([sys.executable, "-I", me, step], user=uid, group=gid, extra_groups=[], env=env,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        sys.stderr.write(r.stderr or "")
         if r.returncode != 0:
+            if step == "harden":
+                reasons = ["the lock-down settings could not be written into config.yaml"]
+            else:
+                reasons = [line.split(REFUSING, 1)[1] for line in (r.stderr or "").splitlines() if REFUSING in line]
+            guard("refused", reasons or ["the settings could not be checked"])
             print(f"vps-apps: Hermes Agent does not start: the {step} step failed. Fix the settings above "
-                  "(rc hermes setup), then run rc restart.", file=sys.stderr)
+                  "(rc hermes setup, or the server page); it tries again in a few minutes, or run rc restart.",
+                  file=sys.stderr, flush=True)
+            signal.signal(signal.SIGTERM, refused)
+            time.sleep(REFUSED_WAIT)
             return EX_CONFIG
+    guard("passed")
     os.execv(ENTRYPOINT, [ENTRYPOINT, *args])
     return 1
 

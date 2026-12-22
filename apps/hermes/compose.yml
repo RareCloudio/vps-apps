@@ -12,7 +12,9 @@
 #     the user hermes (uid 10000). It keeps only the capabilities that init needs to set up the data
 #     volume and drop to hermes, and no process can gain privileges;
 #   - starts through hermesctl.py, which writes the lock-down settings and refuses to start Hermes
-#     when a setting would open it up (hermesctl.py, start);
+#     when a setting would open it up (hermesctl.py, start). It says how its check went in
+#     /opt/vps-apps-state, a tmpfs that is empty at every start of the container and that only root
+#     can write, where rc restart, rc status and the page's root unit read it;
 #   - keeps its data, settings and secrets in the named volume "data", at /opt/data;
 #   - may use the server's RAM but 512 MB (HERMES_MEM_LIMIT, from app_prepare) and 1024 processes,
 #     with 1 GB of /dev/shm for the browser of its web tools: Chromium needs more than Docker's 64 MB
@@ -27,6 +29,8 @@ services:
     restart: unless-stopped
     entrypoint: ["/opt/hermes/.venv/bin/python", "-I", "/opt/vps-apps/hermesctl.py", "start"]
     command: ["gateway", "run"]
+    tmpfs:
+      - /opt/vps-apps-state:size=64k,mode=0755
     cap_drop:
       - ALL
     cap_add:

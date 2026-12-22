@@ -1339,6 +1339,31 @@ APP
   [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
 }
 
+@test "rc restart stops waiting at once when the app's check says it will not start (3), with the app's reason" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() {
+  echo restart-check >>"$STUB_TMP/ready.log"
+  echo "rc restart: the app does not start: its settings are refused" >&2
+  return 3
+}
+APP
+  : >"$DATA/.env"
+  run env RC_RESTART_WAIT=300 RC_RESTART_INTERVAL=5 "$RC" restart
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+  [ "${lines[-1]}" = "rc restart: the app does not start: its settings are refused" ]
+  [[ "$output" != *"does not answer on"* ]]
+  # A check that fails otherwise prints nothing while rc restart waits.
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() { echo "a line no one should see" >&2; return 1; }
+APP
+  run env RC_RESTART_WAIT=0 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"a line no one should see"* ]]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
+}
+
 @test "rc restart lets an app with an app_restart hook restart itself, then waits for its check" {
   ready_hook
   cat >>"$APPDIR/app.sh" <<'APP'
