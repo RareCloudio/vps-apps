@@ -129,6 +129,35 @@ apply_env_images() {
   write_atomic "$1" "$(stat -c %a "$1")" <"$2"
 }
 
+# put_env_images <env-file> <from-file>: the image lines of <from-file> (<NAME>_IMAGE and
+# <NAME>_IMAGE_REF) into <env-file>, by rename with its mode, and every other line of <env-file> kept
+# as it is now; an image line <from-file> does not have is dropped. rc update puts the images back
+# with it after a failed pull, so a setting another change wrote meanwhile is not lost.
+put_env_images() {
+  local line key content=""
+  local -A from=() done=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)= ]]; then
+      from["${BASH_REMATCH[1]}"]="$line"
+    fi
+  done <"$2" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^([A-Za-z0-9_]+_IMAGE(_REF)?)= ]]; then
+      key="${BASH_REMATCH[1]}"
+      if [ -n "${from[$key]+x}" ] && [ -z "${done[$key]+x}" ]; then
+        content+="${from[$key]}"$'\n'
+        done["$key"]=1
+      fi
+    else
+      content+="$line"$'\n'
+    fi
+  done <"$1" || return 1
+  for key in "${!from[@]}"; do
+    [ -n "${done[$key]+x}" ] || content+="${from[$key]}"$'\n'
+  done
+  printf '%s' "$content" | write_atomic "$1" "$(stat -c %a "$1")"
+}
+
 # refresh_image_digests <env-file>: resolve and apply one file.
 refresh_image_digests() {
   local tmp rc=0

@@ -40,10 +40,12 @@
 #      started, so it never comes back up against the app's proxy. An app with an app_self_update
 #      hook updates itself the way it is made to (Coolify's own upgrade), once its containers are up
 #      and before app_update_check; a failure makes rc update fail.
-# A pull that fails puts the image lines both .env files had back (with app_apply_env when the app
-# has it), so nothing that starts the app later (a reboot, rc restart, the next rc update when no
-# digest resolves) starts an image whose config step 4 never wrote (Hermes Agent: a release whose
-# check never ran here); rc update then fails and nothing was restarted.
+# The app's images and the proxy's are pulled together, before anything restarts. A pull that fails
+# puts back the image lines both .env files had, and only those (app_apply_env when the app has it,
+# else put_env_images, line by line: a setting another change wrote meanwhile is kept), so nothing
+# that starts the app later (a reboot, rc restart, the next rc update when no digest resolves)
+# starts an image whose config step 4 never wrote (Hermes Agent: a release whose check never ran
+# here); rc update then fails and nothing was restarted.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
 # Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
@@ -100,8 +102,8 @@ rc_update() {
   cat "$tmp/said"
 
   # An app that runs on the host (no compose file) has no image to pull: its app_self_update updates it.
-  if rc_has_stack && ! compose_run "$app_env" pull; then
-    if rc_update_images "$app_env" "$prev/app" "$own_proxy" "$proxy/.env" "$prev/proxy"; then
+  if { rc_has_stack && ! compose_run "$app_env" pull; } || { [ "$own_proxy" = no ] && ! proxy_compose pull; }; then
+    if rc_restore_images "$app_env" "$prev/app" "$own_proxy" "$proxy/.env" "$prev/proxy"; then
       echo "rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again" >&2
     else
       echo "rc update: the new images could not all be pulled, and the images $app_env named before could not be put back; nothing was restarted, run rc update again before anything restarts $VA_APP" >&2
@@ -128,7 +130,6 @@ rc_update() {
     rc_compose up -d
   fi
   if [ "$own_proxy" = no ]; then
-    proxy_compose pull
     proxy_compose up -d
   fi
   rc_update_base
@@ -158,6 +159,21 @@ rc_update_images() {
     apply_env_images "$1" "$2" || return 1
   fi
   [ "$3" = yes ] || apply_env_images "$4" "$5"
+}
+
+# rc_restore_images <app-env> <app-before> <own-proxy> <proxy-env> <proxy-before>: after a failed
+# pull, the image lines the .env files had before into them, every other line kept as it is now
+# (app_apply_env when the app has it, else put_env_images). Both files are tried; fails when either
+# could not be written.
+rc_restore_images() {
+  local rc=0
+  if declare -F app_apply_env >/dev/null; then
+    app_apply_env "$1" "$2" || rc=1
+  else
+    put_env_images "$1" "$2" || rc=1
+  fi
+  [ "$3" = yes ] || put_env_images "$4" "$5" || rc=1
+  return "$rc"
 }
 
 # rc_update_base: on a server moved to newer code, the base steps do not run again, so this writes

@@ -605,10 +605,12 @@ APP
   : >"$STUB_TMP/docker.log"
   run "$RC" update
   [ "$status" -eq 0 ]
-  # The app's pull was the last docker call when the hook ran; its start came next.
+  # The pulls (the app's, then the proxy's) were the last docker calls when the hook ran; the app's
+  # start came next.
   [ "$(wc -l <"$STUB_TMP/order.log")" -eq 1 ]
-  grep -qE '^config after: compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/order.log"
-  [ "$(grep -A1 -E '^compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE ' up -d$')" -eq 1 ]
+  grep -qE '^config after: compose -f .*/proxy/compose\.yml .* pull$' "$STUB_TMP/order.log"
+  [ "$(grep -A1 -E '^compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE '/proxy/compose\.yml .* pull$')" -eq 1 ]
+  [ "$(grep -A1 -E '^compose -f .*/proxy/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE '/n8n/compose\.yml .* up -d$')" -eq 1 ]
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
@@ -833,6 +835,39 @@ APP
   [ "$status" -eq 1 ]
   [ "$(cat "$STUB_TMP/hook.log")" = "code N8N_IMAGE=a@$ZEROS" ]
   refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+}
+
+@test "a failed pull puts back only the image lines of an app without app_apply_env: a line written meanwhile is kept" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\nKEEP=1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  # Another change writes both files while the images are pulled; the pull then fails.
+  printf '%s WRITTEN=1\n%s WRITTEN=2\n' "$DATA/.env" "$PROXY/.env" >"$STUB_TMP/pull_appends"
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the .env files name the images they named before"* ]]
+  [ "$(cat "$DATA/.env")" = "$(cat "$BATS_TEST_TMPDIR/app.env")"$'\n'"WRITTEN=1" ]
+  [ "$(cat "$PROXY/.env")" = "$(cat "$BATS_TEST_TMPDIR/proxy.env")"$'\n'"WRITTEN=2" ]
+}
+
+@test "a proxy image that cannot be pulled puts both .env files' image lines back before anything restarts" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_config() { echo config >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/proxy_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again"* ]]
+  [ ! -e "$STUB_TMP/order.log" ]
+  refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
 }
 
 @test "rc update that can change no image still brings the base files to this code" {
