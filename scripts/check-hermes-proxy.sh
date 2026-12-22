@@ -4,16 +4,18 @@
 # Webapp, and checks where each request goes and what reaches the Webapp:
 #   - without the route, the site's root is the page;
 #   - with it, on the server's own name, / and /app lead to /app/, and /app/* goes to the Webapp
-#     without /app (Hermes's notification worker, /app/notification-worker.js, too), and /favicon.ico,
-#     which the Webapp's sign-in page has the browser ask for at the root, to the Webapp too, while /_server*,
+#     without /app (Hermes's notification worker, /app/notification-worker.js, too), while /_server*,
 #     every other path (a root-level worker script such as /notification-worker.js or /sw.js
-#     included) and an extra domain go to the page;
+#     included) and an extra domain go to the page; /favicon.ico, which the Webapp's sign-in page
+#     has the browser ask for at the root, is answered by the proxy itself (204), so nothing the
+#     Webapp serves, a script at /favicon.ico included, sits at a root-level path;
 #   - the Webapp never sees the page's cookies (and keeps the others), Forwarded or X-Real-IP, gets
 #     X-Forwarded-Prefix: /app whatever the client sent, and cannot set the page's cookies,
 #     Service-Worker-Allowed or Cross-Origin-Opener-Policy;
 #   - while the Webapp cannot answer (it does not listen yet, or it answers 502 or 503 as it starts),
-#     /app/* gets a small page that says Hermes Agent is starting and reloads itself, with none of
-#     what the Webapp sent; the page's own 502 and 503, and every other error, pass as they are;
+#     a navigation to /app/* gets a small page that says Hermes Agent is starting and reloads itself,
+#     with none of what the Webapp sent; a request of the Webapp's own pages (an API call) gets the
+#     status as it is, and the page's own 502 and 503, and every other error, pass as they are;
 #   - a client inside the Webapp's network (172.30.255.0/29) gets no answer at all;
 #   - once the route is removed, the root is the page again.
 # Needs Docker, docker compose, jq, curl, and network access to pull the images. The subnet
@@ -50,14 +52,19 @@ mapfile -t route_labels < <(labels route)
 
 # The stand-ins answer with their name, the path and the request's headers, with the status a path
 # ending in /busy502 or /busy503 names. The Webapp's tries to set the page's cookies and a service
-# worker scope too.
+# worker scope too, and answers /favicon.ico with a script that would take /_server/ over as a
+# service worker.
 cat >"$tmp/stub.py" <<'PY'
 import http.server, sys
 NAME = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = (NAME + " " + self.path + "\n" + "".join(f"{k}: {v}\n" for k, v in self.headers.items())).encode()
+        if NAME == "WEBAPP" and self.path == "/favicon.ico":
+            body += b"self.addEventListener('fetch', e => e.respondWith(fetch('/_server/')));\n"
         self.send_response(502 if self.path.endswith("/busy502") else 503 if self.path.endswith("/busy503") else 200)
+        if NAME == "WEBAPP" and self.path == "/favicon.ico":
+            self.send_header("Content-Type", "text/javascript")
         if NAME == "WEBAPP":
             self.send_header("Service-Worker-Allowed", "/")
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -160,15 +167,25 @@ for path in /notification-worker.js /sw.js /chat /api/status /auth/callback; do
   [ "$(body_line "$out")" = "PAGE $path" ] || fail "$path did not stay on the page: $out"
 done
 
-echo "/favicon.ico, which the Webapp's sign-in page has the browser ask for at the root, is the Webapp's"
-out="$(get app.example.com /favicon.ico)"
-[ "$(body_line "$out")" = "WEBAPP /favicon.ico" ] || fail "/favicon.ico did not reach the Webapp: $out"
+echo "/favicon.ico, which the Webapp's sign-in page has the browser ask for at the root, is the proxy's own empty answer: the Webapp's script there never reaches the client"
+for accept in 'Accept: */*' 'Sec-Fetch-Dest: serviceworker'; do
+  out="$(get app.example.com /favicon.ico "$accept")"
+  if ! grep -q '^HTTP/1.1 204' <<<"$out" || grep -qi 'WEBAPP\|addEventListener\|javascript' <<<"$out"; then
+    fail "/favicon.ico was not the proxy's own 204 ($accept): $out"
+  fi
+done
 [ "$(body_line "$(get extra.example.org /favicon.ico)")" = "PAGE /favicon.ico" ] || fail "an extra domain's /favicon.ico did not stay on the page"
 
-echo "only a path whose raw form starts with /app/ (or is /app, or /favicon.ico) reaches the Webapp: escaped, cased or doubled spellings stay on the page"
-for path in '/favicon.ico?x' '/FAVICON.ico' '/%66avicon.ico' '/favicon.ico/x' '//favicon.ico' '/app%2fx.js' '/app%2Fx.js' '/_server%2f..%2fapp/x' '/APP/x' '/App/x' '//app/x' '/%61pp/x' '/%2fapp/x' '/app%2f'; do
+echo "only a path whose raw form starts with /app/ (or is /app) reaches the Webapp: escaped, cased or doubled spellings stay on the page"
+for path in '/app%2fx.js' '/app%2Fx.js' '/_server%2f..%2fapp/x' '/APP/x' '/App/x' '//app/x' '/%61pp/x' '/%2fapp/x' '/app%2f'; do
   out="$(get app.example.com "$path")"
   [[ "$(body_line "$out")" == "PAGE "* ]] || fail "$path did not stay on the page: $out"
+done
+for path in '/favicon.ico?x' '/FAVICON.ico' '/%66avicon.ico' '/favicon.ico/x' '//favicon.ico'; do
+  out="$(get app.example.com "$path")"
+  if grep -qi 'WEBAPP\|addEventListener' <<<"$out"; then
+    fail "$path reached the Webapp: $out"
+  fi
 done
 
 echo "while the Webapp cannot answer, /app/* says Hermes Agent is starting and reloads; nothing else does"
@@ -182,23 +199,39 @@ starting() {
     ! grep -q 'WEBAPP' <<<"$1" &&
     ! grep -qi '^Set-Cookie:' <<<"$1"
 }
+# A browser's navigation (Sec-Fetch-Mode: navigate, or a GET that accepts HTML) gets the page.
 for path in /app/busy502 /app/busy503; do
-  out="$(get app.example.com "$path")"
-  starting "$out" || fail "$path did not give the starting page: $out"
+  for nav in 'Sec-Fetch-Mode: navigate' 'Accept: text/html,application/xhtml+xml'; do
+    out="$(get app.example.com "$path" "$nav")"
+    starting "$out" || fail "$path ($nav) did not give the starting page: $out"
+  done
+done
+# An API call of the Webapp's own pages gets its status and body as they are, still without the
+# page's cookies or a service worker scope.
+for path in /app/busy502 /app/busy503; do
+  out="$(get app.example.com "$path" 'Accept: application/json' 'Sec-Fetch-Mode: cors')"
+  if ! grep -q "^HTTP/1.1 ${path#/app/busy}" <<<"$out" || [ "$(body_line "$out")" != "WEBAPP ${path#/app}" ] ||
+    grep -qF 'Hermes Agent is starting' <<<"$out" || grep -qi '^Service-Worker-Allowed:\|^Set-Cookie: __Host-vps_' <<<"$out"; then
+    fail "an API call to $path did not pass as the Webapp's, without the page's cookies: $out"
+  fi
 done
 for path in /_server/busy502 /_server/busy503; do
-  out="$(get app.example.com "$path")"
+  out="$(get app.example.com "$path" 'Sec-Fetch-Mode: navigate')"
   if [ "$(body_line "$out")" != "PAGE $path" ] || grep -qF 'Hermes Agent is starting' <<<"$out"; then
     fail "the page's own $path did not pass as it is: $out"
   fi
 done
-[ "$(body_line "$(get extra.example.org /app/busy503)")" = "PAGE /app/busy503" ] ||
+[ "$(body_line "$(get extra.example.org /app/busy503 'Sec-Fetch-Mode: navigate')")" = "PAGE /app/busy503" ] ||
   fail "an extra domain's /app/busy503 did not pass as the page's"
 docker stop "$tag-webapp" >/dev/null
 for path in /app/ /app/chat; do
-  out="$(get app.example.com "$path")"
+  out="$(get app.example.com "$path" 'Sec-Fetch-Mode: navigate')"
   starting "$out" || fail "$path, with the Webapp down, did not give the starting page: $out"
 done
+out="$(get app.example.com /app/api/status 'Accept: application/json' 'Sec-Fetch-Mode: cors')"
+if ! grep -q '^HTTP/1.1 502' <<<"$out" || grep -qF 'Hermes Agent is starting' <<<"$out"; then
+  fail "an API call with the Webapp down did not get the proxy's 502 as it is: $out"
+fi
 docker start "$tag-webapp" >/dev/null
 until_body app.example.com /app/ "WEBAPP /"
 

@@ -1003,12 +1003,18 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(label "$cfg" caddy.@hermes_webapp_root.not route)" = "remote_ip 172.30.255.0/29" ]
   [ "$(label "$cfg" caddy.redir route)" = "@hermes_webapp_root /app/ 302" ]
   [ "$(label "$cfg" caddy.@hermes_webapp.host route)" = hermes-ab12cd.example.com ]
-  # And /favicon.ico, which the Webapp's sign-in page has the browser ask for at the root.
-  [ "$(label "$cfg" caddy.@hermes_webapp.path route)" = "/app/* /favicon.ico" ]
+  # Nothing at a root-level path: /favicon.ico, which the Webapp's sign-in page has the browser ask
+  # for at the root, is the proxy's own 204 (review round 9: a script the Webapp served there could
+  # take /_server/ over as a service worker).
+  [ "$(label "$cfg" caddy.@hermes_webapp.path route)" = "/app/*" ]
+  [ "$(label "$cfg" caddy.@hermes_favicon.host route)" = hermes-ab12cd.example.com ]
+  [ "$(label "$cfg" caddy.@hermes_favicon.path route)" = /favicon.ico ]
+  [ "$(label "$cfg" caddy.respond route)" = "@hermes_favicon 204" ]
+  [ "$(jq -r '[.services.route.labels | to_entries[] | select(.value | contains("/favicon.ico"))] | length' <<<"$cfg")" = 1 ]
   [ "$(label "$cfg" caddy.@hermes_webapp.not route)" = "remote_ip 172.30.255.0/29" ]
   # The path as the client sent it, before any unescaping or case folding: /app%2fx, /APP/x, //app/x
   # and /%61pp/x stay on the page.
-  [ "$(label "$cfg" caddy.@hermes_webapp.expression route)" = "{http.request.orig_uri}.matches('^/app/') || {http.request.orig_uri} == '/favicon.ico'" ]
+  [ "$(label "$cfg" caddy.@hermes_webapp.expression route)" = "{http.request.orig_uri}.matches('^/app/')" ]
   [ "$(label "$cfg" caddy.handle route)" = "@hermes_webapp" ]
   [ "$(label "$cfg" caddy.handle.uri route)" = "strip_prefix /app" ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy route)" = "172.30.255.2:9120" ]
@@ -1028,18 +1034,23 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   # (scripts/check-hermes-proxy.sh runs it in the real proxy).
   [ "$(label "$cfg" caddy.handle.reverse_proxy.@hermes_starting.status route)" = "502 503" ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy.handle_response route)" = "@hermes_starting" ]
+  # For a navigation only (review round 9): an API call gets the Webapp's status as it is.
+  nav="{http.request.header.Sec-Fetch-Mode} == 'navigate' || {http.request.method} == 'GET' && {http.request.header.Accept}.contains('text/html')"
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.handle_response.@hermes_navigation.expression route)" = "$nav" ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.handle_response.handle route)" = "@hermes_navigation" ]
+  [ "$(jq -r '.services.route.labels["caddy.handle.reverse_proxy.handle_response.copy_response"]' <<<"$cfg")" = "" ]
   [ "$(label "$cfg" caddy.handle_errors.@hermes_starting.host route)" = hermes-ab12cd.example.com ]
-  [ "$(label "$cfg" caddy.handle_errors.@hermes_starting.expression route)" = "{err.status_code} in [502, 503] && {http.request.orig_uri}.matches('^/app/')" ]
+  [ "$(label "$cfg" caddy.handle_errors.@hermes_starting.expression route)" = "{err.status_code} in [502, 503] && {http.request.orig_uri}.matches('^/app/') && ($nav)" ]
   [ "$(label "$cfg" caddy.handle_errors.handle route)" = "@hermes_starting" ]
-  for at in caddy.handle.reverse_proxy.handle_response caddy.handle_errors.handle; do
+  for at in caddy.handle.reverse_proxy.handle_response.handle caddy.handle_errors.handle; do
     [ "$(label "$cfg" "$at.header.Content-Type" route)" = '"text/html; charset=utf-8"' ]
     [ "$(label "$cfg" "$at.header.Cache-Control" route)" = no-store ]
     starting="$(label "$cfg" "$at.respond" route)"
     [[ "$starting" == '`<!DOCTYPE html>'*'<meta http-equiv="refresh" content="10">'*'<title>Hermes Agent is starting</title>'*'</html>` 503' ]]
     [[ "$starting" != *'<script'* && "$starting" != *'{'* ]]
   done
-  [ "$(label "$cfg" caddy.handle.reverse_proxy.handle_response.respond route)" = "$(label "$cfg" caddy.handle_errors.handle.respond route)" ]
-  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 30 ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.handle_response.handle.respond route)" = "$(label "$cfg" caddy.handle_errors.handle.respond route)" ]
+  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 36 ]
   # The page mounts its links directory once.
   [ "$(jq -r '[.services.page.volumes[] | select(.target == "/links")] | length' <<<"$cfg")" = 1 ]
 }
