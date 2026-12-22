@@ -253,7 +253,7 @@ class WebappRules(unittest.TestCase):
 
     def test_oidc_takes_an_https_issuer_a_client_id_and_an_optional_secret(self):
         ok = {"issuer": "https://auth.example.com/realms/home", "client_id": "hermes-webapp", "client_secret": "",
-              "restricted": ""}
+              "restricted": "yes"}
         req, err = rules.from_form("oidc", dict(ok))
         self.assertIsNone(err)
         self.assertEqual(req, dict(ok, section="oidc"))
@@ -265,26 +265,21 @@ class WebappRules(unittest.TestCase):
             self.assertEqual(rules.from_form("oidc", dict(ok, client_id=client_id))[1], rules.MESSAGES["client_id"], client_id)
         self.assertEqual(rules.from_form("oidc", dict(ok, client_secret="short"))[1], rules.MESSAGES["client_secret"])
 
-    def test_an_issuer_that_signs_in_anyone_needs_the_customer_to_say_the_client_is_restricted(self):
-        # Google's and Microsoft Entra's multi-tenant issuers sign in anyone with an account: everyone
-        # they sign in would get the Webapp, where the agent runs commands for them.
+    def test_every_issuer_needs_the_customer_to_say_the_client_is_restricted(self):
+        # Most public identity providers sign in anyone with an account, and no list of them is
+        # complete: everyone the client signs in gets the Webapp, where the agent runs commands for
+        # them. So no issuer is taken without the box, a provider of the customer's own included.
         ok = {"client_id": "123-abc.apps.googleusercontent.com", "client_secret": "", "restricted": ""}
-        for issuer in ("https://accounts.google.com", "https://ACCOUNTS.google.com/", "https://accounts.google.com.",
-                       "https://login.microsoftonline.com/common/v2.0", "https://login.microsoftonline.com/organizations/v2.0",
-                       "https://login.microsoftonline.com/consumers/v2.0", "https://login.microsoftonline.com/Common",
-                       "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"):
-            self.assertTrue(rules.open_issuer(issuer), issuer)
-            self.assertEqual(rules.from_form("oidc", dict(ok, issuer=issuer))[1], rules.MESSAGES["open_issuer"], issuer)
-            self.assertEqual(rules.check(dict(ok, section="oidc", issuer=issuer))[1], rules.MESSAGES["open_issuer"], issuer)
+        for issuer in ("https://accounts.google.com", "https://login.microsoftonline.com/common/v2.0",
+                       "https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0",
+                       "https://auth.example.com/application/o/hermes/", "https://dev-123.okta.com/oauth2/default",
+                       "https://gitlab.com", "https://token.actions.githubusercontent.com"):
+            self.assertEqual(rules.from_form("oidc", dict(ok, issuer=issuer))[1], rules.MESSAGES["restricted"], issuer)
+            self.assertEqual(rules.check(dict(ok, section="oidc", issuer=issuer))[1], rules.MESSAGES["restricted"], issuer)
             req, err = rules.from_form("oidc", dict(ok, issuer=issuer, restricted="yes"))
             self.assertIsNone(err, issuer)
             self.assertEqual(req["restricted"], "yes")
-        # A single-tenant Entra app, and a provider of the customer's own, need no box.
-        for issuer in ("https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0",
-                       "https://auth.example.com/application/o/hermes/", "https://dev-123.okta.com/oauth2/default",
-                       "https://accounts.google.com.evil.example", "https://login.microsoftonline.com.example/common"):
-            self.assertFalse(rules.open_issuer(issuer), issuer)
-            self.assertIsNone(rules.from_form("oidc", dict(ok, issuer=issuer))[1], issuer)
+        self.assertFalse(hasattr(rules, "open_issuer"))
         # The box says yes or nothing; a request without it is not the page's.
         self.assertEqual(rules.check(dict(ok, section="oidc", issuer="https://auth.example.com", restricted="no"))[1],
                          rules.MESSAGES["request"])
@@ -553,7 +548,7 @@ class Resolved(unittest.TestCase):
         self.assertTrue(any("profile work" in r and "GATEWAY_ALLOW_ALL_USERS" in r for r in reasons), reasons)
 
 
-PUBLIC = {"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_URL": "https://h1.example.net",
+PUBLIC = {"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_URL": "https://h1.example.net/app",
           "VPS_APPS_WEBAPP_ADDRESS": "172.30.255.2", "VPS_APPS_WEBAPP_PROXY": "172.30.255.3"}
 PRIVATE = dict(PUBLIC, VPS_APPS_WEBAPP="private")
 NOUS_REG = {"own_client": True, "client_id": "agent:abc123", "portal": "https://portal.nousresearch.com"}
@@ -585,7 +580,7 @@ class Webapp(unittest.TestCase):
                                       "HERMES_DASHBOARD_OIDC_CLIENT_ID": OIDC["client_id"]})):
             raw = f.raw()
             self.assertEqual(raw["webapp"], {"enabled": True, "host": "172.30.255.2", "port": 9120,
-                                             "public_url": "https://h1.example.net"})
+                                             "public_url": "https://h1.example.net/app"})
             # The proxy's own address only: never a network, never a wildcard.
             self.assertEqual(raw["dashboard"]["trusted_proxies"], ["172.30.255.3"])
             self.assertEqual(ctl.check(f, PUBLIC), [])
@@ -634,17 +629,22 @@ class Webapp(unittest.TestCase):
 
     def test_the_guard_takes_only_the_webapps_own_address_port_and_url(self):
         for key, value in (("host", "0.0.0.0"), ("host", "127.0.0.1"), ("host", "172.30.255.3"), ("port", 9119),
-                           ("port", 8642), ("public_url", "https://evil.example"), ("public_url", "http://h1.example.net"),
+                           ("port", 8642), ("public_url", "https://evil.example"), ("public_url", "http://h1.example.net/app"),
+                           ("public_url", "https://h1.example.net"), ("public_url", "https://h1.example.net/app/x"),
                            ("public_url", "")):
             f = webapp(PUBLIC, reg=NOUS_REG)
             f.raw_cfg["webapp"][key] = value
             self.assertTrue(ctl.check(f, PUBLIC), (key, value))
         f = webapp(PUBLIC, reg=NOUS_REG)
-        f.raw_cfg["webapp"]["public_url"] = "https://h1.example.net/"
+        f.raw_cfg["webapp"]["public_url"] = "https://h1.example.net/app/"
         self.assertEqual(ctl.check(f, PUBLIC), [])
 
     def test_public_settings_the_server_did_not_give_keep_the_webapp_off(self):
-        for environ in (dict(PUBLIC, VPS_APPS_WEBAPP_URL="http://h1.example.net"), dict(PUBLIC, VPS_APPS_WEBAPP_URL=""),
+        # The Webapp is served under /app only: the site's root, another path or plain http is no
+        # address the server gave.
+        for environ in (dict(PUBLIC, VPS_APPS_WEBAPP_URL="http://h1.example.net/app"), dict(PUBLIC, VPS_APPS_WEBAPP_URL=""),
+                        dict(PUBLIC, VPS_APPS_WEBAPP_URL="https://h1.example.net"),
+                        dict(PUBLIC, VPS_APPS_WEBAPP_URL="https://h1.example.net/apps"),
                         dict(PUBLIC, VPS_APPS_WEBAPP_ADDRESS="0.0.0.0"), dict(PUBLIC, VPS_APPS_WEBAPP_PROXY="172.30.255.0/29"),
                         dict(PUBLIC, VPS_APPS_WEBAPP="everyone")):
             f = webapp(environ, reg=NOUS_REG)
@@ -660,7 +660,7 @@ class Webapp(unittest.TestCase):
             self.assertEqual(raw["dashboard"]["trusted_proxies"], [])
             self.assertEqual(ctl.check(f, PRIVATE), [])
         self.assertIs(webapp(PRIVATE).raw()["webapp"]["enabled"], False)
-        for block, key, value in (("webapp", "public_url", "https://h1.example.net"),
+        for block, key, value in (("webapp", "public_url", "https://h1.example.net/app"),
                                   ("dashboard", "trusted_proxies", ["172.30.255.3"]), ("webapp", "host", "0.0.0.0")):
             f = webapp(PRIVATE, reg=NOUS_REG)
             f.raw_cfg[block][key] = value
@@ -868,7 +868,7 @@ class SignIn(unittest.TestCase):
 
     def oidc(self, **kw):
         return dict({"section": "oidc", "issuer": OIDC["issuer"], "client_id": OIDC["client_id"],
-                     "client_secret": OIDC_SECRET, "restricted": ""}, **kw)
+                     "client_secret": OIDC_SECRET, "restricted": "yes"}, **kw)
 
     def test_oidc_goes_into_config_and_its_secret_into_hermes_env(self):
         f = webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": "https://old.example", "HERMES_DASHBOARD_OIDC_CLIENT_ID": "old"})
@@ -925,11 +925,12 @@ class SignIn(unittest.TestCase):
         ctl.harden(f, PRIVATE)
         self.assertIs(f.raw()["webapp"]["enabled"], False)
 
-    def test_an_open_issuer_is_refused_by_the_agent_too_unless_restricted(self):
+    def test_any_issuer_is_refused_by_the_agent_too_unless_restricted(self):
         f = webapp(PUBLIC)
-        ok, msg = ctl.apply(f, self.oidc(issuer="https://accounts.google.com"), PUBLIC)
-        self.assertFalse(ok)
-        self.assertEqual(msg, rules.MESSAGES["open_issuer"])
+        for issuer in ("https://accounts.google.com", OIDC["issuer"]):
+            ok, msg = ctl.apply(f, self.oidc(issuer=issuer, restricted=""), PUBLIC)
+            self.assertFalse(ok)
+            self.assertEqual(msg, rules.MESSAGES["restricted"])
         self.assertNotIn("oauth", f.raw().get("dashboard", {}))
         ok, msg = ctl.apply(f, self.oidc(issuer="https://accounts.google.com", restricted="yes"), PUBLIC)
         self.assertTrue(ok, msg)
@@ -1071,7 +1072,7 @@ class Main(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ctl.main(["check"]), 0)
 
-    def start(self, fail=None, stderr=""):
+    def start(self, fail=None, stderr="", rc=78):
         """main(["start", ...]) with the steps, execv, sleep and signal faked; fail is the step that
         fails. Returns (exit code, steps run, execs, sleeps, the guard file's lines when each step
         ran and at exec, the SIGTERM handler, what went to stderr)."""
@@ -1092,7 +1093,7 @@ class Main(unittest.TestCase):
             seen.append(read())
             runs.append((argv[-1], kw.get("user"), kw.get("group"), kw.get("extra_groups")))
             failed = argv[-1] == fail
-            return R(1 if failed else 0, stderr if failed else "")
+            return R(rc if failed else 0, stderr if failed else "")
 
         old = (ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE, ctl.time.sleep, ctl.signal.signal)
         ctl.subprocess.run, ctl.hermes_ids, ctl.GUARD_FILE = run, lambda: (10000, 10000), guard
@@ -1110,11 +1111,33 @@ class Main(unittest.TestCase):
 
     def test_start_hardens_and_checks_as_hermes_then_runs_hermes_own_entrypoint(self):
         rc, runs, execs, sleeps, seen, _, _ = self.start()
-        self.assertEqual(runs, [("harden", 10000, 10000, []), ("check", 10000, 10000, [])])
+        # The AI provider a cut-off Nous Portal sign-in changed is put back first (model-restore).
+        self.assertEqual(runs, [("model-restore", 10000, 10000, []), ("harden", 10000, 10000, []),
+                                ("check", 10000, 10000, [])])
         self.assertEqual(execs, [(ctl.ENTRYPOINT, [ctl.ENTRYPOINT, "gateway", "run"])])
         self.assertEqual(sleeps, [])
         # The guard says it is checking while it checks, and passed before Hermes starts.
-        self.assertEqual(seen, [["checking"], ["checking"], ["passed"], ["passed"]])
+        self.assertEqual(seen, [["checking"], ["checking"], ["checking"], ["passed"], ["passed"]])
+
+    def test_a_model_restore_that_fails_never_stops_the_start(self):
+        rc, runs, execs, _, seen, _, _ = self.start(fail="model-restore", rc=1)
+        self.assertEqual([r[0] for r in runs], ["model-restore", "harden", "check"])
+        self.assertEqual(len(execs), 1)
+        self.assertEqual(seen[-1], ["passed"])
+
+    def test_a_check_that_could_not_run_still_stops_the_start_but_says_it_could_not_check(self):
+        # 70 (EX_SOFTWARE): Hermes's own code is not what the check knows. Still no start, but the
+        # reason begins with UNCHECKED, which rc hermes update does not hold against the release.
+        for code in (ctl.EX_SOFTWARE, 1):
+            rc, _, execs, sleeps, seen, _, _ = self.start(fail="check", rc=code,
+                                                         stderr=f"{ctl.REFUSING}a line a broken check printed\n")
+            self.assertEqual(rc, 78)
+            self.assertEqual(execs, [])
+            self.assertEqual(sleeps, [ctl.REFUSED_WAIT])
+            self.assertEqual(seen[-1][0], "refused")
+            self.assertEqual(len(seen[-1]), 2)
+            self.assertTrue(seen[-1][1].startswith(ctl.UNCHECKED), seen[-1])
+            self.assertIn(f"exit {code}", seen[-1][1])
 
     def test_start_refuses_to_run_hermes_when_the_check_fails_and_says_why_then_waits(self):
         why = (f"{ctl.REFUSING}strangers get an answer (unauthorized_dm_behavior is not ignore)\n"
@@ -1138,10 +1161,10 @@ class Main(unittest.TestCase):
         self.assertEqual(e.exception.code, 78)
 
     def test_a_failed_harden_is_a_refusal_too_and_the_check_does_not_run(self):
-        rc, runs, execs, sleeps, seen, _, _ = self.start(fail="harden", stderr="Traceback\n")
+        rc, runs, execs, sleeps, seen, _, _ = self.start(fail="harden", stderr="Traceback\n", rc=1)
         self.assertEqual(rc, 78)
-        self.assertEqual([r[0] for r in runs], ["harden"])
-        self.assertEqual(seen[-1], ["refused", "the lock-down settings could not be written into config.yaml"])
+        self.assertEqual([r[0] for r in runs], ["model-restore", "harden"])
+        self.assertEqual(seen[-1], ["refused", f"{ctl.UNCHECKED}: the lock-down settings could not be written into config.yaml"])
 
     def test_a_guard_file_that_cannot_be_written_never_stops_the_start(self):
         # A container made before the tmpfs existed (rc update recreates it a little later).
@@ -1161,6 +1184,106 @@ class Main(unittest.TestCase):
         finally:
             ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE = old
         self.assertEqual(execs, [ctl.ENTRYPOINT])
+
+    def test_check_exits_70_when_hermes_own_code_is_not_what_it_knows(self):
+        # A name the check imports from Hermes moved (ImportError) or went (AttributeError): not a
+        # verdict on the settings, so not 78 (app.sh, app_update_config: 78 alone rejects a release).
+        class Moved(Fake):
+            def resolved(self):
+                raise ImportError("cannot import name '_registry_entry' from 'gateway.authz_mixin'")
+
+        class Gone(Fake):
+            def merged(self):
+                raise AttributeError("module 'hermes_cli.config' has no attribute 'load_config'")
+
+        def no_backend():
+            raise ModuleNotFoundError("No module named 'hermes_cli'")
+
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+        old = ctl.GUARD_FILE
+        ctl.GUARD_FILE = guard
+        try:
+            for make in (lambda: Moved(), lambda: Gone(), no_backend):
+                ctl.backend = make
+                err = io.StringIO()
+                for cmd in ("check", "watch"):
+                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(ctl.main([cmd]), ctl.EX_SOFTWARE, (make, cmd))
+                self.assertIn(ctl.UNCHECKED, err.getvalue())
+                self.assertNotIn(ctl.REFUSING, err.getvalue())
+        finally:
+            ctl.GUARD_FILE = old
+        # Settings Hermes cannot load (a ValueError of its loader) are still a refusal.
+        f = hardened()
+        f.resolved_error = ValueError("config.yaml: bad")
+        ctl.backend = lambda: f
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ctl.main(["check"]), 78)
+
+    def test_a_profile_whose_check_could_not_run_makes_the_whole_check_unchecked(self):
+        import subprocess
+        import tempfile
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "profiles", "work"))
+
+        class R:
+            returncode, stderr = ctl.EX_SOFTWARE, "vps-apps: the settings could not be checked\n"
+
+        old = (ctl.HERMES_HOME, ctl.subprocess.run)
+        ctl.HERMES_HOME, ctl.subprocess.run = home, (lambda *a, **kw: R())
+        try:
+            with self.assertRaises(ctl.Unchecked):
+                ctl.Hermes.profile_reasons(object.__new__(ctl.Hermes))
+        finally:
+            ctl.HERMES_HOME, ctl.subprocess.run = old
+        self.assertIs(subprocess.run, ctl.subprocess.run)
+
+    def test_watch_asks_the_guard_then_checks_and_says_the_webapps_mode_in_one_process(self):
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        old = ctl.GUARD_FILE
+        ctl.GUARD_FILE = guard
+        try:
+            def run(state, f, environ=None):
+                if state is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(guard)
+                else:
+                    with open(guard, "w", encoding="utf-8") as fh:
+                        fh.write(state + "\n")
+                ctl.backend = lambda: f
+                out, err = io.StringIO(), io.StringIO()
+                old_env = dict(os.environ)
+                os.environ.update(environ or {})
+                try:
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = ctl.main(["watch"])
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                return rc, json.loads(out.getvalue()), err.getvalue()
+
+            # Still checking, or refused at its start: nothing is checked, nothing is said again.
+            for state in ("checking", "refused\nsome reason", None):
+                f = hardened(GATEWAY_ALLOW_ALL_USERS="true")
+                rc, out, err = run(state, f)
+                self.assertEqual(rc, 0, state)
+                self.assertEqual(out["reasons"], [])
+                self.assertEqual(out["guard"], (state or "").split("\n")[0])
+                self.assertEqual(err, "")
+            # Passed: the check's reasons (78), and the Webapp's mode and whether it is on.
+            rc, out, err = run("passed", hardened(GATEWAY_ALLOW_ALL_USERS="true"))
+            self.assertEqual(rc, 78)
+            self.assertTrue(any("GATEWAY_ALLOW_ALL_USERS" in r for r in out["reasons"]))
+            self.assertIn(ctl.REFUSING, err)
+            f = webapp(PUBLIC, reg=NOUS_REG)
+            rc, out, _ = run("passed", f, PUBLIC)
+            self.assertEqual((rc, out["reasons"], out["webapp"]), (0, [], {"mode": "public", "enabled": True}))
+        finally:
+            ctl.GUARD_FILE = old
 
     def test_the_reasons_kept_are_few_and_short(self):
         why = "".join(f"{ctl.REFUSING}{'x' * 900} {i}\n" for i in range(40))
@@ -1185,13 +1308,13 @@ class ModelSnapshot(unittest.TestCase):
 
         def restore_model_state(self, state):
             changed = []
-            if self.raw_cfg.get("model") != state["model"]:
+            if "model" in state and self.raw_cfg.get("model") != state["model"]:
                 if state["model"] is None:
                     self.raw_cfg.pop("model", None)
                 else:
                     self.raw_cfg["model"] = state["model"]
                 changed.append("the model settings")
-            if self.active != state["active_provider"]:
+            if "active_provider" in state and self.active != state["active_provider"]:
                 self.active = state["active_provider"]
                 changed.append("the active provider")
             return changed
@@ -1230,6 +1353,42 @@ class ModelSnapshot(unittest.TestCase):
         self.assertEqual(ctl.model_restore(f), ["the model settings", "the active provider"])
         self.assertNotIn("model", f.raw_cfg)
         self.assertIsNone(f.active)
+
+    def test_a_change_made_by_hand_during_the_sign_in_is_kept(self):
+        # rc hermes setup over SSH while the sign-in waited: the customer chose another provider. Only
+        # what still is Nous Portal's (what the sign-in set) is put back.
+        f = self.Store(raw={"model": {"provider": "openrouter", "default": "a/b"}})
+        f.active = "openrouter"
+        ctl.model_save(f)
+        f.raw_cfg["model"] = {"provider": "anthropic", "default": "claude-sonnet-4"}
+        f.active = "nous"
+        self.assertEqual(ctl.model_restore(f), ["the active provider"])
+        self.assertEqual(f.raw_cfg["model"], {"provider": "anthropic", "default": "claude-sonnet-4"})
+        self.assertEqual(f.active, "openrouter")
+        ctl.model_save(f)
+        f.raw_cfg["model"] = {"provider": "nous", "default": "Hermes-4-405B"}
+        f.active = "deepseek"
+        self.assertEqual(ctl.model_restore(f), ["the model settings"])
+        self.assertEqual(f.active, "deepseek")
+        self.assertFalse(os.path.exists(ctl.MODEL_SNAPSHOT))
+
+    def test_a_snapshot_left_by_a_cut_off_sign_in_is_kept_by_the_next_one(self):
+        # The root unit stopped during the wait (or the agent restarted): the snapshot holds the
+        # provider from before both sign-ins, and the next sign-in does not overwrite it with Nous's.
+        f = self.Store(raw={"model": {"provider": "openrouter", "default": "a/b"}})
+        f.active = "openrouter"
+        ctl.model_save(f)
+        f.raw_cfg["model"] = {"provider": "nous", "default": "Hermes-4-405B"}
+        f.active = "nous"
+        ctl.model_save(f)
+        self.assertEqual(ctl.model_restore(f), ["the model settings", "the active provider"])
+        self.assertEqual(f.raw_cfg["model"], {"provider": "openrouter", "default": "a/b"})
+        # A snapshot of another shape is no snapshot: the next save writes a good one.
+        with open(ctl.MODEL_SNAPSHOT, "w", encoding="utf-8") as fh:
+            fh.write('{"model": null}')
+        ctl.model_save(f)
+        self.assertEqual(ctl.read_snapshot(), {"model": {"provider": "openrouter", "default": "a/b"},
+                                               "active_provider": "openrouter"})
 
     def test_a_snapshot_of_another_shape_is_dropped_unused(self):
         f = self.Store(raw={"model": {"provider": "nous"}})

@@ -7,8 +7,9 @@
 # start as it is (Hermes Agent's start guard refusing its settings), and what the check printed says
 # why. Stop and start, not
 # restart: stop takes the services down in dependency order, the app before its database, so a
-# running execution is not cut off by its database going away first; restart stops them all at once. An app with an app_restart hook (Coolify, whose own
-# containers are outside its compose stack) restarts itself instead. Refused while the install still
+# running execution is not cut off by its database going away first; restart stops them all at once. An app with an app_restart hook restarts itself instead:
+# Coolify, whose own containers are outside its compose stack, and Hermes Agent, which takes its lock
+# around the stop and start and holds it while rc restart waits. Refused while the install still
 # runs, and before the app serves on its domain.
 # RC_RESTART_WAIT is the wait in seconds (default 300, digits only).
 rc_restart() {

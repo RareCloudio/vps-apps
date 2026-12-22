@@ -63,6 +63,13 @@ ENTRYPOINT = "/opt/hermes/docker/entrypoint-dispatch.sh"
 HERMES_HOME = os.environ.get("HERMES_HOME", "/opt/data")
 # The exit code when the settings are not safe: EX_CONFIG.
 EX_CONFIG = 78
+# The exit code when the settings could not be checked at all: EX_SOFTWARE. Hermes's own code is not
+# what this file knows (a name it imports moved or went), so a refusal would say nothing about the
+# customer's settings. The start guard still does not start Hermes, but its first reason then begins
+# with UNCHECKED, and rc update and rc hermes update go back to the image before without holding it
+# against the release: they try it again later (app.sh, app_update_config, hermes_restart_agent).
+EX_SOFTWARE = 70
+UNCHECKED = "the settings could not be checked"
 # The start guard's state, on a tmpfs of the container's own (compose.yml): "checking", "passed", or
 # "refused" and one reason a line.
 GUARD_FILE = "/opt/vps-apps-state/guard"
@@ -75,6 +82,9 @@ MAX_REASONS = 20
 REASON_LEN = 500
 # model-save's snapshot of the agent's AI provider, in its data volume, the user hermes's only.
 MODEL_SNAPSHOT = os.path.join(HERMES_HOME, ".vps-apps-model.json")
+# The AI provider a Nous Portal sign-in sets, in config.yaml's model block and as the auth store's
+# active provider (hermes_cli/auth.py, _update_config_for_provider, v1.0.8).
+NOUS_PROVIDER = "nous"
 # The gateway's own record of its state, platforms included (gateway/status.py, v1.0.8).
 GATEWAY_STATE = "gateway_state.json"
 # A time as Hermes writes it, to the second.
@@ -136,7 +146,7 @@ LOOPBACK = re.compile(r"127(?:\.[0-9]{1,3}){3}|localhost|::1|\[::1\]")
 # The Webapp (gateway/webapp_listener.py, v1.0.8): served by the gateway on webapp.host:webapp.port
 # from config.yaml. This server serves it one of three ways, which compose.yml gives the container
 # (app.sh, HERMES_WEBAPP):
-#   public   at https://<server> (VPS_APPS_WEBAPP_URL) through the server's proxy, which alone
+#   public   at https://<server>/app (VPS_APPS_WEBAPP_URL) through the server's proxy, which alone
 #            reaches it, on a network of their own (VPS_APPS_WEBAPP_ADDRESS, the proxy at
 #            VPS_APPS_WEBAPP_PROXY, the only trusted proxy). Signing in is through Nous Portal or the
 #            customer's own OIDC provider only: upstream says its password sign-in is not for the
@@ -148,7 +158,10 @@ WEBAPP_PORT = 9120
 WEBAPP_MODES = ("public", "private", "off")
 # A specific IPv4 address (not 0.0.0.0, not loopback: webapp_mode).
 IPV4 = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
-HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}")
+# The path the server's proxy serves the Webapp under (apps/hermes/compose.expose.yml): its public
+# address is https://<server>/app, which the Webapp's sign-in callback is registered under.
+WEBAPP_PATH = "/app"
+HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}" + WEBAPP_PATH)
 # The sign-in registration "hermes webapp register" writes (hermes_cli/webapp_access.py).
 REGISTRATION = os.path.join("webapp", "sign-in-registration.json")
 # Each way to sign in: the .env name and the config.yaml key upstream reads it from (the .env wins
@@ -265,6 +278,8 @@ class Hermes:
             env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
             r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "check"], env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            if r.returncode == EX_SOFTWARE:
+                raise Unchecked(f"the profile {name}")
             if r.returncode != 0:
                 lines = [line.split(REFUSING, 1)[1] for line in r.stderr.splitlines() if REFUSING in line]
                 out.append((name, lines or ["its settings could not be checked"]))
@@ -301,12 +316,12 @@ class Hermes:
 
     def restore_model_state(self, state):
         """config.yaml's model block and the auth store's active provider put back to state, through
-        Hermes's own writers, each only where it differs. Returns what changed."""
+        Hermes's own writers, each only when state names it and it differs. Returns what changed."""
         from hermes_cli import auth
 
         changed = []
         config = auth.read_raw_config()
-        if config.get("model") != state.get("model"):
+        if "model" in state and config.get("model") != state.get("model"):
             if state.get("model") is None:
                 config.pop("model", None)
             else:
@@ -315,7 +330,7 @@ class Hermes:
             changed.append("the model settings")
         with auth._auth_store_lock():
             store = auth._load_auth_store()
-            if store.get("active_provider") != state.get("active_provider"):
+            if "active_provider" in state and store.get("active_provider") != state.get("active_provider"):
                 if state.get("active_provider"):
                     store["active_provider"] = state["active_provider"]
                 else:
@@ -329,6 +344,15 @@ class Hermes:
         its stdin, never on a command line. Raises when the command fails."""
         subprocess.run([HERMES_BIN, "webapp", "password", "--username", username, "--password-stdin"],
                        input=password + "\n", text=True, capture_output=True, check=True)
+
+
+class Unchecked(Exception):
+    """The check could not run: Hermes's own code is not what this file knows (EX_SOFTWARE)."""
+
+
+# The errors that say Hermes's own code changed under this file (a module or a name it imports moved
+# or went), not that the customer's settings are wrong.
+CODE_CHANGED = (ImportError, AttributeError)
 
 
 def backend():
@@ -672,8 +696,22 @@ def webapp_reasons(merged, env, environ, found):
     return reasons
 
 
+def read_snapshot():
+    """MODEL_SNAPSHOT as model_save wrote it, None when there is none or it is of another shape."""
+    try:
+        with open(MODEL_SNAPSHOT, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) and set(state) == {"model", "active_provider"} else None
+
+
 def model_save(b):
-    """The agent's AI provider (Hermes.model_state) kept in MODEL_SNAPSHOT, 0600, written whole."""
+    """The agent's AI provider (Hermes.model_state) kept in MODEL_SNAPSHOT, 0600, written whole. A
+    snapshot already there is kept: a sign-in before this one was cut off before it put the provider
+    back (the root unit stopped, or the agent restarted), so it holds the provider from before both."""
+    if read_snapshot() is not None:
+        return
     state = b.model_state()
     tmp = MODEL_SNAPSHOT + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -683,17 +721,24 @@ def model_save(b):
 
 
 def model_restore(b):
-    """The AI provider model_save kept, put back where it changed since; the snapshot is dropped.
-    Returns what changed, [] when nothing did or there is no snapshot."""
+    """The AI provider model_save kept, put back where the Nous Portal sign-in set it (NOUS_PROVIDER)
+    since: config.yaml's model block only while its provider is still Nous Portal's, the auth store's
+    active provider only while it is still Nous Portal. A change made by hand meanwhile (rc hermes
+    setup over SSH, during the sign-in's wait) is kept. The snapshot is dropped. Returns what changed,
+    [] when nothing did or there is no snapshot. Run after every sign-in and at every start of the
+    agent (start), so a sign-in that was cut off is put back too."""
+    state = read_snapshot()
     try:
-        with open(MODEL_SNAPSHOT, encoding="utf-8") as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        return []
-    try:
-        if not isinstance(state, dict) or set(state) != {"model", "active_provider"}:
+        if state is None:
             return []
-        return b.restore_model_state(state)
+        now = b.model_state()
+        put = {}
+        model = now.get("model")
+        if isinstance(model, dict) and model.get("provider") == NOUS_PROVIDER and model != state["model"]:
+            put["model"] = state["model"]
+        if now.get("active_provider") == NOUS_PROVIDER and state["active_provider"] != NOUS_PROVIDER:
+            put["active_provider"] = state["active_provider"]
+        return b.restore_model_state(put) if put else []
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(MODEL_SNAPSHOT)
@@ -702,17 +747,22 @@ def model_restore(b):
 def check(b, environ):
     """The reasons the agent must not start, [] when there is none. environ is the container's
     environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
-    written are checked first, then as Hermes's own loader resolves them, then every profile."""
+    written are checked first, then as Hermes's own loader resolves them, then every profile. Raises
+    Unchecked when Hermes's own code is not what this file knows (CODE_CHANGED), here or in a profile."""
     env = merged_env(b, environ)
     try:
         reasons = raw_reasons(b.raw(), b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a file Hermes would run on defaults
+        if isinstance(e, CODE_CHANGED):
+            raise Unchecked(type(e).__name__) from e
         reasons = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
     reasons += env_reasons(env)
     try:
         reasons += resolved_reasons(b.resolved())
     except (Exception, SystemExit) as e:  # noqa: BLE001 - any failure to load is a refusal
+        if isinstance(e, CODE_CHANGED):
+            raise Unchecked(type(e).__name__) from e
         reasons.append(f"Hermes could not load its gateway settings, so they could not be checked ({type(e).__name__})")
     for name, found in b.profile_reasons():
         reasons += [f"in the profile {name}: {r}" for r in found]
@@ -720,6 +770,23 @@ def check(b, environ):
     for r in reasons:
         if r not in out:
             out.append(r)
+    return out
+
+
+def watch(b, environ):
+    """rc hermes watch's one question to the running agent (app.sh, hermes_watch), in one process:
+    the start guard's state (GUARD_FILE), and once it passed, the check's reasons and whether the
+    Webapp is public and on, which the site's route follows."""
+    try:
+        with open(GUARD_FILE, encoding="utf-8") as f:
+            state = f.readline().strip()
+    except OSError:
+        state = ""
+    out = {"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}
+    if state != "passed":
+        return out
+    out["reasons"] = check(b, environ)
+    out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": truthy(get(b.merged(), "webapp.enabled"))}
     return out
 
 
@@ -947,21 +1014,26 @@ def refused(_sig, _frame):
 
 
 def start(args):
-    """PID 1: harden and check as hermes, then exec Hermes's entrypoint with args."""
+    """PID 1: as hermes, the AI provider a cut-off Nous Portal sign-in changed put back (model-restore,
+    best effort), then harden and check; then exec Hermes's entrypoint with args. A check that refused
+    the settings (EX_CONFIG) leaves its reasons in GUARD_FILE; a harden or a check that could not run
+    leaves one that begins with UNCHECKED."""
     uid, gid = hermes_ids()
     env = dict(os.environ, HOME=HERMES_HOME, USER="hermes", LOGNAME="hermes")
     me = os.path.abspath(__file__)
     guard("checking")
-    for step in ("harden", "check"):
+    for step in ("model-restore", "harden", "check"):
         r = subprocess.run([sys.executable, "-I", me, step], user=uid, group=gid, extra_groups=[], env=env,
                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
         sys.stderr.write(r.stderr or "")
-        if r.returncode != 0:
+        if r.returncode != 0 and step != "model-restore":
             if step == "harden":
-                reasons = ["the lock-down settings could not be written into config.yaml"]
-            else:
+                reasons = [f"{UNCHECKED}: the lock-down settings could not be written into config.yaml"]
+            elif r.returncode == EX_CONFIG:
                 reasons = [line.split(REFUSING, 1)[1] for line in (r.stderr or "").splitlines() if REFUSING in line]
-            guard("refused", reasons or ["the settings could not be checked"])
+            else:
+                reasons = [f"{UNCHECKED}: the check could not run (exit {r.returncode}); rc logs hermes says why"]
+            guard("refused", reasons or [UNCHECKED])
             print(f"vps-apps: Hermes Agent does not start: the {step} step failed. Fix the settings above "
                   "(rc hermes setup, or the server page); it tries again in a few minutes, or run rc restart.",
                   file=sys.stderr, flush=True)
@@ -980,10 +1052,18 @@ def main(argv):
     if cmd == "harden":
         quiet(harden, backend(), dict(os.environ))
         return 0
-    if cmd == "check":
-        reasons = quiet(check, backend(), dict(os.environ))
+    if cmd in ("check", "watch"):
+        try:
+            out = quiet(watch if cmd == "watch" else check, backend(), dict(os.environ))
+        except (Unchecked, *CODE_CHANGED) as e:
+            print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what this check knows ({type(e).__name__}: {e})",
+                  file=sys.stderr)
+            return EX_SOFTWARE
+        reasons = out["reasons"] if cmd == "watch" else out
         for r in reasons:
             print(f"{REFUSING}{r}", file=sys.stderr)
+        if cmd == "watch":
+            print(json.dumps(out, sort_keys=True))
         return EX_CONFIG if reasons else 0
     if cmd == "apply":
         data = sys.stdin.read(rules.MAX_REQUEST + 1)
@@ -1010,7 +1090,7 @@ def main(argv):
         if changed:
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
-    print("usage: hermesctl.py start <args...> | harden | check | apply | describe | model-save | model-restore",
+    print("usage: hermesctl.py start <args...> | harden | check | watch | apply | describe | model-save | model-restore",
           file=sys.stderr)
     return 2
 

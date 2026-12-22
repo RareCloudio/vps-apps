@@ -5,7 +5,7 @@ rc_hermes_usage() {
   {
     echo "usage: rc hermes setup                Hermes Agent's own setup, for what the server page does not offer"
     echo "       rc hermes page                 a single-use link that opens the server page (10 minutes)"
-    echo "       rc hermes webapp public        the Webapp at https://<server>/, once a sign-in through Nous Portal or OIDC is set up"
+    echo "       rc hermes webapp public        the Webapp at https://<server>/app/, once a sign-in through Nous Portal or OIDC is set up"
     echo "       rc hermes webapp private       the Webapp through an SSH tunnel only"
     echo "       rc hermes webapp off           no Webapp"
     echo "       rc hermes webapp nous          sign in to the Webapp with Nous Portal (public mode)"
@@ -14,7 +14,7 @@ rc_hermes_usage() {
     echo "       rc hermes webapp sign-out      sign every browser out of the Webapp"
     echo "       rc hermes webapp status        the Webapp's mode and sign-in"
     echo "       rc hermes update               Hermes Agent's image to the newest v1 release (daily, by a timer)"
-    echo "       rc hermes watch                the start guard's check on the running agent (every five minutes, by a timer)"
+    echo "       rc hermes watch                the start guard's check on the running agent (every fifteen minutes, by a timer)"
   } >&2
   exit 2
 }
@@ -24,7 +24,9 @@ rc_hermes_usage() {
 # of its own from the agent's image, as the user hermes, with the agent's data. Afterwards the
 # lock-down settings are written again and checked (the setup may turn on what the start guard
 # refuses), the agent restarts, and the page shows the new settings (app.sh, hermes_setup). Only on a
-# Hermes Agent server, once it serves, and in a terminal: the setup asks questions.
+# Hermes Agent server, once it serves, and in a terminal: the setup asks questions. It holds the lock
+# from start to end (hermes_with_lock), so the page's changes wait and the watch skips its turn while
+# the customer answers.
 # rc_hermes webapp ...: the Webapp's mode and sign-in, as the server page sets them (app.sh), one
 # change at a time with the page's (hermes_with_lock). rc_hermes update: app.sh, hermes_update_image.
 # rc_hermes page: a single-use link to the server page (app.sh, hermes_page_link), the way in once the
@@ -59,7 +61,7 @@ rc_hermes() {
         echo "rc hermes setup: Hermes Agent's setup asks questions; run it in a terminal (ssh -t)" >&2
         exit 2
       fi
-      hermes_setup || exit 1
+      hermes_with_lock hermes_setup || exit 1
       ;;
     update) hermes_with_lock hermes_update_image || exit 1 ;;
     page)
@@ -81,9 +83,9 @@ rc_hermes_webapp() {
         exit 1
       fi
       # shellcheck disable=SC2016 # a jq program, not shell
-      jq -r --arg url "https://$VA_HOST" '.webapp | "mode: " + .mode + "\non: " + (if .enabled then "yes" else "no" end)
+      jq -r --arg url "https://$VA_HOST$VA_HERMES_WEBAPP_PATH" '.webapp | "mode: " + .mode + "\non: " + (if .enabled then "yes" else "no" end)
         + "\nsign-in: " + ((.signin // []) | if length == 0 then "none" else join(", ") end)
-        + (if .mode == "public" then "\naddress: " + $url + "/" else "" end)' <<<"$settings"
+        + (if .mode == "public" then "\naddress: " + $url + "/\nsign-in callback: " + $url + "/auth/callback" else "" end)' <<<"$settings"
       return 0
       ;;
     password)

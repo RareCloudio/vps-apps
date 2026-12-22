@@ -130,8 +130,13 @@ fake_host() {
 #                          With $F/describe.seq (one JSON a line), its next line at each call
 #                          (the last one again when none is left)
 #   hermesctl.py harden    logged in $F/order; check refuses (78), with a reason, when
-#   and check              $F/check_fail exists, and cannot run (1) when $F/check_broken exists;
-#                          harden fails when $F/harden_fail exists
+#   and check              $F/check_fail exists, cannot run (1) when $F/check_broken exists, and
+#                          cannot check (70: Hermes's code is not what it knows) when
+#                          $F/check_unchecked exists; harden fails when $F/harden_fail exists
+#   hermesctl.py watch     logged in $F/order: the guard's state ($F/watch_guard, or passed), then
+#                          as check does (check_fail: 78 with a reason, check_broken, check_unchecked),
+#                          the Webapp's mode and whether it is on from $F/describe.json
+#   ps ... service=hermes  (the docker CLI, by its compose labels) 0123abcd, unless $F/agent_down
 #   hermesctl.py           logged in $F/order; model-save fails when $F/model_save_fail exists,
 #   model-save and         model-restore says it restored something when $F/model_changed exists
 #   model-restore
@@ -197,11 +202,40 @@ stub_agent() {
           echo "OCI runtime exec failed" >&2
           return 1
         fi
+        if [ "${*: -1}" = check ] && [ -e "$F/check_unchecked" ]; then
+          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (ImportError: x)" >&2
+          return 70
+        fi
         if [ "${*: -1}" = check ] && [ -e "$F/check_fail" ]; then
           echo "vps-apps: refusing to start Hermes Agent: strangers get an answer (unauthorized_dm_behavior is not ignore)" >&2
           return 78
         fi
         [ "${*: -1}" != harden ] || [ ! -e "$F/harden_fail" ]
+        ;;
+      *"/hermesctl.py watch")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo watch >>"$F/order"
+        [ ! -e "$F/check_broken" ] || return 1
+        if [ -e "$F/check_unchecked" ]; then
+          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (ImportError: x)" >&2
+          return 70
+        fi
+        local wg
+        wg="$(cat "$F/watch_guard" 2>/dev/null || echo passed)"
+        if [ "$wg" != passed ]; then
+          jq -cn --arg g "$wg" '{guard: $g, reasons: [], webapp: {mode: "", enabled: false}}'
+          return 0
+        fi
+        if [ -e "$F/check_fail" ]; then
+          echo '{"guard":"passed","reasons":["strangers get an answer (unauthorized_dm_behavior is not ignore)"],"webapp":{"mode":"public","enabled":true}}'
+          return 78
+        fi
+        jq -c '{guard: "passed", reasons: [], webapp: {mode: (.webapp.mode // "off"), enabled: (.webapp.enabled // false)}}' \
+          "$F/describe.json" 2>/dev/null || echo '{"guard":"passed","reasons":[],"webapp":{"mode":"off","enabled":false}}'
+        ;;
+      "ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ -e "$F/agent_down" ] || echo 0123abcd
         ;;
       *" hermes-run backup -k 3")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -402,7 +436,7 @@ status_field() {
   grep -qxF 'HERMES_MEM_LIMIT=1455m' "$DATA/.env"
   # The Webapp: public by default, at the server's own name, which its route serves (VA_HOST).
   grep -qxF 'HERMES_WEBAPP=public' "$DATA/.env"
-  grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com' "$DATA/.env"
+  grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com/app' "$DATA/.env"
   grep -qxF 'VA_HOST=hermes-ab12cd.example.com' "$DATA/.env"
   refute_grep -q '^HERMES_ROOT_UPSTREAM=' "$DATA/.env"
   refute_grep -q '@[A-Z_]*@' "$DATA/.env"
@@ -525,7 +559,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   app_fill_env "$DATA/.env"
   grep -qxF 'HERMES_MEM_LIMIT=3423m' "$DATA/.env"
   grep -qxF 'HERMES_WEBAPP=public' "$DATA/.env"
-  grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com' "$DATA/.env"
+  grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com/app' "$DATA/.env"
   grep -qxF 'VA_HOST=hermes-ab12cd.example.com' "$DATA/.env"
   diff <(grep -v '^HERMES_MEM_LIMIT=\|^HERMES_WEBAPP\|^VA_HOST=' "$DATA/.env") "$F/old"
   # The page's root login stays open: the Webapp was never served here.
@@ -535,6 +569,19 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   printf 'MemTotal:        8000000 kB\n' >"$(p /proc)/meminfo"
   app_fill_env "$DATA/.env"
   cmp "$DATA/.env" "$F/second"
+}
+
+@test "app_fill_env moves a Webapp address at the site's root (before the Webapp moved under /app) to /app, and no other" {
+  prepared
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP_URL https://hermes-ab12cd.example.com
+  app_fill_env "$DATA/.env"
+  [ "$(grep -c '^HERMES_WEBAPP_URL=' "$DATA/.env")" = 1 ]
+  grep -qxF 'HERMES_WEBAPP_URL=https://hermes-ab12cd.example.com/app' "$DATA/.env"
+  [ "$(stat -c %a "$DATA/.env")" = 600 ]
+  # Another address is not this file's to move.
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP_URL https://elsewhere.example.com
+  app_fill_env "$DATA/.env"
+  grep -qxF 'HERMES_WEBAPP_URL=https://elsewhere.example.com' "$DATA/.env"
 }
 
 @test "app_fill_env closes the page's root login on a server whose site's root already went to the Webapp (the release before the route's container)" {
@@ -637,7 +684,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'enable --now vps-apps-hermes-update.timer' "$STUB_TMP/systemctl.log"
 }
 
-@test "a timer runs the watch every five minutes (rc hermes watch), as root, from five minutes after boot" {
+@test "a timer runs the watch every fifteen minutes (rc hermes watch), as root, from five minutes after boot" {
   prepared
   svc="$(p /etc/systemd/system/vps-apps-hermes-watch.service)"
   timer="$(p /etc/systemd/system/vps-apps-hermes-watch.timer)"
@@ -645,7 +692,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'ExecStart=/opt/vps-apps/current/bin/rc hermes watch' "$svc"
   refute_grep -q '^User=' "$svc"
   grep -qxF 'OnBootSec=5min' "$timer"
-  grep -qxF 'OnUnitActiveSec=5min' "$timer"
+  grep -qxF 'OnUnitActiveSec=15min' "$timer"
   grep -qxF 'WantedBy=timers.target' "$timer"
   grep -qxF 'enable --now vps-apps-hermes-watch.timer' "$STUB_TMP/systemctl.log"
 }
@@ -695,7 +742,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
     # The Webapp's network is app.sh's (hermes_web_network), never compose's.
     [ "$(jq -r '.networks.webapp | "\(.external) \(.name)"' <<<"$cfg")" = "true vps-apps-hermes-web" ]
     [ "$(jq -r '.services.hermes.environment | "\(.VPS_APPS_WEBAPP) \(.VPS_APPS_WEBAPP_URL) \(.VPS_APPS_WEBAPP_ADDRESS) \(.VPS_APPS_WEBAPP_PROXY)"' <<<"$cfg")" = \
-      "public https://hermes-ab12cd.example.com 172.30.255.2 172.30.255.3" ]
+      "public https://hermes-ab12cd.example.com/app 172.30.255.2 172.30.255.3" ]
     [ "$(jq -r '.services.hermes.pids_limit' <<<"$cfg")" = 1024 ]
     [ "$(jq -r '.services.hermes.shm_size' <<<"$cfg")" = "$((1024 * 1024 * 1024))" ]
     [ "$(jq -r '.services.hermes.mem_limit' <<<"$cfg")" = "$((1455 * 1024 * 1024))" ]
@@ -794,7 +841,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   refute_grep -qi 'basic_auth\|8642\|9119' "$APP_DIR"/compose*.yml "$APP_DIR/env.tmpl"
 }
 
-@test "the Webapp's route is a container of labels alone: the server's own name to 172.30.255.2:9120, outside /_server*, without the page's cookies" {
+@test "the Webapp's route is a container of labels alone: /app/* on the server's own name to 172.30.255.2:9120 without /app, / and /app to /app/, without the page's cookies" {
   need_real_docker
   mkdir -p "$(p /etc/vps-apps)"
   printf 'agent.example.org\n' >"$(p /etc/vps-apps/domains)"
@@ -813,20 +860,33 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(jq -r .services.route.image <<<"$cfg")" = "$(jq -r .services.page.image <<<"$cfg")" ]
   # The same sites as the page, so the proxy merges them into one site block.
   [ "$(label "$cfg" caddy route)" = "$(label "$cfg" caddy)" ]
-  # The Webapp on the server's own name alone (its public_url); an extra domain keeps the page.
+  # On the server's own name alone (the Webapp's public_url is https://<server>/app); an extra domain
+  # keeps the page. Under /app only, so no script the Webapp serves can claim a service worker scope
+  # that covers /_server/; never from inside the Webapp's network.
+  [ "$(label "$cfg" caddy.@hermes_webapp_root.host route)" = hermes-ab12cd.example.com ]
+  [ "$(label "$cfg" caddy.@hermes_webapp_root.path route)" = "/ /app" ]
+  [ "$(label "$cfg" caddy.@hermes_webapp_root.not route)" = "remote_ip 172.30.255.0/29" ]
+  [ "$(label "$cfg" caddy.redir route)" = "@hermes_webapp_root /app/ 302" ]
   [ "$(label "$cfg" caddy.@hermes_webapp.host route)" = hermes-ab12cd.example.com ]
-  [ "$(label "$cfg" caddy.@hermes_webapp.not route)" = "path /_server*" ]
-  [ "$(label "$cfg" caddy.reverse_proxy route)" = "@hermes_webapp 172.30.255.2:9120" ]
-  # The page's cookies never reach it, nor the headers that name another address or path; it cannot
-  # set the page's cookies or widen a service worker's scope. No empty "" token: the proxy drops it.
-  [ "$(label "$cfg" caddy.reverse_proxy.header_up_0 route)" = 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$1"' ]
-  [ "$(label "$cfg" caddy.reverse_proxy.header_up_1 route)" = -X-Forwarded-Prefix ]
-  [ "$(label "$cfg" caddy.reverse_proxy.header_up_2 route)" = -Forwarded ]
-  [ "$(label "$cfg" caddy.reverse_proxy.header_up_3 route)" = -X-Real-IP ]
-  [ "$(label "$cfg" caddy.reverse_proxy.header_down_0 route)" = -Service-Worker-Allowed ]
-  [ "$(label "$cfg" caddy.reverse_proxy.header_down_1 route)" = 'Set-Cookie "^__Host-vps_.*$()" "$1"' ]
+  [ "$(label "$cfg" caddy.@hermes_webapp.path route)" = "/app/*" ]
+  [ "$(label "$cfg" caddy.@hermes_webapp.not route)" = "remote_ip 172.30.255.0/29" ]
+  [ "$(label "$cfg" caddy.handle route)" = "@hermes_webapp" ]
+  [ "$(label "$cfg" caddy.handle.uri route)" = "strip_prefix /app" ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy route)" = "172.30.255.2:9120" ]
+  # The page's cookies never reach it, nor the headers that name another address; the prefix is the
+  # proxy's, whatever the client sent. It cannot set the page's cookies, widen a service worker's
+  # scope or join the page's browsing context group. No empty "" token: the proxy drops it.
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_up_0 route)" = 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$1"' ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_up_1 route)" = "X-Forwarded-Prefix /app" ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_up_2 route)" = -Forwarded ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_up_3 route)" = -X-Real-IP ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_down_0 route)" = -Service-Worker-Allowed ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_down_1 route)" = 'Set-Cookie "^__Host-vps_.*$()" "$1"' ]
+  [ "$(label "$cfg" caddy.handle.reverse_proxy.header_down_2 route)" = -Cross-Origin-Opener-Policy ]
   [ "$(jq -r '[.services.route.labels[] | select(test("\"\"$"))] | length' <<<"$cfg")" = 0 ]
-  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 10 ]
+  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 18 ]
+  # The page mounts its links directory once.
+  [ "$(jq -r '[.services.page.volumes[] | select(.target == "/links")] | length' <<<"$cfg")" = 1 ]
 }
 
 # --- The login and exposure ----------------------------------------------------------------------
@@ -1378,7 +1438,7 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
 }
 
 @test "a new release that fails its check gets the image it replaced back, is remembered only when the check refused it, and lets rc update go on" {
-  for fail in check_fail describe_fail harden_fail; do
+  for fail in check_fail check_unchecked check_broken describe_fail harden_fail; do
     rm -rf "$DATA" "${F:?}"/*
     prepared
     cp "$DATA/.env" "$F/before"
@@ -1400,7 +1460,8 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
       # update does not try it again.
       [ "${lines[-1]}" = "rc update: Hermes Agent's new release nousresearch/hermes-agent:v1.0.9 does not pass its check with this server's settings, so it stays on nousresearch/hermes-agent:v1.0.8; rc update tries it again only once a newer release is out. What the check said is in $(p /var/log/vps-apps-install.log)" ]
       [ "$(cat "$DATA/rejected-release")" = "$new
-HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9" ]
+HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9
+HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum | cut -d' ' -f1)" ]
       [ "$(stat -c %a "$DATA/rejected-release")" = 600 ]
     else
       # Anything else may be the server's, not the release's: tried again at the next update.
@@ -1439,6 +1500,31 @@ HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9" ]
   updated v1.0.8 v1.0.9 v1.0.10
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.10' "$DATA/.env"
   app_update_config
+  [ ! -e "$DATA/rejected-release" ]
+}
+
+@test "a release refused by an older check is tried again once the check's code changed (a newer vps-apps)" {
+  prepared
+  updated v1.0.8 v1.0.9
+  : >"$F/check_fail"
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  rm -f "$F/check_fail"
+  # The record names the check that refused it; another check's record is dropped, and the release
+  # is tried (backed up first, then checked again).
+  hermes_env_set "$DATA/rejected-release" HERMES_CHECK_CODE 0000000000000000000000000000000000000000000000000000000000000000
+  rm -f "$F/order"
+  hub_tags v1.0.8 v1.0.9
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "rc update: Hermes Agent moves to nousresearch/hermes-agent:v1.0.9"* ]]
+  [ ! -e "$DATA/rejected-release" ]
+  grep -qx backup "$F/order"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$F/out"
+  # A record of no check at all (an older release of this code) is another check's too.
+  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=x\n' "$(hermes_env_get "$F/out" HERMES_IMAGE)" >"$DATA/rejected-release"
+  run app_update_env "$DATA/.env" "$F/out2"
+  [ "$status" -eq 0 ]
   [ ! -e "$DATA/rejected-release" ]
 }
 
@@ -1567,6 +1653,26 @@ HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9" ]
   [[ "$output" == *"asks questions; run it in a terminal"* ]]
   run "$ROOT_DIR/bin/rc"
   [[ "$output" == *"rc hermes setup"* ]]
+}
+
+@test "rc hermes webapp status: in public mode, the Webapp's address under /app/ and the callback its sign-in returns to" {
+  prepared
+  # shellcheck source=../bin/rc.d/hermes.sh
+  . "$ROOT_DIR/bin/rc.d/hermes.sh"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  run rc_hermes_webapp status
+  [ "$status" -eq 0 ]
+  [ "$output" = "mode: public
+on: yes
+sign-in: nous
+address: https://hermes-ab12cd.example.com/app/
+sign-in callback: https://hermes-ab12cd.example.com/app/auth/callback" ]
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"private","enabled":true,"signin":["password"]}}' >"$F/describe.json"
+  run rc_hermes_webapp status
+  [ "$status" -eq 0 ]
+  [ "$output" = "mode: private
+on: yes
+sign-in: password" ]
 }
 
 # --- The Webapp: its network, the proxy, the site's root, the mode, the sign-in ---------------------
@@ -1794,6 +1900,7 @@ stub_nous() {
     case "$*" in
       *" /opt/hermes/bin/hermes auth add nous --type oauth --no-browser")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ ! -e /dev/fd/8 ] || : >"$F/nous_fd8"
         cat "$F/nous_out" 2>/dev/null
         while [ -e "$F/nous_hang" ]; do sleep 0.2; done 3>&-
         ;;
@@ -1803,7 +1910,7 @@ stub_nous() {
           cat "$F/register_fail"
           return 1
         fi
-        echo "Registered https://hermes-ab12cd.example.com/auth/callback"
+        echo "Registered https://hermes-ab12cd.example.com/app/auth/callback"
         ;;
       *) agent_docker "$@" ;;
     esac
@@ -1814,14 +1921,16 @@ nous_link() {
   printf '\nTo continue:\n  1. Open: %s\n  2. If prompted, enter code: %s\n' "$1" "$2" >"$F/nous_out"
 }
 
-@test "Nous Portal: the device link and code reach the page, then the Webapp's sign-in is registered at https://<server>/auth/callback" {
+@test "Nous Portal: the device link and code reach the page, then the Webapp's sign-in is registered at https://<server>/app/auth/callback" {
   stub_nous
   app_prepare
   nous_link "https://portal.nousresearch.com/device?user_code=ABCD-EFGH" ABCD-EFGH
   : >"$STUB_TMP/docker.log"
   hermes_with_lock hermes_nous_signin
-  [ "$HERMES_MESSAGE" = "Sign-in through Nous Portal is set up: open https://hermes-ab12cd.example.com/ and sign in." ]
-  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data -e PYTHONUNBUFFERED=1 hermes /opt/hermes/bin/hermes webapp register --public-url https://hermes-ab12cd.example.com" "$STUB_TMP/docker.log"
+  [ "$HERMES_MESSAGE" = "Sign-in through Nous Portal is set up: open https://hermes-ab12cd.example.com/app/ and sign in." ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data -e PYTHONUNBUFFERED=1 hermes /opt/hermes/bin/hermes webapp register --public-url https://hermes-ab12cd.example.com/app" "$STUB_TMP/docker.log"
+  # The sign-in ran without the lock's descriptor: it outlives the lock while it waits.
+  [ ! -e "$F/nous_fd8" ]
   register="$(grep -n 'webapp register' "$STUB_TMP/docker.log" | cut -d: -f1)"
   restart="$(grep -n ' restart hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   [ "$register" -lt "$restart" ]
@@ -1956,6 +2065,28 @@ nous_link() {
   refute_grep -q ' pull hermes' "$STUB_TMP/docker.log"
 }
 
+@test "rc hermes update: a release whose start guard could not check the settings (its code moved) is rolled back, not held against it, and tried again" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
+  printf 'checking\nrefused\npassed\n' >"$F/guard"
+  printf "the settings could not be checked: the check could not run (exit 70); rc logs hermes says why\n" >"$F/guard_reasons"
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "${lines[-1]}" = "rc hermes update: nousresearch/hermes-agent:v1.0.9 could not check this server's settings, so Hermes Agent is back on nousresearch/hermes-agent:v1.0.8; the next run tries it again" ]
+  grep -qxF "$old" "$DATA/.env"
+  [ "$(grep -cx recreate "$F/order")" = 2 ]
+  [ ! -e "$(hermes_rejected_record)" ]
+  grep -qF 'hermes: the daily update: the start guard of nousresearch/hermes-agent:v1.0.9 could not check this server'"'"'s settings (guard: the settings could not be checked: the check could not run (exit 70)' "$(p /var/log/vps-apps-install.log)"
+  # The next day it is tried again.
+  rm -f "$F/guard" "$F/guarded" "$F/order"
+  : >"$STUB_TMP/docker.log"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  grep -q ' pull hermes' "$STUB_TMP/docker.log"
+}
+
 @test "rc hermes update: a release that Docker could not start, or that stopped, is rolled back and tried again the next day" {
   prepared
   hub_tags v1.0.8 v1.0.9
@@ -2031,8 +2162,13 @@ nous_link() {
         jq -e .nous "$DATA/status/status.json" >/dev/null 2>&1 && break
         sleep 0.1
       done
-      # Another change can take the lock while the customer signs in.
-      { flock -n 9 && : >"$F/free"; } 9>"$RUN/work/.lock"
+      # Another change can take the lock while the customer signs in (the status is written just
+      # before the wait lets the lock go, so asked a few times).
+      for _ in $(seq 1 50); do
+        { flock -n 9 && : >"$F/free"; } 9>"$RUN/work/.lock"
+        [ ! -e "$F/free" ] || break
+        sleep 0.1
+      done
       if [ "$how" = cancel ]; then : >"$RUN/work/nous-cancel"; else queue_request '{"section":"nous_cancel"}'; fi
     ) &
     helper=$!
@@ -2110,15 +2246,48 @@ nous_link() {
   [ "$(find "$RUN/links" -type f | wc -l)" = 3 ]
 }
 
-@test "the watch: settings the agent must not run with take the Webapp off the internet at once and restart the agent; otherwise the route is synced" {
+@test "rc hermes page: a symlink or a directory the page user plants under the link's name is never written through" {
+  prepared
+  planted_token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+  planted_name="$(printf '%s' "$planted_token" | sha256sum | cut -d' ' -f1)"
+  printf 'secret\n' >"$F/target"
+  # (Not named token or name: hermes_page_link has locals of those names.)
+  # Planted after the old links were cleared and before the link is written (the page user's race).
+  hermes_new_token() {
+    ln -s "$F/target" "$RUN/links/$planted_name"
+    printf '%s\n' "$planted_token"
+  }
+  run hermes_page_link
+  [ "$status" -eq 0 ]
+  [ "$(cat "$F/target")" = secret ]
+  [ ! -L "$RUN/links/$planted_name" ] && [ -f "$RUN/links/$planted_name" ]
+  [ "$(stat -c %a "$RUN/links/$planted_name")" = 644 ]
+  [ -z "$(find "$RUN/work" -name 'link.*')" ]
+  # A directory: no link, nothing left behind, the directory as it was.
+  rm -f "$RUN/links/$planted_name"
+  hermes_new_token() {
+    mkdir "$RUN/links/$planted_name"
+    : >"$RUN/links/$planted_name/kept"
+    printf '%s\n' "$planted_token"
+  }
+  run hermes_page_link
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rc hermes page: could not make a link"* ]]
+  [[ "$output" != *"t=$planted_token"* ]]
+  [ -d "$RUN/links/$planted_name" ] && [ "$(ls -A "$RUN/links/$planted_name")" = kept ]
+  [ -z "$(find "$RUN/work" -name 'link.*')" ]
+}
+
+@test "the watch: settings the agent must not run with take the Webapp off the internet at once and restart the agent; what happened next is what it reports" {
   prepared
   : >"$DATA/exposed"
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
   echo 172.30.255.3 >"$F/proxy_ip"
   : >"$F/route_up"
-  # Refused (78): the route removed and the proxy off the Webapp's network before the restart.
+  # The check refuses (78), and after the restart the start guard refuses too.
   : >"$F/check_fail"
   printf 'checking\nrefused\n' >"$F/guard"
+  printf 'strangers get an answer (unauthorized_dm_behavior is not ignore)\n' >"$F/guard_reasons"
   : >"$STUB_TMP/docker.log"
   rm -f "$F/order"
   run hermes_watch
@@ -2128,29 +2297,95 @@ nous_link() {
   disconnect="$(grep -n '^network disconnect' "$STUB_TMP/docker.log" | head -n 1 | cut -d: -f1)"
   restart="$(grep -n ' restart hermes$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   [ "$route" -lt "$restart" ] && [ "$disconnect" -lt "$restart" ]
-  grep -qF 'hermes: the watch found settings Hermes Agent must not run with: vps-apps: refusing to start Hermes Agent: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the Webapp is off the internet, and after its restart the start guard refuses them: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
-  # A check that cannot run changes nothing.
-  rm -f "$F/check_fail" "$F/guard" "$F/guarded"
-  : >"$F/check_broken"
-  : >"$F/route_up"
+  [ "$(status_field message)" = "Settings changed while the agent ran that it must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason." ]
+  # The check refuses, and the restart's lock-down puts the settings right: the guard passes, the
+  # agent runs, the route is back at once, and that is what the log and the page say.
+  rm -f "$F/guarded"
+  printf 'checking\npassed\n' >"$F/guard"
   echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
   : >"$STUB_TMP/docker.log"
   run hermes_watch
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 0 ]
+  grep -q ' restart hermes$' "$STUB_TMP/docker.log"
   [ -e "$F/route_up" ]
-  refute_grep -q 'restart hermes\|rm -f 9a8b7c6d\|network disconnect' "$STUB_TMP/docker.log"
-  grep -qF 'hermes: the watch could not run the start guard'"'"'s check (exit 1); nothing changed' "$(p /var/log/vps-apps-install.log)"
-  # It passes: the route where it belongs (here, back after a reboot that lost it).
-  rm -f "$F/check_broken" "$F/route_up"
+  grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the agent restarted, its lock-down put them right, and it runs again' "$(p /var/log/vps-apps-install.log)"
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "Settings changed while the agent ran that it must not run with; it restarted, its lock-down put them right, and it runs again." ]
+}
+
+@test "the watch: a start guard that already refused, or is still checking, is left to the agent: no restart, nothing said again" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  hermes_write_status failed "refused at its start"
+  before="$(cat "$DATA/status/status.json")"
+  echo refused >"$F/watch_guard"
+  : >"$F/check_fail"
+  : >"$STUB_TMP/docker.log"
+  rm -f "$F/order"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
+  [ ! -e "$F/route_up" ]
+  [ "$(cat "$DATA/status/status.json")" = "$before" ]
+  [ "$(cat "$F/order")" = watch ]
+  # Still checking: nothing beyond asking for the agent and the one exec.
+  echo checking >"$F/watch_guard"
+  : >"$F/route_up"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$STUB_TMP/docker.log")" = 2 ]
+  [ -e "$F/route_up" ]
+}
+
+@test "the watch: one docker exec and one Python process while all is well; the route follows the Webapp; a check that cannot run changes nothing" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  : >"$STUB_TMP/docker.log"
+  rm -f "$F/order"
+  hermes_watch
+  [ "$(cat "$F/order")" = watch ]
+  [ "$(grep -c '^exec ' "$STUB_TMP/docker.log")" = 1 ]
+  grep -qxF 'exec --user 10000:10000 -e HOME=/opt/data 0123abcd /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py watch' "$STUB_TMP/docker.log"
+  refute_grep -q '^compose ' "$STUB_TMP/docker.log"
+  [ -e "$F/route_up" ]
+  # Back after a reboot that lost the route.
+  rm -f "$F/route_up"
   hermes_watch
   [ -e "$F/route_up" ]
+  # The Webapp turned off: the route goes, the page keeps the root.
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"off","enabled":false}}' >"$F/describe.json"
+  hermes_watch
+  [ ! -e "$F/route_up" ]
+  # A check that cannot run (1), or cannot check (70: the agent's code is not what it knows).
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  : >"$F/route_up"
+  for fail in check_broken check_unchecked; do
+    : >"$F/$fail"
+    case "$fail" in check_broken) code=1 ;; *) code=70 ;; esac
+    : >"$STUB_TMP/docker.log"
+    run hermes_watch
+    [ "$status" -ne 0 ]
+    [ -e "$F/route_up" ]
+    refute_grep -q 'restart hermes\|rm -f 9a8b7c6d\|network disconnect' "$STUB_TMP/docker.log"
+    grep -qF "hermes: the watch could not run the start guard's check (exit $code); nothing changed" "$(p /var/log/vps-apps-install.log)"
+    rm -f "$F/$fail"
+  done
   # The agent down: no check, the route follows (the page keeps the root).
   : >"$F/agent_down"
   : >"$STUB_TMP/docker.log"
   hermes_watch
   [ ! -e "$F/route_up" ]
-  refute_grep -q 'hermesctl.py check' "$STUB_TMP/docker.log"
+  refute_grep -q 'hermesctl.py' "$STUB_TMP/docker.log"
 }
 
 @test "one change at a time: rc update holds the lock until it ends, the page's changes wait or give up, and the watch skips a turn" {
@@ -2167,7 +2402,7 @@ nous_link() {
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock true' _ "$ROOT_DIR"
   [ "$status" -ne 0 ]
   [[ "$output" == *"another change is being applied"* ]]
-  # The watch does not wait: it runs again in five minutes.
+  # The watch does not wait: it runs again in fifteen minutes.
   : >"$F/watched"
   hermes_with_lock_now rm -f "$F/watched"
   [ -e "$F/watched" ]
@@ -2175,10 +2410,50 @@ nous_link() {
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; app_update_lock' _ "$ROOT_DIR"
   [ "$status" -ne 0 ]
   [[ "$output" == *"rc update: another change of Hermes Agent is being applied"* ]]
+  # rc restart and rc domain add give up the same way, and change nothing.
+  cp -p "$DATA/.env" "$F/env.before"
+  : >"$STUB_TMP/docker.log"
+  run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; app_restart' _ "$ROOT_DIR"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rc restart: another change of Hermes Agent is being applied"* ]]
+  run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; app_domain_added extra.example.org' _ "$ROOT_DIR"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"rc domain add: another change of Hermes Agent is being applied"* ]]
+  refute_grep -q '^compose ' "$STUB_TMP/docker.log"
+  cmp "$DATA/.env" "$F/env.before"
   : >"$F/release"
   wait "$holder"
   hermes_with_lock_now rm -f "$F/watched"
   [ ! -e "$F/watched" ]
+}
+
+@test "rc restart and rc domain add hold the lock until they end (the watch skips its turn); rc hermes setup takes it" {
+  prepared
+  for hook in app_restart "app_domain_added extra.example.org"; do
+    rm -f "$F/held" "$F/release"
+    (
+      $hook >/dev/null 2>&1
+      : >"$F/held"
+      while [ ! -e "$F/release" ]; do sleep 0.1; done
+    ) &
+    holder=$!
+    for _ in $(seq 1 50); do [ -e "$F/held" ] && break; sleep 0.1; done
+    [ -e "$F/held" ]
+    : >"$F/watched"
+    hermes_with_lock_now rm -f "$F/watched"
+    [ -e "$F/watched" ]
+    : >"$F/release"
+    wait "$holder"
+    hermes_with_lock_now rm -f "$F/watched"
+    [ ! -e "$F/watched" ]
+  done
+  # rc restart stops the stack and starts it again, as rc restart does for any app.
+  : >"$STUB_TMP/docker.log"
+  (app_restart)
+  stop="$(grep -n ' stop$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  start="$(grep -n ' start$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  [ -n "$stop" ] && [ -n "$start" ] && [ "$stop" -lt "$start" ]
+  grep -qxF '      hermes_with_lock hermes_setup || exit 1' "$ROOT_DIR/bin/rc.d/hermes.sh"
 }
 
 @test "rc update writes only the image lines: a mode the page changed while it resolved the images is kept" {
