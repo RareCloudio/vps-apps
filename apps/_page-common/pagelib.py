@@ -19,7 +19,9 @@ answers whether this is the server's root password, and keeps the limit on wrong
     check gave for the hash that opened it, and at most every SESSION_RECHECK seconds a request asks
     the check whether it still holds (auth.py, the session op). Anything but "valid" ends the
     session, so a restart of the password check ends every session at its next check, and so does
-    a check that does not answer.
+    a check that does not answer. A session a page opens without the password has no fingerprint
+    (the Hermes Agent page's single-use link from rc hermes page, apps/hermes/page.py): root's
+    password did not open it, so its change does not end it; the other limits do.
   - A request body is read within one deadline for the whole request, BODY_DEADLINE seconds on the
     monotonic clock, so a client that trickles its body cannot hold one of the MAX_CLIENTS slots for
     long. The proxy in front buffers small bodies whole before it passes them on (request_buffers
@@ -88,6 +90,7 @@ STYLE = (
     "h1{font-size:1.5rem}h2{font-size:1.1rem;margin-top:0}"
     "label{display:block;font-weight:600;margin-top:.75rem}"
     "input{width:100%;box-sizing:border-box;padding:.5rem;font:inherit;margin-top:.25rem}"
+    "input[type=checkbox]{width:auto;margin:0 .5rem 0 0}"
     "button{margin-top:1rem;padding:.5rem 1.25rem;font:inherit;background:#8b5cf6;color:#fff;border:0;border-radius:6px}"
     "button.secondary{background:#fff;color:#0b1120;border:1px solid #c7cbd6}"
     "header{display:flex;justify-content:space-between;align-items:center;gap:1rem}"
@@ -371,7 +374,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s = self.server.sessions.get(self.cookies().get(SESSION_COOKIE))
         if s is None:
             return None
-        if self.server.clock() - s["checked"] >= SESSION_RECHECK:
+        if s["fingerprint"] is not None and self.server.clock() - s["checked"] >= SESSION_RECHECK:
             answer = ask(self.server.auth_socket, {"op": "session", "fingerprint": s["fingerprint"]})
             if (answer or {}).get("result") != "valid":
                 self.server.sessions.end(s["token"])

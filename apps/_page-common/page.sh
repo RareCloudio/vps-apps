@@ -343,12 +343,18 @@ page_auth_ready() {
 }
 
 # The two answers a page without a session gives, wherever they are asked: <prefix>/ sends to
-# <prefix>/login (303, no content), and <prefix>/login is the form with the password field.
+# <prefix>/login (303, no content), and <prefix>/login is the form with the password field, or, on a
+# page that no longer takes the root password (Hermes Agent's, once its Webapp was served: it opens
+# with a link from rc hermes page), the closed login: its section and no form at all.
 # page_closed_answer <head-of-/> <body-of-login> <prefix>: both as the login enforces them.
 page_closed_answer() {
   local head="$1" login="$2" prefix="$3"
   [[ "$head" =~ ^HTTP/[0-9.]+\ 303[[:space:]] ]] || return 1
   grep -qi "^location: $prefix/login"$'\r'"\?$" <<<"$head" || return 1
+  if [[ "$login" == *'id="root-login-closed"'* ]]; then
+    [[ "$login" != *"<form"* ]]
+    return
+  fi
   [[ "$login" == *'name="password"'* && "$login" == *"action=\"$prefix/login\""* ]]
 }
 

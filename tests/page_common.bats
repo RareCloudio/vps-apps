@@ -387,6 +387,18 @@ shadow_root() {
   [ "$status" -ne 0 ]
 }
 
+@test "page.sh: a closed login (no root password taken, the page opens with a link) is a closed answer too, without any form" {
+  with_page_sh
+  closed='<section id="root-login-closed"><h2>Log in</h2><p>run <code>rc hermes page</code></p></section>'
+  page_closed_answer $'HTTP/1.1 303 x\r\nLocation: /_server/login\r\n\r\n' "$closed" /_server
+  # Still a 303 to the login first.
+  run page_closed_answer $'HTTP/1.1 200 OK\r\n\r\n' "$closed" /_server
+  [ "$status" -ne 0 ]
+  # A form beside it (anything it could post, a settings form shown without a session) is not closed.
+  run page_closed_answer $'HTTP/1.1 303 x\r\nLocation: /_server/login\r\n\r\n' "$closed<form method=\"post\" action=\"/_server/webapp\"></form>" /_server
+  [ "$status" -ne 0 ]
+}
+
 @test "page.sh: page_auth_answers pings the real service on the socket, and fails without it" {
   command -v python3 >/dev/null || skip "no python3 on this machine"
   with_page_sh
