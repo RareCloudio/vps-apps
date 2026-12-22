@@ -13,12 +13,14 @@
 #      connection and only connects out: to the AI provider, the chat platforms, and the web pages
 #      and services its tools use. The host firewall fences that bridge
 #      (fenced_bridges, base/50-firewall.sh): the agent reaches no port of the host itself (its SSH,
-#      the page, Docker's published ports) and no link-local address, so not the cloud's metadata
-#      service at 169.254.169.254 either; DNS there stays open, for the clouds that serve it there.
+#      the page, Docker's published ports), no link-local address, so not the cloud's metadata
+#      service at 169.254.169.254 either (DNS there stays open, for the clouds that serve it there),
+#      and no interface but the external one (no VPN, WireGuard or private network).
 #      The web app (port 9120) and the OpenAI-compatible API server (8642) are off, and stay off:
 #      hermesctl.py, the container's entrypoint, writes the lock-down settings into config.yaml at
 #      every start and refuses to start Hermes when a setting turns either one on, lets everyone
-#      in, or answers strangers. It reads the settings twice: config.yaml and .env as written, every
+#      in, answers strangers, or turns on a way in Hermes does not check against an allow-list (the
+#      relay, A2A, a trusted_inbound plugin platform). It reads the settings twice: config.yaml and .env as written, every
 #      spelling of a key it knows of (top level, gateway, platforms, a platform's extra, a
 #      top-level platform block, the environment), and the settings as Hermes's own loader
 #      resolves them (gateway.config.load_gateway_config), for every platform, in every profile
@@ -44,7 +46,8 @@
 #   5. Updates: rc update follows the v1 release line (the highest vX.Y.Z tag Docker Hub lists;
 #      it has no v1 tag that moves), takes a backup with Hermes's own "hermes backup" before the
 #      image changes, checks the new release against the agent's own settings before the agent
-#      restarts (and stays on the old one when it does not pass), and never moves to v2 on its own.
+#      restarts (and stays on the old one when it does not pass, skipping that release until a newer
+#      one is out, while rc update goes on with the rest), and never moves to v2 on its own.
 #      Hermes's own update check, plugin updates and installs at start are off.
 #
 # The minimum plan is 1 vCPU, 2 GB RAM and 25 GB of disk: the image is 4.2 GB unpacked, with a
@@ -112,14 +115,15 @@ hermes_env_get() {
   sed -n "s/^$2=//p" "$1" | tail -n 1
 }
 
-# hermes_env_set <file> <key> <value>: every line of the key set to the value, the others kept.
+# hermes_env_set <file> <key> <value>: every line of the key set to the value, the others kept,
+# the file replaced whole (write_atomic), mode 0600.
 hermes_env_set() {
   local line out=""
   while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" != "$2="* ]] || line="$2=$3"
     out+="$line"$'\n'
-  done <"$1"
-  printf '%s' "$out" >"$1"
+  done <"$1" || return 1
+  printf '%s' "$out" | write_atomic "$1" 0600
 }
 
 # hermes_tags <repo>: the tags of the repository whose name has "v1." in it, one per line, from
@@ -393,16 +397,25 @@ hermes_update_record() {
   printf '%s/update-previous\n' "$(app_data_dir)"
 }
 
+# hermes_rejected_record: the release app_update_config refused on this server (its image, pinned
+# by digest, and its tag), so app_update_env does not move to it again; a newer one is tried.
+hermes_rejected_record() {
+  printf '%s/rejected-release\n' "$(app_data_dir)"
+}
+
 # app_update_env <env-file> <out-file>: rc update's hook. Every image re-resolved from its tag
 # (lib/images.sh), then the newest v1 release of Hermes from the one the .env names (hermes_newest).
 # When Hermes's image changes, its backup is taken first, from the image it runs now: a backup that
 # fails refuses the update, so nothing changes. Then the image it replaces is recorded for
-# app_update_config (hermes_update_record, root's only). Says what it did on stdout. A tag that is
-# not a v1 release (latest or stable, set by hand) is re-resolved as it is, so it follows that tag,
-# to v2 too; app_update_config checks whatever it brings.
+# app_update_config (hermes_update_record, root's only). A release app_update_config refused here
+# before (hermes_rejected_record, the same image) is not moved to again: Hermes stays where it is
+# until a newer release is out. Says what it did on stdout. A tag that is not a v1 release (latest
+# or stable, set by hand) is re-resolved as it is, so it follows that tag, to v2 too;
+# app_update_config checks whatever it brings.
 app_update_env() {
-  local ref found cur new record
+  local ref found cur new record rejected
   record="$(hermes_update_record)"
+  rejected="$(hermes_rejected_record)"
   rm -f -- "$record"
   resolve_env_images "$1" "$2" || return 1
   ref="$(hermes_env_get "$2" HERMES_IMAGE_REF)"
@@ -414,6 +427,12 @@ app_update_env() {
   cur="$(hermes_env_get "$1" HERMES_IMAGE)"
   new="$(hermes_env_get "$2" HERMES_IMAGE)"
   [ "$new" != "$cur" ] || return 0
+  if [ -f "$rejected" ] && [ "$new" = "$(hermes_env_get "$rejected" HERMES_IMAGE)" ]; then
+    echo "rc update: Hermes Agent's release $(hermes_env_get "$2" HERMES_IMAGE_REF) did not pass its check on this server before, so it stays on $(hermes_env_get "$1" HERMES_IMAGE_REF) until a newer release is out"
+    hermes_env_set "$2" HERMES_IMAGE "$cur" || return 1
+    hermes_env_set "$2" HERMES_IMAGE_REF "$(hermes_env_get "$1" HERMES_IMAGE_REF)" || return 1
+    return 0
+  fi
   if ! hermes_backup; then
     echo "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" >&2
     return 1
@@ -425,22 +444,31 @@ app_update_env() {
 
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
 # app_update_env moved Hermes to a new image (its record names the image the .env names now), the
-# lock-down, the check and the settings the page shows run in throwaway containers of the new image
-# with the agent's own volume. When one fails, the .env gets the image it replaced back and rc update
-# fails: the agent keeps running the old image, and a later start uses it too. A record that names
-# another image (an update that stopped before the .env changed) is dropped.
+# check and the settings the page shows run in throwaway containers of the new image with the
+# agent's own volume, then, once both pass, the lock-down (which writes config.yaml). When one fails:
+#   - the .env gets the image it replaced back, so the agent keeps running the old image and a later
+#     start uses it too;
+#   - the new release is remembered (hermes_rejected_record), so rc update does not try it again;
+#   - what the check said goes to the install log (the reasons name settings, never a value);
+#   - it returns 3: rc update goes on with everything else and fails at the end with its message.
+# A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
-  local record env old old_ref new_ref
+  local record env new new_ref old old_ref said="" ok=no
   record="$(hermes_update_record)"
   env="$(app_data_dir)/.env"
   [ -f "$record" ] || return 0
-  if [ "$(hermes_env_get "$record" HERMES_IMAGE_NEW)" != "$(hermes_env_get "$env" HERMES_IMAGE)" ]; then
+  new="$(hermes_env_get "$env" HERMES_IMAGE)"
+  if [ "$(hermes_env_get "$record" HERMES_IMAGE_NEW)" != "$new" ]; then
     rm -f -- "$record"
     return 0
   fi
-  if hermes_ctl harden </dev/null >/dev/null 2>&1 && hermes_ctl check </dev/null >/dev/null 2>&1 &&
-    hermes_ctl describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
-    rm -f -- "$record"
+  if said="$(hermes_ctl check </dev/null 2>&1)" &&
+    hermes_ctl describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1 &&
+    hermes_ctl harden </dev/null >/dev/null 2>&1; then
+    ok=yes
+  fi
+  if [ "$ok" = yes ]; then
+    rm -f -- "$record" "$(hermes_rejected_record)"
     return 0
   fi
   old="$(hermes_env_get "$record" HERMES_IMAGE)"
@@ -451,9 +479,11 @@ app_update_config() {
     return 1
   fi
   rm -f -- "$record"
-  log "hermes: the new release $new_ref did not pass hermesctl.py harden, check or describe; back on $old_ref"
-  echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, so it stays on $old_ref; its pulled image is kept, unused" >&2
-  return 1
+  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\n' "$new" "$new_ref" | write_atomic "$(hermes_rejected_record)" 0600 || true
+  said="$(printf '%s\n' "$said" | grep '^vps-apps: ' | tr -cd '[:print:]\n' | tail -n 20 | tr '\n' ' ')"
+  log "hermes: the new release $new_ref did not pass: ${said:-hermesctl.py check, describe or harden failed}; back on $old_ref"
+  echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, so it stays on $old_ref; rc update tries it again only once a newer release is out. What the check said is in $(p /var/log/vps-apps-install.log)" >&2
+  return 3
 }
 
 # app_fill_env <env-file>: rc update's hook for a server installed before the agent had a memory

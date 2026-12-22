@@ -19,6 +19,9 @@
 #      start, once the new images are pulled and before the containers start again (Grafana's data
 #      sources). A pull that fails (a Docker Hub limit) stops rc update before them, so no file ever
 #      names a container that is not there yet; a failure of the hook stops it before any restart.
+#      A hook that returns 3 kept the app's previous release on purpose (Hermes Agent's new release
+#      did not pass its check with the server's settings) and put its .env back: rc update goes on
+#      with everything else, then fails at the end with what the hook said on stderr.
 #   5. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
 #      ports from the base proxy) leaves the base proxy alone: its image is not resolved, pulled or
 #      started, so it never comes back up against the app's proxy. An app with an app_self_update
@@ -29,7 +32,7 @@
 # Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
 
 rc_update() {
-  local proxy app_env tmp resolve_app=resolve_env_images own_proxy=no
+  local proxy app_env tmp resolve_app=resolve_env_images own_proxy=no config_rc=0 kept=""
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
@@ -73,9 +76,19 @@ rc_update() {
   if rc_has_stack; then
     rc_compose pull
   fi
-  if declare -F app_update_config >/dev/null && ! app_update_config; then
-    echo "rc update: could not write the new config files of $VA_APP; the new images are pulled and nothing was restarted, run rc update again" >&2
-    exit 1
+  if declare -F app_update_config >/dev/null; then
+    tmp="$(mktemp)"
+    app_update_config 2>"$tmp" || config_rc=$?
+    cat "$tmp" >&2
+    if [ "$config_rc" -eq 3 ]; then
+      kept="$(cat "$tmp")"
+      [ -n "$kept" ] || kept="rc update: $VA_APP kept its previous release"
+    fi
+    rm -f "$tmp"
+    if [ "$config_rc" -ne 0 ] && [ "$config_rc" -ne 3 ]; then
+      echo "rc update: could not write the new config files of $VA_APP; the new images are pulled and nothing was restarted, run rc update again" >&2
+      exit 1
+    fi
   fi
   if rc_has_stack; then
     rc_compose up -d
@@ -91,6 +104,10 @@ rc_update() {
   fi
   if declare -F app_update_check >/dev/null && ! app_update_check; then
     echo "rc update: $VA_APP did not pass its check after the update and was left closed; see $(p /var/log/vps-apps-install.log)" >&2
+    exit 1
+  fi
+  if [ -n "$kept" ]; then
+    printf '%s\n' "$kept" >&2
     exit 1
   fi
   echo "updated"

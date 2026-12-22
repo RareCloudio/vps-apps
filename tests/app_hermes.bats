@@ -122,7 +122,8 @@ fake_host() {
 #                          with a message when $F/apply_fail exists, without one when
 #                          $F/apply_silent exists
 #   hermesctl.py describe  $F/describe.json, or a default; fails when $F/describe_fail exists
-#   hermesctl.py harden    logged in $F/order; check fails when $F/check_fail exists
+#   hermesctl.py harden    logged in $F/order; check fails, with a reason, when $F/check_fail
+#   and check              exists, harden when $F/harden_fail exists
 #   hermes backup          logged in $F/order; prints the archive's path; fails when
 #                          $F/backup_fail exists
 #   ps ... hermes          an id, unless $F/agent_down exists
@@ -153,7 +154,11 @@ stub_agent() {
       *"/hermesctl.py harden" | *"/hermesctl.py check")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo "${*: -1}" >>"$F/order"
-        [ "${*: -1}" != check ] || [ ! -e "$F/check_fail" ]
+        if [ "${*: -1}" = check ] && [ -e "$F/check_fail" ]; then
+          echo "vps-apps: refusing to start Hermes Agent: strangers get an answer (unauthorized_dm_behavior is not ignore)" >&2
+          return 78
+        fi
+        [ "${*: -1}" != harden ] || [ ! -e "$F/harden_fail" ]
         ;;
       *" hermes backup -k 3")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -975,30 +980,74 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   run app_update_config
   [ "$status" -eq 0 ]
   # In throwaway containers of the image the .env names now, the new one, with the agent's volume.
-  [ "$(tr '\n' ' ' <"$F/order")" = "harden check " ]
+  # check and describe first, so a release that fails writes nothing; harden only once they pass.
+  [ "$(tr '\n' ' ' <"$F/order")" = "check harden " ]
+  [ "$(grep -n 'hermesctl.py describe$' "$STUB_TMP/docker.log" | cut -d: -f1)" -lt \
+    "$(grep -n 'hermesctl.py harden$' "$STUB_TMP/docker.log" | cut -d: -f1)" ]
   for cmd in harden check describe; do
     grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes -I /opt/vps-apps/hermesctl.py $cmd" "$STUB_TMP/docker.log"
   done
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
   [ ! -e "$DATA/update-previous" ]
+  [ ! -e "$DATA/rejected-release" ]
 }
 
-@test "a new release that fails its check gets the image it replaced back and fails rc update, with the agent not restarted" {
-  for fail in check_fail describe_fail; do
+@test "a new release that fails its check gets the image it replaced back, is remembered, and lets rc update go on (3)" {
+  for fail in check_fail describe_fail harden_fail; do
     rm -rf "$DATA" "${F:?}"/*
     prepared
     cp "$DATA/.env" "$F/before"
     updated v1.0.8 v1.0.9
+    new="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
+    inode="$(stat -c %i "$DATA/.env")"
     rm -f "$F/order"
     : >"$F/$fail"
     run app_update_config
-    [ "$status" -ne 0 ]
-    [ "${lines[-1]}" = "rc update: Hermes Agent's new release nousresearch/hermes-agent:v1.0.9 does not pass its check with this server's settings, so it stays on nousresearch/hermes-agent:v1.0.8; its pulled image is kept, unused" ]
+    [ "$status" -eq 3 ]
+    [ "${lines[-1]}" = "rc update: Hermes Agent's new release nousresearch/hermes-agent:v1.0.9 does not pass its check with this server's settings, so it stays on nousresearch/hermes-agent:v1.0.8; rc update tries it again only once a newer release is out. What the check said is in $(p /var/log/vps-apps-install.log)" ]
+    # The .env back as it was, written whole (a new file renamed into place), 0600.
     cmp "$DATA/.env" "$F/before"
     [ "$(stat -c %a "$DATA/.env")" = 600 ]
+    [ "$(stat -c %i "$DATA/.env")" != "$inode" ]
     refute_grep -qx restart "$F/order"
     [ ! -e "$DATA/update-previous" ]
+    # The release it refused, so the next rc update does not try it again.
+    [ "$(cat "$DATA/rejected-release")" = "$new
+HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9" ]
+    [ "$(stat -c %a "$DATA/rejected-release")" = 600 ]
   done
+  # A refused check writes nothing to the agent's settings: harden never ran.
+  [ "$(tr '\n' ' ' <"$F/order")" = "check harden " ]
+  rm -rf "$DATA" "${F:?}"/*
+  prepared
+  updated v1.0.8 v1.0.9
+  rm -f "$F/order"
+  : >"$F/check_fail"
+  run app_update_config
+  [ "$(cat "$F/order")" = check ]
+  grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "rc update does not try a release this server refused again, only a newer one" {
+  prepared
+  updated v1.0.8 v1.0.9
+  : >"$F/check_fail"
+  run app_update_config
+  [ "$status" -eq 3 ]
+  rm -f "$F/check_fail" "$F/order"
+  cp "$DATA/.env" "$F/before"
+  hub_tags v1.0.8 v1.0.9
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [ "$output" = "rc update: Hermes Agent's release nousresearch/hermes-agent:v1.0.9 did not pass its check on this server before, so it stays on nousresearch/hermes-agent:v1.0.8 until a newer release is out" ]
+  cmp <(grep HERMES "$DATA/.env") <(grep HERMES "$F/out")
+  [ ! -e "$F/order" ]
+  [ ! -e "$DATA/update-previous" ]
+  # A newer release is tried, and once one passes, the refused one is forgotten.
+  updated v1.0.8 v1.0.9 v1.0.10
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.10' "$DATA/.env"
+  app_update_config
+  [ ! -e "$DATA/rejected-release" ]
 }
 
 @test "without a new image app_update_config runs nothing, and a record of an update that stopped earlier is dropped" {

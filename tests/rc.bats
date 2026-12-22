@@ -569,6 +569,25 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+@test "an app_update_config that keeps the app's previous release (3) lets rc update finish the rest, then fails with the app's reason" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_config() { echo "rc update: n8n's new release does not pass, it stays on 1" >&2; return 3; }
+app_update_check() { echo check >>"$STUB_TMP/order.log"; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  # Everything else went on: the app's stack and the proxy up, the app's check run.
+  grep -qE '^compose -f .*/n8n/compose\.yml .* up -d$' "$STUB_TMP/docker.log"
+  grep -qE '^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/docker.log"
+  [ "$(cat "$STUB_TMP/order.log")" = check ]
+  [[ "$output" != *"could not write the new config files"* ]]
+  [[ "$output" != *updated ]]
+  # The app's own reason comes last, where the customer reads it.
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+}
+
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
   real_n8n_app
   printf '%s\n' "N8N_IMAGE=docker.n8n.io/n8nio/n8n@$ZEROS" N8N_IMAGE_REF=docker.n8n.io/n8nio/n8n:latest \
