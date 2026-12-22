@@ -68,6 +68,7 @@ import contextlib
 import errno
 import hashlib
 import importlib
+import io
 import json
 import os
 import pwd
@@ -120,6 +121,26 @@ ALARM_AGAIN = 5
 # (transient) ends the run with EX_TEMPFAIL instead of becoming a refusal.
 CHECK_LATER = "VPS_APPS_CHECK_LATER"
 LATER = "the settings could not be checked this time"
+# This file's own settings, from the environment it was started with. Hermes's loaders copy the
+# agent's .env into os.environ (Hermes.resolved, and load_env with override=True), and the agent
+# writes its .env, so they are read once when main starts, before any of Hermes's code runs, and
+# kept here (flag), never read from os.environ afterwards; the flags a run sets go here too, and
+# each profile's process gets them from its parent explicitly (profile_env).
+FLAG_KEYS = ("VPS_APPS_PROFILE", "VPS_APPS_BEFORE_HARDEN", CHECK_LATER, "VPS_APPS_CHECK_TIMEOUT")
+_START = None
+_FLAGS = {}
+
+
+def start_env():
+    """The environment as main found it (os.environ when main is not running: a test's own call)."""
+    return dict(os.environ if _START is None else _START)
+
+
+def flag(name):
+    """One of FLAG_KEYS: set by this run, else as main found it."""
+    if name in _FLAGS:
+        return _FLAGS[name]
+    return (os.environ if _START is None else _START).get(name)
 # The errors that say nothing of the settings: the disk, the memory, the process table, a device.
 TRANSIENT_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.ENOMEM, errno.EMFILE, errno.ENFILE,
                               errno.EAGAIN, errno.EBUSY, errno.ETIMEDOUT})
@@ -290,7 +311,7 @@ def transient(e):
 def later_if_transient(e):
     """Raise e again when this run says EX_TEMPFAIL for it (CHECK_LATER), so it never becomes a
     refusal; called first in each except that turns an error into a refusal."""
-    if os.environ.get(CHECK_LATER) and transient(e):
+    if flag(CHECK_LATER) and transient(e):
         raise e
 
 
@@ -499,7 +520,7 @@ def put(b, key, value):
     written through: harden runs as the user hermes, so that write reaches only a file that user can
     write anyway."""
     if os.path.islink(os.path.join(HERMES_HOME, "config.yaml")) or \
-            os.environ.get("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
+            flag("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
         raise Moved(key)
     quiet(b.set, key, value)
 
@@ -509,7 +530,7 @@ def _harden(b, environ):
     for key, value in LOCKDOWN:
         if not same(get(raw, key), value):
             put(b, key, text(value))
-    if os.environ.get("VPS_APPS_PROFILE"):
+    if flag("VPS_APPS_PROFILE"):
         # A profile gets the lock-down keys alone: the Webapp and the API server are the main home's.
         return
     if get(raw, "platforms.api_server.enabled") is None:
@@ -528,17 +549,32 @@ def _harden(b, environ):
         put(b, "webapp.enabled", "true")
 
 
+def profile_env(path, name):
+    """The environment of a profile's own process: the one this run started with, without this
+    file's flags, then the flags this run has (flag), that profile as the home."""
+    env = {k: v for k, v in start_env().items() if k not in FLAG_KEYS}
+    for key in (BEFORE_HARDEN, CHECK_LATER):
+        if flag(key):
+            env[key] = "1"
+    env.update(HERMES_HOME=path, VPS_APPS_PROFILE=name)
+    return env
+
+
 def profile_run(cmd, name, env):
     """This file's cmd in a process of its own for the profile name, bounded: it stops itself after
     PROFILE_TIMEOUT seconds (its own alarm) and is killed PROFILE_KILL_AFTER seconds later. Raises
     CheckLater when it took longer."""
     env = dict(env, VPS_APPS_CHECK_TIMEOUT=str(PROFILE_TIMEOUT))
     try:
-        return subprocess.run([sys.executable, "-I", os.path.abspath(__file__), cmd], env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-                              timeout=PROFILE_TIMEOUT + PROFILE_KILL_AFTER)
+        r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), cmd], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                           timeout=PROFILE_TIMEOUT + PROFILE_KILL_AFTER)
     except subprocess.TimeoutExpired as e:
         raise CheckLater(f"the profile {name} was not checked within {PROFILE_TIMEOUT} seconds") from e
+    if r.returncode < 0:
+        # Killed by a signal (the OOM killer's SIGKILL): nothing said of its settings.
+        raise CheckLater(f"the profile {name} was not checked: its process was stopped by signal {-r.returncode}")
+    return r
 
 
 def profiles_reasons():
@@ -548,13 +584,14 @@ def profiles_reasons():
     link: file_reasons refuses it, and nothing is checked through it. Raises Unchecked when a
     profile's check could not run at all, CheckLater when it could not run this time."""
     root = os.path.join(HERMES_HOME, "profiles")
-    if os.environ.get("VPS_APPS_PROFILE") or os.path.islink(root):
+    if flag("VPS_APPS_PROFILE") or os.path.islink(root):
         return []
     try:
         names = sorted(os.listdir(root))
     except FileNotFoundError:
         return []
-    except OSError:
+    except OSError as e:
+        later_if_transient(e)
         return [("(all)", [f"the profiles in {root} cannot be read"])]
     out = []
     for name in names:
@@ -565,8 +602,8 @@ def profiles_reasons():
             # Hermes's gateway serves it as a profile; harden_profiles never writes through it.
             out.append((name, [PROFILE_LINK]))
             continue
-        env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
-        cmd = "precheck" if os.environ.get(BEFORE_HARDEN) else "check"
+        env = profile_env(path, name)
+        cmd = "precheck" if flag(BEFORE_HARDEN) else "check"
         for key in BRIDGED_ENV:
             if key in START_ENV:
                 env[key] = START_ENV[key]
@@ -606,7 +643,7 @@ def harden_profiles():
         if name.startswith(".") or not os.path.isdir(path) or os.path.islink(path):
             # A profile that is a link is never written through: the check refuses it (PROFILE_LINK).
             continue
-        env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
+        env = profile_env(path, name)
         try:
             r = profile_run("harden", name, env)
         except CheckLater:
@@ -1031,7 +1068,7 @@ def check(b, environ):
         return [f"Hermes's .env cannot be read ({type(e).__name__}), so the settings could not be checked"]
     try:
         reasons = raw_reasons(b.raw(), b.merged())
-        if not os.environ.get(BEFORE_HARDEN):
+        if not flag(BEFORE_HARDEN):
             reasons += lockdown_reasons(b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
     except Unchecked:
@@ -1115,10 +1152,10 @@ def file_reasons():
     watch in fifo_open for the unit's 15 minutes (live test 3). A link to a regular file elsewhere
     is read as Hermes reads it. A file that is missing or cannot be looked at is left to Hermes's own
     reading, which says it."""
-    if os.environ.get("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
+    if flag("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
         return [PROFILE_LINK]
     reasons = []
-    if not os.environ.get("VPS_APPS_PROFILE") and os.path.islink(os.path.join(HERMES_HOME, "profiles")):
+    if not flag("VPS_APPS_PROFILE") and os.path.islink(os.path.join(HERMES_HOME, "profiles")):
         reasons.append(PROFILES_LINK)
     for rel in CHECKED_FILES:
         path = os.path.join(HERMES_HOME, rel)
@@ -1171,7 +1208,7 @@ def _fingerprint():
         add(path, content(path))
     # The environment as the container gives it: CHECK_LATER is the watch's own flag, which the
     # routine run (the fingerprint command) does not have.
-    environ = sorted((k, v) for k, v in os.environ.items() if k != CHECK_LATER)
+    environ = sorted((k, v) for k, v in start_env().items() if k != CHECK_LATER)
     add("environ", json.dumps(environ).encode("utf-8", "surrogateescape"))
     homes = [("", HERMES_HOME)]
     root = os.path.join(HERMES_HOME, "profiles")
@@ -1507,17 +1544,18 @@ class TookTooLong(BaseException):
     """The alarm of time_limit: a BaseException, so no "except Exception" on the way swallows it."""
 
 
-def time_limit():
+def time_limit(cmd="check"):
     """The seconds this run may take: VPS_APPS_CHECK_TIMEOUT (else CHECK_TIMEOUT), and PROFILE_TIMEOUT
     more for each profile the home has (each is checked in a process of its own), never more than
     CHECK_TIMEOUT_MAX unless VPS_APPS_CHECK_TIMEOUT alone says more. A profile's own process has no
-    profiles of its own."""
+    profiles of its own, and a command that checks no profile (fingerprint, describe, apply...)
+    gets the base alone."""
     try:
-        base = int(os.environ.get("VPS_APPS_CHECK_TIMEOUT") or CHECK_TIMEOUT)
+        base = int(flag("VPS_APPS_CHECK_TIMEOUT") or CHECK_TIMEOUT)
     except ValueError:
         base = CHECK_TIMEOUT
     base = max(base, 1)
-    if os.environ.get("VPS_APPS_PROFILE"):
+    if flag("VPS_APPS_PROFILE") or cmd not in ("check", "watch", "precheck", "harden"):
         return base
     root = os.path.join(HERMES_HOME, "profiles")
     count = 0
@@ -1543,12 +1581,24 @@ def timed_out(cmd, limit, out=None, err=None):
 
 
 def main(argv):
+    """_main with this file's settings read once, from the environment as it is now (flag)."""
+    global _START
+    _START = dict(os.environ)
+    _FLAGS.clear()
+    try:
+        return _main(argv)
+    finally:
+        _START = None
+        _FLAGS.clear()
+
+
+def _main(argv):
     cmd = argv[0] if argv else ""
     if cmd == "start":
         # Never an alarm here: it would outlive the exec into Hermes's entrypoint. Each step it runs
         # is a process of this file with its own.
         return start(argv[1:])
-    limit = time_limit()
+    limit = time_limit(cmd)
     fired = []
 
     def alarm(_sig, _frame):
@@ -1570,8 +1620,21 @@ def main(argv):
     if armed:
         old = signal.signal(signal.SIGALRM, alarm)
         signal.setitimer(signal.ITIMER_REAL, limit, ALARM_AGAIN)
+    # What a check says on stdout (the watch's JSON) is held until it is known the alarm never
+    # fired: a run stopped part way says only that it was stopped.
+    held = io.StringIO() if cmd in ("check", "watch", "precheck") else None
     try:
-        return run(cmd, argv)
+        with contextlib.redirect_stdout(held) if held is not None else contextlib.nullcontext():
+            rc = run(cmd, argv)
+        if fired:
+            # The alarm fired and something swallowed it: whatever the run went on to say, it was
+            # stopped, so it never passes.
+            if armed:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            return timed_out(cmd, limit)
+        if held is not None:
+            sys.stdout.write(held.getvalue())
+        return rc
     except TookTooLong:
         if armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1604,19 +1667,24 @@ def later(cmd, detail, out=None, err=None):
 
 
 def run(cmd, argv):
+    """_run with the flags it sets (flag) gone again after it."""
+    saved = dict(_FLAGS)
+    try:
+        return _run(cmd, argv)
+    finally:
+        _FLAGS.clear()
+        _FLAGS.update(saved)
+
+
+def _run(cmd, argv):
     if cmd in ("describe", "apply", "model-save", "model-restore") and (faults := file_reasons()):
         # As the check: no code of Hermes loaded on a file its loaders would block on (rc status
         # reads describe). apply's line goes to stdout, where the page reads it.
         print(f"hermesctl: {faults[0]}", file=sys.stdout if cmd == "apply" else sys.stderr)
         return 1
     if cmd in ("watch", "precheck"):
-        saved = os.environ.get(CHECK_LATER)
-        os.environ[CHECK_LATER] = "1"
-        try:
-            return run_check(cmd)
-        finally:
-            if saved is None:
-                os.environ.pop(CHECK_LATER, None)
+        _FLAGS[CHECK_LATER] = "1"
+        return run_check(cmd)
     if cmd == "check":
         return run_check(cmd)
     return run_other(cmd)
@@ -1625,7 +1693,7 @@ def run(cmd, argv):
 def run_check(cmd):
     """check, watch or precheck."""
     if cmd == "precheck":
-        os.environ[BEFORE_HARDEN] = "1"
+        _FLAGS[BEFORE_HARDEN] = "1"
     if cmd == "watch" and (state := guard_state()) != "passed":
         # Nothing to check: the agent's own start has not passed (yet).
         print(json.dumps({"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
@@ -1652,13 +1720,13 @@ def run_check(cmd):
             # writer refused a value, or config.yaml does not parse), refused with its reason
             # beside the check's: the start would refuse it too.
             try:
-                quiet(harden, b, dict(os.environ))
+                quiet(harden, b, start_env())
             except (Unchecked, ImportError):
                 raise
             except (Exception, SystemExit) as e:  # noqa: BLE001 - said, as the start says it
                 later_if_transient(e)
                 unwritten = [harden_reason(e)]
-        out = quiet(watch if cmd == "watch" else check, b, dict(os.environ))
+        out = quiet(watch if cmd == "watch" else check, b, start_env())
         if unwritten:
             out = unwritten + [r for r in out if r not in unwritten]
     except (Unchecked, ImportError) as e:
@@ -1672,7 +1740,7 @@ def run_check(cmd):
         # A fault of the moment is a try again for the precheck and the watch (CHECK_LATER); anything
         # else a refusal with its reason, the precheck's included: only a name of Hermes's code that
         # does not resolve (above) is unchecked.
-        if os.environ.get(CHECK_LATER) and transient(e):
+        if flag(CHECK_LATER) and transient(e):
             return later(cmd, f": {e}" if isinstance(e, CheckLater) else f" ({type(e).__name__})")
         if isinstance(e, CheckLater):
             reasons = [f"{e}, so the settings are not known to be safe"]
@@ -1694,19 +1762,19 @@ def run_other(cmd):
         if file_reasons():
             # Nothing written in this home (the check refuses it, by name), and no code of Hermes
             # loaded; the profiles are still hardened, each in its own process.
-            return 0 if os.environ.get("VPS_APPS_PROFILE") else harden_profiles()
+            return 0 if flag("VPS_APPS_PROFILE") else harden_profiles()
         try:
             b = backend()
             b.resolve_all()
         except (Unchecked, ImportError) as e:
             print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what the lock-down knows ({e})", file=sys.stderr)
             return EX_SOFTWARE
-        quiet(harden, b, dict(os.environ))
-        if os.environ.get("VPS_APPS_PROFILE"):
+        quiet(harden, b, start_env())
+        if flag("VPS_APPS_PROFILE"):
             return 0
         return harden_profiles()
     if cmd == "webapp-ready":
-        return 0 if webapp_ready(dict(os.environ)) else 1
+        return 0 if webapp_ready(start_env()) else 1
     if cmd == "fingerprint":
         # The watch's routine run: the guard's state and what the check reads, without Hermes's code.
         print(json.dumps({"guard": guard_state(), "fingerprint": fingerprint()}, sort_keys=True))
@@ -1720,12 +1788,12 @@ def run_other(cmd):
         if not isinstance(req, dict):
             print(f"hermesctl: {rules.MESSAGES['request']}")
             return 2
-        ok, msg = quiet(apply, backend(), req, dict(os.environ))
+        ok, msg = quiet(apply, backend(), req, start_env())
         # The one line the root unit shows on the page (app.sh, hermes_message).
         print(f"hermesctl: {msg}")
         return 0 if ok else 1
     if cmd == "describe":
-        settings = quiet(describe, backend(), dict(os.environ))
+        settings = quiet(describe, backend(), start_env())
         print(json.dumps(settings, sort_keys=True))
         return 0
     if cmd == "model-save":

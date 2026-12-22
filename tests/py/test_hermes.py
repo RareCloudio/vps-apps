@@ -2089,6 +2089,147 @@ class Main(unittest.TestCase):
         self.assertEqual(got["apply"][0], 1)
         self.assertTrue(got["apply"][2].startswith(said), got["apply"])
 
+    def test_the_checks_own_settings_never_come_from_the_agents_env(self):
+        # Review round 10, item 9: Hermes's loaders copy the agent's .env into os.environ, and the agent
+        # writes its .env. VPS_APPS_PROFILE, VPS_APPS_BEFORE_HARDEN, VPS_APPS_CHECK_LATER or
+        # VPS_APPS_CHECK_TIMEOUT put there must not skip a profile, the lock-down keys or a refusal.
+        import tempfile
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "profiles", "work"))
+        planted = {"VPS_APPS_PROFILE": "x", ctl.BEFORE_HARDEN: "1", ctl.CHECK_LATER: "1",
+                   "VPS_APPS_CHECK_TIMEOUT": "99999"}
+
+        class Leaky(Fake):
+            leak = False
+
+            def env(self):
+                if self.leak:
+                    os.environ.update(planted)
+                return super().env()
+
+            def resolved(self):
+                if self.leak:
+                    os.environ.update(planted)
+                return super().resolved()
+
+            def profile_reasons(self):
+                return ctl.profiles_reasons()
+
+        children = []
+
+        class R:
+            returncode, stdout = 78, ""
+            stderr = ctl.REFUSING + "everyone is allowed (GATEWAY_ALLOW_ALL_USERS)\n"
+
+        def run(cmd, **kw):
+            children.append((cmd[-1], dict(kw["env"])))
+            return R()
+
+        for cmd in ("check", "watch"):
+            f = Leaky()
+            ctl.harden(f)
+            f.raw_cfg["updates"]["check"] = True
+            f.leak = True
+            children.clear()
+            err, out = io.StringIO(), io.StringIO()
+            guard = os.path.join(tempfile.mkdtemp(), "guard")
+            with open(guard, "w", encoding="utf-8") as fh:
+                fh.write("passed\n")
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "backend", lambda: f), \
+                    unittest.mock.patch.object(ctl, "GUARD_FILE", guard), unittest.mock.patch.object(ctl.subprocess, "run", run), \
+                    unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                for key in planted:
+                    os.environ.pop(key, None)
+                rc = ctl.main([cmd])
+            self.assertEqual(rc, 78, (cmd, err.getvalue()))
+            self.assertIn(ctl.REFUSING + "in the profile work: everyone is allowed", err.getvalue(), cmd)
+            self.assertIn("updates.check", err.getvalue(), cmd)
+            self.assertEqual([c[0] for c in children], ["check"], cmd)
+            env = children[0][1]
+            self.assertEqual(env["VPS_APPS_PROFILE"], "work")
+            self.assertNotIn(ctl.BEFORE_HARDEN, env)
+            self.assertEqual(env["VPS_APPS_CHECK_TIMEOUT"], str(ctl.PROFILE_TIMEOUT))
+            self.assertEqual(env.get(ctl.CHECK_LATER), "1" if cmd == "watch" else None, cmd)
+
+    def test_a_run_whose_alarm_fired_never_passes_even_when_the_check_then_returns(self):
+        # Review round 10, item 3: an except that swallowed the alarm once and then let the check end
+        # normally must not turn a stopped check into a pass.
+        import tempfile
+        import time
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+
+        class SwallowsOnce(Fake):
+            def resolved(self):
+                try:
+                    time.sleep(30)
+                except BaseException:  # noqa: BLE001 - a careless upstream except
+                    pass
+                return super().resolved()
+
+        for cmd, want in (("check", 78), ("precheck", ctl.EX_TEMPFAIL), ("watch", ctl.EX_TEMPFAIL)):
+            f = SwallowsOnce()
+            ctl.harden(f)
+            err, out = io.StringIO(), io.StringIO()
+            with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                    unittest.mock.patch.object(ctl, "ALARM_AGAIN", 60), \
+                    unittest.mock.patch.dict(os.environ, {"VPS_APPS_CHECK_TIMEOUT": "1"}), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                rc = ctl.main([cmd])
+            self.assertEqual(rc, want, (cmd, err.getvalue()))
+            self.assertIn("took longer than 1 seconds", err.getvalue(), cmd)
+            if cmd == "watch":
+                self.assertEqual(len(out.getvalue().strip().splitlines()), 1, out.getvalue())
+                self.assertNotIn("fingerprint", json.loads(out.getvalue()))
+
+    def test_only_the_checks_get_time_for_each_profile(self):
+        # Review round 10, item 4: fingerprint, describe and the others read no profile's check.
+        import tempfile
+        home = tempfile.mkdtemp()
+        for name in ("a", "b"):
+            os.makedirs(os.path.join(home, "profiles", name))
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.dict(os.environ):
+            os.environ.pop("VPS_APPS_CHECK_TIMEOUT", None)
+            os.environ.pop("VPS_APPS_PROFILE", None)
+            for cmd in ("check", "watch", "precheck", "harden"):
+                self.assertEqual(ctl.time_limit(cmd), ctl.CHECK_TIMEOUT + 2 * ctl.PROFILE_TIMEOUT, cmd)
+            for cmd in ("fingerprint", "describe", "apply", "model-save", "model-restore", "webapp-ready"):
+                self.assertEqual(ctl.time_limit(cmd), ctl.CHECK_TIMEOUT, cmd)
+        # The cap leaves the watch's unit room for what follows a check (route, restart, status).
+        self.assertLessEqual(ctl.CHECK_TIMEOUT_MAX + 5 * 60, 20 * 60)
+
+    def test_profiles_that_cannot_be_listed_now_or_a_profile_killed_is_a_try_again(self):
+        # Review round 10, item 5: an I/O error listing the profiles, or a profile's process killed
+        # by a signal (the OOM killer), says nothing of the settings.
+        import errno
+        import tempfile
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "profiles", "work"))
+
+        class R:
+            returncode, stdout, stderr = -9, "", ""
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.dict(os.environ):
+            os.environ.pop("VPS_APPS_PROFILE", None)
+            with unittest.mock.patch.object(ctl.subprocess, "run", lambda *a, **kw: R()):
+                with self.assertRaises(ctl.CheckLater) as said:
+                    ctl.profiles_reasons()
+                self.assertIn("the profile work", str(said.exception))
+            real = os.listdir
+
+            def broken(path):
+                if path.endswith("profiles"):
+                    raise OSError(errno.EIO, "Input/output error")
+                return real(path)
+
+            with unittest.mock.patch.object(ctl.os, "listdir", broken):
+                os.environ.pop(ctl.CHECK_LATER, None)
+                self.assertEqual(ctl.profiles_reasons()[0][0], "(all)")
+                os.environ[ctl.CHECK_LATER] = "1"
+                with self.assertRaises(OSError):
+                    ctl.profiles_reasons()
+
     def test_hermes_raw_reads_no_fifo_device_or_huge_config(self):
         # The same reading as the fingerprint's: opened without blocking, a regular file of
         # FINGERPRINT_MAX bytes at most, so even a FIFO put there after the check looked never holds it.
