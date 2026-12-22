@@ -57,7 +57,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
-| [`hermes`](#hermes) | Hermes Agent by Nous Research, an AI agent you talk to on Telegram, Discord or Slack, with no web interface open to the internet | The server page, where you set its AI provider and chat bot |
+| [`hermes`](#hermes) | Hermes Agent by Nous Research, an AI agent you talk to on Telegram, Discord or Slack, and in its Webapp at your server's address once you set up a sign-in | The server page at `/_server/`, where you set its AI provider, chat bots and the Webapp's sign-in |
 
 "Your password" is the one in `--password-file`, the password chosen for the server when it installs at first boot. Your `--admin-email` is `admin@<your host>` when it is not given. When an app does not accept your password, a strong one is generated and saved to `/root/vps-apps-credentials.txt`. The server page logs in with the server's root password. [The apps](#the-apps) has the details of each.
 
@@ -704,10 +704,12 @@ Coolify updates itself once a day when a new release is out. `rc update` runs Co
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous Research, an AI agent that runs on the server and that you talk to on Telegram, Discord or Slack. It runs from Nous Research's official image, pinned to the release installed, with its data in the `vps-apps-hermes_data` volume.
 
-Set it up on the page at `https://<your host>/`. It is a [server page](#the-server-page): it shows nothing before a login with the server's root password. On the page:
+Set it up on the page at `https://<your host>/_server/`; `https://<your host>/` leads there until the Webapp takes that address. It is a [server page](#the-server-page): it shows nothing before a login with the server's root password. On the page:
 
 - **AI provider.** OpenRouter, OpenAI, Anthropic or any OpenAI-compatible address, with your API key and the model to use.
 - **Telegram, Discord or Slack.** Your bot's token (for Slack, the bot token and the app-level token) and the users the agent answers there, by their ids. Each platform's section says where to find them.
+- **Webapp.** Hermes Agent's own web app, its mode and how you sign in to it (below), and a button that signs every browser out.
+- **SSH login.** How to log in with an SSH key and turn the password login off. The install does not change how you log in over SSH; the page shows the commands, and you decide.
 
 Saving a form applies it, checks the agent would start with it, restarts the agent and waits until it has started; after a chat platform's change, it also waits up to a minute and a half for Hermes Agent to connect to that platform. The page then shows what is in force, or what went wrong, a token the platform refused included ("Hermes could not connect to Telegram: the token was refused"). Hermes Agent keeps running when a platform cannot connect: it sets that platform aside until its next restart, and the others keep working. `rc status` says whether each platform set up is connected. Keys and tokens are never shown again: their fields stay empty, and say a value is saved. Leave a field empty to keep the saved value. For other providers and every other setting, log in over SSH as root and run `rc hermes setup`, Hermes Agent's own setup. Telegram, Discord and Slack are the chat platforms this app offers and tests; `rc hermes setup` can add Hermes Agent's others, untested here. When `rc hermes setup` leaves settings the agent would not start with, the agent is not restarted, keeps running with the settings it had, and `rc hermes setup` prints which setting to change and to what. WhatsApp is one: by default it lets strangers ask for a pairing code in a chat and in a group, so set both its `dm_policy` and its `group_policy` to `allowlist`, with the allowed numbers in `allow_from` and `group_allow_from`.
 
@@ -715,11 +717,37 @@ The agent answers only the users you allow. A bot with nobody allowed is refused
 
 The check runs at start, not all the time. The agent owns its settings: they live in its own data, and it can change files there. So anyone on an allow-list can ask the agent to change its own settings, its allow-lists included, and a change made while it runs (by the agent, or by you over SSH) can take effect before the next start, when the check would refuse it. The agent can also run commands and change files in its own container. Allow only yourself and people you trust with the server.
 
-Nothing of Hermes Agent listens on the internet, and it accepts no incoming connections: its web dashboard, its webapp and its API server are off. The agent connects out, to your AI provider, the chat platforms and the web pages and services its tools use, but the server's firewall keeps it from the server itself (its SSH, this page, the other containers' ports), from the cloud's metadata service (169.254.169.254), and from every network but the internet (a VPN, WireGuard or private network on the server), also while Docker restarts or is upgraded. So a model server on this same server, such as Ollama on the host, is out of its reach: give it a provider's URL, or one of a model server elsewhere. It runs without the Docker socket, so it cannot reach the server's Docker. It may use the server's memory but 512 MB, with 1 GB of shared memory for its browser, and 1024 processes. Its own update checks and plugin updates are off.
+#### The Webapp
 
-Give it a server with at least 1 vCPU, 2 GB of memory and 25 GB of disk: the image alone takes about 4.2 GB.
+The Webapp is Hermes Agent's own web interface: chats with the agent in your browser, its settings and its tools. It has three modes, set on the page or with `rc hermes webapp public|private|off`:
 
-`rc update` moves Hermes Agent to the highest 1.x release Docker Hub lists, never to 2.x on its own, after a backup made with `hermes backup` (a zip in its volume, the newest three kept); when the backup fails, the agent stays as it is, and what the backup said is in `/var/log/vps-apps-install.log`. Before the agent restarts, the new release checks your settings: when the agent would not start with them, the agent stays on the release it runs, `rc update` updates everything else and then fails, saying so, and later runs of `rc update` skip that release until a newer one is out (what the check said is in `/var/log/vps-apps-install.log`; once you have changed the setting it names, delete `/opt/vps-apps-data/hermes/rejected-release` to try that release again). When Docker Hub cannot be listed, the release stays and `rc update` says so. A `HERMES_IMAGE_REF` set by hand to `latest` or `stable` follows that tag, to 2.x too, with the same check first. Your settings and keys are in the volume and stay through every update. `rc status` names the model and each chat platform set up, with its number of allowed users and whether it is connected, and says why the agent does not start when its settings are refused. `rc logs hermes` follows the agent, and each change from the page is in `journalctl -u vps-apps-hermes-apply`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login.
+- **Public** (the default). The Webapp answers at `https://<your host>/`, over the same HTTPS as the page, once you set up a way to sign in to it; until then it stays off and that address leads to the page. Sign in with **Nous Portal**: the page's button shows a Nous Portal link and a code, you open the link and approve with your Nous account, and the page registers the Webapp's sign-in there for `https://<your host>/auth/callback`. Or with **your own OIDC provider** (Google, Microsoft, Authentik, Keycloak and others): make an OAuth client there with `https://<your host>/auth/callback` as its redirect URL, then give the page its issuer URL (https), its client id and, unless it is a public client, its secret. Anyone who can sign in to that client gets into the Webapp, so use one only your own accounts can sign in to. A password alone is never taken on a public address: the agent does not start with one.
+- **Private.** No public address: reach the Webapp through an SSH tunnel, `ssh -N -L 9120:172.30.255.2:9120 root@<your host>`, then open `http://localhost:9120/`. Over Tailscale, run the same tunnel to the server's Tailscale name. Here you sign in with a username and a password of 12 characters or more, set on the page or with `rc hermes webapp password`.
+- **Off.** No Webapp.
+
+The page's sign-out button, or `rc hermes webapp sign-out`, signs every browser out of the Webapp. `rc hermes webapp status` shows the mode and the sign-ins set up, and `rc status` says whether the Webapp is on and where.
+
+The page lives under `/_server/` so the Webapp can have the whole address: one name and one certificate serve both. The page's own cookies are taken off every request the proxy passes to the Webapp, and its forms need the page's session. Both share the address, so a flaw in the Webapp that runs a script in your browser could reach the page while you are logged in to it; log out of the page when you are done.
+
+Only the Webapp is served. Hermes Agent's older dashboard (port 9119), the community `hermes-webui` and an API server on a public address are refused: the agent does not start with them. Only the proxy reaches the Webapp, on a network of its own (`vps-apps-hermes-web`, 172.30.255.0/29) where the agent and the proxy reach each other and nothing else, and the Webapp trusts the proxy's one address on it (172.30.255.3) for the visitor's address. No port of the agent is published.
+
+**The API server** (port 8642, an OpenAI-compatible API to the agent) is off, and the page cannot turn it on. To turn it on, log in over SSH as root:
+
+```bash
+docker exec -u 10000:10000 -e HOME=/opt/data vps-apps-hermes-hermes-1 /opt/hermes/bin/hermes config set API_SERVER_KEY "$(openssl rand -hex 32)"
+docker exec -u 10000:10000 -e HOME=/opt/data vps-apps-hermes-hermes-1 /opt/hermes/bin/hermes config set platforms.api_server.enabled true
+rc restart
+```
+
+It listens on 127.0.0.1 inside the agent's container only, for what runs there. The agent does not start when its key is shorter than 32 characters or it would listen on another address.
+
+#### What the agent can reach
+
+Nothing of Hermes Agent listens on the internet but the Webapp behind the proxy, as above. The agent connects out, to your AI provider, the chat platforms and the web pages and services its tools use, but the server's firewall keeps it from the server itself (its SSH, this page, the other containers' ports), from the cloud's metadata service (169.254.169.254), and from every network but the internet (a VPN, WireGuard or private network on the server), also while Docker restarts or is upgraded. So a model server on this same server, such as Ollama on the host, is out of its reach: give it a provider's URL, or one of a model server elsewhere. It runs without the Docker socket, so it cannot reach the server's Docker. It may use the server's memory but 512 MB, with 1 GB of shared memory for its browser, and 1024 processes. Its own update checks, plugin updates and installs of missing packages on demand are off.
+
+Give it a server with at least 1 vCPU, 2 GB of memory and 25 GB of disk: the image alone takes about 4.2 GB. With the Webapp and the agent's browser tools in use, 4 GB of memory is better.
+
+`rc update` moves Hermes Agent to the highest 1.x release Docker Hub lists, never to 2.x on its own, after a backup made with `hermes backup` (a zip in its volume, the newest three kept); when the backup fails, the agent stays as it is, and what the backup said is in `/var/log/vps-apps-install.log`. Before the agent restarts, the new release checks your settings: when the agent would not start with them, the agent stays on the release it runs, `rc update` updates everything else and then fails, saying so, and later runs of `rc update` skip that release until a newer one is out (what the check said is in `/var/log/vps-apps-install.log`; once you have changed the setting it names, delete `/opt/vps-apps-data/hermes/rejected-release` to try that release again). When Docker Hub cannot be listed, the release stays and `rc update` says so. A timer (`vps-apps-hermes-update.timer`) does the same for Hermes Agent's image alone once a day, so a security release does not wait for your `rc update`: `rc hermes update` runs it at once. A release that does not start with your settings is undone, the agent runs the one before, and the release is skipped as above. What it did is in `/var/log/vps-apps-install.log` and in `journalctl -u vps-apps-hermes-update`. A `HERMES_IMAGE_REF` set by hand to `latest` or `stable` follows that tag, to 2.x too, with the same check first. Your settings and keys are in the volume and stay through every update. `rc status` names the model and each chat platform set up, with its number of allowed users and whether it is connected, and says why the agent does not start when its settings are refused. `rc logs hermes` follows the agent, and each change from the page is in `journalctl -u vps-apps-hermes-apply`. Add more domains with `rc domain add <domain>`: the page answers on every name, behind the same login. The Webapp's sign-in is registered for the server's own name, so use the Webapp there.
 
 ## The server page
 
@@ -747,6 +775,9 @@ rc vectordb                     Open WebUI only: say where document vectors are 
 rc vectordb qdrant <url>        Open WebUI only: keep them in a Qdrant (its API key on stdin)
 rc vectordb chroma              Open WebUI only: keep them in its built-in database again
 rc hermes setup                 Hermes Agent only: its own setup, for everything the page does not offer
+rc hermes webapp <mode>         Hermes Agent only: the Webapp public, private or off
+rc hermes webapp nous|password|sign-out|status  Hermes Agent only: the Webapp's sign-in
+rc hermes update                Hermes Agent only: its image to the newest 1.x release now (a timer runs it daily)
 rc port open <port>[/tcp|/udp]  open a port to every address (SSH, 80 and 443 are always open)
 rc port close <port>[/tcp|/udp] close it again
 rc port list                    show open ports
