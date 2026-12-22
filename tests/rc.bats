@@ -579,12 +579,19 @@ APP
   cat >>"$APPDIR/app.sh" <<'APP'
 app_update_config() { echo "config after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/config_fail" ]; }
 APP
-  # A pull that fails (a Docker Hub limit) stops rc update before the hook and before any start.
+  # A pull that fails (a Docker Hub limit) stops rc update before the hook and before any start,
+  # and both .env files name the images they named before: nothing later (a reboot, rc restart, the
+  # next rc update) can start an image whose config was never written.
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
   : >"$STUB_TMP/compose_pull_fail"
   run "$RC" update
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again"* ]]
   [ ! -e "$STUB_TMP/order.log" ]
   refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
   rm -f "$STUB_TMP/compose_pull_fail"
   # A hook that fails stops rc update before any start, and says what is left.
   : >"$STUB_TMP/config_fail"
@@ -782,6 +789,47 @@ APP
   run "$RC" update
   [ "$status" -eq 0 ]
   [ ! -e "$STUB_TMP/code.log" ]
+}
+
+@test "a failed pull puts the image lines back with app_apply_env, so the next rc update that resolves nothing starts no image it never pulled" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\nKEEP=1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_apply_env() {
+  printf 'apply %s\n' "$(grep '^N8N_IMAGE=' "$2")" >>"$STUB_TMP/hook.log"
+  sed -i "s#^N8N_IMAGE=.*#$(grep '^N8N_IMAGE=' "$2")#" "$1"
+}
+app_update_code() { printf 'code %s\n' "$(grep '^N8N_IMAGE=' "$1")" >>"$STUB_TMP/hook.log"; }
+APP
+  # Run 1: the digests resolve, the pull fails.
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  # The hook wrote the new image, then the one before.
+  [ "$(sed -n 1p "$STUB_TMP/hook.log")" != "apply N8N_IMAGE=a@$ZEROS" ]
+  [ "$(sed -n 2p "$STUB_TMP/hook.log")" = "apply N8N_IMAGE=a@$ZEROS" ]
+  # Run 2: nothing resolves (Docker Hub's limit): app_update_code sees the image the app runs.
+  rm -f "$STUB_TMP/compose_pull_fail"
+  : >"$STUB_TMP/inspect_fail"
+  : >"$STUB_TMP/hook.log"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/hook.log")" = "code N8N_IMAGE=a@$ZEROS" ]
+  refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+}
+
+@test "rc update that can change no image still brings the base files to this code" {
+  older_server
+  : >"$STUB_TMP/inspect_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no image changed"* ]]
+  cmp "$MOTD_SRC" "$(p /etc/update-motd.d/99-vps-apps)"
+  grep -qF '@status path /.well-known/rarecloud-app-status /.well-known/app-status' "$ETC/caddy/Caddyfile"
+  refute_grep -q ' pull$\| up -d$' "$STUB_TMP/docker.log"
 }
 
 @test "the motd reads the status at login: link, status line and login hint" {

@@ -23,28 +23,33 @@
 #      (Hermes Agent's new release did not pass its check with the server's settings) and put its
 #      .env back: rc update goes on with everything else, then fails at the end with what the hook
 #      said on stderr.
-#   6. An app with an app_update_lock hook takes its own lock first, the one its other changes take
+#   5. An app with an app_update_lock hook takes its own lock first, the one its other changes take
 #      (Hermes Agent's page and timers), held until rc update ends, so no change of theirs runs in
 #      between; a failure (another change holds it too long) stops rc update before anything. An
 #      app with an app_apply_env hook writes the resolved images to its .env itself (only the image
 #      lines, so a setting another change wrote meanwhile is kept), in place of apply_env_images.
-#   7. An app with an app_update_code hook is brought to this code when no image can change (step 2
+#   6. An app with an app_update_code hook is brought to this code when no image can change (step 2
 #      failed: a digest that could not be resolved, as at Docker Hub's pull limit, or a release the
 #      app refused): a server moved to newer code runs rc update right after the move, and the
 #      containers that mount the code (Hermes Agent's) would keep the code they started with. The
 #      hook makes them again on the images they have, nothing pulled; rc update still fails, saying
-#      no image changed.
-#   5. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
+#      no image changed. The base files (rc_update_base) are brought to this code then too: they need
+#      no new image.
+#   7. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
 #      ports from the base proxy) leaves the base proxy alone: its image is not resolved, pulled or
 #      started, so it never comes back up against the app's proxy. An app with an app_self_update
 #      hook updates itself the way it is made to (Coolify's own upgrade), once its containers are up
 #      and before app_update_check; a failure makes rc update fail.
+# A pull that fails puts the image lines both .env files had back (with app_apply_env when the app
+# has it), so nothing that starts the app later (a reboot, rc restart, the next rc update when no
+# digest resolves) starts an image whose config step 4 never wrote (Hermes Agent: a release whose
+# check never ran here); rc update then fails and nothing was restarted.
 # First, the needrestart exclusion of this code (lib/needrestart.sh): a server moved to newer code
 # runs rc update, not install.sh. A failure there is reported and does not stop the update.
 # Once the proxy is up again, rc_update_base brings the rest of the base steps' files to this code.
 
 rc_update() {
-  local proxy app_env tmp resolve_app=resolve_env_images own_proxy=no config_rc=0 kept=""
+  local proxy app_env tmp prev resolve_app=resolve_env_images own_proxy=no config_rc=0 kept=""
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
@@ -79,25 +84,32 @@ rc_update() {
     echo "rc update: could not resolve every image digest, or the app refused the update; no image changed" >&2
     cat "$tmp/why" >&2
     rm -rf "$tmp"
+    rc_update_base
     if declare -F app_update_code >/dev/null && ! app_update_code "$app_env"; then
       echo "rc update: $VA_APP could not move to this server's code either; run rc update again" >&2
     fi
     exit 1
   fi
-  if declare -F app_apply_env >/dev/null; then
-    app_apply_env "$app_env" "$tmp/app"
-  else
-    apply_env_images "$app_env" "$tmp/app"
-  fi
-  [ "$own_proxy" = yes ] || apply_env_images "$proxy/.env" "$tmp/proxy"
+  # The .env files as they are before the new images go in: a pull that fails puts them back.
+  prev="$tmp/prev"
+  mkdir "$prev"
+  cp -p "$app_env" "$prev/app"
+  [ "$own_proxy" = yes ] || cp -p "$proxy/.env" "$prev/proxy"
+  rc_update_images "$app_env" "$tmp/app" "$own_proxy" "$proxy/.env" "$tmp/proxy"
   cat "$tmp/why" >&2
   cat "$tmp/said"
-  rm -rf "$tmp"
 
   # An app that runs on the host (no compose file) has no image to pull: its app_self_update updates it.
-  if rc_has_stack; then
-    rc_compose pull
+  if rc_has_stack && ! compose_run "$app_env" pull; then
+    if rc_update_images "$app_env" "$prev/app" "$own_proxy" "$proxy/.env" "$prev/proxy"; then
+      echo "rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again" >&2
+    else
+      echo "rc update: the new images could not all be pulled, and the images $app_env named before could not be put back; nothing was restarted, run rc update again before anything restarts $VA_APP" >&2
+    fi
+    rm -rf "$tmp"
+    exit 1
   fi
+  rm -rf "$tmp"
   if declare -F app_update_config >/dev/null; then
     tmp="$(mktemp)"
     app_update_config 2>"$tmp" || config_rc=$?
@@ -133,6 +145,19 @@ rc_update() {
     exit 1
   fi
   echo "updated"
+}
+
+# rc_update_images <app-env> <app-images> <own-proxy> <proxy-env> <proxy-images>: the image lines of
+# <app-images> into the app's .env (app_apply_env when the app has it, else apply_env_images), and
+# those of <proxy-images> into the proxy's unless the app brings its own proxy (<own-proxy> yes). Fails
+# at the first file that could not be written.
+rc_update_images() {
+  if declare -F app_apply_env >/dev/null; then
+    app_apply_env "$1" "$2" || return 1
+  else
+    apply_env_images "$1" "$2" || return 1
+  fi
+  [ "$3" = yes ] || apply_env_images "$4" "$5"
 }
 
 # rc_update_base: on a server moved to newer code, the base steps do not run again, so this writes

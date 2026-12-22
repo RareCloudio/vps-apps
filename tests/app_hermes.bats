@@ -159,6 +159,7 @@ fake_host() {
 #   inspect (the state)    "<running> <restarting> <restart count>": once the agent was restarted
 #                          and $F/state_after exists, its next line at each call (the last one
 #                          again when none is left), else "true false 0"
+#   inspect (the image)    the image the agent runs: $F/agent_image, else the one the .env names
 #   up -d hermes           logged in $F/order as recreate; fails when $F/restart_fail exists
 #   the Webapp's network   network inspect prints $F/web_network (absent: no such network);
 #                          network create writes it as Docker would report the network made, and
@@ -329,6 +330,10 @@ stub_agent() {
         else
           echo "true false 0"
         fi
+        ;;
+      "inspect --format {{.Config.Image}} 0123abcd")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        cat "$F/agent_image" 2>/dev/null || hermes_env_get "$DATA/.env" HERMES_IMAGE
         ;;
       *" hermes-run setup")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -1569,6 +1574,33 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   diff <(grep -v '_IMAGE=\|_IMAGE_REF=' "$DATA/.env") <(grep -v '_IMAGE=\|_IMAGE_REF=' "$F/out")
 }
 
+@test "rc update moves from the image the agent runs when the .env names one it never ran, so that image is checked first" {
+  prepared
+  hub_tags v1.0.8
+  # The .env names the release the tag resolves to, but the agent runs another one (an rc update
+  # that stopped between its .env and its pull, or a hand edit): that release's check never ran here.
+  running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
+  printf '%s\n' "$running" >"$F/agent_image"
+  want="$(printf '%s' nousresearch/hermes-agent:v1.0.8 | sha256sum | cut -d' ' -f1)"
+  sed -i "s#^HERMES_IMAGE=.*#HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want#" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
+  # A move from the image it runs: backed up from that one, recorded for app_update_config's check.
+  [ "$(cat "$F/order")" = backup ]
+  [ "$(cat "$F/backup_image")" = "$running" ]
+  [ "$(cat "$DATA/update-previous")" = "HERMES_IMAGE=$running
+HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8
+HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
+  grep -qF "hermes: the agent runs $running, not the image $DATA/.env names" "$(p /var/log/vps-apps-install.log)"
+  # The agent runs what the .env names: no move, no backup, no record.
+  rm -f "$F/agent_image" "$F/order" "$DATA/update-previous"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [ ! -e "$F/order" ]
+  [ ! -e "$DATA/update-previous" ]
+}
+
 @test "a backup that fails refuses the update and says where its output is; no new image means no backup" {
   prepared
   hub_tags v1.0.8 v1.0.9
@@ -1638,6 +1670,24 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
   app_update_check() { return 1; }
   run app_update_code "$DATA/.env"
   [ "$status" -ne 0 ]
+  # The .env names another image than the one the agent runs (an rc update that stopped before its
+  # check, or a hand edit): starting it would run a release whose check never ran here, so nothing
+  # is made again, and the hook says why.
+  app_update_check() { echo check >>"$F/order"; }
+  rm -f "$F/order"
+  : >"$STUB_TMP/docker.log"
+  printf 'nousresearch/hermes-agent@sha256:%s\n' "$(printf 'a%.0s' $(seq 64))" >"$F/agent_image"
+  run app_update_code "$DATA/.env"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: Hermes Agent runs another image than $DATA/.env names, one whose check has not run on this server, so it is not started from here; the next rc update that can pull checks it first"* ]]
+  refute_grep -q ' up -d' "$STUB_TMP/docker.log"
+  [ ! -e "$F/order" ]
+  grep -qF "hermes: the agent was not made again for this server's code: it runs nousresearch/hermes-agent@sha256:aaaa" "$(p /var/log/vps-apps-install.log)"
+  # The agent is not running: nothing to compare, the stack comes up as before.
+  rm "$F/agent_image"
+  : >"$F/agent_down"
+  run app_update_code "$DATA/.env"
+  [ "$status" -eq 0 ]
 }
 
 @test "rc update never moves Hermes to v2 on its own; a tag set by hand resolves as it is" {

@@ -814,14 +814,26 @@ app_apply_env() {
 # codes are written as app_apply_env writes them, and when they changed, or a running container's
 # code is not this code's (hermes_stale_code), the stack comes up on the images it has (nothing is
 # pulled), which makes those containers again, and app_update_check proves the page's login. A failure
-# of either fails the hook.
+# of either fails the hook. Unless the running agent runs another image than the .env names: rc update
+# puts the image lines back when its pull fails, so this is an update that stopped some other way, or
+# a hand edit, and that image's check (app_update_config's precheck) never ran here. compose up would
+# start it anyway, and a release whose settings check refuses it would take the agent down, which the
+# precheck exists to prevent. So nothing is made again, and the hook fails saying why. An agent that
+# does not run has no image to keep: the stack comes up as before (its start guard checks it).
 app_update_code() {
-  local before
+  local before running want
   before="$(hermes_env_get "$1" HERMES_CODE) $(hermes_env_get "$1" PAGE_CODE)"
   app_apply_env "$1" /dev/null || return 1
   if [ "$(hermes_env_get "$1" HERMES_CODE) $(hermes_env_get "$1" PAGE_CODE)" = "$before" ] &&
     [ -z "$(hermes_stale_code)" ]; then
     return 0
+  fi
+  want="$(hermes_env_get "$1" HERMES_IMAGE)"
+  running="$(hermes_agent_image)"
+  if [ -n "$running" ] && [ "$running" != "$want" ]; then
+    log "hermes: the agent was not made again for this server's code: it runs $running and $1 names $want, whose check has not run here"
+    echo "rc update: Hermes Agent runs another image than $1 names, one whose check has not run on this server, so it is not started from here; the next rc update that can pull checks it first" >&2
+    return 1
   fi
   log "hermes: rc update changes no image; the agent and the page are made again on the images they have, for this server's code"
   app_compose up -d && app_update_check
@@ -835,9 +847,10 @@ app_update_code() {
 # before (hermes_rejected_record, the same image) is not moved to again: Hermes stays where it is
 # until a newer release is out. Says what it did on stdout. A tag that is not a v1 release (latest
 # or stable, set by hand) is re-resolved as it is, so it follows that tag, to v2 too;
-# app_update_config checks whatever it brings.
+# app_update_config checks whatever it brings. The image it moves from is the one the agent runs
+# (hermes_agent_image) when the .env names another, one whose check never ran here.
 app_update_env() {
-  local ref found cur new record rejected
+  local ref found cur new record rejected running
   record="$(hermes_update_record)"
   rejected="$(hermes_rejected_record)"
   rm -f -- "$record"
@@ -849,6 +862,13 @@ app_update_env() {
   fi
   cur="$(hermes_env_get "$1" HERMES_IMAGE)"
   new="$(hermes_env_get "$2" HERMES_IMAGE)"
+  running="$(hermes_agent_image)"
+  if [ -n "$running" ] && [ "$running" != "$cur" ]; then
+    # The .env names an image the agent never ran (app_update_code says how): the move is from the
+    # image it runs, so the one the .env names is backed up for and checked like any new release.
+    log "hermes: the agent runs $running, not the image $1 names ($cur); the update moves from the one it runs"
+    cur="$running"
+  fi
   [ "$new" != "$cur" ] || return 0
   if [ -f "$rejected" ] && [ "$(hermes_env_get "$rejected" HERMES_CHECK_CODE)" != "$(hermes_check_code)" ]; then
     # Refused by a check that has changed since (a newer vps-apps): that release is tried again.
@@ -1688,6 +1708,15 @@ hermes_page_link() {
 hermes_agent_id() {
   docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes \
     --filter label=com.docker.compose.service=hermes 2>/dev/null | head -n 1
+}
+
+# hermes_agent_image: the image the running agent was started from, as compose named it (the .env's
+# HERMES_IMAGE when it started). Nothing when the agent does not run or it cannot be read.
+hermes_agent_image() {
+  local id
+  id="$(hermes_agent_id)"
+  [ -n "$id" ] || return 0
+  docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true
 }
 
 # hermes_watch: rc hermes watch, every fifteen minutes (vps-apps-hermes-watch.timer), with the lock
