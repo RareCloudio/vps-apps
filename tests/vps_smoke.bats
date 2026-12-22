@@ -575,6 +575,29 @@ logs_of vps-apps-qdrant page'
   grep -qF 'grep -c CONNECTED /tmp/vps-apps-fence-probe' <<<"$body"
 }
 
+@test "check 29 proves the page's login closes for good once the Webapp was served, and the way in is a single-use link" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # A second run on the same server logs in with a link, the first one with the root password.
+  grep -qF "test -e /opt/vps-apps-data/hermes/status/root-login-closed" <<<"$body"
+  # Once the Webapp is on: the page's session kept, the route's own container, the closed login, the
+  # root password refused, a link that works once, a script's request refused.
+  grep -qF "the page was made again" <<<"$body"
+  grep -qF 'hermes_route_up ||' <<<"$body"
+  grep -qF '[ "$code" = 403 ] || { fail "the root password POSTed to the closed login' <<<"$body"
+  grep -qF '[ "$code" = 403 ] || { fail "the same link a second time' <<<"$body"
+  grep -qF "Sec-Fetch-Mode: cors" <<<"$body"
+  # Google's issuer refused without the restricted box, accepted with it.
+  grep -qF 'restricted=yes' <<<"$body"
+  grep -qF 'without the restricted box answered HTTP $code, expected 400' <<<"$body"
+  # The agent's container gets no answer from the proxy, and the login stays closed at the end.
+  grep -qF '("172.30.255.3", 443)' <<<"$body"
+  grep -qF 'hermes_route_up && { fail' <<<"$body"
+  grep -qF 'it must stay closed' <<<"$body"
+  sed -n '/^hermes_link() {/,/^}/p' "$SMOKE" | grep -qF "rc hermes page"
+  sed -n '/^page_gate_closed() {/,/^}/p' "$SMOKE" | grep -qF 'id="root-login-closed"'
+}
+
 @test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in through the proxy, a WebSocket, 9120 reachable through the proxy only" {
   local body
   body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"

@@ -518,13 +518,20 @@ PAGE_JAR="$TMP/page.jar"
 PAGE_BAD_PW="$TMP/page-bad.pw"
 
 # page_gate_closed <name>: https://<name><prefix>/ answers 303 to <prefix>/login over a valid
-# certificate, so nothing of the page shows without a session, and the login form is there.
+# certificate, so nothing of the page shows without a session, and the login form is there; on
+# Hermes Agent, once its Webapp was served on the server, the closed login instead (no form: the page
+# opens with a link from rc hermes page).
 page_gate_closed() {
-  local head
+  local head login
   head="$(curl_t -sS -o /dev/null -D - --max-time 15 "https://$1$PAGE_PREFIX/" 2>/dev/null)" || return 1
   [[ "$head" =~ ^HTTP/[0-9.]+\ 303 ]] || return 1
   grep -qi "^location: $PAGE_PREFIX/login"$'\r'"\?$" <<<"$head" || return 1
-  https_has "https://$1$PAGE_PREFIX/login" 'name="password"'
+  login="$(curl_t -fsS --max-time 15 "https://$1$PAGE_PREFIX/login" 2>/dev/null)" || return 1
+  if [ "$APP" = hermes ] && [[ "$login" == *'id="root-login-closed"'* ]]; then
+    [[ "$login" != *"<form"* ]]
+    return
+  fi
+  [[ "$login" == *'name="password"'* ]]
 }
 
 # page_health_ok <name>: the page's /healthz answers ok, without a login.
@@ -3878,6 +3885,32 @@ hermes_post() {
   page_post "$PAGE_PREFIX/$section" "$@"
 }
 
+# hermes_link: a single-use link to the page from rc hermes page, run over SSH (empty when none came).
+hermes_link() {
+  vcmd 'rc hermes page' 2>/dev/null | tr -d '\r' | grep -m1 -E '^https://[^ ]+/_server/link\?t=[A-Za-z0-9_-]{43}$'
+}
+
+# hermes_link_login <link>: a session through the link, as a browser opens it: GET it (the page with
+# its button, the CSRF cookie into a fresh PAGE_JAR), then POST the button with the page's own
+# Origin. The answer in BODY; prints the POST's status (303: logged in).
+hermes_link_login() {
+  local code csrf tok="${1##*t=}"
+  rm -f "$PAGE_JAR"
+  : >"$BODY"
+  curl_t -sS -o "$(winpath "$BODY")" -c "$(winpath "$PAGE_JAR")" --max-time 30 "$1" >/dev/null 2>&1 || true
+  csrf="$(page_csrf)"
+  : >"$BODY"
+  code="$(curl_t -sS -o "$(winpath "$BODY")" -b "$(winpath "$PAGE_JAR")" -c "$(winpath "$PAGE_JAR")" -w '%{http_code}' \
+    --max-time 30 -H "Origin: https://$HOST" --data-urlencode "csrf=$csrf" --data-urlencode "t=$tok" \
+    "https://$HOST$PAGE_PREFIX/link" 2>/dev/null)" || code=000
+  printf '%s' "${code:-000}"
+}
+
+# hermes_route_up: the Webapp's route container runs on the server.
+hermes_route_up() {
+  [ -n "$(vcmd 'docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=route' 2>/dev/null | tr -d '\r\n')" ]
+}
+
 # hermes_settled: the page, logged in, shows the last request's outcome, done or failed (the page
 # is then in BODY).
 hermes_settled() {
@@ -3918,7 +3951,9 @@ hermes_telegram_off() {
   hermes_settled_since "$1" && grep -qF 'class="state-done"' "$BODY" && grep -qF 'Telegram is not set up.' "$BODY"
 }
 
-# check_29_hermes: the page's login (check_page_login) at /_server/; logged in, the setup page with its status,
+# check_29_hermes: the page's login (check_page_login) at /_server/, or, on a server where the Webapp was
+# served before (a second run), the closed login and a link from rc hermes page; logged in, the setup
+# page with its status,
 # the AI provider form and a form for Telegram, Discord and Slack, every secret field empty. A form
 # without the CSRF value or from another origin answers 403, a malformed token and an empty
 # allow-list 400, the token not echoed, and none of them queues a request. A Telegram bot with a
@@ -3928,12 +3963,18 @@ hermes_telegram_off() {
 # record); the token is in no log (the apply unit's journal, the agent's and the page's container
 # logs), then Telegram is turned off from the page again. Each outcome read is the one of its own
 # request (hermes_settled_since). The Webapp: the site's root leads to the page while it has no
-# sign-in; an OIDC sign-in saved from the page (Google's issuer, a made-up client: nobody signs in, the
-# Webapp only has to offer it) turns it on, and then https://<host>/ is Hermes's own redirect to its
+# sign-in; Google's issuer is refused unless the customer says the client is restricted to their own
+# accounts; an OIDC sign-in saved from the page with that said (Google's issuer, a made-up client:
+# nobody signs in, the Webapp only has to offer it) turns it on, by the route's own container, and
+# then https://<host>/ is Hermes's own redirect to its
 # sign-in, /login is its sign-in page with the self-hosted provider, /api/status lists that provider
 # alone, and a WebSocket upgrade through the proxy is accepted (101: Hermes checks the Host, the Origin
-# and the visitor's address, which it reads from the proxy it trusts, before it accepts). On the
-# server: the apply path unit, the inbox and work directory, the daily update timer; the agent's
+# and the visitor's address, which it reads from the proxy it trusts, before it accepts). The page's
+# session from before is kept (the page was not made again), the page no longer takes the root
+# password (its closed login, a root password POST refused with 403), a link from rc hermes page opens
+# it once and only once, and a script's request (Sec-Fetch-Mode cors) to /_server/ is refused. On the
+# server: the apply path unit, the inbox, links and work directory, the daily update and watch timers,
+# the page's root login marker, the route container; the agent's
 # container with no published port, on its own network and the Webapp's (at 172.30.255.2) only,
 # without the Docker socket or a label, nothing listening in it beyond loopback but the Webapp on
 # 172.30.255.2:9120, nothing on 8642 or 9119, and hermesctl.py check passing in it as the user hermes;
@@ -3945,14 +3986,24 @@ hermes_telegram_off() {
 # the server on (a cloud VM's own route names its private one), unreachable, and 1.1.1.1:443
 # reachable, so a refused probe is the firewall and not a broken probe; the fence in the host's own
 # nft table, and the metadata service unreachable while Docker restarts (it rewrites FORWARD, and
-# for seconds its own chain came first), the agent trying it every 50 ms; 8642, 9119, 9120 and 8080
-# closed from outside; rc status names the agent and the Webapp. Then the OIDC sign-in is taken away
-# from the page, and the site's root leads to the page again.
+# for seconds its own chain came first), the agent trying it every 50 ms; the proxy, asked from inside
+# the agent's container over TLS on its own name, cuts it off without an answer; 8642, 9119, 9120 and
+# 8080 closed from outside; rc status names the agent and the Webapp. Then the OIDC sign-in is taken
+# away from the page, the route container is removed, and the site's root leads to the page again.
 check_29_hermes() {
-  local code csrf r leak since tok="$TMP/hermes.token" users=123456789
+  local code csrf r leak since link tok="$TMP/hermes.token" users=123456789
   [ "$APP" = hermes ] || { fail "needs --app hermes"; return 1; }
   ensure_ready || return 1
-  check_page_login || return 1
+  if vcmd 'test -e /opt/vps-apps-data/hermes/status/root-login-closed' >/dev/null 2>&1; then
+    say "hermes: the Webapp was served here before, so the page shows the closed login and opens with a link from rc hermes page"
+    page_gate_closed "$HOST" || { fail "https://$HOST$PAGE_PREFIX/ does not send a visitor without a session to the closed login"; return 1; }
+    link="$(hermes_link)"
+    [ -n "$link" ] || { fail "rc hermes page printed no link"; return 1; }
+    code="$(hermes_link_login "$link")"
+    [ "$code" = 303 ] || { fail "the link from rc hermes page answered HTTP $code, expected 303: $(head -c 200 "$BODY")"; return 1; }
+  else
+    check_page_login || return 1
+  fi
   say "hermes: the login opens the setup page, with the status, the provider and each chat platform"
   code="$(page_get "$PAGE_PREFIX/")"
   { [ "$code" = 200 ] && grep -qF '<h1>Hermes Agent</h1>' "$BODY" && grep -qF '<h2>Status</h2>' "$BODY" &&
@@ -4024,13 +4075,21 @@ logs_of vps-apps-hermes page")"
   fi
   say "hermes: the site's root leads to the page while the Webapp has no sign-in"
   hermes_root page || { fail "https://$HOST/ does not lead to /_server/ while the Webapp has no sign-in"; return 1; }
+  say "hermes: Google's issuer, which signs in any Google account, is refused unless the client is said to be restricted"
+  page_get "$PAGE_PREFIX/" >/dev/null
+  csrf="$(page_csrf)"
+  code="$(hermes_post oidc "$csrf" "https://$HOST" --data-urlencode "issuer=https://accounts.google.com" \
+    --data-urlencode "client_id=vps-apps-e2e-open.apps.googleusercontent.com" \
+    --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")"
+  [ "$code" = 400 ] || { fail "Google's issuer without the restricted box answered HTTP $code, expected 400"; return 1; }
+  vcmd "test ! -e /run/vps-apps-hermes/inbox/request" >/dev/null 2>&1 || { fail "the refused OIDC form left a request in the inbox"; return 1; }
   say "hermes: an OIDC sign-in saved from the page turns the Webapp on at https://$HOST/"
   page_get "$PAGE_PREFIX/" >/dev/null
   csrf="$(page_csrf)"
   since="$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ' | tr -d '\r\n')"
   code="$(hermes_post oidc "$csrf" "https://$HOST" --data-urlencode "issuer=https://accounts.google.com" \
     --data-urlencode "client_id=vps-apps-e2e-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n').apps.googleusercontent.com" \
-    --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')")"
+    --data-urlencode "client_secret=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" --data-urlencode "restricted=yes")"
   [ "$code" = 303 ] || { fail "the OIDC form answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   if ! retry 300 5 hermes_webapp_done "$since"; then
     fail "the Webapp did not come on at https://$HOST/ after the OIDC sign-in: $(sed -n 's/.*<h2>Status<\/h2><p>\([^<]*\)<.*/\1/p' "$BODY" | head -n 1)"
@@ -4051,11 +4110,43 @@ logs_of vps-apps-hermes page")"
     -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(head -c 16 /dev/urandom | base64)" -H "Origin: https://$HOST" \
     "https://$HOST/api/display/ws" 2>/dev/null)" || true
   [ "$code" = 101 ] || { fail "a WebSocket upgrade to https://$HOST/api/display/ws answered HTTP ${code:-nothing}, expected 101"; return 1; }
+  say "hermes: the page kept its session, and from now on takes no root password: it opens once with a link from rc hermes page"
+  code="$(page_get "$PAGE_PREFIX/")"
+  { [ "$code" = 200 ] && grep -qF '<h1>Hermes Agent</h1>' "$BODY"; } ||
+    { fail "the page's session from before the Webapp came on is gone (HTTP $code): the page was made again"; return 1; }
+  hermes_route_up || { fail "the Webapp is served but no route container runs"; return 1; }
+  vcmd 'test -f /opt/vps-apps-data/hermes/status/root-login-closed' >/dev/null 2>&1 ||
+    { fail "the Webapp is served but the page's root login is not closed (no root-login-closed marker)"; return 1; }
+  page_gate_closed "$HOST" || { fail "the page does not show the closed login once the Webapp was served"; return 1; }
+  code="$(page_login "$ROOT_PW_FILE")"
+  [ "$code" = 403 ] || { fail "the root password POSTed to the closed login answered HTTP $code, expected 403"; return 1; }
+  grep -q '__Host-vps_session' "$PAGE_JAR" && { fail "the closed login set a session cookie for the root password"; return 1; }
+  link="$(hermes_link)"
+  [ -n "$link" ] || { fail "rc hermes page printed no link"; return 1; }
+  code="$(hermes_link_login "$link")"
+  { [ "$code" = 303 ] && grep -q '__Host-vps_session' "$PAGE_JAR"; } ||
+    { fail "the link from rc hermes page answered HTTP $code, expected 303 with a session: $(head -c 200 "$BODY")"; return 1; }
+  cp "$PAGE_JAR" "$TMP/page-link.jar"
+  code="$(hermes_link_login "$link")"
+  [ "$code" = 403 ] || { fail "the same link a second time answered HTTP $code, expected 403"; return 1; }
+  cp "$TMP/page-link.jar" "$PAGE_JAR"
+  [ "$(page_get "$PAGE_PREFIX/")" = 200 ] || { fail "the link's session does not open the setup page"; return 1; }
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -b "$(winpath "$PAGE_JAR")" -H 'Sec-Fetch-Mode: cors' \
+    -H 'Sec-Fetch-Dest: empty' "https://$HOST$PAGE_PREFIX/" 2>/dev/null)" || code=000
+  [ "$code" = 403 ] || { fail "a script's request (Sec-Fetch-Mode cors) to $PAGE_PREFIX/ answered HTTP $code, expected 403"; return 1; }
   say "hermes: the apply unit, the inbox and the agent's container on the server, then the fence through a Docker restart"
   # The public address is the one this runner reaches the server on: on a cloud VM the server's own
   # route names its private address. About 70 s idle on 1 vCPU, plus the Docker restart's minute.
-  r="$(vscript_t 420 hermes "$IP" <<'SCRIPT'
+  r="$(vscript_t 420 hermes "$IP" "$HOST" <<'SCRIPT'
 systemctl is-enabled --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not enabled"; exit 1; }
+systemctl is-enabled --quiet vps-apps-hermes-watch.timer || { echo "the watch timer is not enabled"; exit 1; }
+systemctl is-active --quiet vps-apps-hermes-watch.timer || { echo "the watch timer is not active"; exit 1; }
+[ "$(stat -c '%U %a' /run/vps-apps-hermes/links)" = "vps-apps-page 700" ] || { echo "links directory owner or mode"; exit 1; }
+[ "$(stat -c '%U %a' /opt/vps-apps-data/hermes/status/root-login-closed)" = "root 644" ] || { echo "the root login marker's owner or mode"; exit 1; }
+rt="$(docker ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=route | head -n 1)"
+[ -n "$rt" ] || { echo "no route container"; exit 1; }
+[ "$(docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}}' "$rt")" = "none true false" ] ||
+  { echo "the route container has a network, a writable root or privileges"; exit 1; }
 systemctl is-active --quiet vps-apps-hermes-apply.path || { echo "the apply path unit is not active"; exit 1; }
 systemctl is-enabled --quiet vps-apps-hermes-update.timer || { echo "the daily update timer is not enabled"; exit 1; }
 systemctl is-active --quiet vps-apps-hermes-update.timer || { echo "the daily update timer is not active"; exit 1; }
@@ -4110,6 +4201,24 @@ for h in "$gw" "$pub"; do
     probe "$h" "$port" && { echo "the agent reaches the host's port $port on $h"; exit 1; }
   done
 done
+# The proxy, asked from the agent's network on the server's own name (the page's login, the Webapp),
+# cuts the connection off without an answer.
+for path in /_server/login /; do
+  said="$(docker exec -u 10000:10000 "$c" /opt/hermes/.venv/bin/python -I -c '
+import socket, ssl, sys
+host, path = sys.argv[1], sys.argv[2]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+try:
+    s = ctx.wrap_socket(socket.create_connection(("172.30.255.3", 443), timeout=5), server_hostname=host)
+    s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (path, host)).encode())
+    print("answered" if s.recv(64) else "cut off")
+except (OSError, ssl.SSLError):
+    print("cut off")
+' "${3:-}" "$path" 2>&1)"
+  [ "$said" = "cut off" ] || { echo "the proxy answers the agent's container on $path: $said"; exit 1; }
+done
 # The fence in the host's own nft table, which Docker never rewrites; then the metadata service tried
 # every 50 ms from inside the agent while Docker restarts (live-restore keeps the agent running).
 nft list chain inet vps_apps forward 2>/dev/null | grep -qF 'iifname "vps-hermes0" oifname != ' ||
@@ -4154,6 +4263,8 @@ SCRIPT
   code="$(hermes_post signin_remove "$csrf" "https://$HOST" --data-urlencode "provider=oidc")"
   [ "$code" = 303 ] || { fail "removing the OIDC sign-in answered HTTP $code: $(head -c 200 "$BODY")"; return 1; }
   retry 300 5 hermes_root page || { fail "https://$HOST/ does not lead to /_server/ again once the Webapp has no sign-in"; return 1; }
+  hermes_route_up && { fail "the route container still runs once the Webapp has no sign-in"; return 1; }
+  page_gate_closed "$HOST" || { fail "the page's login is open again once the Webapp is off: it must stay closed"; return 1; }
   NOTE="the agent's settings applied and turned off from the page; no bot connected (made-up token); the Webapp served with a made-up OIDC client, then taken off"
 }
 
