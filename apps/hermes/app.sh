@@ -137,7 +137,7 @@ VA_HERMES_WEBAPP_PATH=/app
 VA_HERMES_UNCHECKED="the settings could not be checked"
 # What the page and the status say while the watch cannot check the running agent
 # (hermes_watch_unchecked_marker), whatever else was written since.
-VA_HERMES_WATCH_UNCHECKED_NOTE="The Webapp is off the internet: the running agent's settings cannot be checked (Hermes Agent's code is not what the check knows). The agent keeps running."
+VA_HERMES_WATCH_UNCHECKED_NOTE="The Webapp is off the internet: the running agent's settings could not be checked. The agent keeps running."
 # How long a link from rc hermes page opens the page (page.py, LINK_TTL, takes no longer one).
 VA_HERMES_LINK_TTL=600
 # How long a change that put the Webapp on the internet waits for it to answer (hermes_webapp_note).
@@ -304,6 +304,7 @@ hermes_mem_limit() {
 hermes_write_status() {
   local f settings="${3:-}" extra="${4:-}" state="$1" message="$2"
   f="$(hermes_status_file)"
+  [ "$state" != "done" ] || rm -f -- "$(hermes_agent_down_marker)"
   # While the watch cannot check the running agent, every outcome says so: a later change does not
   # hide that the Webapp is off (hermes_watch_unchecked).
   case "$state" in
@@ -917,14 +918,15 @@ app_update_env() {
 #     start uses it too;
 #   - when the check refused the settings (its exit 78: a setting, or a config.yaml Hermes's writer
 #     refused), the new release is remembered (hermes_rejected_record), so it is not tried again;
-#     anything else (a container that could not run, a describe or backup that failed) is tried
-#     again at the next update;
+#     anything else (a container that could not run, a describe or backup that failed, a check that
+#     could not run this time, its exit 75) is tried again at the next update;
 #   - what the check said goes to the install log (the reasons name settings, never a value);
 #   - it returns VA_UPDATE_KEPT: rc update goes on with everything else and fails at the end with
 #     its message.
 # A check that could not run at all (hermesctl.py exit 70, EX_SOFTWARE: a name of Hermes's own code
 # it uses does not resolve) is recorded (hermes_mark_unchecked) and tried again at the next update,
-# backed up again first; any other outcome of the check drops that record, since the check did run.
+# backed up again first; any other outcome of the check but 75 (it could not run this time, which
+# says nothing of the record's cause) drops that record, since the check did run.
 # A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
   local record env new new_ref old old_ref said="" ok=no check_rc=0 step=backup
@@ -949,7 +951,8 @@ app_update_config() {
     fi
     if [ "$check_rc" -eq 70 ]; then
       hermes_mark_unchecked "$new" "$new_ref" || true
-    else
+    elif [ "$check_rc" -ne 75 ]; then
+      # 75 (EX_TEMPFAIL): it could not check this time, which says nothing of the record's cause.
       rm -f -- "$(hermes_unchecked_record)"
     fi
   fi
@@ -1082,7 +1085,7 @@ app_status() {
                  else "" end)),
         ((.webapp // {}) as $w
           | if $held == "yes" and ($w.mode // "") != "private" and ($w.mode // "") != "off"
-              then "  Webapp: off the internet, because the settings of the running agent cannot be checked (the code of Hermes Agent is not what the check knows); the agent keeps running"
+              then "  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"
             elif ($w.mode // "") == "" then empty
             elif $w.mode == "public" and $w.enabled then "  Webapp: on at " + $url + "/app/ (sign-in: " + (($w.signin // []) | map(select(. == "nous" or . == "oidc")) | join(", ")) + ")"
             elif $w.mode == "public" then "  Webapp: public, and off until a sign-in through Nous Portal or OIDC is set up (the server page, " + $url + "/_server/)"
@@ -1735,7 +1738,8 @@ hermes_agent_image() {
 #   - The guard refused at the agent's start: it said why (rc status, the page), and the agent waits
 #     for its next try; the route is taken away, and nothing is restarted or said again.
 #   - The guard passed, but the check cannot run against the agent's code (70: a module or name it
-#     uses is gone): the route is taken away, the agent keeps running (nothing says its settings are
+#     uses is gone), or could not run this time (75: it took longer than its bound, a full disk, no
+#     memory; hermesctl.py stops itself well under the unit's timeout): the route is taken away, the agent keeps running (nothing says its settings are
 #     wrong), and the log and the page say why, once (hermes_watch_unchecked_marker). Until a later
 #     check passes, nothing else brings the route back (hermes_sync_route), every status the page
 #     shows keeps saying so (hermes_write_status) and so does rc status; the check that passes
@@ -1744,7 +1748,9 @@ hermes_agent_image() {
 #     Webapp's route goes and the proxy leaves its network at once, then the agent restarts; its
 #     lock-down may put them right (then it runs again and the route comes back at once), or its
 #     guard refuses them. What happened goes to the install log and the page.
-#   - The check passes: the route is put where it belongs (after a reboot, a new proxy container).
+#   - The check passes: the route is put where it belongs (after a reboot, a new proxy container),
+#     and a page that still says the agent does not start (hermes_agent_down_marker: its guard
+#     refused, then passed at its own next try) says it runs again.
 #   - A check that could not run for another reason (no JSON, any other exit) changes nothing.
 # It catches settings that drifted, not an agent that turned hostile: it runs in the agent's container.
 hermes_watch() {
@@ -1756,6 +1762,7 @@ hermes_watch() {
   fi
   rec="$(hermes_watch_record)"
   if [ "${VA_HERMES_WATCH_TIMER:-}" = yes ] && [ -f "$rec" ] && [ ! -e "$(hermes_watch_unchecked_marker)" ] &&
+    [ ! -e "$(hermes_agent_down_marker)" ] &&
     read -r r_fp r_id r_at r_want <"$rec" && [ "$r_id" = "$id" ] && [[ "$r_at" =~ ^[0-9]{1,12}$ ]] &&
     [ $(($(date +%s) - r_at)) -ge 0 ] && [ $(($(date +%s) - r_at)) -lt "$VA_HERMES_WATCH_FULL_EVERY" ]; then
     out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
@@ -1768,12 +1775,12 @@ hermes_watch() {
   rm -f -- "$rec"
   out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
     /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py watch </dev/null 2>/dev/null)" || rc=$?
-  if { [ "$rc" -ne 0 ] && [ "$rc" -ne 78 ] && [ "$rc" -ne 70 ]; } ||
+  if { [ "$rc" -ne 0 ] && [ "$rc" -ne 78 ] && [ "$rc" -ne 70 ] && [ "$rc" -ne 75 ]; } ||
     ! guard="$(jq -er '.guard | strings' <<<"$out" 2>/dev/null)"; then
     log "hermes: the watch could not run the start guard's check (exit $rc); nothing changed"
     return 1
   fi
-  if [ "$rc" -eq 70 ]; then
+  if [ "$rc" -eq 70 ] || [ "$rc" -eq 75 ]; then
     hermes_watch_unchecked "$(jq -r '.unchecked // "" | strings' <<<"$out" 2>/dev/null | tr -cd '[:print:]' | head -c 300)"
     return 1
   fi
@@ -1801,6 +1808,12 @@ hermes_watch() {
       log "hermes: the watch can check the running agent's settings again, and they pass"
       hermes_refresh_status "The agent's settings can be checked again and pass."
     fi
+    if [ -e "$(hermes_agent_down_marker)" ]; then
+      # The page still says the agent does not start; its own next try passed (a setting fixed over
+      # SSH, a FIFO removed) with nobody running rc restart.
+      log "hermes: the agent's start guard passed on its own next try, and the agent runs again"
+      hermes_refresh_status "The agent's start guard passed on its own next try, and the agent runs again."
+    fi
     return "$rc"
   fi
   why="$(jq -r '.reasons[:5] | join("; ")' <<<"$out" 2>/dev/null | tr -cd '[:print:]')"
@@ -1818,11 +1831,11 @@ hermes_watch() {
     3)
       msg="$(head -n 1 <<<"$HERMES_REFUSED" | tr -cd '[:print:]')"
       log "hermes: the watch found settings Hermes Agent must not run with: $why; the Webapp is off the internet, and after its restart the start guard refuses them: $msg"
-      hermes_write_status failed "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: $msg. rc status lists every reason."
+      hermes_status_agent_down "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: $msg. rc status lists every reason."
       ;;
     *)
       log "hermes: the watch found settings Hermes Agent must not run with: $why; the Webapp is off the internet, and the agent did not keep running after its restart (restart result $r)"
-      hermes_write_status failed "The watch found settings the agent must not run with, so the Webapp is off the internet; the agent did not keep running after its restart: rc status and rc logs hermes say why."
+      hermes_status_agent_down "The watch found settings the agent must not run with, so the Webapp is off the internet; the agent did not keep running after its restart: rc status and rc logs hermes say why."
       ;;
   esac
   return 1
@@ -1835,13 +1848,28 @@ hermes_watch_record() {
   printf '%s/work/watch-pass\n' "$(hermes_run_dir)"
 }
 
+# hermes_agent_down_marker: the page says the agent does not start, or did not keep running
+# (hermes_status_agent_down); the watch that finds it running with a guard that passed says it runs
+# again (hermes_watch). Any later status that says a change is done drops it.
+hermes_agent_down_marker() {
+  printf '%s/status/agent-down\n' "$(app_data_dir)"
+}
+
+# hermes_status_agent_down <message> [<settings>]: the page's status, failed, saying the agent does
+# not start or did not keep running, and the marker for the watch.
+hermes_status_agent_down() {
+  hermes_write_status failed "$@"
+  mkdir -p "$(dirname "$(hermes_agent_down_marker)")" && : >"$(hermes_agent_down_marker)"
+}
+
 # hermes_watch_unchecked_marker: the watch said once that it could not check the running agent.
 hermes_watch_unchecked_marker() {
   printf '%s/status/watch-unchecked\n' "$(app_data_dir)"
 }
 
 # hermes_watch_unchecked <what the check said>: the watch's check could not run against the running
-# agent's code (hermesctl.py watch exit 70) after its start guard had passed: nothing is known of its
+# agent's code (hermesctl.py watch exit 70), or could not run this time (75: it took longer than its
+# bound, a full disk, no memory), after its start guard had passed: nothing is known of its
 # settings now, so the Webapp leaves the internet (its route and the proxy's network); the agent is
 # not restarted, since nothing says its settings are wrong. Said in the log and on the page once,
 # until a check passes again.
@@ -2065,6 +2093,10 @@ hermes_handle_locked() {
     hermes_say "the $section settings were saved, they could not be checked, so the agent was not restarted"
     hermes_write_status failed "${msg:-Saved.} The settings could not be checked (Hermes Agent's code is not what the check knows), so the agent was not restarted and runs with the ones before. rc status and rc logs hermes say more." "$settings"
     return 1
+  elif [ "$rc" -eq 75 ]; then
+    hermes_say "the $section settings were saved, they could not be checked this time, so the agent was not restarted"
+    hermes_write_status failed "${msg:-Saved.} The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Send the form again in a few minutes; rc logs hermes says more." "$settings"
+    return 1
   elif [ "$rc" -ne 0 ]; then
     said="$(printf '%s\n' "$said" | sed -n 's/^vps-apps: refusing to start Hermes Agent: //p' | head -n 1 | tr -cd '[:print:]')"
     hermes_say "the $section settings were saved, the agent would not start with them and was not restarted"
@@ -2075,15 +2107,15 @@ hermes_handle_locked() {
   hermes_restart_agent || rc=$?
   if [ "$rc" -eq 2 ]; then
     hermes_say "the $section settings were saved, the agent did not restart"
-    hermes_write_status failed "${msg:-Saved.} The agent did not restart: rc status and rc logs hermes say why." "$settings"
+    hermes_status_agent_down "${msg:-Saved.} The agent did not restart: rc status and rc logs hermes say why." "$settings"
     return 1
   elif [ "$rc" -eq 3 ]; then
     hermes_say "the $section settings were saved, the agent's start guard refused them"
-    hermes_write_status failed "${msg:-Saved.} Hermes Agent refuses to start with these settings: $(head -n 1 <<<"$HERMES_REFUSED"). rc status lists every reason." "$settings"
+    hermes_status_agent_down "${msg:-Saved.} Hermes Agent refuses to start with these settings: $(head -n 1 <<<"$HERMES_REFUSED"). rc status lists every reason." "$settings"
     return 1
   elif [ "$rc" -ne 0 ]; then
     hermes_say "the $section settings were saved, the agent did not keep running after its restart"
-    hermes_write_status failed "${msg:-Saved.} The agent did not keep running after its restart: rc status and rc logs hermes say why." "$settings"
+    hermes_status_agent_down "${msg:-Saved.} The agent did not keep running after its restart: rc status and rc logs hermes say why." "$settings"
     return 1
   fi
   case "$section" in

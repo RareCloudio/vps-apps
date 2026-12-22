@@ -137,7 +137,8 @@ fake_host() {
 #                          start) remove it; harden fails, and precheck refuses with the reason (78),
 #                          when $F/harden_fail exists
 #   hermesctl.py watch     logged in $F/order: the guard's state ($F/watch_guard, or passed), then
-#                          as check does (check_fail: 78 with a reason, check_broken, check_unchecked),
+#                          as check does (check_fail: 78 with a reason, check_broken, check_unchecked,
+#                          check_later: 75, the settings could not be checked this time),
 #                          the Webapp's mode and whether it is on from $F/describe.json, and when it
 #                          passes the fingerprint (stub_fingerprint)
 #   hermesctl.py           logged in $F/order: the guard's state and stub_fingerprint; fails when
@@ -174,7 +175,7 @@ fake_host() {
 # stub_fingerprint: hermesctl.py fingerprint's answer in the stub: what the check reads, as the
 # stub keeps it (the Webapp's settings, $F/settings, and the check's own outcome).
 stub_fingerprint() {
-  { cat "$F/describe.json" "$F/settings" 2>/dev/null; ls "$F" | grep -x 'check_fail\|check_unchecked\|check_broken'; } |
+  { cat "$F/describe.json" "$F/settings" 2>/dev/null; ls "$F" | grep -x 'check_fail\|check_unchecked\|check_broken\|check_later'; } |
     sha256sum | cut -d ' ' -f 1
 }
 
@@ -237,6 +238,10 @@ stub_agent() {
           echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (ImportError: x)" >&2
           return 70
         fi
+        if [ -e "$F/check_later" ] && [ "${*: -1}" = precheck ]; then
+          echo "vps-apps: the settings could not be checked this time (OSError); try again" >&2
+          return 75
+        fi
         if [ -e "$F/check_fail" ]; then
           echo "vps-apps: refusing to start Hermes Agent: strangers get an answer (unauthorized_dm_behavior is not ignore)" >&2
           return 78
@@ -263,6 +268,11 @@ stub_agent() {
         [ ! -e "$F/check_broken" ] || return 1
         local wg
         wg="$(cat "$F/watch_guard" 2>/dev/null || echo passed)"
+        if [ -e "$F/check_later" ] && [ "$wg" = passed ]; then
+          echo "vps-apps: the settings could not be checked this time: the check took longer than 300 seconds and was stopped (a file it reads may never answer); try again" >&2
+          echo '{"guard":"passed","reasons":[],"unchecked":"the settings could not be checked this time: the check took longer than 300 seconds and was stopped (a file it reads may never answer)","webapp":{"mode":"","enabled":false}}'
+          return 75
+        fi
         if [ -e "$F/check_unchecked" ] && [ "$wg" = passed ]; then
           echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone)" >&2
           echo '{"guard":"passed","reasons":[],"unchecked":"the settings could not be checked: Hermes Agent'"'"'s code is not what this check knows (gateway.relay.relay_url is gone)","webapp":{"mode":"","enabled":false}}'
@@ -1331,6 +1341,17 @@ ready_curl() {
   [[ "$(status_field message)" == *"The settings could not be checked (Hermes Agent's code is not what the check knows), so the agent was not restarted and runs with the ones before. rc status and rc logs hermes say more." ]]
   [[ "$(status_field message)" != *"would not start"* ]]
   [[ "$(status_field message)" != *"few minutes"* ]]
+  # The check could not run this time (75: a full disk, a check that took too long): nothing
+  # restarted, and the page says to send the form again in a while.
+  rm -f "$F/order" "$F/check_unchecked"
+  : >"$F/check_later"
+  queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  run hermes_handle_request
+  [ "$status" -eq 1 ]
+  [ "$(cat "$F/order")" = precheck ]
+  [ "$(status_field state)" = failed ]
+  [[ "$(status_field message)" == *"The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Send the form again in a few minutes; rc logs hermes says more." ]]
+  [[ "$(status_field message)" != *"would not start"* ]]
 }
 
 @test "an agent that does not restart is said on the page" {
@@ -1732,7 +1753,7 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
 }
 
 @test "a new release that fails its check gets the image it replaced back, is remembered only when the check refused it, and lets rc update go on" {
-  for fail in check_fail check_unchecked check_broken describe_fail harden_fail; do
+  for fail in check_fail check_unchecked check_broken check_later describe_fail harden_fail; do
     rm -rf "$DATA" "${F:?}"/*
     prepared
     cp "$DATA/.env" "$F/before"
@@ -1741,6 +1762,9 @@ HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want" ]
     inode="$(stat -c %i "$DATA/.env")"
     rm -f "$F/order"
     : >"$F/$fail"
+    # A release whose check could not run before (70): a check that could not run this time (75)
+    # says nothing new of it, so its record stays.
+    [ "$fail" != check_later ] || hermes_mark_unchecked "${new#HERMES_IMAGE=}" nousresearch/hermes-agent:v1.0.9
     run app_update_config
     [ "$status" -eq "$VA_UPDATE_KEPT" ]
     # The .env back as it was, written whole (a new file renamed into place), 0600.
@@ -1761,6 +1785,12 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
       # Anything else may be the server's, not the release's: tried again at the next update.
       [ "${lines[-1]}" = "rc update: Hermes Agent's new release nousresearch/hermes-agent:v1.0.9 could not be checked against this server's settings, so it stays on nousresearch/hermes-agent:v1.0.8; the next update tries it again. What went wrong is in $(p /var/log/vps-apps-install.log)" ]
       [ ! -e "$DATA/rejected-release" ]
+    fi
+    # Only a check that could not run against Hermes's code (70) is recorded as unchecked.
+    if [ "$fail" = check_unchecked ] || [ "$fail" = check_later ]; then
+      [ -e "$DATA/unchecked-release" ]
+    else
+      [ ! -e "$DATA/unchecked-release" ]
     fi
   done
   # A lock-down that cannot be written fails the precheck, which writes it first as the start does,
@@ -2888,8 +2918,24 @@ nous_link() {
   grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the Webapp is off the internet, and after its restart the start guard refuses them: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
   [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason." ]
+  # The setting fixed over SSH (or the FIFO removed): the agent's own next try passes its guard. The
+  # next watch says so on the page, which said the agent does not start (live test on 433a0a9), once.
+  rm -f "$F/check_fail" "$F/guarded"
+  printf 'passed\n' >"$F/guard"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
+  [ -e "$F/route_up" ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The agent's start guard passed on its own next try, and the agent runs again." ]
+  grep -qF "hermes: the agent's start guard passed on its own next try, and the agent runs again" "$(p /var/log/vps-apps-install.log)"
+  hermes_write_status done "Saved."
+  run hermes_watch
+  [ "$(status_field message)" = "Saved." ]
   # The check refuses, and the restart's lock-down puts the settings right: the guard passes, the
   # agent runs, the route is back at once, and that is what the log and the page say.
+  : >"$F/check_fail"
   rm -f "$F/guarded"
   printf 'checking\npassed\n' >"$F/guard"
   echo 172.30.255.3 >"$F/proxy_ip"
@@ -2941,6 +2987,32 @@ nous_link() {
   [ "$(status_field state)" = done ]
 }
 
+@test "the watch: a check that could not run this time (75, it took too long) is treated as unchecked: the Webapp off, no restart, said plainly" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  : >"$F/check_later"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
+  grep -qF "hermes: the watch could not check the running agent's settings: the settings could not be checked this time: the check took longer than 300 seconds and was stopped (a file it reads may never answer); the Webapp is off the internet until a check passes, and the agent keeps running" "$(p /var/log/vps-apps-install.log)"
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "$VA_HERMES_WATCH_UNCHECKED_NOTE $(p /var/log/vps-apps-install.log) says more." ]
+  # Neither the page nor rc status names a cause the watch does not know.
+  [[ "$VA_HERMES_WATCH_UNCHECKED_NOTE" != *"code"* ]]
+  run app_status
+  [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"* ]]
+  [[ "$output" != *"not what the check knows"* ]]
+  rm -f "$F/check_later"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ -e "$F/route_up" ]
+}
+
 @test "the watch: while its check cannot run, rc update, rc domain add and every change keep the Webapp off; rc status and the page say why" {
   prepared
   : >"$DATA/exposed"
@@ -2963,7 +3035,7 @@ nous_link() {
   [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
   refute_grep -qx route "$F/order"
   run app_status
-  [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent cannot be checked (the code of Hermes Agent is not what the check knows); the agent keeps running"* ]]
+  [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"* ]]
   [[ "$output" != *"Webapp: on at"* ]]
   # A change from the page or over SSH keeps the page's word that the Webapp is off.
   hermes_refresh_status "Changed over SSH (rc hermes setup)."

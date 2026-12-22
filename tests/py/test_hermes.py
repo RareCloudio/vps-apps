@@ -1752,10 +1752,13 @@ class Main(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertEqual(got, [None, None, None, ""])
 
-    def test_a_check_that_takes_too_long_stops_itself_and_is_a_refusal(self):
+    def test_a_check_that_takes_too_long_stops_itself_a_refusal_for_the_start_a_try_again_otherwise(self):
         # Live test 3: killing the watch's unit left the check running inside the agent's container
         # (docker exec does not pass the kill on). The process bounds itself (VPS_APPS_CHECK_TIMEOUT,
-        # an alarm), well under the unit's 15 minutes, and says so as a refusal.
+        # an alarm), well under the unit's 15 minutes. For the start it is a refusal (it tries again
+        # by itself); for the precheck and the watch it says nothing of the settings (review round 9,
+        # M1/M2): the precheck says try again (EX_TEMPFAIL) and never rejects a release for it, and the
+        # watch reports it as unchecked (the Webapp off the internet, the agent left running).
         import signal
         import time
 
@@ -1768,6 +1771,7 @@ class Main(unittest.TestCase):
         guard = os.path.join(tempfile.mkdtemp(), "guard")
         with open(guard, "w", encoding="utf-8") as fh:
             fh.write("passed\n")
+        before = signal.getsignal(signal.SIGALRM)
         for cmd in ("check", "watch", "precheck"):
             f = Slow()
             ctl.harden(f)
@@ -1778,12 +1782,312 @@ class Main(unittest.TestCase):
                     contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
                 rc = ctl.main([cmd])
             self.assertLess(time.monotonic() - started, 10, cmd)
-            self.assertEqual(rc, 78, cmd)
-            self.assertIn(ctl.REFUSING + "the check took longer than 1 seconds", err.getvalue(), cmd)
-            self.assertEqual(signal.alarm(0), 0, cmd)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0), cmd)
+            self.assertEqual(signal.getsignal(signal.SIGALRM), before, cmd)
+            if cmd == "check":
+                self.assertEqual(rc, 78, cmd)
+                self.assertIn(ctl.REFUSING + "the check took longer than 1 seconds", err.getvalue(), cmd)
+                continue
+            self.assertEqual(rc, ctl.EX_TEMPFAIL, cmd)
+            self.assertNotIn(ctl.REFUSING, err.getvalue(), cmd)
+            self.assertIn("vps-apps: the settings could not be checked this time: the check took longer than 1 seconds",
+                          err.getvalue(), cmd)
             if cmd == "watch":
-                self.assertTrue(json.loads(out.getvalue())["reasons"][0].startswith("the check took longer"))
+                said = json.loads(out.getvalue())
+                self.assertEqual(said["reasons"], [])
+                self.assertTrue(said["unchecked"].startswith("the settings could not be checked this time: the check took longer"))
         self.assertEqual(ctl.CHECK_TIMEOUT, 300)
+        self.assertEqual(ctl.EX_TEMPFAIL, 75)
+
+    def test_a_fault_of_the_moment_is_a_try_again_for_the_precheck_and_the_watch_never_a_refusal(self):
+        # Review round 9, M1: a full disk, an I/O error or no memory while the precheck runs says
+        # nothing of the settings, so it never rejects a release for good (78); the start's check
+        # still refuses (it tries again by itself), and a file hermes may not read stays a refusal.
+        import errno
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+        faults = (OSError(errno.ENOSPC, "No space left on device"), OSError(errno.EIO, "Input/output error"),
+                  MemoryError())
+
+        class Broken(Fake):
+            fault = None
+            where = "resolved"
+
+            def resolved(self):
+                if self.where == "resolved":
+                    raise self.fault
+                return super().resolved()
+
+            def set(self, key, value):
+                if self.where == "harden":
+                    raise self.fault
+                return super().set(key, value)
+
+        def outcome(cmd, fault, where="resolved"):
+            f = Broken()
+            ctl.harden(f)
+            f.fault, f.where = fault, where
+            err, out = io.StringIO(), io.StringIO()
+            if where == "harden":
+                f.raw_cfg["security"]["redact_secrets"] = False
+            with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                    unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                os.environ.pop(ctl.CHECK_LATER, None)
+                rc = ctl.main([cmd])
+                left = os.environ.get(ctl.CHECK_LATER)
+            return rc, err.getvalue(), out.getvalue(), left
+
+        for fault in faults:
+            for cmd in ("precheck", "watch"):
+                rc, err, out, _ = outcome(cmd, fault)
+                self.assertEqual(rc, ctl.EX_TEMPFAIL, (cmd, fault))
+                self.assertNotIn(ctl.REFUSING, err, (cmd, fault))
+                self.assertIn(f"vps-apps: the settings could not be checked this time ({type(fault).__name__})", err)
+                if cmd == "watch":
+                    self.assertEqual(json.loads(out)["reasons"], [])
+                    self.assertIn("could not be checked this time", json.loads(out)["unchecked"])
+            rc, err, _, _ = outcome("check", fault)
+            self.assertEqual(rc, 78, fault)
+            self.assertIn(ctl.REFUSING, err)
+        # The precheck's harden hitting a full disk: a try again too, not the harden's refusal.
+        rc, err, _, _ = outcome("precheck", faults[0], where="harden")
+        self.assertEqual(rc, ctl.EX_TEMPFAIL, err)
+        # A file hermes may not read is the settings' fault: a refusal, for the precheck too.
+        rc, err, _, _ = outcome("precheck", PermissionError(errno.EACCES, "Permission denied"))
+        self.assertEqual(rc, 78, err)
+
+    def test_each_profile_has_its_own_time_and_the_whole_check_has_time_for_every_profile(self):
+        # Review round 9, M2: a profile's check is a process of its own with its own bound
+        # (PROFILE_TIMEOUT, and a kill a little after it), and the whole check gets time for each
+        # profile, never past the watch unit's 15 minutes.
+        import subprocess
+        import tempfile
+        home = tempfile.mkdtemp()
+        for name in ("a", "b"):
+            os.makedirs(os.path.join(home, "profiles", name))
+        seen = []
+        answer = {}
+
+        class R:
+            def __init__(self, rc):
+                self.returncode, self.stdout, self.stderr = rc, "", ""
+
+        def run(cmd, **kw):
+            name = kw["env"]["VPS_APPS_PROFILE"]
+            seen.append((cmd[-1], name, kw.get("timeout"), kw["env"].get("VPS_APPS_CHECK_TIMEOUT")))
+            got = answer.get(name, 0)
+            if got == "slow":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+            return R(got)
+
+        b = object.__new__(ctl.Hermes)
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl.subprocess, "run", run), \
+                unittest.mock.patch.dict(os.environ):
+            os.environ.pop("VPS_APPS_PROFILE", None)
+            self.assertEqual(ctl.Hermes.profile_reasons(b), [])
+            want = (ctl.PROFILE_TIMEOUT + ctl.PROFILE_KILL_AFTER, str(ctl.PROFILE_TIMEOUT))
+            self.assertEqual([s[2:] for s in seen], [want, want])
+            seen.clear()
+            self.assertEqual(ctl.harden_profiles(), 0)
+            self.assertEqual([s[2:] for s in seen], [want, want])
+            # A profile that took too long, or whose check could not run this time: not checked now.
+            for got in ("slow", ctl.EX_TEMPFAIL):
+                answer["b"] = got
+                with self.assertRaises(ctl.CheckLater) as said:
+                    ctl.Hermes.profile_reasons(b)
+                self.assertIn("the profile b", str(said.exception))
+            answer["b"] = "slow"
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(ctl.harden_profiles(), 1)
+            self.assertIn("could not be written in the profile b", err.getvalue())
+            # The whole run's time: the base, then PROFILE_TIMEOUT for each profile, at most CHECK_TIMEOUT_MAX.
+            self.assertEqual(ctl.time_limit(), ctl.CHECK_TIMEOUT + 2 * ctl.PROFILE_TIMEOUT)
+            os.environ["VPS_APPS_CHECK_TIMEOUT"] = "7"
+            self.assertEqual(ctl.time_limit(), 7 + 2 * ctl.PROFILE_TIMEOUT)
+            for i in range(20):
+                os.makedirs(os.path.join(home, "profiles", f"p{i}"))
+            del os.environ["VPS_APPS_CHECK_TIMEOUT"]
+            self.assertEqual(ctl.time_limit(), ctl.CHECK_TIMEOUT_MAX)
+            # A profile's own process has its own bound, and no profiles of its own.
+            os.environ["VPS_APPS_PROFILE"] = "a"
+            os.environ["VPS_APPS_CHECK_TIMEOUT"] = str(ctl.PROFILE_TIMEOUT)
+            self.assertEqual(ctl.time_limit(), ctl.PROFILE_TIMEOUT)
+        self.assertLess(ctl.CHECK_TIMEOUT_MAX, 15 * 60)
+        self.assertEqual(ctl.PROFILE_TIMEOUT, 120)
+        # The start's check refuses a profile it could not check, naming it; the precheck says try again.
+        for cmd, want_rc in (("check", 78), ("precheck", ctl.EX_TEMPFAIL)):
+            f = hardened()
+
+            def late():
+                raise ctl.CheckLater("the profile work was not checked within 120 seconds")
+
+            f.profile_reasons = late
+            err = io.StringIO()
+            with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.dict(os.environ), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ctl.main([cmd]), want_rc, err.getvalue())
+            self.assertIn("the profile work was not checked within 120 seconds", err.getvalue())
+
+    def test_an_alarm_something_swallowed_fires_again_and_then_ends_the_process(self):
+        # Review round 9, L3: an except of Hermes's code that catches everything could swallow the
+        # alarm. It fires again every ALARM_AGAIN seconds; the third time the process says the outcome
+        # itself and ends (os._exit), whatever is running.
+        import tempfile
+        import time
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+
+        class Swallows(Fake):
+            swallow = 1
+
+            def resolved(self):
+                for _ in range(self.swallow):
+                    try:
+                        time.sleep(30)
+                    except BaseException:  # noqa: BLE001 - what a careless upstream except does
+                        continue
+                time.sleep(30)
+                return super().resolved()
+
+        # Swallowed once: the next alarm still stops it, as a try again.
+        f = Swallows()
+        ctl.harden(f)
+        err, out = io.StringIO(), io.StringIO()
+        started = time.monotonic()
+        with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                unittest.mock.patch.object(ctl, "ALARM_AGAIN", 1), \
+                unittest.mock.patch.dict(os.environ, {"VPS_APPS_CHECK_TIMEOUT": "1"}), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            rc = ctl.main(["precheck"])
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(rc, ctl.EX_TEMPFAIL, err.getvalue())
+        # Swallowed twice: the third alarm says the outcome on the process's own streams and ends it.
+        f = Swallows()
+        ctl.harden(f)
+        f.swallow = 2
+        ended, real_out, real_err = [], io.StringIO(), io.StringIO()
+
+        def end(code):
+            ended.append(code)
+            raise SystemExit(code)
+
+        with unittest.mock.patch.object(ctl, "backend", lambda: f), unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                unittest.mock.patch.object(ctl, "ALARM_AGAIN", 1), unittest.mock.patch.object(ctl.os, "_exit", end), \
+                unittest.mock.patch.object(sys, "__stdout__", real_out), unittest.mock.patch.object(sys, "__stderr__", real_err), \
+                unittest.mock.patch.dict(os.environ, {"VPS_APPS_CHECK_TIMEOUT": "1"}), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            ctl.main(["watch"])
+        self.assertEqual(ended, [ctl.EX_TEMPFAIL])
+        self.assertIn("the settings could not be checked this time: the check took longer than 1 seconds", real_err.getvalue())
+        self.assertEqual(json.loads(real_out.getvalue())["reasons"], [])
+
+    def test_the_process_ends_with_its_exit_code_even_when_a_thread_is_left(self):
+        # Review round 9, L3: a thread Hermes's code started and never ended must not hold the exit.
+        import subprocess
+        import tempfile
+        home = tempfile.mkdtemp()
+        code = ("import runpy, sys, threading, time\n"
+                "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+                "sys.argv = [sys.argv[1], 'fingerprint']\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        r = subprocess.run([sys.executable, "-c", code, ctl.__file__], env=dict(os.environ, HERMES_HOME=home),
+                           capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('"fingerprint"', r.stdout)
+
+    def test_a_profiles_folder_that_is_a_link_is_refused_and_never_written_through(self):
+        # Review round 9, L4: profiles -> another folder made every profile there one Hermes serves
+        # and harden writes. It is refused by name, and nothing is checked or written through it.
+        import tempfile
+        home = tempfile.mkdtemp()
+        target = tempfile.mkdtemp()
+        os.makedirs(os.path.join(target, "work"))
+        os.symlink(target, os.path.join(home, "profiles"))
+        ran = []
+
+        def run(cmd, **kw):
+            ran.append(cmd[-1])
+            raise AssertionError("no process for a profile through a link")
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl.subprocess, "run", run), \
+                unittest.mock.patch.dict(os.environ):
+            os.environ.pop("VPS_APPS_PROFILE", None)
+            reasons = ctl.file_reasons()
+            self.assertEqual(len(reasons), 1, reasons)
+            self.assertTrue(reasons[0].startswith("profiles is a link to another folder"), reasons)
+            self.assertEqual(ctl.profiles_reasons(), [])
+            self.assertEqual(ctl.harden_profiles(), 0)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ctl.main(["check"]), 78)
+            self.assertIn(ctl.REFUSING + "profiles is a link to another folder", err.getvalue())
+        self.assertEqual(ran, [])
+        self.assertEqual(os.listdir(target), ["work"])
+        self.assertEqual(os.listdir(os.path.join(target, "work")), [])
+
+    def test_harden_looks_again_before_each_write_and_stops_at_a_link(self):
+        # Review round 9, L4: config.yaml made a link while harden runs (the agent runs as the same
+        # user): harden stops before its next write; the check then refuses the link by name.
+        import tempfile
+        home = tempfile.mkdtemp()
+        with open(os.path.join(home, "config.yaml"), "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        elsewhere = os.path.join(tempfile.mkdtemp(), "other.yaml")
+        with open(elsewhere, "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+
+        class Swaps(Fake):
+            def set(self, key, value):
+                super().set(key, value)
+                path = os.path.join(home, "config.yaml")
+                if not os.path.islink(path):
+                    os.remove(path)
+                    os.symlink(elsewhere, path)
+
+        f = Swaps()
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
+            ctl.harden(f)
+            self.assertEqual(len([c for c in f.calls if c[0] == "set"]), 1, f.calls)
+            self.assertTrue([r for r in ctl.check(f, {}) if r.startswith("config.yaml is a link")])
+
+    def test_describe_apply_and_the_model_snapshot_never_load_hermes_on_a_fifo(self):
+        # Review round 9, L5: rc status (describe) must not hang five minutes on a FIFO either.
+        import tempfile
+        import threading
+        home = tempfile.mkdtemp()
+        os.mkfifo(os.path.join(home, ".env"))
+        got = {}
+
+        def never():
+            raise AssertionError("Hermes's code loaded on a FIFO")
+
+        def run():
+            for cmd in ("describe", "apply", "model-save", "model-restore"):
+                err, out = io.StringIO(), io.StringIO()
+                stdin = sys.stdin
+                sys.stdin = io.StringIO('{"section": "remove", "platform": "telegram"}')
+                try:
+                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                        got[cmd] = (ctl.main([cmd]), err.getvalue(), out.getvalue())
+                finally:
+                    sys.stdin = stdin
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "backend", never):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            t.join(20)
+        self.assertFalse(t.is_alive())
+        said = "hermesctl: .env is not a regular file"
+        for cmd in ("describe", "model-save", "model-restore"):
+            self.assertEqual(got[cmd][0], 1, cmd)
+            self.assertIn(said, got[cmd][1], cmd)
+        # The page shows apply's one line on stdout.
+        self.assertEqual(got["apply"][0], 1)
+        self.assertTrue(got["apply"][2].startswith(said), got["apply"])
 
     def test_hermes_raw_reads_no_fifo_device_or_huge_config(self):
         # The same reading as the fingerprint's: opened without blocking, a regular file of
