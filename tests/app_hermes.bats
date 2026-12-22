@@ -138,7 +138,8 @@ fake_host() {
 #                          the Webapp's mode and whether it is on from $F/describe.json
 #   ps ... service=hermes  (the docker CLI, by its compose labels) 0123abcd, unless $F/agent_down
 #   hermesctl.py           logged in $F/order; model-save fails when $F/model_save_fail exists,
-#   model-save and         model-restore says it restored something when $F/model_changed exists
+#   model-save and         model-restore says it restored something when $F/model_changed exists, and
+#                          fails, saying so on stderr, when $F/model_restore_fail exists
 #   model-restore
 #   hermes backup          logged in $F/order; prints the archive's path; fails when
 #                          $F/backup_fail exists
@@ -193,6 +194,10 @@ stub_agent() {
           [ ! -e "$F/model_save_fail" ]
           return
         fi
+        if [ -e "$F/model_restore_fail" ]; then
+          echo "hermesctl: the AI provider could not be put back (OSError); its snapshot is kept for the next try (the next apply or start)" >&2
+          return 1
+        fi
         [ ! -e "$F/model_changed" ] || echo "hermesctl: restored the model settings and the active provider"
         ;;
       *"/hermesctl.py harden" | *"/hermesctl.py check")
@@ -216,12 +221,13 @@ stub_agent() {
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo watch >>"$F/order"
         [ ! -e "$F/check_broken" ] || return 1
-        if [ -e "$F/check_unchecked" ]; then
-          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (ImportError: x)" >&2
-          return 70
-        fi
         local wg
         wg="$(cat "$F/watch_guard" 2>/dev/null || echo passed)"
+        if [ -e "$F/check_unchecked" ] && [ "$wg" = passed ]; then
+          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone)" >&2
+          echo '{"guard":"passed","reasons":[],"unchecked":"the settings could not be checked: Hermes Agent'"'"'s code is not what this check knows (gateway.relay.relay_url is gone)","webapp":{"mode":"","enabled":false}}'
+          return 70
+        fi
         if [ "$wg" != passed ]; then
           jq -cn --arg g "$wg" '{guard: $g, reasons: [], webapp: {mode: "", enabled: false}}'
           return 0
@@ -870,6 +876,9 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(label "$cfg" caddy.@hermes_webapp.host route)" = hermes-ab12cd.example.com ]
   [ "$(label "$cfg" caddy.@hermes_webapp.path route)" = "/app/*" ]
   [ "$(label "$cfg" caddy.@hermes_webapp.not route)" = "remote_ip 172.30.255.0/29" ]
+  # The path as the client sent it, before any unescaping or case folding: /app%2fx, /APP/x, //app/x
+  # and /%61pp/x stay on the page.
+  [ "$(label "$cfg" caddy.@hermes_webapp.expression route)" = "{http.request.orig_uri}.matches('^/app(/|[?]|\$)')" ]
   [ "$(label "$cfg" caddy.handle route)" = "@hermes_webapp" ]
   [ "$(label "$cfg" caddy.handle.uri route)" = "strip_prefix /app" ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy route)" = "172.30.255.2:9120" ]
@@ -884,7 +893,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy.header_down_1 route)" = 'Set-Cookie "^__Host-vps_.*$()" "$1"' ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy.header_down_2 route)" = -Cross-Origin-Opener-Policy ]
   [ "$(jq -r '[.services.route.labels[] | select(test("\"\"$"))] | length' <<<"$cfg")" = 0 ]
-  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 18 ]
+  [ "$(jq -r '.services.route.labels | keys | length' <<<"$cfg")" = 19 ]
   # The page mounts its links directory once.
   [ "$(jq -r '[.services.page.volumes[] | select(.target == "/links")] | length' <<<"$cfg")" = 1 ]
 }
@@ -2079,12 +2088,54 @@ nous_link() {
   [ "$(grep -cx recreate "$F/order")" = 2 ]
   [ ! -e "$(hermes_rejected_record)" ]
   grep -qF 'hermes: the daily update: the start guard of nousresearch/hermes-agent:v1.0.9 could not check this server'"'"'s settings (guard: the settings could not be checked: the check could not run (exit 70)' "$(p /var/log/vps-apps-install.log)"
-  # The next day it is tried again.
-  rm -f "$F/guard" "$F/guarded" "$F/order"
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$(printf '%s' nousresearch/hermes-agent:v1.0.9 | sha256sum | cut -d' ' -f1)" "$(hermes_unchecked_record)"
+  [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_CHECK_CODE)" = "$(hermes_check_code)" ]
+  [ "$(grep -cx backup "$F/order")" = 1 ]
+  # The next day it is tried again, without a new backup (the release never ran), and the same state
+  # again does not fail the unit.
+  printf 'checking\nrefused\npassed\n' >"$F/guard"
+  rm -f "$F/guarded" "$F/order"
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
   grep -q ' pull hermes' "$STUB_TMP/docker.log"
+  refute_grep -qx backup "$F/order"
+  grep -qxF "$old" "$DATA/.env"
+  grep -qF 'is tried again after its check could not run; no new backup' "$(p /var/log/vps-apps-install.log)"
+  # The day it starts: moved, and the record gone.
+  rm -f "$F/guard" "$F/guarded" "$F/order"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
+  [ ! -e "$(hermes_unchecked_record)" ]
+}
+
+@test "rc hermes update: a pre-flight check that cannot run is retried daily without a new backup, failing the unit once" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  : >"$F/check_unchecked"
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "$(grep -cx backup "$F/order")" = 1 ]
+  [ -e "$(hermes_unchecked_record)" ]
+  [ ! -e "$(hermes_rejected_record)" ]
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  refute_grep -qx backup "$F/order"
+  grep -qF 'the check of nousresearch/hermes-agent:v1.0.9 still could not run on this server; tried again tomorrow' "$(p /var/log/vps-apps-install.log)"
+  # A record by another check's code (a newer vps-apps) backs up again.
+  hermes_env_set "$(hermes_unchecked_record)" HERMES_CHECK_CODE 0000
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$(grep -cx backup "$F/order")" = 1 ]
+  # It passes: moved, the record gone.
+  rm -f "$F/check_unchecked" "$F/order"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
+  [ ! -e "$(hermes_unchecked_record)" ]
 }
 
 @test "rc hermes update: a release that Docker could not start, or that stopped, is rolled back and tried again the next day" {
@@ -2149,26 +2200,51 @@ nous_link() {
   refute_grep -q 'auth add nous' "$STUB_TMP/docker.log"
 }
 
+@test "hermes_restore_model logs what it put back, and says when it could not (the snapshot stays for the next try)" {
+  prepared
+  : >"$F/model_changed"
+  hermes_restore_model
+  grep -qF "hermes: the Nous Portal sign-in had changed the agent's AI provider; restored the model settings and the active provider" "$(p /var/log/vps-apps-install.log)"
+  rm -f "$F/model_changed"
+  : >"$F/model_restore_fail"
+  hermes_restore_model
+  grep -qF "hermes: the agent's AI provider could not be put back after the Nous Portal sign-in (exit 1): the AI provider could not be put back (OSError); its snapshot is kept for the next try (the next apply or start)" "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "Nous Portal: the wait lasts VA_HERMES_NOUS_WAIT seconds of real time, whatever the poll" {
+  stub_nous
+  app_prepare
+  nous_link "https://portal.nousresearch.com/device?user_code=ABCD-EFGH" ABCD-EFGH
+  export VA_HERMES_NOUS_WAIT=2 VA_HERMES_NOUS_POLL=0.1
+  : >"$F/nous_hang"
+  started="$(date +%s%N)"
+  rc=0
+  hermes_with_lock hermes_nous_signin || rc=$?
+  ended="$(date +%s%N)"
+  rm -f "$F/nous_hang"
+  [ "$rc" -ne 0 ]
+  [ "$HERMES_MESSAGE" = "The Nous Portal sign-in was not finished in time. Start it again when you are ready." ]
+  # At least the 2 s asked for (counting polls of 0.1 s as 3 s each ended it after one poll).
+  [ $(((ended - started) / 1000000)) -ge 1900 ]
+}
+
 @test "Nous Portal: the wait holds no lock, and rc hermes webapp cancel or a request from the page stops it" {
   stub_nous
   app_prepare
   nous_link "https://portal.nousresearch.com/device?user_code=ABCD-EFGH" ABCD-EFGH
+  # The wait is real time: 30 s, far longer than any stall, so only the cancel ends it.
   export VA_HERMES_NOUS_WAIT=30 VA_HERMES_NOUS_POLL=0.1
   for how in cancel request; do
     : >"$F/nous_hang"
-    rm -f "$F/free" "$RUN/inbox/request"
+    # Each run's link is its own: no status of the run before.
+    rm -f "$F/free" "$RUN/inbox/request" "$DATA/status/status.json"
     (
-      for _ in $(seq 1 100); do
+      for _ in $(seq 1 200); do
         jq -e .nous "$DATA/status/status.json" >/dev/null 2>&1 && break
         sleep 0.1
       done
-      # Another change can take the lock while the customer signs in (the status is written just
-      # before the wait lets the lock go, so asked a few times).
-      for _ in $(seq 1 50); do
-        { flock -n 9 && : >"$F/free"; } 9>"$RUN/work/.lock"
-        [ ! -e "$F/free" ] || break
-        sleep 0.1
-      done
+      # The link is shown only once the lock is let go: another change can take it at once.
+      { flock -n 9 && : >"$F/free"; } 9>"$RUN/work/.lock"
       if [ "$how" = cancel ]; then : >"$RUN/work/nous-cancel"; else queue_request '{"section":"nous_cancel"}'; fi
     ) &
     helper=$!
@@ -2316,6 +2392,43 @@ nous_link() {
   [ "$(status_field message)" = "Settings changed while the agent ran that it must not run with; it restarted, its lock-down put them right, and it runs again." ]
 }
 
+@test "the watch: a check that cannot run against the code of an agent whose guard passed takes the Webapp off the internet, without a restart, and says so once" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  : >"$F/check_unchecked"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
+  grep -qF "hermes: the watch could not check the running agent's settings: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone); the Webapp is off the internet until a check passes, and the agent keeps running" "$(p /var/log/vps-apps-install.log)"
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The running agent's settings could not be checked (Hermes Agent's code is not what the check knows), so the Webapp is off the internet; the agent keeps running. $(p /var/log/vps-apps-install.log) says more." ]
+  # The next turns: still off, said once.
+  : >"$(p /var/log/vps-apps-install.log)"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ ! -e "$F/route_up" ]
+  refute_grep -q 'could not check' "$(p /var/log/vps-apps-install.log)"
+  # A check that passes again: the route back, and the page says so.
+  rm -f "$F/check_unchecked"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ -e "$F/route_up" ]
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The agent's settings can be checked again and pass." ]
+  grep -qF "hermes: the watch can check the running agent's settings again, and they pass" "$(p /var/log/vps-apps-install.log)"
+  # A guard that refused at the start is the agent's to retry: unchecked or not, nothing more.
+  echo refused >"$F/watch_guard"
+  : >"$F/check_unchecked"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = done ]
+}
+
 @test "the watch: a start guard that already refused, or is still checking, is left to the agent: no restart, nothing said again" {
   prepared
   : >"$DATA/exposed"
@@ -2366,20 +2479,17 @@ nous_link() {
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"off","enabled":false}}' >"$F/describe.json"
   hermes_watch
   [ ! -e "$F/route_up" ]
-  # A check that cannot run (1), or cannot check (70: the agent's code is not what it knows).
+  # A check that cannot run (1): nothing changes.
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
   : >"$F/route_up"
-  for fail in check_broken check_unchecked; do
-    : >"$F/$fail"
-    case "$fail" in check_broken) code=1 ;; *) code=70 ;; esac
-    : >"$STUB_TMP/docker.log"
-    run hermes_watch
-    [ "$status" -ne 0 ]
-    [ -e "$F/route_up" ]
-    refute_grep -q 'restart hermes\|rm -f 9a8b7c6d\|network disconnect' "$STUB_TMP/docker.log"
-    grep -qF "hermes: the watch could not run the start guard's check (exit $code); nothing changed" "$(p /var/log/vps-apps-install.log)"
-    rm -f "$F/$fail"
-  done
+  : >"$F/check_broken"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ -e "$F/route_up" ]
+  refute_grep -q 'restart hermes\|rm -f 9a8b7c6d\|network disconnect' "$STUB_TMP/docker.log"
+  grep -qF "hermes: the watch could not run the start guard's check (exit 1); nothing changed" "$(p /var/log/vps-apps-install.log)"
+  rm -f "$F/check_broken"
   # The agent down: no check, the route follows (the page keeps the root).
   : >"$F/agent_down"
   : >"$STUB_TMP/docker.log"
