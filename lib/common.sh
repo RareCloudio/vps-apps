@@ -94,12 +94,31 @@ fenced_bridges_file() {
   p /etc/vps-apps/fenced-bridges
 }
 
+# sealed_bridges_file: the path of the record of sealed container networks, one Linux bridge name per
+# line: internal networks that join two containers and nothing else (hermes: its web app's network,
+# where only the proxy reaches the agent's web app). base/50-firewall.sh renders, for each, a drop of
+# everything the bridge sends to the host itself (the input chain), and in the forward chain and in
+# DOCKER-USER a drop of everything that would leave the bridge for another interface or come in from
+# one, so its members reach each other and nothing else; over IPv6 nothing.
+sealed_bridges_file() {
+  p /etc/vps-apps/sealed-bridges
+}
+
 # fenced_bridges: each bridge name of the record, once, in order; nothing when there is no record.
 # Fails with a message when a line is not a bridge name (1 to 15 of a-z, 0-9, ".", "_" and "-",
 # starting with a letter or a digit), so a bad record never reaches a rule.
 fenced_bridges() {
-  local f line seen=" "
-  f="$(fenced_bridges_file)"
+  bridge_record "$(fenced_bridges_file)"
+}
+
+# sealed_bridges: as fenced_bridges, for the record of sealed bridges.
+sealed_bridges() {
+  bridge_record "$(sealed_bridges_file)"
+}
+
+# bridge_record <file>: each bridge name of the record, once, in order (fenced_bridges).
+bridge_record() {
+  local f="$1" line seen=" "
   [ -e "$f" ] || return 0
   if [ ! -r "$f" ]; then
     echo "firewall: cannot read $f" >&2
@@ -119,16 +138,25 @@ fenced_bridges() {
 
 # fence_bridge <name>: the bridge added to the record (0644) unless it is there; the other lines kept.
 fence_bridge() {
-  local f names
-  if ! [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
-    echo "firewall: not a bridge name: '$1'" >&2
+  bridge_record_add "$(fenced_bridges_file)" "$1"
+}
+
+# seal_bridge <name>: as fence_bridge, for the record of sealed bridges.
+seal_bridge() {
+  bridge_record_add "$(sealed_bridges_file)" "$1"
+}
+
+# bridge_record_add <file> <name>: the bridge added to the record (0644) unless it is there.
+bridge_record_add() {
+  local f="$1" names
+  if ! [[ "$2" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
+    echo "firewall: not a bridge name: '$2'" >&2
     return 1
   fi
-  names="$(fenced_bridges)" || return 1
-  ! grep -qxF -- "$1" <<<"$names" || return 0
-  f="$(fenced_bridges_file)"
+  names="$(bridge_record "$f")" || return 1
+  ! grep -qxF -- "$2" <<<"$names" || return 0
   mkdir -p "$(dirname "$f")" || return 1
-  printf '%s\n' ${names:+"$names"} "$1" | write_atomic "$f" 0644
+  printf '%s\n' ${names:+"$names"} "$2" | write_atomic "$f" 0644
 }
 
 # host_app_valid <port> <bridge> <subnet> <gateway>: each has its shape: a port from 1 to 65535, an

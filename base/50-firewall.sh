@@ -84,9 +84,10 @@ fw_ssh_ports() {
 # not of its shape. A host app's port is accepted only on the web network's bridge and from that
 # network's subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed
 # source). A fenced bridge (fenced_bridges) needs <ext_if>, the IPv4 external interface, and is
-# never it; without one the file has no forward chain.
+# never it; a sealed bridge (sealed_bridges) is never <ext_if> nor fenced too. Without either the
+# file has no forward chain.
 render_nft() {
-  local ext_if="${2:-}" line entry port name names rules="" ssh_rules="" host_rule="" fenced="" forward=""
+  local ext_if="${2:-}" line entry port name names sealed rules="" ssh_rules="" host_rule="" fenced="" forward=""
   local tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
   if [ ! -r "$tmpl" ]; then
     echo "firewall: cannot read $tmpl" >&2
@@ -117,6 +118,18 @@ render_nft() {
     forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 meta l4proto != { tcp, udp } drop"$'\n'
     forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 th dport != 53 drop"$'\n'
   done <<<"$names"
+  # A sealed bridge (sealed_bridges) reaches no port of the host either, and its members reach each
+  # other only: nothing leaves it for another interface and nothing comes in from one (traffic
+  # between two of its members, bridged, is seen here with the bridge as both interfaces when the
+  # kernel passes bridged traffic to the firewall, and not at all otherwise).
+  sealed="$(sealed_bridges_checked "$ext_if" "$names")" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    fenced+="    iifname \"$name\" drop"$'\n'
+    forward+="    iifname \"$name\" meta nfproto ipv6 drop"$'\n'
+    forward+="    iifname \"$name\" oifname != \"$name\" drop"$'\n'
+    forward+="    oifname \"$name\" iifname != \"$name\" drop"$'\n'
+  done <<<"$sealed"
   fenced="${fenced%$'\n'}"
   if [ -n "$forward" ]; then
     forward="  chain forward {"$'\n'"    type filter hook forward priority -10; policy accept;"$'\n'"$forward  }"
@@ -161,6 +174,26 @@ render_nft() {
   done <"$tmpl"
 }
 
+# sealed_bridges_checked <ext_if> <fenced names>: the sealed bridges (sealed_bridges), each checked to
+# be neither <ext_if> (sealing it would cut the server off) nor a fenced bridge too (the two sets of
+# rules contradict each other). Fails with a message otherwise.
+sealed_bridges_checked() {
+  local name names
+  names="$(sealed_bridges)" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -n "$1" ] && [ "$name" = "$1" ]; then
+      echo "firewall: the sealed bridge $name is the external interface, see $(sealed_bridges_file)" >&2
+      return 1
+    fi
+    if grep -qxF -- "$name" <<<"$2"; then
+      echo "firewall: the bridge $name is both fenced and sealed, see $(fenced_bridges_file) and $(sealed_bridges_file)" >&2
+      return 1
+    fi
+  done <<<"$names"
+  printf '%s' "$names"
+}
+
 # fw_nft_whole <file>: the staged nft file holds our table and ends with the template's last line.
 fw_nft_whole() {
   grep -qxF 'table inet vps_apps {' "$1" && [ "$(tail -n 1 "$1")" = "$VA_NFT_LAST_LINE" ]
@@ -178,16 +211,27 @@ fw_docker_user_whole() {
 # A fenced bridge (fenced_bridges) comes first: over IPv4 it reaches no link-local address but DNS
 # (port 53: some clouds answer DNS on one), no published port through a host address (a DNAT'd
 # connection) and no interface but <ext_if> (no VPN, WireGuard or private network); over IPv6
-# nothing (Docker gives its network no IPv6). A fenced bridge named <ext_if> fails the render.
+# nothing (Docker gives its network no IPv6). A fenced bridge named <ext_if> fails the render. A sealed
+# bridge (sealed_bridges) keeps its traffic to itself: nothing leaves it for another interface or
+# comes in from one; over IPv6 nothing.
 render_docker_user() {
-  local ext_if="$1" family="${3:-4}" entry name names
+  local ext_if="$1" family="${3:-4}" entry name names sealed
   local -a entries=(80/tcp 443/tcp)
   while IFS= read -r entry; do
     entries+=("$entry")
   done < <(fw_open_ports "$2")
   names="$(fenced_bridges)" || return 1
+  sealed="$(sealed_bridges_checked "$ext_if" "$names")" || return 1
   printf '*filter\n:DOCKER-USER - [0:0]\n'
   printf -- '-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n'
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ "$family" = 6 ]; then
+      printf -- '-A DOCKER-USER -i %s -j DROP\n-A DOCKER-USER -o %s -j DROP\n' "$name" "$name"
+    else
+      printf -- '-A DOCKER-USER -i %s ! -o %s -j DROP\n-A DOCKER-USER -o %s ! -i %s -j DROP\n' "$name" "$name" "$name" "$name"
+    fi
+  done <<<"$sealed"
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     # Fencing the external interface itself would cut the server off from everything it forwards.
