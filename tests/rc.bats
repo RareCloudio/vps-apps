@@ -723,6 +723,20 @@ APP
   [ ! -e "$STUB_TMP/curl.log" ]
 }
 
+@test "resolve_image_digest sends a name whose first part has a port to that registry, never to Docker Hub" {
+  local hex
+  : >"$STUB_TMP/registry"
+  hex() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+  run resolve_image_digest myreg:5000/team/img:1
+  [ "$status" -eq 0 ]
+  [ "$output" = "myreg:5000/team/img@sha256:$(hex myreg:5000/team/img:1)" ]
+  run resolve_image_digest localhost:5000/img:2
+  [ "$output" = "localhost:5000/img@sha256:$(hex localhost:5000/img:2)" ]
+  grep -qF 'https://myreg:5000/v2/team/img/manifests/1' "$STUB_TMP/registry.log"
+  grep -qF 'https://localhost:5000/v2/img/manifests/2' "$STUB_TMP/registry.log"
+  refute_grep -q 'docker\.io' "$STUB_TMP/registry.log"
+}
+
 @test "resolve_image_digest asks nothing of the registry for a ref pinned by digest already" {
   local pinned="ghcr.io/owner/image@sha256:$(printf 'a%.0s' $(seq 64))"
   : >"$STUB_TMP/registry"

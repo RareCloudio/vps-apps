@@ -45,7 +45,9 @@ registry_head_digest() {
   [ "$name" != "$ref" ] && [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || return 1
   [[ "$name" =~ ^[A-Za-z0-9._:/-]+$ ]] || return 1
   host="${name%%/*}" path="${name#*/}"
-  if [[ "$name" != */* ]] || [[ "$host" != *.* && "$host" != localhost ]]; then
+  # Docker's rule: the first part names a registry when it has a dot, a port or is localhost; any
+  # other name is Docker Hub's, so a private registry's name never goes to Docker Hub or its auth.
+  if [[ "$name" != */* ]] || [[ "$host" != *.* && "$host" != *:* && "$host" != localhost ]]; then
     host=docker.io path="$name"
   fi
   if [ "$host" = docker.io ]; then
