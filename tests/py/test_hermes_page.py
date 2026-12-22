@@ -40,7 +40,7 @@ SLACK_APP = "xa" + "pp-" + "1-A1B2-" + "b" * 24
 OIDC_SECRET = "GOCSPX-" + "s" * 28
 # The page's path on the server: the Webapp has the rest of the site.
 P = "/_server"
-WEBAPP_URL = "https://" + HOST
+WEBAPP_URL = "https://" + HOST + "/app"
 
 
 class HermesPageTest(unittest.TestCase):
@@ -355,6 +355,9 @@ class TheWebapp(HermesPageTest):
         self.assertIn(f'action="{P}/oidc"', page)
         # The callback the customer gives their OIDC provider, and the warning about who it lets in.
         self.assertIn(f"<code>{WEBAPP_URL}/auth/callback</code>", page)
+        # Under /app, where the proxy serves the Webapp (compose.expose.yml), never the site's root.
+        self.assertIn(f"<code>https://{HOST}/app/auth/callback</code>", page)
+        self.assertNotIn(f"https://{HOST}/auth/callback", page)
         self.assertIn("only your own account", page)
         # No password on the public address.
         self.assertNotIn(f'action="{P}/password"', page)
@@ -400,9 +403,9 @@ class TheWebapp(HermesPageTest):
                 ("/nous", {}, {"section": "nous"}),
                 ("/signout", {}, {"section": "signout"}),
                 ("/oidc", {"issuer": "https://auth.example.com/realms/home", "client_id": "hermes-webapp",
-                           "client_secret": OIDC_SECRET},
+                           "client_secret": OIDC_SECRET, "restricted": "yes"},
                  {"section": "oidc", "issuer": "https://auth.example.com/realms/home",
-                  "client_id": "hermes-webapp", "client_secret": OIDC_SECRET, "restricted": ""}),
+                  "client_id": "hermes-webapp", "client_secret": OIDC_SECRET, "restricted": "yes"}),
                 ("/oidc", {"issuer": "https://accounts.google.com", "client_id": "123-abc.apps.googleusercontent.com",
                            "client_secret": OIDC_SECRET, "restricted": "yes"},
                  {"section": "oidc", "issuer": "https://accounts.google.com",
@@ -420,12 +423,13 @@ class TheWebapp(HermesPageTest):
         self.assertNotIn(OIDC_SECRET, page)
         self.assertEqual(self.inbox_files(), [])
 
-    def test_an_issuer_that_signs_in_anyone_is_refused_until_the_box_says_the_client_is_restricted(self):
+    def test_any_issuer_is_refused_until_the_box_says_the_client_is_restricted(self):
         self.login()
-        for issuer in ("https://accounts.google.com", "https://login.microsoftonline.com/common/v2.0"):
+        for issuer in ("https://accounts.google.com", "https://login.microsoftonline.com/common/v2.0",
+                       "https://auth.example.com/realms/home"):
             resp, page = self.post(P + "/oidc", {"issuer": issuer, "client_id": "123-abc", "client_secret": OIDC_SECRET})
             self.assertEqual(resp.status, 400, issuer)
-            self.assertIn("Google and Microsoft sign in anyone with an account", page)
+            self.assertIn("most public identity providers sign in anyone with an account", page)
             self.assertNotIn(OIDC_SECRET, page)
             # What was typed stays, the box unticked, so the customer only ticks it.
             self.assertIn(f'value="{issuer}"', page)
@@ -440,6 +444,7 @@ class TheWebapp(HermesPageTest):
         self.assertNotIn("accounts.google.com", page)
         self.assertIn('placeholder="https://auth.example.com/realms/home"', page)
         self.assertIn("I restricted this client to my own account(s)", page)
+        self.assertIn("Most public identity providers sign in anyone with an account", page)
         self.assertIn("Testing with only your own accounts as test users", page)
         self.assertIn("Assignment required", page)
 

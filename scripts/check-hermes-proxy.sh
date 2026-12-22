@@ -3,9 +3,13 @@
 # the route's included) in the pinned caddy-docker-proxy, with small stand-ins for the page and the
 # Webapp, and checks where each request goes and what reaches the Webapp:
 #   - without the route, the site's root is the page;
-#   - with it, the server's own name goes to the Webapp, /_server* and an extra domain to the page;
-#   - the Webapp never sees the page's cookies (and keeps the others), X-Forwarded-Prefix,
-#     Forwarded or X-Real-IP, and cannot set the page's cookies or Service-Worker-Allowed;
+#   - with it, on the server's own name, / and /app lead to /app/, and /app/* goes to the Webapp
+#     without /app (Hermes's notification worker, /app/notification-worker.js, too), while /_server*,
+#     every other path (a root-level worker script such as /notification-worker.js or /sw.js
+#     included) and an extra domain go to the page;
+#   - the Webapp never sees the page's cookies (and keeps the others), Forwarded or X-Real-IP, gets
+#     X-Forwarded-Prefix: /app whatever the client sent, and cannot set the page's cookies,
+#     Service-Worker-Allowed or Cross-Origin-Opener-Policy;
 #   - a client inside the Webapp's network (172.30.255.0/29) gets no answer at all;
 #   - once the route is removed, the root is the page again.
 # Needs Docker, docker compose, jq, curl, and network access to pull the images. The subnet
@@ -49,6 +53,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         if NAME == "WEBAPP":
             self.send_header("Service-Worker-Allowed", "/")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Set-Cookie", "__Host-vps_session=planted; Path=/; Secure; HttpOnly")
             self.send_header("Set-Cookie", "hermes_session=ok; Path=/")
             self.send_header("Set-Cookie", "__Host-vps_csrf=planted; Path=/; Secure")
@@ -73,12 +78,20 @@ docker run -d --name "$tag-webapp" --network "$inner" --ip 172.30.255.2 \
 docker run -d --name "$tag-page" --network "$web" "${page_labels[@]}" \
   -v "$tmp/stub.py:/stub.py:ro" "$py_image" python3 -I /stub.py PAGE 8080 >/dev/null
 
-# get <host> <path>: the answer's headers and body, the way a browser would send the request, with
-# the page's cookies and headers that must not pass.
+# get <host> <path> [<header>...]: the answer's headers and body, the way a browser would send the
+# request, with the page's cookies and headers that must not pass, and any header given.
 get() {
-  curl -sS --max-time 5 -D - -H "Host: $1" -H 'X-Real-IP: 203.0.113.9' -H 'Forwarded: for=203.0.113.9' \
+  local host="$1" path="$2" h
+  local -a extra=()
+  shift 2
+  for h in "$@"; do extra+=(-H "$h"); done
+  curl -sS --max-time 5 -D - -H "Host: $host" -H 'X-Real-IP: 203.0.113.9' -H 'Forwarded: for=203.0.113.9' \
     -H 'X-Forwarded-Prefix: /elsewhere' -H 'Cookie: __Host-vps_session=PAGESESSION; other=1; __Host-vps_csrf=PAGECSRF' \
-    "http://127.0.0.1:$port$2" 2>/dev/null | tr -d '\r' || true
+    "${extra[@]}" "http://127.0.0.1:$port$path" 2>/dev/null | tr -d '\r' || true
+}
+# body_line <answer>: the first line of the answer's body.
+body_line() {
+  sed -n '/^$/{n;p;q}' <<<"$1"
 }
 # until_body <host> <path> <first line>: waits, up to 30 s, until the body starts with the line.
 until_body() {
@@ -103,30 +116,51 @@ until_body app.example.com / "PAGE /"
 
 docker run -d --name "$tag-route" --network none "${route_labels[@]}" "$py_image" \
   python3 -I -c 'import signal, sys; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); signal.pause()' >/dev/null
-echo "with the route, the server's own name goes to the Webapp"
-until_body app.example.com / "WEBAPP /"
-out="$(get app.example.com /chat)"
-grep -qxF "WEBAPP /chat" <<<"$out" || fail "/chat did not reach the Webapp: $out"
+echo "with the route, the server's own name has the Webapp under /app/"
+until_body app.example.com /app/ "WEBAPP /"
+for path in / /app; do
+  out="$(get app.example.com "$path")"
+  if ! grep -q '^HTTP/1.1 302' <<<"$out" || ! grep -qi '^Location: /app/$' <<<"$out"; then
+    fail "$path did not lead to /app/: $out"
+  fi
+done
+out="$(get app.example.com /app/chat)"
+[ "$(body_line "$out")" = "WEBAPP /chat" ] || fail "/app/chat did not reach the Webapp as /chat: $out"
 cookie="$(grep -i '^Cookie: ' <<<"$out" || true)"
 [[ "$cookie" == *"other=1"* ]] || fail "the Webapp lost the customer's other cookies: '$cookie'"
 [[ "$cookie" != *vps_* && "$cookie" != *PAGE* ]] || fail "the page's cookies reached the Webapp: '$cookie'"
 [[ "$cookie" != *'[^;]'* ]] || fail "the Cookie header was replaced by the rewrite's pattern: '$cookie'"
-for h in X-Forwarded-Prefix Forwarded X-Real-Ip; do
+if [ "$(grep -ci '^X-Forwarded-Prefix: ' <<<"$out")" != 1 ] || ! grep -qi '^X-Forwarded-Prefix: /app$' <<<"$out"; then
+  fail "the Webapp did not get X-Forwarded-Prefix: /app alone: $(grep -i '^X-Forwarded-Prefix' <<<"$out" | tr '\n' ' ')"
+fi
+for h in Forwarded X-Real-Ip; do
   ! grep -qi "^$h: " <<<"$out" || fail "$h reached the Webapp"
 done
 ! grep -qi '^Service-Worker-Allowed:' <<<"$out" || fail "Service-Worker-Allowed came back from the Webapp"
+! grep -qi '^Cross-Origin-Opener-Policy:' <<<"$out" || fail "Cross-Origin-Opener-Policy came back from the Webapp"
 ! grep -qi '^Set-Cookie: *__Host-vps_' <<<"$out" || fail "the Webapp set one of the page's cookies"
 grep -qi '^Set-Cookie: hermes_session=ok' <<<"$out" || fail "the Webapp's own cookie did not come back"
 
+echo "Hermes's notification worker is served under /app/; no root-level path reaches the Webapp"
+out="$(get app.example.com /app/notification-worker.js 'Service-Worker: script')"
+[ "$(body_line "$out")" = "WEBAPP /notification-worker.js" ] || fail "/app/notification-worker.js did not reach the Webapp: $out"
+for path in /notification-worker.js /sw.js /chat /api/status /auth/callback; do
+  out="$(get app.example.com "$path" 'Service-Worker: script')"
+  [ "$(body_line "$out")" = "PAGE $path" ] || fail "$path did not stay on the page: $out"
+done
+
 echo "/_server* and an extra domain stay on the page"
-grep -qxF "PAGE /_server/login" <<<"$(get app.example.com /_server/login)" || fail "/_server/login did not reach the page"
-grep -qxF "PAGE /_server/" <<<"$(get app.example.com /_server/)" || fail "/_server/ did not reach the page"
-grep -qxF "PAGE /" <<<"$(get extra.example.org /)" || fail "an extra domain's / did not reach the page"
+for path in /_server/login /_server/ /_server/app/x; do
+  [ "$(body_line "$(get app.example.com "$path")")" = "PAGE $path" ] || fail "$path did not reach the page"
+done
+for path in / /app/ /app/chat; do
+  [ "$(body_line "$(get extra.example.org "$path")")" = "PAGE $path" ] || fail "an extra domain's $path did not reach the page"
+done
 out="$(get app.example.com /_server/login)"
 grep -qi '^Cookie: .*__Host-vps_session=PAGESESSION' <<<"$out" || fail "the page lost its own cookie"
 
 echo "a client inside the Webapp's network gets no answer"
-for path in / /_server/login /chat; do
+for path in / /app /app/ /app/chat /_server/login /chat; do
   said="$(docker run --rm --network "$inner" --ip 172.30.255.4 "$py_image" python3 -I -c '
 import http.client, sys
 c = http.client.HTTPConnection("172.30.255.3", 80, timeout=5)
@@ -141,6 +175,7 @@ except Exception as e:
 done
 
 docker rm -f "$tag-route" >/dev/null
-echo "once the route is removed, the site's root is the page again"
+echo "once the route is removed, the site's root and /app/ are the page's again"
 until_body app.example.com / "PAGE /"
+[ "$(body_line "$(get app.example.com /app/)")" = "PAGE /app/" ] || fail "/app/ did not go back to the page"
 echo "the Hermes Agent proxy routes hold"

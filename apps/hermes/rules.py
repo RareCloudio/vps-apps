@@ -16,9 +16,8 @@ A request is one JSON object with a "section" and the fields of that section, no
   nous_cancel  (none)                             the Nous Portal sign-in that waits, stopped (the root unit)
   signout    (none)                               every browser signed out of the Webapp (the root unit)
   oidc       issuer, client_id, client_secret,    sign-in through the customer's own OIDC provider;
-             restricted                           restricted is "yes" when the customer says the
-                                                  client signs in only their own accounts, which an
-                                                  open provider's issuer needs (OPEN_ISSUERS)
+             restricted                           restricted is "yes": the customer says the client
+                                                  signs in only their own accounts (required)
   password   username, password                   a password sign-in, for private mode only
   signin_remove  provider                         one way to sign in taken away (nous, oidc, password)
 An empty secret means "keep the one that is set" (the page never shows a secret back). A chat
@@ -88,14 +87,10 @@ SIGNINS = ("nous", "oidc", "password")
 ISSUER = re.compile(r"https://[A-Za-z0-9.-]{1,253}(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~%/-]*)?")
 LOCAL_HOST = re.compile(r"(?i:localhost)|127(?:\.[0-9]{1,3}){3}|0\.0\.0\.0")
 CLIENT_ID = re.compile(r"[A-Za-z0-9._:@/+=-]{1,256}")
-# The issuers that sign in anyone with an account unless the customer restricts their client: Google's,
-# and Microsoft Entra's multi-tenant ones (common, organizations, consumers, and the consumers
-# tenant's own id). Such an issuer is taken only with restricted set: everyone the provider signs in
-# gets the Webapp, and the agent runs commands for them. A provider of the customer's own (Authentik,
-# Keycloak, an Okta or Auth0 tenant) signs in only the accounts it holds.
-OPEN_ISSUER_HOSTS = ("accounts.google.com",)
-ENTRA_HOST = "login.microsoftonline.com"
-ENTRA_OPEN_TENANTS = ("common", "organizations", "consumers", "9188040d-6c67-4c5b-b112-36a304b66dad")
+# Every OIDC client is taken only with restricted set: everyone the provider signs in gets the Webapp,
+# and the agent runs commands for them. Most public identity providers (Google, Microsoft Entra's
+# shared tenants, and many more) sign in anyone with an account unless the client is restricted, and
+# no list of them can be complete, so the customer says it for each one.
 USERNAME = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # A password for the Webapp's password sign-in: printable ASCII, spaces too, 12 to 128 characters.
 PASSWORD = re.compile(r"[\x20-\x7e]{12,128}")
@@ -135,9 +130,9 @@ MESSAGES = {
     "platform": "Choose a chat platform.",
     "mode": "Choose public, private or off.",
     "issuer": "Enter your provider's issuer, an https:// address like https://auth.example.com/realms/home.",
-    "open_issuer": "Google and Microsoft sign in anyone with an account unless you restrict this client to your own "
-                   "accounts. Restrict it with your provider first (the steps are under the form), then tick the box "
-                   "that says so.",
+    "restricted": "Restrict this client to your own accounts with your provider first, then tick the box that says "
+                  "so: most public identity providers sign in anyone with an account unless you do (the steps for "
+                  "Google and Microsoft are under the form).",
     "client_id": "Enter the client ID your provider gave you for this app.",
     "client_secret": "This is not a client secret: paste the one your provider gave you, or leave it empty.",
     "username": "Enter a user name: letters, digits, dots, dashes or underscores, at most 32.",
@@ -170,19 +165,6 @@ def users_error(platform, text):
     if len(set(ids)) > MAX_USERS and all(USER_RULES[platform].fullmatch(p) for p in ids):
         return MESSAGES["too_many_users"]
     return MESSAGES[platform + "_users"]
-
-
-def open_issuer(issuer):
-    """Whether issuer is one of a provider that signs in anyone with an account (OPEN_ISSUER_HOSTS,
-    and Microsoft Entra's multi-tenant issuers)."""
-    m = re.match(r"https://([^/:]+)(?::[0-9]+)?(/[^?#]*)?", issuer)
-    if not m:
-        return False
-    host = m.group(1).lower().rstrip(".")
-    if host in OPEN_ISSUER_HOSTS:
-        return True
-    tenant = (m.group(2) or "/").split("/")[1].lower()
-    return host == ENTRA_HOST and tenant in ENTRA_OPEN_TENANTS
 
 
 def _valid_base_url(url):
@@ -258,8 +240,8 @@ def check(req):
             return None, MESSAGES["client_secret"]
         if req["restricted"] not in ("", "yes"):
             return None, MESSAGES["request"]
-        if open_issuer(issuer) and req["restricted"] != "yes":
-            return None, MESSAGES["open_issuer"]
+        if req["restricted"] != "yes":
+            return None, MESSAGES["restricted"]
     elif section == "password":
         if not USERNAME.fullmatch(req["username"]):
             return None, MESSAGES["username"]

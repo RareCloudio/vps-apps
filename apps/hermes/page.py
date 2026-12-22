@@ -2,8 +2,8 @@
 """The Hermes Agent setup page: https://<host>/_server/ on a Hermes Agent server.
 
 Hermes Agent (https://github.com/NousResearch/hermes-agent) is an AI agent the customer talks to
-from a chat app and from its own Webapp, which the server serves at https://<host>/ once a way to sign
-in to it is set up (app.sh says how). This page is where the customer sets it up without SSH, and gets
+from a chat app and from its own Webapp, which the server serves at https://<host>/app/ once a way to
+sign in to it is set up (app.sh says how). This page is where the customer sets it up without SSH, and gets
 back in when the Webapp does not let them: an AI provider's key and model, a Telegram, Discord or
 Slack bot with the users allowed to talk to it, the Webapp's mode (public, private or off) and its
 sign-in (Nous Portal, their own OIDC provider, or a password in private mode), signing every browser
@@ -12,15 +12,23 @@ out of it, and how to tighten the server's own SSH login.
 The login, the sessions and CSRF are the shared server page's (apps/_page-common/pagelib.py):
 nothing shows without a session. A session needs the server's root password only until the Webapp is
 first served at this address: the page and the Webapp share one origin, so from then on a page in the
-Webapp (content the agent was talked into serving, or a script that got into it) could show a login
-form that looks like this one, or register a service worker that answers for /_server/, and catch
-the root password. The root unit then writes ROOT_LOGIN_CLOSED, which nothing takes away, and the
-page takes no password any more: it opens with a single-use link that root makes over SSH
-(rc hermes page, app.sh: hermes_page_link), 32 random bytes, good for LINK_TTL seconds, used up by
-the first visit that opens a session with it. The page also refuses any request a browser marks as
-made from a script or for a frame (Sec-Fetch-Mode other than navigate, Sec-Fetch-Dest other than
-document), so a script in the Webapp cannot read it or send its forms; what stays possible for such a
-script is a page session of the customer's own browser, never the root password. The page runs as
+Webapp (content the agent was talked into serving, or a script that got into it) could draw a login
+form that looks like this one in its own tab, with history.pushState even showing /_server/ in the
+address bar, and catch the root password. The root unit then writes ROOT_LOGIN_CLOSED, which nothing
+takes away, and the page takes no password any more: it opens with a single-use link that root makes
+over SSH (rc hermes page, app.sh: hermes_page_link), 32 random bytes, good for LINK_TTL seconds, used
+up by the first visit that opens a session with it.
+What the server's proxy does for the rest (compose.expose.yml): the Webapp is served under /app/ only,
+so no script it serves can register a service worker whose scope covers /_server/ (Hermes's own
+notification worker is /app/notification-worker.js, scope /app/), and it can set neither
+Service-Worker-Allowed nor Cross-Origin-Opener-Policy: a Webapp page that opens /_server/ in a window
+gets no handle to it, since this page sends Cross-Origin-Opener-Policy same-origin and the Webapp's
+pages cannot. This page refuses any request a browser marks as made from a script or for a frame
+(Sec-Fetch-Mode other than navigate, Sec-Fetch-Dest other than document), so a script in the Webapp
+cannot read it or send its forms with the customer's session. What stays on one origin: a script in
+the Webapp can still set a __Host- cookie of its own through document.cookie (the proxy strips only
+those the Webapp's responses set), and draw a fake of this page in its own tab; so the most such a
+script can reach is a page session of the customer's own browser, never the root password. The page runs as
 the unprivileged user vps-apps-page on a read-only root filesystem, with no capabilities and no
 Docker socket, and does three things only:
   - it shows the settings the root unit on the host last read from the agent (/status/status.json,
@@ -69,13 +77,13 @@ LINK_TTL = 600
 BIND = os.environ.get("HERMES_PAGE_BIND", "0.0.0.0")
 # The page's path: the Webapp has the rest of the site (app.sh, hermes_sync_route).
 PREFIX = "/_server"
-# The Webapp's address, https://<the server's own name> (compose.yml).
+# The Webapp's address, https://<the server's own name>/app (compose.yml).
 WEBAPP_URL = os.environ.get("VPS_APPS_WEBAPP_URL", "")
 # Where the Webapp listens on its network (app.sh, VA_HERMES_WEB_ADDRESS): the SSH tunnel of private
 # mode goes there.
 WEBAPP_ADDRESS = "172.30.255.2"
 WEBAPP_PORT = 9120
-HTTPS_URL = re.compile(r"https://[A-Za-z0-9.-]{1,253}")
+HTTPS_URL = re.compile(r"https://([A-Za-z0-9.-]{1,253})/app")
 # Nous Portal's device sign-in, while the root unit waits for it: the link to open and the code.
 NOUS_LINK = re.compile(r"https://portal\.nousresearch\.com/[A-Za-z0-9/?=&._%-]{0,300}")
 NOUS_CODE = re.compile(r"[A-Za-z0-9-]{4,16}")
@@ -363,7 +371,8 @@ def webapp_url():
 
 
 def server_name():
-    return webapp_url()[len("https://"):] or "your-server"
+    m = HTTPS_URL.fullmatch(WEBAPP_URL)
+    return m.group(1) if m else "your-server"
 
 
 def webapp_section(web, nous, csrf, value):
@@ -423,8 +432,8 @@ def webapp_section(web, nous, csrf, value):
                   '<label for="oidc-restricted"><input id="oidc-restricted" name="restricted" type="checkbox" '
                   f'value="yes"{" checked" if value("oidc", "restricted", "") == "yes" else ""}>'
                   "I restricted this client to my own account(s)</label>",
-                  '<p class="hint">Needed for Google or Microsoft, which sign in anyone with an account unless you '
-                  "restrict the client. Google: set the OAuth consent screen to Internal (Google Workspace), or keep "
+                  '<p class="hint">Most public identity providers sign in anyone with an account unless you '
+                  "restrict the client, so the page takes a client only once you say you did. Google: set the OAuth consent screen to Internal (Google Workspace), or keep "
                   "it in Testing with only your own accounts as test users. Microsoft Entra: register the app for "
                   "your organization only (single tenant, so its issuer names your tenant's id, not common), and "
                   "turn on Assignment required with only your own accounts assigned.</p>",

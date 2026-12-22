@@ -10,21 +10,29 @@
 #     it shows only its login without a session. The proxy reads a request body (up to 16 KiB, the
 #     page takes 4) whole before it passes the request on, so a client that trickles its body holds a
 #     proxy goroutine, not one of the page's 16 slots (apps/ghrunner/compose.expose.yml);
-#   - everything else goes to the page (which sends / to /_server/), unless the route runs: then a
-#     request for the server's own name (VA_HOST, the Webapp's public_url, which its sign-in's
-#     callback is registered for) outside /_server* goes to the Webapp at 172.30.255.2:9120, over the
-#     webapp network the proxy alone joins (app.sh, hermes_sync_route). Caddy puts a reverse_proxy
-#     with a matcher before the one without, and passes WebSocket upgrades and streams as they come.
-#     An extra domain (rc domain add) keeps the page: the Webapp's sign-in returns to VA_HOST alone.
+#   - everything else goes to the page (which sends / to /_server/), unless the route runs: then, on
+#     the server's own name (VA_HOST) alone, / and /app lead to /app/ (302), and /app/* goes to the
+#     Webapp at 172.30.255.2:9120 with /app taken off the path and X-Forwarded-Prefix: /app set by the
+#     proxy (whatever the client sent), which Hermes builds its links, cookies and index.html from
+#     (hermes_cli/dashboard_auth/prefix.py); its public_url is https://<server>/app, so its sign-in's
+#     callback is https://<server>/app/auth/callback. It goes over the webapp network the proxy alone
+#     joins (app.sh, hermes_sync_route). Caddy passes WebSocket upgrades and streams as they come.
+#     Every other path (/notification-worker.js, /sw.js, /chat) still goes to the page, so nothing
+#     the Webapp serves sits at a path whose service worker scope would cover /_server/: Hermes's own
+#     notification worker registers as /app/notification-worker.js with the scope /app/. An extra
+#     domain (rc domain add) keeps the page: the Webapp's sign-in returns to VA_HOST alone.
 # The route is a container of its own, with no network and nothing to serve, only labels: starting or
-# removing it (hermes_sync_route) moves the site's root without recreating the page, whose sessions
+# removing it (hermes_sync_route) moves the Webapp's paths without recreating the page, whose sessions
 # live in its memory. It is in the webapp profile, so docker compose up -d without it named (install,
 # rc update, rc domain add) leaves it as it is.
 # What goes to the Webapp loses the page's own cookies (__Host-vps_*), whatever the Webapp's pages
-# run, and the headers that would tell it another address or path (X-Forwarded-Prefix, Forwarded,
-# X-Real-IP). What comes back cannot set the page's cookies or widen a service worker's scope
-# (Service-Worker-Allowed). The proxy drops an empty "" in a label, so each rewrite matches an empty
-# group at its end and puts that ($1, written $$1 for compose) in place of what it removes.
+# run, and the headers that would tell it another address (Forwarded, X-Real-IP). What comes back
+# cannot set the page's cookies, widen a service worker's scope (Service-Worker-Allowed) or join the
+# page's browsing context group (Cross-Origin-Opener-Policy: the page sends same-origin, so a Webapp
+# page that opens /_server/ gets no handle to its window). The proxy drops an empty "" in a label, so
+# each rewrite matches an empty group at its end and puts that ($1, written $$1 for compose) in place
+# of what it removes. A request from inside the Webapp's network matches none of the route's paths
+# and is cut off as above.
 # The page joins only the proxy's network. The agent is never on it.
 services:
   page:
@@ -57,15 +65,23 @@ services:
     command: ["python3", "-I", "-c", "import signal, sys; signal.signal(signal.SIGTERM, lambda *a: sys.exit(0)); signal.pause()"]
     labels:
       caddy: ${VA_SITE_ADDRS:?VA_SITE_ADDRS is not set}
+      caddy.@hermes_webapp_root.host: ${VA_HOST:?VA_HOST is not set}
+      caddy.@hermes_webapp_root.path: / /app
+      caddy.@hermes_webapp_root.not: remote_ip 172.30.255.0/29
+      caddy.redir: "@hermes_webapp_root /app/ 302"
       caddy.@hermes_webapp.host: ${VA_HOST:?VA_HOST is not set}
-      caddy.@hermes_webapp.not: path /_server*
-      caddy.reverse_proxy: "@hermes_webapp 172.30.255.2:9120"
-      caddy.reverse_proxy.header_up_0: 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$$1"'
-      caddy.reverse_proxy.header_up_1: -X-Forwarded-Prefix
-      caddy.reverse_proxy.header_up_2: -Forwarded
-      caddy.reverse_proxy.header_up_3: -X-Real-IP
-      caddy.reverse_proxy.header_down_0: -Service-Worker-Allowed
-      caddy.reverse_proxy.header_down_1: 'Set-Cookie "^__Host-vps_.*$$()" "$$1"'
+      caddy.@hermes_webapp.path: /app/*
+      caddy.@hermes_webapp.not: remote_ip 172.30.255.0/29
+      caddy.handle: "@hermes_webapp"
+      caddy.handle.uri: strip_prefix /app
+      caddy.handle.reverse_proxy: 172.30.255.2:9120
+      caddy.handle.reverse_proxy.header_up_0: 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$$1"'
+      caddy.handle.reverse_proxy.header_up_1: X-Forwarded-Prefix /app
+      caddy.handle.reverse_proxy.header_up_2: -Forwarded
+      caddy.handle.reverse_proxy.header_up_3: -X-Real-IP
+      caddy.handle.reverse_proxy.header_down_0: -Service-Worker-Allowed
+      caddy.handle.reverse_proxy.header_down_1: 'Set-Cookie "^__Host-vps_.*$$()" "$$1"'
+      caddy.handle.reverse_proxy.header_down_2: -Cross-Origin-Opener-Policy
 
 networks:
   web:

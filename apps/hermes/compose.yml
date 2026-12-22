@@ -147,13 +147,6 @@ services:
         target: /links
         bind:
           create_host_path: false
-      # The single-use links of rc hermes page (app.sh, hermes_page_link): root writes them, the page
-      # uses each up (renames, then removes it).
-      - type: bind
-        source: /run/vps-apps-hermes/links
-        target: /links
-        bind:
-          create_host_path: false
       # The password check's socket (apps/_page-common/page.sh): the page asks it whether a password is
       # the server's root password. Connecting needs no write access to the mount.
       - type: bind
