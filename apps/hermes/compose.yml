@@ -57,7 +57,7 @@ x-hermes: &hermes
     # No package installs at start or on first use (hermesctl.py, LOCKDOWN, says the same in
     # config.yaml).
     HERMES_DISABLE_LAZY_INSTALLS: "1"
-    # The Webapp: public, private or off (app.sh, HERMES_WEBAPP), its address at https://<server>,
+    # The Webapp: public, private or off (app.sh, HERMES_WEBAPP), its address at https://<server>/app,
     # its own address on the webapp network and the proxy's there (hermesctl.py, webapp_target).
     VPS_APPS_WEBAPP: ${HERMES_WEBAPP:-off}
     VPS_APPS_WEBAPP_URL: ${HERMES_WEBAPP_URL:-}

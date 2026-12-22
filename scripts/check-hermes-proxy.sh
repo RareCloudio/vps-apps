@@ -36,7 +36,9 @@ VA_SITE_ADDRS="http://app.example.com http://extra.example.org" VA_HOST=app.exam
   --profile webapp config --format json >"$tmp/config.json"
 py_image="$(jq -r '.services.route.image' "$tmp/config.json")"
 labels() {
-  jq -r --arg s "$1" '.services[$s].labels | to_entries[] | "-l", "\(.key)=\(.value)"' "$tmp/config.json"
+  # docker compose config writes a "$" of a value as "$$" (so its output reads back as a compose
+  # file); docker compose up gives the container the single "$", so this does too.
+  jq -r --arg s "$1" '.services[$s].labels | to_entries[] | "-l", "\(.key)=\(.value | gsub("[$][$]"; "$"))"' "$tmp/config.json"
 }
 mapfile -t page_labels < <(labels page)
 mapfile -t route_labels < <(labels route)
@@ -85,7 +87,7 @@ get() {
   local -a extra=()
   shift 2
   for h in "$@"; do extra+=(-H "$h"); done
-  curl -sS --max-time 5 -D - -H "Host: $host" -H 'X-Real-IP: 203.0.113.9' -H 'Forwarded: for=203.0.113.9' \
+  curl -sS --path-as-is --max-time 5 -D - -H "Host: $host" -H 'X-Real-IP: 203.0.113.9' -H 'Forwarded: for=203.0.113.9' \
     -H 'X-Forwarded-Prefix: /elsewhere' -H 'Cookie: __Host-vps_session=PAGESESSION; other=1; __Host-vps_csrf=PAGECSRF' \
     "${extra[@]}" "http://127.0.0.1:$port$path" 2>/dev/null | tr -d '\r' || true
 }
@@ -127,7 +129,9 @@ done
 out="$(get app.example.com /app/chat)"
 [ "$(body_line "$out")" = "WEBAPP /chat" ] || fail "/app/chat did not reach the Webapp as /chat: $out"
 cookie="$(grep -i '^Cookie: ' <<<"$out" || true)"
-[[ "$cookie" == *"other=1"* ]] || fail "the Webapp lost the customer's other cookies: '$cookie'"
+# Exactly the other cookie: the page's taken out, nothing put in their place ("$1" is the rewrite's
+# empty group).
+[[ "$cookie" =~ ^Cookie:\ other=1(;\ ?)?$ ]] || fail "the Webapp did not get the customer's other cookies alone: '$cookie'"
 [[ "$cookie" != *vps_* && "$cookie" != *PAGE* ]] || fail "the page's cookies reached the Webapp: '$cookie'"
 [[ "$cookie" != *'[^;]'* ]] || fail "the Cookie header was replaced by the rewrite's pattern: '$cookie'"
 if [ "$(grep -ci '^X-Forwarded-Prefix: ' <<<"$out")" != 1 ] || ! grep -qi '^X-Forwarded-Prefix: /app$' <<<"$out"; then
@@ -139,6 +143,8 @@ done
 ! grep -qi '^Service-Worker-Allowed:' <<<"$out" || fail "Service-Worker-Allowed came back from the Webapp"
 ! grep -qi '^Cross-Origin-Opener-Policy:' <<<"$out" || fail "Cross-Origin-Opener-Policy came back from the Webapp"
 ! grep -qi '^Set-Cookie: *__Host-vps_' <<<"$out" || fail "the Webapp set one of the page's cookies"
+# shellcheck disable=SC2016 # the literal text $1, not a variable
+! grep -qF '$1' <<<"$out" || fail "a rewrite put its replacement text in a header: $(grep -F '$1' <<<"$out" | tr '\n' ' ')"
 grep -qi '^Set-Cookie: hermes_session=ok' <<<"$out" || fail "the Webapp's own cookie did not come back"
 
 echo "Hermes's notification worker is served under /app/; no root-level path reaches the Webapp"
@@ -147,6 +153,12 @@ out="$(get app.example.com /app/notification-worker.js 'Service-Worker: script')
 for path in /notification-worker.js /sw.js /chat /api/status /auth/callback; do
   out="$(get app.example.com "$path" 'Service-Worker: script')"
   [ "$(body_line "$out")" = "PAGE $path" ] || fail "$path did not stay on the page: $out"
+done
+
+echo "only a path whose raw form starts with /app/ (or is /app) reaches the Webapp: escaped, cased or doubled spellings stay on the page"
+for path in '/app%2fx.js' '/app%2Fx.js' '/_server%2f..%2fapp/x' '/APP/x' '/App/x' '//app/x' '/%61pp/x' '/%2fapp/x' '/app%2f'; do
+  out="$(get app.example.com "$path")"
+  [[ "$(body_line "$out")" == "PAGE "* ]] || fail "$path did not stay on the page: $out"
 done
 
 echo "/_server* and an extra domain stay on the page"

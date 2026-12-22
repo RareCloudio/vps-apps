@@ -72,6 +72,7 @@ services:
       caddy.@hermes_webapp.host: ${VA_HOST:?VA_HOST is not set}
       caddy.@hermes_webapp.path: /app/*
       caddy.@hermes_webapp.not: remote_ip 172.30.255.0/29
+      caddy.@hermes_webapp.expression: "{http.request.orig_uri}.matches('^/app(/|[?]|$$)')"
       caddy.handle: "@hermes_webapp"
       caddy.handle.uri: strip_prefix /app
       caddy.handle.reverse_proxy: 172.30.255.2:9120
