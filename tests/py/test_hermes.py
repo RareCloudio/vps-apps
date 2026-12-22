@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(HERE, "..", "..", "apps", "hermes")
@@ -364,6 +365,22 @@ class Check(unittest.TestCase):
         self.assertEqual(self.reasons(env={"TELEGRAM_BOT_TOKEN": TG_TOKEN, "TELEGRAM_ALLOWED_USERS": "12345"}), [])
         # No allow-list: Hermes answers nobody (default deny), and pairing codes are off (ignore).
         self.assertEqual(self.reasons(env={"TELEGRAM_BOT_TOKEN": TG_TOKEN}), [])
+
+    def test_every_lock_down_key_changed_while_the_agent_runs_is_a_refusal(self):
+        # Live, 22 Dec: security.redact_secrets: false and security.allow_lazy_installs: true passed the
+        # check, so the watch did not catch them. Every key harden writes is checked, from one list.
+        wrong = {bool: lambda v: not v, int: lambda v: v + 24, str: lambda v: "pair"}
+        for key, value in ctl.LOCKDOWN:
+            bad = wrong[type(value)](value)
+            reasons = self.reasons(**{key.replace(".", "__"): bad})
+            self.assertTrue([r for r in reasons if key in r], (key, reasons))
+            # The text Hermes would also read the same way is the same value.
+            self.assertEqual(self.reasons(**{key.replace(".", "__"): ctl.text(value)}), [], key)
+        self.assertIn("a lock-down setting was changed: security.redact_secrets is not true (each start sets it back)",
+                      self.reasons(security__redact_secrets=False))
+        # A profile's own keys are its owner's: harden writes none of them, so none is held against it.
+        with unittest.mock.patch.dict(os.environ, {"VPS_APPS_PROFILE": "work"}):
+            self.assertEqual(self.reasons(security__redact_secrets=False, updates__check=True), [])
 
     def test_the_webapp_on_a_server_whose_webapp_is_off_stops_the_start(self):
         self.assertTrue(self.reasons(webapp__enabled=True))
@@ -928,6 +945,36 @@ class SignIn(unittest.TestCase):
         ctl.harden(f, PRIVATE)
         self.assertIs(f.raw()["webapp"]["enabled"], False)
 
+    def test_the_last_public_sign_in_is_not_taken_away_while_the_webapp_is_public(self):
+        # Live, 22 Dec: removing the only OIDC sign-in in public mode was saved, the check refused it,
+        # the agent was not restarted, and the running Webapp kept serving the removed sign-in until
+        # the watch turned it off. Now nothing changes, and the page says what to do first.
+        for provider, raw, reg in (("oidc", {"dashboard__oauth__self_hosted": OIDC}, None),
+                                   ("nous", {}, NOUS_REG)):
+            raw = {k: dict(v) for k, v in raw.items()}
+            reg = dict(reg) if reg else None
+            f = webapp(PUBLIC, reg=reg, **raw)
+            self.assertIs(f.raw()["webapp"]["enabled"], True)
+            before = (f.raw(), dict(f.env_vals), f.reg)
+            ok, msg = ctl.apply(f, {"section": "signin_remove", "provider": provider}, PUBLIC)
+            self.assertFalse(ok)
+            self.assertEqual(msg, ctl.PUBLIC_SIGNINS[provider])
+            self.assertIn("Switch the Webapp to private or off first", msg)
+            self.assertEqual((f.raw(), dict(f.env_vals), f.reg), before)
+            self.assertEqual(ctl.check(f, PUBLIC), [])
+            # Private or off, it goes.
+            for mode in (PRIVATE, dict(PUBLIC, VPS_APPS_WEBAPP="off")):
+                g = webapp(mode, reg=dict(reg) if reg else None, **{k: dict(v) for k, v in raw.items()})
+                ok, msg = ctl.apply(g, {"section": "signin_remove", "provider": provider}, mode)
+                self.assertTrue(ok, msg)
+        # With the other public sign-in set up, either one goes.
+        f = webapp(PUBLIC, reg=dict(NOUS_REG), dashboard__oauth__self_hosted=dict(OIDC))
+        ok, msg = ctl.apply(f, {"section": "signin_remove", "provider": "oidc"}, PUBLIC)
+        self.assertTrue(ok, msg)
+        self.assertEqual(ctl.signins(f, f.env()) & {"nous", "oidc"}, {"nous"})
+        ctl.harden(f, PUBLIC)
+        self.assertEqual(ctl.check(f, PUBLIC), [])
+
     def test_any_issuer_is_refused_by_the_agent_too_unless_restricted(self):
         f = webapp(PUBLIC)
         for issuer in ("https://accounts.google.com", OIDC["issuer"]):
@@ -1442,11 +1489,68 @@ class Main(unittest.TestCase):
             self.assertEqual(rc, 78)
             self.assertTrue(any("GATEWAY_ALLOW_ALL_USERS" in r for r in out["reasons"]))
             self.assertIn(ctl.REFUSING, err)
+            self.assertNotIn("fingerprint", out)
             f = webapp(PUBLIC, reg=NOUS_REG)
             rc, out, _ = run("passed", f, PUBLIC)
             self.assertEqual((rc, out["reasons"], out["webapp"]), (0, [], {"mode": "public", "enabled": True}))
+            # A check that passed says what it read, for the watch's routine runs (hermes_watch).
+            with unittest.mock.patch.dict(os.environ, PUBLIC):
+                self.assertEqual(out["fingerprint"], ctl.fingerprint())
         finally:
             ctl.GUARD_FILE = old
+
+    def test_the_fingerprint_reads_no_code_of_hermes_and_says_the_guards_state(self):
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+
+        def never():
+            raise AssertionError("the backend was made")
+
+        ctl.backend = never
+        with unittest.mock.patch.object(ctl, "GUARD_FILE", guard), \
+                unittest.mock.patch.object(ctl, "HERMES_HOME", tempfile.mkdtemp()):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(ctl.main(["fingerprint"]), 0)
+            said = json.loads(out.getvalue())
+            self.assertEqual(said, {"guard": "passed", "fingerprint": ctl.fingerprint()})
+            self.assertRegex(said["fingerprint"], "^[0-9a-f]{64}$")
+
+    def test_the_fingerprint_changes_with_every_file_the_check_reads_and_with_nothing_else(self):
+        import tempfile
+        home = tempfile.mkdtemp()
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
+            def write(rel, text):
+                path = os.path.join(home, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+
+            seen = {ctl.fingerprint()}
+            os.makedirs(os.path.join(home, "profiles", "work"))
+            # A new profile is a change.
+            fp = ctl.fingerprint()
+            self.assertNotIn(fp, seen)
+            seen.add(fp)
+            for prefix in ("", "profiles/work/"):
+                for rel in ctl.CHECKED_FILES:
+                    for text in ("a: 1\n", "a: 2\n"):
+                        write(prefix + rel, text)
+                        fp = ctl.fingerprint()
+                        self.assertNotIn(fp, seen, prefix + rel)
+                        seen.add(fp)
+            # The same files again: the same fingerprint.
+            self.assertEqual(ctl.fingerprint(), fp)
+            # What the agent writes as it works is not read by the check.
+            for rel in ("state.db", "sessions/s1.json", "logs/agent.log", "gateway_state.json", "memories/MEMORY.md",
+                        "profiles/work/state.db"):
+                write(rel, "chat")
+            self.assertEqual(ctl.fingerprint(), fp)
+            # The container's environment is read by the check too.
+            with unittest.mock.patch.dict(os.environ, {"VPS_APPS_WEBAPP": "private"}):
+                self.assertNotEqual(ctl.fingerprint(), fp)
 
     def test_the_reasons_kept_are_few_and_short(self):
         why = "".join(f"{ctl.REFUSING}{'x' * 900} {i}\n" for i in range(40))
@@ -1455,6 +1559,64 @@ class Main(unittest.TestCase):
         self.assertTrue(all(len(line) <= 500 for line in seen[-1]))
 
 
+
+
+class WebappReady(unittest.TestCase):
+    """hermesctl.py webapp-ready: the page says done once the Webapp answers (app.sh, hermes_webapp_note)."""
+
+    def serve(self, status, location=""):
+        import http.server
+        import threading
+        hits = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1], hits
+
+    def ready(self, port):
+        env = {"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_ADDRESS": "127.0.0.1"}
+        with unittest.mock.patch.object(ctl, "WEBAPP_PORT", port):
+            return ctl.webapp_ready(env)
+
+    def test_an_answer_below_500_is_ready_and_a_redirect_is_not_followed(self):
+        other, other_hits = self.serve(200)
+        for status in (200, 302, 401, 404):
+            port, hits = self.serve(status, f"http://127.0.0.1:{other}/app/login" if status == 302 else "")
+            self.assertTrue(self.ready(port), status)
+            self.assertEqual(hits, ["/"])
+        self.assertEqual(other_hits, [])
+
+    def test_a_webapp_still_starting_or_not_listening_is_not_ready(self):
+        for status in (502, 503):
+            port, _ = self.serve(status)
+            self.assertFalse(self.ready(port), status)
+        port, _ = self.serve(200)
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+        self.assertFalse(self.ready(free))
+        self.assertFalse(ctl.webapp_ready({"VPS_APPS_WEBAPP": "public", "VPS_APPS_WEBAPP_ADDRESS": ""}))
+
+    def test_the_command_says_it_by_its_exit(self):
+        with unittest.mock.patch.object(ctl, "webapp_ready", lambda environ: True):
+            self.assertEqual(ctl.main(["webapp-ready"]), 0)
+        with unittest.mock.patch.object(ctl, "webapp_ready", lambda environ: False):
+            self.assertEqual(ctl.main(["webapp-ready"]), 1)
 
 
 class ModelSnapshot(unittest.TestCase):

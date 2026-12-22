@@ -27,6 +27,12 @@ Commands:
                    (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
                    resolves them (Hermes.resolved, resolved_reasons). Each profile under
                    /opt/data/profiles is checked the same way, in a process of its own.
+  watch            The check for rc hermes watch, once the start guard passed, as JSON on stdout:
+                   the reasons, the Webapp's mode and, when it passes, the fingerprint below.
+  fingerprint      The start guard's state and the SHA-256 of what the check reads (fingerprint),
+                   as JSON, without Hermes's code: the watch's routine run (app.sh, hermes_watch).
+  webapp-ready     Exits 0 when the Webapp answers at its address (webapp_ready), else 1: the page
+                   says done once a visitor gets the Webapp (app.sh, hermes_webapp_note).
   apply            One request from the server page (rules.py), as JSON on stdin, applied. Never
                    from argv: a secret on a command line shows in every process list. Prints one
                    line, "hermesctl: <message>", which the page shows.
@@ -45,6 +51,7 @@ prints a secret: whatever Hermes's own code prints while it loads or saves goes 
 """
 
 import contextlib
+import hashlib
 import importlib
 import json
 import os
@@ -54,6 +61,8 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rules  # noqa: E402
@@ -507,6 +516,26 @@ def webapp_target(environ, found):
     return {"webapp.enabled": False}
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def webapp_ready(environ):
+    """True when the Webapp answers at its own address on the Webapp's network (webapp_mode) with
+    any HTTP status below 500: a redirect to its sign-in is an answer, and is not followed (it
+    points at the server's public name, which this container may not reach). No proxy is used."""
+    address = webapp_mode(environ)[1]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    try:
+        with opener.open(f"http://{address}:{WEBAPP_PORT}/", timeout=3) as r:
+            return r.status < 500
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except (OSError, ValueError):
+        return False
+
+
 def truthy(value):
     return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in TRUTHY)
 
@@ -594,6 +623,21 @@ def raw_reasons(raw, merged):
         if name in UPSTREAM_AUTHZ and truthy(conf.get("enabled")):
             reasons.append(f"{name} is turned on ({where}.enabled): its users are let in without an allow-list")
         reasons += block_reasons(where, conf)
+    return reasons
+
+
+def lockdown_reasons(merged):
+    """Every LOCKDOWN key (the one list harden writes) holding its value, so a change while the agent
+    runs (rc hermes setup, SSH, the agent itself) is caught by the watch, not only undone at the next
+    start. The agent's own home only: harden writes no profile, whose own keys are its owner's."""
+    reasons = []
+    for key, value in LOCKDOWN:
+        current = get(merged, key)
+        if same(current, value) or word(current) == text(value):
+            continue
+        if key in ("allow_all_users", "gateway.allow_all_users") and truthy(current) or key == "unauthorized_dm_behavior":
+            continue  # raw_reasons says it, in words of its own
+        reasons.append(f"a lock-down setting was changed: {key} is not {text(value)} (each start sets it back)")
     return reasons
 
 
@@ -792,6 +836,8 @@ def check(b, environ):
         return [f"Hermes's .env cannot be read ({type(e).__name__}), so the settings could not be checked"]
     try:
         reasons = raw_reasons(b.raw(), b.merged())
+        if not os.environ.get("VPS_APPS_PROFILE"):
+            reasons += lockdown_reasons(b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
     except Unchecked:
         raise
@@ -811,6 +857,51 @@ def check(b, environ):
         if r not in out:
             out.append(r)
     return out
+
+
+# The files of a home the check reads, through Hermes's own code or this file's (its settings, its
+# keys, its providers' sign-ins, the Webapp's sign-in registration, the AI provider kept for a Nous
+# Portal sign-in), relative to the home. The watch's routine run (fingerprint) compares these with
+# those of its last full check that passed, so a file the check reads belongs here.
+CHECKED_FILES = ("config.yaml", ".env", "auth.json", "gateway.json", REGISTRATION, ".vps-apps-model.json")
+
+
+def fingerprint():
+    """The SHA-256 of what the check reads: CHECKED_FILES in the home and in each profile, the list
+    of profiles, this file and rules.py, and the container's environment. Reads no code of Hermes,
+    so it costs a fraction of a second where the check costs many (app.sh, hermes_watch)."""
+    h = hashlib.sha256()
+
+    def add(label, data):
+        label = label.encode("utf-8", "surrogateescape")
+        h.update(len(label).to_bytes(4, "big") + label + len(data).to_bytes(8, "big") + data)
+
+    def content(path):
+        try:
+            with open(path, "rb") as f:
+                return b"file\0" + f.read()
+        except FileNotFoundError:
+            return b"missing"
+        except OSError as e:
+            return b"unreadable\0" + type(e).__name__.encode()
+
+    for path in (os.path.abspath(__file__), os.path.abspath(rules.__file__)):
+        add(path, content(path))
+    add("environ", json.dumps(sorted(os.environ.items())).encode("utf-8", "surrogateescape"))
+    homes = [("", HERMES_HOME)]
+    root = os.path.join(HERMES_HOME, "profiles")
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        names = []
+    except OSError as e:
+        names = [f"unreadable {type(e).__name__}"]
+    add("profiles", "\0".join(names).encode("utf-8", "surrogateescape"))
+    homes += [(f"profiles/{name}/", os.path.join(root, name)) for name in names]
+    for prefix, home in homes:
+        for rel in CHECKED_FILES:
+            add(prefix + rel, content(os.path.join(home, rel)))
+    return h.hexdigest()
 
 
 def guard_state():
@@ -883,6 +974,18 @@ def unset_present(b, env, pairs):
             quiet(b.unset, key)
 
 
+# The sign-ins the public address takes, and what the page says when the last one would be taken
+# away while the Webapp is public.
+PUBLIC_SIGNINS = {
+    "nous": "Sign-in through Nous Portal is the Webapp's only way in on its public address, so it stays. "
+            "Switch the Webapp to private or off first, or set up sign-in through your own OIDC provider, "
+            "then take this one away.",
+    "oidc": "Sign-in through your OIDC provider is the Webapp's only way in on its public address, so it stays. "
+            "Switch the Webapp to private or off first, or set up sign-in through Nous Portal, "
+            "then take this one away.",
+}
+
+
 def apply_signin(b, req, env, environ):
     section = req["section"]
     if section == "oidc":
@@ -904,6 +1007,11 @@ def apply_signin(b, req, env, environ):
         b.set_password(req["username"], req["password"])
         return True, f"The password sign-in for {req['username']} is set."
     provider = req["provider"]
+    if provider in PUBLIC_SIGNINS and webapp_mode(environ)[0] == "public" and \
+            signins(b, merged_env(b, environ)) & set(PUBLIC_SIGNINS) == {provider}:
+        # The Webapp's only way in on its public address: taking it away would leave the running
+        # Webapp on with a sign-in the agent no longer starts with. Nothing changes.
+        return False, PUBLIC_SIGNINS[provider]
     if provider == "nous":
         b.remove_registration()
         unset_present(b, env, NOUS_SETTINGS)
@@ -1113,11 +1221,20 @@ def main(argv):
             return EX_SOFTWARE
         quiet(harden, b, dict(os.environ))
         return 0
+    if cmd == "webapp-ready":
+        return 0 if webapp_ready(dict(os.environ)) else 1
+    if cmd == "fingerprint":
+        # The watch's routine run: the guard's state and what the check reads, without Hermes's code.
+        print(json.dumps({"guard": guard_state(), "fingerprint": fingerprint()}, sort_keys=True))
+        return 0
     if cmd in ("check", "watch"):
         if cmd == "watch" and (state := guard_state()) != "passed":
             # Nothing to check: the agent's own start has not passed (yet).
             print(json.dumps({"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
             return 0
+        # What the check reads, taken before it reads it: a change in between makes the next
+        # routine run check again.
+        seen = fingerprint() if cmd == "watch" else ""
         try:
             # The import boundary: every upstream name, before any setting is read.
             b = backend()
@@ -1137,6 +1254,8 @@ def main(argv):
         for r in reasons:
             print(f"{REFUSING}{r}", file=sys.stderr)
         if cmd == "watch":
+            if not reasons:
+                out["fingerprint"] = seen
             print(json.dumps(out, sort_keys=True))
         return EX_CONFIG if reasons else 0
     if cmd == "apply":
@@ -1169,8 +1288,8 @@ def main(argv):
         if changed:
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
-    print("usage: hermesctl.py start <args...> | harden | check | watch | apply | describe | model-save | model-restore",
-          file=sys.stderr)
+    print("usage: hermesctl.py start <args...> | harden | check | watch | fingerprint | webapp-ready | apply | describe | "
+          "model-save | model-restore", file=sys.stderr)
     return 2
 
 
