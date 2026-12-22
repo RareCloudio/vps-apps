@@ -70,6 +70,9 @@ class Fake:
     def profile_reasons(self):
         return list(self.profiles)
 
+    def resolve_all(self):
+        pass
+
     @staticmethod
     def coerce(value):
         if value in ("true", "false"):
@@ -1161,10 +1164,17 @@ class Main(unittest.TestCase):
         self.assertEqual(e.exception.code, 78)
 
     def test_a_failed_harden_is_a_refusal_too_and_the_check_does_not_run(self):
+        # Hermes's writer failed on config.yaml (exit 1): a refusal of the settings, not unchecked.
         rc, runs, execs, sleeps, seen, _, _ = self.start(fail="harden", stderr="Traceback\n", rc=1)
         self.assertEqual(rc, 78)
         self.assertEqual([r[0] for r in runs], ["model-restore", "harden"])
-        self.assertEqual(seen[-1], ["refused", f"{ctl.UNCHECKED}: the lock-down settings could not be written into config.yaml"])
+        self.assertEqual(seen[-1][0], "refused")
+        self.assertFalse(seen[-1][1].startswith(ctl.UNCHECKED), seen[-1])
+        self.assertIn("could not be written into config.yaml", seen[-1][1])
+        # Hermes's code is not what the lock-down knows (70): unchecked.
+        rc, runs, execs, sleeps, seen, _, _ = self.start(fail="harden", rc=ctl.EX_SOFTWARE)
+        self.assertEqual(rc, 78)
+        self.assertTrue(seen[-1][1].startswith(ctl.UNCHECKED), seen[-1])
 
     def test_a_guard_file_that_cannot_be_written_never_stops_the_start(self):
         # A container made before the tmpfs existed (rc update recreates it a little later).
@@ -1185,16 +1195,52 @@ class Main(unittest.TestCase):
             ctl.subprocess.run, ctl.os.execv, ctl.hermes_ids, ctl.GUARD_FILE = old
         self.assertEqual(execs, [ctl.ENTRYPOINT])
 
-    def test_check_exits_70_when_hermes_own_code_is_not_what_it_knows(self):
-        # A name the check imports from Hermes moved (ImportError) or went (AttributeError): not a
-        # verdict on the settings, so not 78 (app.sh, app_update_config: 78 alone rejects a release).
-        class Moved(Fake):
-            def resolved(self):
-                raise ImportError("cannot import name '_registry_entry' from 'gateway.authz_mixin'")
+    def test_an_upstream_module_or_name_that_is_gone_is_unchecked_and_found_before_any_setting_is_read(self):
+        import types
 
-        class Gone(Fake):
-            def merged(self):
-                raise AttributeError("module 'hermes_cli.config' has no attribute 'load_config'")
+        def importer(missing_module=None, missing_name=None):
+            def imp(name):
+                if name == missing_module:
+                    raise ModuleNotFoundError(f"No module named '{name}'")
+                mod = types.ModuleType(name)
+                for attr in ctl.UPSTREAM[name]:
+                    if attr != missing_name:
+                        setattr(mod, attr, object())
+                return mod
+            return imp
+
+        names = ctl.resolve_module("gateway.config", importer())
+        self.assertEqual(set(names), {"gateway.config.load_gateway_config"})
+        with self.assertRaises(ctl.Unchecked):
+            ctl.resolve_module("gateway.relay", importer(missing_module="gateway.relay"))
+        with self.assertRaises(ctl.Unchecked):
+            ctl.resolve_module("gateway.authz_mixin", importer(missing_name="_registry_entry"))
+        # A module that raises anything while it imports is Hermes's code too.
+        def boom(name):
+            raise AttributeError("module 'x' has no attribute 'y'")
+        with self.assertRaises(ctl.Unchecked):
+            ctl.resolve_module("hermes_cli.config", boom)
+        # resolve_all resolves every module UPSTREAM names, and the first gone one stops it.
+        b = object.__new__(ctl.Hermes)
+        b.names = {}
+        old = ctl.importlib.import_module
+        ctl.importlib.import_module = importer()
+        try:
+            b.resolve_all()
+            self.assertEqual(set(b.names), {f"{m}.{n}" for m, ns in ctl.UPSTREAM.items() for n in ns})
+            b.names = {}
+            ctl.importlib.import_module = importer(missing_name="read_raw_config")
+            with self.assertRaises(ctl.Unchecked):
+                b.resolve_all()
+        finally:
+            ctl.importlib.import_module = old
+
+    def test_check_and_watch_exit_70_only_at_the_import_boundary(self):
+        # A name the check uses moved or went, found before any setting is read: not a verdict on the
+        # settings, so not 78 (app.sh, app_update_config: 78 alone rejects a release).
+        class Moved(Fake):
+            def resolve_all(self):
+                raise ctl.Unchecked("gateway.authz_mixin._registry_entry is gone")
 
         def no_backend():
             raise ModuleNotFoundError("No module named 'hermes_cli'")
@@ -1206,22 +1252,86 @@ class Main(unittest.TestCase):
         old = ctl.GUARD_FILE
         ctl.GUARD_FILE = guard
         try:
-            for make in (lambda: Moved(), lambda: Gone(), no_backend):
+            for make in (lambda: Moved(), no_backend):
                 ctl.backend = make
                 err = io.StringIO()
                 for cmd in ("check", "watch"):
-                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    out = io.StringIO()
+                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
                         self.assertEqual(ctl.main([cmd]), ctl.EX_SOFTWARE, (make, cmd))
+                    if cmd == "watch":
+                        said = json.loads(out.getvalue())
+                        self.assertEqual(said["guard"], "passed")
+                        self.assertTrue(said["unchecked"].startswith(ctl.UNCHECKED), said)
                 self.assertIn(ctl.UNCHECKED, err.getvalue())
                 self.assertNotIn(ctl.REFUSING, err.getvalue())
         finally:
             ctl.GUARD_FILE = old
-        # Settings Hermes cannot load (a ValueError of its loader) are still a refusal.
+
+    def test_settings_that_make_hermes_own_code_raise_are_a_refusal_not_unchecked(self):
+        # "security: 5" in config.yaml: Hermes's load_config raises AttributeError ('int' object has no
+        # attribute 'get', hermes_cli/config_store.py, v1.0.8) once every name is resolved. That is the
+        # settings, so 78 with a reason, never 70.
+        class IntSecurity(Fake):
+            def merged(self):
+                raise AttributeError("'int' object has no attribute 'get'")
+
+        class GatewayCannotLoad(Fake):
+            def resolved(self):
+                raise AttributeError("'int' object has no attribute 'get'")
+
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        with open(guard, "w", encoding="utf-8") as fh:
+            fh.write("passed\n")
+        old = ctl.GUARD_FILE
+        ctl.GUARD_FILE = guard
+        try:
+            for make, said in ((IntSecurity, "config.yaml cannot be read (AttributeError)"),
+                               (GatewayCannotLoad, "Hermes could not load its gateway settings")):
+                f = make()
+                ctl.backend = lambda: f
+                for cmd in ("check", "watch"):
+                    err, out = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+                        self.assertEqual(ctl.main([cmd]), 78, (make, cmd))
+                    self.assertIn(f"{ctl.REFUSING}{said}", err.getvalue())
+                    self.assertNotIn(ctl.UNCHECKED, err.getvalue())
+                    if cmd == "watch":
+                        self.assertNotIn("unchecked", json.loads(out.getvalue()))
+        finally:
+            ctl.GUARD_FILE = old
+        # A ValueError of its loader is a refusal too.
         f = hardened()
         f.resolved_error = ValueError("config.yaml: bad")
         ctl.backend = lambda: f
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ctl.main(["check"]), 78)
+
+    def test_the_watch_checks_nothing_before_the_guard_passed(self):
+        import tempfile
+        guard = os.path.join(tempfile.mkdtemp(), "guard")
+        old = ctl.GUARD_FILE
+        ctl.GUARD_FILE = guard
+
+        def never():
+            raise AssertionError("the backend was made")
+
+        ctl.backend = never
+        try:
+            for state in ("checking", "refused", None):
+                if state is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(guard)
+                else:
+                    with open(guard, "w", encoding="utf-8") as fh:
+                        fh.write(state + "\n")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(ctl.main(["watch"]), 0)
+                self.assertEqual(json.loads(out.getvalue())["guard"], state or "")
+        finally:
+            ctl.GUARD_FILE = old
 
     def test_a_profile_whose_check_could_not_run_makes_the_whole_check_unchecked(self):
         import subprocess
@@ -1389,6 +1499,32 @@ class ModelSnapshot(unittest.TestCase):
         ctl.model_save(f)
         self.assertEqual(ctl.read_snapshot(), {"model": {"provider": "openrouter", "default": "a/b"},
                                                "active_provider": "openrouter"})
+
+    def test_a_restore_that_raises_keeps_the_snapshot_for_the_next_try(self):
+        class Locked(self.Store):
+            def restore_model_state(self, state):
+                raise OSError("auth.json is locked")
+
+        f = Locked(raw={"model": {"provider": "openrouter", "default": "a/b"}})
+        f.active = "openrouter"
+        ctl.model_save(f)
+        f.raw_cfg["model"] = {"provider": "nous"}
+        f.active = "nous"
+        with self.assertRaises(OSError):
+            ctl.model_restore(f)
+        self.assertIsNotNone(ctl.read_snapshot())
+        # main says so, and fails, without dropping it.
+        ctl.backend = lambda: f
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ctl.main(["model-restore"]), 1)
+        self.assertIn("kept for the next try", err.getvalue())
+        self.assertIsNotNone(ctl.read_snapshot())
+        # The next try, once it can write, puts it back and drops it.
+        g = self.Store(raw=f.raw_cfg)
+        g.active = "nous"
+        self.assertEqual(ctl.model_restore(g), ["the model settings", "the active provider"])
+        self.assertIsNone(ctl.read_snapshot())
 
     def test_a_snapshot_of_another_shape_is_dropped_unused(self):
         f = self.Store(raw={"model": {"provider": "nous"}})

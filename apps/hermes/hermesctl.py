@@ -45,6 +45,7 @@ prints a secret: whatever Hermes's own code prints while it loads or saves goes 
 """
 
 import contextlib
+import importlib
 import json
 import os
 import pwd
@@ -191,36 +192,79 @@ POLICY_KEYS = ("unauthorized_dm_behavior", "dm_policy", "group_policy", "allow_a
                "allow_from", "group_allow_from", "allowed_users", "group_allowed_chats")
 
 
+# Every name of Hermes's own code (and of the YAML library in its venv) that this file uses, by module.
+# The check resolves them all (Hermes.resolve_all) before it reads any setting: a module that does not
+# import, or a name that is gone, says Hermes's code is not what this file knows (Unchecked). Anything
+# raised after that, while Hermes's code reads the settings, says something of the settings (a refusal).
+UPSTREAM = {
+    "yaml": ("safe_load",),
+    "hermes_cli.config": ("load_config", "load_env", "set_config_value", "unset_config_value"),
+    "hermes_cli.auth": ("_auth_store_lock", "_load_auth_store", "_save_auth_store", "read_raw_config",
+                        "atomic_config_replace", "get_config_path"),
+    "gateway.authz_mixin": ("_registry_entry",),
+    "gateway.config": ("load_gateway_config",),
+    "gateway.relay": ("relay_url",),
+}
+
+
+class Unchecked(Exception):
+    """The check could not run: Hermes's own code is not what this file knows (EX_SOFTWARE)."""
+
+
+def resolve_module(module, importer=None):
+    """{"<module>.<name>": object} for each name UPSTREAM lists for module. Raises Unchecked when the
+    module does not import (whatever it raises) or one of its names is gone."""
+    try:
+        mod = (importer or importlib.import_module)(module)
+    except Exception as e:  # noqa: BLE001 - the import boundary: any failure here is Hermes's code
+        raise Unchecked(f"{module} does not import ({type(e).__name__}: {e})") from e
+    out = {}
+    for name in UPSTREAM[module]:
+        if not hasattr(mod, name):
+            raise Unchecked(f"{module}.{name} is gone")
+        out[f"{module}.{name}"] = getattr(mod, name)
+    return out
+
+
 class Hermes:
-    """Hermes's settings through its own code, as the user hermes."""
+    """Hermes's settings through its own code, as the user hermes. Each upstream name is resolved
+    once, when first used (n), or all at once (resolve_all), always before a setting is read."""
 
     def __init__(self):
-        from hermes_cli import config
+        self.names = {}
+        self.n("hermes_cli.config.load_config")
 
-        self.c = config
+    def n(self, dotted):
+        """The upstream name <module>.<name> (UPSTREAM), its module resolved on first use."""
+        if dotted not in self.names:
+            self.names.update(resolve_module(dotted.rsplit(".", 1)[0]))
+        return self.names[dotted]
+
+    def resolve_all(self):
+        for module in UPSTREAM:
+            self.names.update(resolve_module(module))
 
     def raw(self):
         """config.yaml as written (no defaults under it), {} when there is none."""
-        import yaml
-
+        safe_load = self.n("yaml.safe_load")
         try:
             with open(os.path.join(HERMES_HOME, "config.yaml"), encoding="utf-8") as f:
-                data = yaml.safe_load(f)
+                data = safe_load(f)
         except FileNotFoundError:
             return {}
         return data if isinstance(data, dict) else {}
 
     def merged(self):
-        return self.c.load_config()
+        return self.n("hermes_cli.config.load_config")()
 
     def env(self):
-        return dict(self.c.load_env())
+        return dict(self.n("hermes_cli.config.load_env")())
 
     def set(self, key, value):
-        self.c.set_config_value(key, value)
+        self.n("hermes_cli.config.set_config_value")(key, value)
 
     def unset(self, key):
-        self.c.unset_config_value(key)
+        self.n("hermes_cli.config.unset_config_value")(key)
 
     def resolved(self):
         """The settings as Hermes's gateway resolves them when it starts: its .env loaded into the
@@ -229,13 +273,12 @@ class Hermes:
         the top-level allow_all_users) and bridges some of them into the environment. Returns the
         environment after the load and, for each platform, whether it is on, its unauthorized DM
         behaviour as Hermes resolves it, and its POLICY_KEYS. Raises when Hermes cannot load them."""
+        _registry_entry = self.n("gateway.authz_mixin._registry_entry")
+        relay_url = self.n("gateway.relay.relay_url")
         for key, value in self.env().items():
             if isinstance(value, str):
                 os.environ[key] = value
-        from gateway.authz_mixin import _registry_entry
-        from gateway.config import load_gateway_config
-
-        cfg = load_gateway_config(strict=True)
+        cfg = self.n("gateway.config.load_gateway_config")(strict=True)
         platforms = {}
         for platform, conf in cfg.platforms.items():
             extra = conf.extra if isinstance(conf.extra, dict) else {}
@@ -252,8 +295,6 @@ class Hermes:
                 entry["host"] = str(extra.get("host") or os.environ.get("API_SERVER_HOST") or "127.0.0.1")
                 entry["key_len"] = len(str(extra.get("key") or os.environ.get("API_SERVER_KEY") or "").strip())
             platforms[name] = entry
-        from gateway.relay import relay_url
-
         return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms,
                 "relay_url": bool(relay_url())}
 
@@ -308,34 +349,31 @@ class Hermes:
     def model_state(self):
         """The agent's AI provider: config.yaml's model block as written (None without one) and the
         auth store's active provider (None without one)."""
-        from hermes_cli.auth import _auth_store_lock, _load_auth_store
-
-        with _auth_store_lock():
-            active = _load_auth_store().get("active_provider")
+        with self.n("hermes_cli.auth._auth_store_lock")():
+            active = self.n("hermes_cli.auth._load_auth_store")().get("active_provider")
         return {"model": self.raw().get("model"), "active_provider": active}
 
     def restore_model_state(self, state):
         """config.yaml's model block and the auth store's active provider put back to state, through
         Hermes's own writers, each only when state names it and it differs. Returns what changed."""
-        from hermes_cli import auth
-
+        a = "hermes_cli.auth."
         changed = []
-        config = auth.read_raw_config()
+        config = self.n(a + "read_raw_config")()
         if "model" in state and config.get("model") != state.get("model"):
             if state.get("model") is None:
                 config.pop("model", None)
             else:
                 config["model"] = state["model"]
-            auth.atomic_config_replace(auth.get_config_path(), config)
+            self.n(a + "atomic_config_replace")(self.n(a + "get_config_path")(), config)
             changed.append("the model settings")
-        with auth._auth_store_lock():
-            store = auth._load_auth_store()
+        with self.n(a + "_auth_store_lock")():
+            store = self.n(a + "_load_auth_store")()
             if "active_provider" in state and store.get("active_provider") != state.get("active_provider"):
                 if state.get("active_provider"):
                     store["active_provider"] = state["active_provider"]
                 else:
                     store.pop("active_provider", None)
-                auth._save_auth_store(store)
+                self.n(a + "_save_auth_store")(store)
                 changed.append("the active provider")
         return changed
 
@@ -344,15 +382,6 @@ class Hermes:
         its stdin, never on a command line. Raises when the command fails."""
         subprocess.run([HERMES_BIN, "webapp", "password", "--username", username, "--password-stdin"],
                        input=password + "\n", text=True, capture_output=True, check=True)
-
-
-class Unchecked(Exception):
-    """The check could not run: Hermes's own code is not what this file knows (EX_SOFTWARE)."""
-
-
-# The errors that say Hermes's own code changed under this file (a module or a name it imports moved
-# or went), not that the customer's settings are wrong.
-CODE_CHANGED = (ImportError, AttributeError)
 
 
 def backend():
@@ -724,45 +753,50 @@ def model_restore(b):
     """The AI provider model_save kept, put back where the Nous Portal sign-in set it (NOUS_PROVIDER)
     since: config.yaml's model block only while its provider is still Nous Portal's, the auth store's
     active provider only while it is still Nous Portal. A change made by hand meanwhile (rc hermes
-    setup over SSH, during the sign-in's wait) is kept. The snapshot is dropped. Returns what changed,
-    [] when nothing did or there is no snapshot. Run after every sign-in and at every start of the
-    agent (start), so a sign-in that was cut off is put back too."""
+    setup over SSH, during the sign-in's wait) is kept. The snapshot is dropped once that is done; when
+    reading or writing the provider raised, it is kept (and the error raised), so the next apply or
+    start tries again. Returns what changed, [] when nothing did or there is no snapshot. Run after
+    every sign-in and at every start of the agent (start), so a sign-in that was cut off is put back
+    too."""
     state = read_snapshot()
-    try:
-        if state is None:
-            return []
-        now = b.model_state()
-        put = {}
-        model = now.get("model")
-        if isinstance(model, dict) and model.get("provider") == NOUS_PROVIDER and model != state["model"]:
-            put["model"] = state["model"]
-        if now.get("active_provider") == NOUS_PROVIDER and state["active_provider"] != NOUS_PROVIDER:
-            put["active_provider"] = state["active_provider"]
-        return b.restore_model_state(put) if put else []
-    finally:
+    if state is None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(MODEL_SNAPSHOT)
+        return []
+    now = b.model_state()
+    put = {}
+    model = now.get("model")
+    if isinstance(model, dict) and model.get("provider") == NOUS_PROVIDER and model != state["model"]:
+        put["model"] = state["model"]
+    if now.get("active_provider") == NOUS_PROVIDER and state["active_provider"] != NOUS_PROVIDER:
+        put["active_provider"] = state["active_provider"]
+    changed = b.restore_model_state(put) if put else []
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(MODEL_SNAPSHOT)
+    return changed
 
 
 def check(b, environ):
     """The reasons the agent must not start, [] when there is none. environ is the container's
     environment; Hermes's .env overrides it, as Hermes loads it (override=True). The settings as
-    written are checked first, then as Hermes's own loader resolves them, then every profile. Raises
-    Unchecked when Hermes's own code is not what this file knows (CODE_CHANGED), here or in a profile."""
+    written are checked first, then as Hermes's own loader resolves them, then every profile. Run with
+    every upstream name resolved (main: Hermes.resolve_all), so whatever Hermes's code raises while it
+    reads the settings (an AttributeError on "security: 5" included) is a refusal. Raises Unchecked
+    when a profile's own check could not run."""
     env = merged_env(b, environ)
     try:
         reasons = raw_reasons(b.raw(), b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
+    except Unchecked:
+        raise
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a file Hermes would run on defaults
-        if isinstance(e, CODE_CHANGED):
-            raise Unchecked(type(e).__name__) from e
         reasons = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
     reasons += env_reasons(env)
     try:
         reasons += resolved_reasons(b.resolved())
+    except Unchecked:
+        raise
     except (Exception, SystemExit) as e:  # noqa: BLE001 - any failure to load is a refusal
-        if isinstance(e, CODE_CHANGED):
-            raise Unchecked(type(e).__name__) from e
         reasons.append(f"Hermes could not load its gateway settings, so they could not be checked ({type(e).__name__})")
     for name, found in b.profile_reasons():
         reasons += [f"in the profile {name}: {r}" for r in found]
@@ -773,20 +807,24 @@ def check(b, environ):
     return out
 
 
-def watch(b, environ):
-    """rc hermes watch's one question to the running agent (app.sh, hermes_watch), in one process:
-    the start guard's state (GUARD_FILE), and once it passed, the check's reasons and whether the
-    Webapp is public and on, which the site's route follows."""
+def guard_state():
+    """The start guard's state, the first line of GUARD_FILE ("" when there is none)."""
     try:
         with open(GUARD_FILE, encoding="utf-8") as f:
-            state = f.readline().strip()
+            return f.readline().strip()
     except OSError:
-        state = ""
-    out = {"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}
-    if state != "passed":
-        return out
+        return ""
+
+
+def watch(b, environ):
+    """rc hermes watch's one question to the running agent (app.sh, hermes_watch), in one process,
+    once the start guard passed (main asks guard_state first): the check's reasons and whether the
+    Webapp is public and on, which the site's route follows."""
+    out = {"guard": "passed", "reasons": [], "webapp": {"mode": "", "enabled": False}}
     out["reasons"] = check(b, environ)
-    out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": truthy(get(b.merged(), "webapp.enabled"))}
+    if not out["reasons"]:
+        # Refused settings take the route down whatever the Webapp's state; read only once they pass.
+        out["webapp"] = {"mode": webapp_mode(environ)[0], "enabled": truthy(get(b.merged(), "webapp.enabled"))}
     return out
 
 
@@ -1027,8 +1065,11 @@ def start(args):
                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
         sys.stderr.write(r.stderr or "")
         if r.returncode != 0 and step != "model-restore":
-            if step == "harden":
-                reasons = [f"{UNCHECKED}: the lock-down settings could not be written into config.yaml"]
+            if step == "harden" and r.returncode == EX_SOFTWARE:
+                reasons = [f"{UNCHECKED}: Hermes Agent's code is not what the lock-down knows"]
+            elif step == "harden":
+                reasons = ["the lock-down settings could not be written into config.yaml (Hermes's own writer "
+                           "failed on it): fix config.yaml with rc hermes setup or over SSH"]
             elif r.returncode == EX_CONFIG:
                 reasons = [line.split(REFUSING, 1)[1] for line in (r.stderr or "").splitlines() if REFUSING in line]
             else:
@@ -1050,14 +1091,30 @@ def main(argv):
     if cmd == "start":
         return start(argv[1:])
     if cmd == "harden":
-        quiet(harden, backend(), dict(os.environ))
+        try:
+            b = backend()
+            b.resolve_all()
+        except (Unchecked, ImportError) as e:
+            print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what the lock-down knows ({e})", file=sys.stderr)
+            return EX_SOFTWARE
+        quiet(harden, b, dict(os.environ))
         return 0
     if cmd in ("check", "watch"):
+        if cmd == "watch" and (state := guard_state()) != "passed":
+            # Nothing to check: the agent's own start has not passed (yet).
+            print(json.dumps({"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
+            return 0
         try:
-            out = quiet(watch if cmd == "watch" else check, backend(), dict(os.environ))
-        except (Unchecked, *CODE_CHANGED) as e:
-            print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what this check knows ({type(e).__name__}: {e})",
-                  file=sys.stderr)
+            # The import boundary: every upstream name, before any setting is read.
+            b = backend()
+            b.resolve_all()
+            out = quiet(watch if cmd == "watch" else check, b, dict(os.environ))
+        except (Unchecked, ImportError) as e:
+            said = f"{UNCHECKED}: Hermes Agent's code is not what this check knows ({e})"
+            print(f"vps-apps: {said}", file=sys.stderr)
+            if cmd == "watch":
+                print(json.dumps({"guard": "passed", "reasons": [], "unchecked": said,
+                                  "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
             return EX_SOFTWARE
         reasons = out["reasons"] if cmd == "watch" else out
         for r in reasons:
@@ -1086,7 +1143,12 @@ def main(argv):
         quiet(model_save, backend())
         return 0
     if cmd == "model-restore":
-        changed = quiet(model_restore, backend())
+        try:
+            changed = quiet(model_restore, backend())
+        except Exception as e:  # noqa: BLE001 - said, and the snapshot kept for the next try
+            print(f"hermesctl: the AI provider could not be put back ({type(e).__name__}); its snapshot is kept for "
+                  "the next try (the next apply or start)", file=sys.stderr)
+            return 1
         if changed:
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
