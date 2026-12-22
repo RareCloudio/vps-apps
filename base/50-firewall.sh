@@ -79,23 +79,48 @@ fw_ssh_ports() {
   } | sort -un
 }
 
-# render_nft <open-ports-file>: print the nftables file. Fails when the template cannot be read, or
-# when a host app is recorded (/etc/vps-apps/host-app, see lib/host-app.sh) and its record is not of
-# its shape. A host app's port is accepted only on the web network's bridge and from that network's
-# subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed source).
+# render_nft <open-ports-file> [<ext_if>]: print the nftables file. Fails when the template cannot be
+# read, or when a host app is recorded (/etc/vps-apps/host-app, see lib/host-app.sh) and its record is
+# not of its shape. A host app's port is accepted only on the web network's bridge and from that
+# network's subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed
+# source). A fenced bridge (fenced_bridges) needs <ext_if>, the IPv4 external interface, and is
+# never it; without one the file has no forward chain.
 render_nft() {
-  local line entry port name names rules="" ssh_rules="" host_rule="" fenced="" tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
+  local ext_if="${2:-}" line entry port name names rules="" ssh_rules="" host_rule="" fenced="" forward=""
+  local tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
   if [ ! -r "$tmpl" ]; then
     echo "firewall: cannot read $tmpl" >&2
     return 1
   fi
   # A fenced bridge (fenced_bridges, lib/common.sh) reaches no port of the host: its drop comes before
-  # every accept but the replies to the host's own connections.
+  # every accept but the replies to the host's own connections. What it forwards is fenced here too,
+  # as in DOCKER-USER: Docker rewrites FORWARD and DOCKER-USER when it starts, and for a few seconds
+  # its own chain comes first, while it never touches this table, whose drop holds whatever Docker's
+  # chains (priority 0) say. Over IPv6 nothing (Docker gives the network no IPv6), out through
+  # <ext_if> only (no VPN, WireGuard or private network), no published port through a host address
+  # (a DNAT'd connection), no link-local address but DNS (port 53: some clouds answer DNS on one).
   names="$(fenced_bridges)" || return 1
   while IFS= read -r name; do
-    [ -z "$name" ] || fenced+="    iifname \"$name\" drop"$'\n'
+    [ -n "$name" ] || continue
+    if [ -z "$ext_if" ]; then
+      echo "firewall: no external interface to fence the bridge $name against" >&2
+      return 1
+    fi
+    if [ "$name" = "$ext_if" ]; then
+      echo "firewall: the fenced bridge $name is the external interface, see $(fenced_bridges_file)" >&2
+      return 1
+    fi
+    fenced+="    iifname \"$name\" drop"$'\n'
+    forward+="    iifname \"$name\" meta nfproto ipv6 drop"$'\n'
+    forward+="    iifname \"$name\" oifname != \"$ext_if\" drop"$'\n'
+    forward+="    iifname \"$name\" ct status dnat drop"$'\n'
+    forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 meta l4proto != { tcp, udp } drop"$'\n'
+    forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 th dport != 53 drop"$'\n'
   done <<<"$names"
   fenced="${fenced%$'\n'}"
+  if [ -n "$forward" ]; then
+    forward="  chain forward {"$'\n'"    type filter hook forward priority -10; policy accept;"$'\n'"$forward  }"
+  fi
   if [ -e "$(host_app_file)" ]; then
     host_app_read || return 1
     host_rule="    iifname \"$HOST_APP_BRIDGE\" ip saddr $HOST_APP_SUBNET tcp dport $HOST_APP_PORT accept"
@@ -121,6 +146,10 @@ render_nft() {
     elif [ "$line" = "@FENCED_RULES@" ]; then
       if [ -n "$fenced" ]; then
         printf '%s\n' "$fenced"
+      fi
+    elif [ "$line" = "@FENCED_FORWARD_CHAIN@" ]; then
+      if [ -n "$forward" ]; then
+        printf '%s\n' "$forward"
       fi
     elif [ "$line" = "@HOST_APP_RULES@" ]; then
       if [ -n "$host_rule" ]; then
@@ -241,7 +270,7 @@ fw_apply_staged() {
   if [ -z "$if6" ]; then
     if6="$if4"
   fi
-  render_nft "$ports" >"$stage/vps-apps.nft" || return 1
+  render_nft "$ports" "$if4" >"$stage/vps-apps.nft" || return 1
   render_docker_user "$if4" "$ports" >"$stage/docker-user.v4" || return 1
   if fw_v6; then
     v6=yes

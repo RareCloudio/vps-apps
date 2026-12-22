@@ -115,6 +115,8 @@ COMMIT'
   grep -qx 'Conflicts=shutdown.target' "$u"
   grep -qx 'After=local-fs.target' "$u"
   grep -qx 'Wants=network-pre.target' "$u"
+  # Said outright too: the fence of a container network is in place before Docker starts one.
+  grep -qx 'Before=docker.service' "$u"
   grep -qx 'WantedBy=sysinit.target' "$u"
   grep -qx 'ExecStart=/usr/sbin/nft -f /etc/vps-apps/vps-apps.nft' "$u"
   grep -qx 'RemainAfterExit=yes' "$u"
@@ -601,7 +603,7 @@ host_app_at() {
 @test "a fenced bridge reaches no port of the host: the input chain drops it before any port is accepted" {
   printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
   printf '5432/tcp\n' >"$PORTS"
-  render_nft "$PORTS" >"$BATS_TEST_TMPDIR/f.nft"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
   local f="$BATS_TEST_TMPDIR/f.nft"
   grep -qxF '    iifname "vps-hermes0" drop' "$f"
   # After the established and invalid lines, before icmp, 22, 80, 443 and the opened ports.
@@ -614,6 +616,48 @@ host_app_at() {
   rm "$DIR/fenced-bridges"
   render_nft "$PORTS" >"$f"
   refute_grep -q 'iifname' "$f"
+}
+
+@test "a fenced bridge is fenced in our own nft table too, before Docker's chains: a restart of Docker opens nothing" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft" expected
+  # Docker rewrites FORWARD and DOCKER-USER when it starts, for a few seconds in the wrong order;
+  # it never touches this table, and a drop here holds whatever its chains (priority 0) say.
+  expected='  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "vps-hermes0" meta nfproto ipv6 drop
+    iifname "vps-hermes0" oifname != "eth0" drop
+    iifname "vps-hermes0" ct status dnat drop
+    iifname "vps-hermes0" ip daddr 169.254.0.0/16 meta l4proto != { tcp, udp } drop
+    iifname "vps-hermes0" ip daddr 169.254.0.0/16 th dport != 53 drop
+  }'
+  [ "$(sed -n '/^  chain forward {$/,/^  }$/p' "$f")" = "$expected" ]
+  # After the input chain, inside the table, and the file still ends with the template's last line.
+  [ "$(line_of "$f" '  chain forward {')" -gt "$(line_of "$f" '  chain input {')" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  refute_grep -q '@' "$f"
+  # Two bridges, two sets of rules.
+  printf 'vps-hermes0\nother0\n' >"$DIR/fenced-bridges"
+  render_nft "$PORTS" eth0 >"$f"
+  grep -qxF '    iifname "other0" oifname != "eth0" drop' "$f"
+  grep -qxF '    iifname "vps-hermes0" oifname != "eth0" drop' "$f"
+  # A fenced bridge needs the external interface, and is never it.
+  run render_nft "$PORTS"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: no external interface"* ]]
+  run render_nft "$PORTS" other0
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: the fenced bridge other0 is the external interface"* ]]
+}
+
+@test "without a fenced bridge the nft file has no forward chain and stays as it was" {
+  printf '5432/tcp\n' >"$PORTS"
+  render_nft "$PORTS" >"$BATS_TEST_TMPDIR/a.nft"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/b.nft"
+  cmp "$BATS_TEST_TMPDIR/a.nft" "$BATS_TEST_TMPDIR/b.nft"
+  refute_grep -q 'chain forward' "$BATS_TEST_TMPDIR/a.nft"
+  refute_grep -q '@' "$BATS_TEST_TMPDIR/a.nft"
 }
 
 @test "a fenced bridge reaches no link-local address but DNS, no published port, no interface but the external one, and nothing over IPv6" {
@@ -652,6 +696,7 @@ COMMIT'
   run firewall_apply
   [ "$status" -eq 0 ]
   grep -qxF '    iifname "vps-hermes0" drop' "$DIR/vps-apps.nft"
+  grep -qxF '    iifname "vps-hermes0" oifname != "eth0" drop' "$DIR/vps-apps.nft"
   grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP' "$DIR/docker-user.v4"
   grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -j DROP' "$DIR/docker-user.v6"
   run "$RC" port open 5432
