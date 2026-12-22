@@ -524,6 +524,42 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+@test "rc update takes the app's app_update_lock before anything, and stops when it cannot be had" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_lock() { echo lock >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/lock_fail" ]; }
+app_update_host() { echo host >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/lock_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/order.log")" = lock ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q 'imagetools\| pull$\| up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/lock_fail" "$STUB_TMP/order.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/order.log")" = "$(printf 'lock\nhost')" ]
+}
+
+@test "rc update lets an app with app_apply_env write the resolved images to its .env itself" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_apply_env() { printf '%s|%s\n' "$1" "$(cat "$2" | grep -c '^N8N_IMAGE=app/a@sha256:')" >>"$STUB_TMP/hook.log"; }
+APP
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  # The hook had the .env and the resolved file; the .env itself is the hook's to write.
+  [ "$(cat "$STUB_TMP/hook.log")" = "$DATA/.env|1" ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  # The proxy's .env is written as before.
+  refute_grep -qF "$ZEROS" "$PROXY/.env"
+}
+
 @test "rc update runs app_update_check once the app and the proxy are up, and fails when it fails" {
   printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
   printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
@@ -569,11 +605,11 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
-@test "an app_update_config that keeps the app's previous release (3) lets rc update finish the rest, then fails with the app's reason" {
+@test "an app_update_config that keeps the app's previous release (VA_UPDATE_KEPT) lets rc update finish the rest, then fails with the app's reason" {
   printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
   printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
   cat >>"$APPDIR/app.sh" <<'APP'
-app_update_config() { echo "rc update: n8n's new release does not pass, it stays on 1" >&2; return 3; }
+app_update_config() { echo "rc update: n8n's new release does not pass, it stays on 1" >&2; return "$VA_UPDATE_KEPT"; }
 app_update_check() { echo check >>"$STUB_TMP/order.log"; }
 APP
   run "$RC" update
@@ -1339,13 +1375,13 @@ APP
   [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
 }
 
-@test "rc restart stops waiting at once when the app's check says it will not start (3), with the app's reason" {
+@test "rc restart stops waiting at once when the app's check says it will not start (VA_RESTART_REFUSED), with the app's reason" {
   ready_hook
   cat >>"$APPDIR/app.sh" <<'APP'
 app_restart_check() {
   echo restart-check >>"$STUB_TMP/ready.log"
   echo "rc restart: the app does not start: its settings are refused" >&2
-  return 3
+  return "$VA_RESTART_REFUSED"
 }
 APP
   : >"$DATA/.env"

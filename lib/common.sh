@@ -7,6 +7,15 @@ p() {
   printf '%s%s\n' "${VPS_APPS_ROOT:-}" "$1"
 }
 
+# The results an app's hook returns on purpose, where an ordinary failure (1, 2, or a command's own
+# code passed on, such as curl's 3) means something else. Rare codes, so no command passed on means
+# them by chance. VA_UPDATE_KEPT: app_update_config kept the app's previous release (rc update).
+# VA_RESTART_REFUSED: app_restart_check says the app will not start as it is (rc restart).
+# shellcheck disable=SC2034 # read by bin/rc.d and the apps
+VA_UPDATE_KEPT=75
+# shellcheck disable=SC2034
+VA_RESTART_REFUSED=76
+
 # log <msg>: append "<ISO-8601 UTC> <msg>" to the install log.
 log() {
   local file

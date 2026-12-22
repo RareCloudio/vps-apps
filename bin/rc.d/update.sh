@@ -19,9 +19,15 @@
 #      start, once the new images are pulled and before the containers start again (Grafana's data
 #      sources). A pull that fails (a Docker Hub limit) stops rc update before them, so no file ever
 #      names a container that is not there yet; a failure of the hook stops it before any restart.
-#      A hook that returns 3 kept the app's previous release on purpose (Hermes Agent's new release
-#      did not pass its check with the server's settings) and put its .env back: rc update goes on
-#      with everything else, then fails at the end with what the hook said on stderr.
+#      A hook that returns VA_UPDATE_KEPT (lib/common.sh) kept the app's previous release on purpose
+#      (Hermes Agent's new release did not pass its check with the server's settings) and put its
+#      .env back: rc update goes on with everything else, then fails at the end with what the hook
+#      said on stderr.
+#   6. An app with an app_update_lock hook takes its own lock first, the one its other changes take
+#      (Hermes Agent's page and timers), held until rc update ends, so no change of theirs runs in
+#      between; a failure (another change holds it too long) stops rc update before anything. An
+#      app with an app_apply_env hook writes the resolved images to its .env itself (only the image
+#      lines, so a setting another change wrote meanwhile is kept), in place of apply_env_images.
 #   5. An app that brings its own proxy on 80 and 443 (app_own_proxy: Coolify, whose Traefik took the
 #      ports from the base proxy) leaves the base proxy alone: its image is not resolved, pulled or
 #      started, so it never comes back up against the app's proxy. An app with an app_self_update
@@ -36,6 +42,9 @@ rc_update() {
   [ "$#" -eq 0 ] || rc_usage
   rc_load_app
   rc_require_serving
+  if declare -F app_update_lock >/dev/null && ! app_update_lock; then
+    exit 1
+  fi
   needrestart_protect || echo "rc update: could not write $(p /etc/needrestart/conf.d/vps-apps.conf)" >&2
   proxy="$(p /opt/vps-apps-data/proxy)"
   app_env="$(p "/opt/vps-apps-data/$VA_APP/.env")"
@@ -66,7 +75,11 @@ rc_update() {
     rm -rf "$tmp"
     exit 1
   fi
-  apply_env_images "$app_env" "$tmp/app"
+  if declare -F app_apply_env >/dev/null; then
+    app_apply_env "$app_env" "$tmp/app"
+  else
+    apply_env_images "$app_env" "$tmp/app"
+  fi
   [ "$own_proxy" = yes ] || apply_env_images "$proxy/.env" "$tmp/proxy"
   cat "$tmp/why" >&2
   cat "$tmp/said"
@@ -80,12 +93,12 @@ rc_update() {
     tmp="$(mktemp)"
     app_update_config 2>"$tmp" || config_rc=$?
     cat "$tmp" >&2
-    if [ "$config_rc" -eq 3 ]; then
+    if [ "$config_rc" -eq "$VA_UPDATE_KEPT" ]; then
       kept="$(cat "$tmp")"
       [ -n "$kept" ] || kept="rc update: $VA_APP kept its previous release"
     fi
     rm -f "$tmp"
-    if [ "$config_rc" -ne 0 ] && [ "$config_rc" -ne 3 ]; then
+    if [ "$config_rc" -ne 0 ] && [ "$config_rc" -ne "$VA_UPDATE_KEPT" ]; then
       echo "rc update: could not write the new config files of $VA_APP; the new images are pulled and nothing was restarted, run rc update again" >&2
       exit 1
     fi

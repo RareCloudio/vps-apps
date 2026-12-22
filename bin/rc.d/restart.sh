@@ -3,8 +3,9 @@
 
 # rc_restart: restart the app's containers (docker compose stop, then start: the same containers
 # with the same settings, so nothing is pulled or recreated) and wait, bounded, until
-# rc_restart_check passes, or until it returns 3: the app will not start as it is (Hermes Agent's
-# start guard refusing its settings), and what the check printed says why. Stop and start, not
+# rc_restart_check passes, or until it returns VA_RESTART_REFUSED (lib/common.sh): the app will not
+# start as it is (Hermes Agent's start guard refusing its settings), and what the check printed says
+# why. Stop and start, not
 # restart: stop takes the services down in dependency order, the app before its database, so a
 # running execution is not cut off by its database going away first; restart stops them all at once. An app with an app_restart hook (Coolify, whose own
 # containers are outside its compose stack) restarts itself instead. Refused while the install still
@@ -47,7 +48,7 @@ rc_restart() {
     rc=0
     (rc_restart_check) >"$out" 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || break
-    if [ "$rc" -eq 3 ]; then
+    if [ "$rc" -eq "$VA_RESTART_REFUSED" ]; then
       cat "$out" >&2
       rm -f "$out"
       exit 1
