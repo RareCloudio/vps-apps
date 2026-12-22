@@ -31,6 +31,9 @@ jobs:
       - name: Parse the base Caddyfile in every site mode
         run: scripts/check-caddyfile.sh
 
+      - name: Route Hermes Agent's site through the pinned proxy
+        run: scripts/check-hermes-proxy.sh
+
       - name: gitleaks
         env:
           GITLEAKS_VERSION: 8.30.1
