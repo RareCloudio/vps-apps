@@ -304,6 +304,7 @@ class Check(unittest.TestCase):
         for prefix in ("platforms__telegram__", "platforms__telegram__extra__", "gateway__platforms__telegram__",
                        "gateway__platforms__telegram__extra__", "telegram__", "telegram__extra__", "matrix__"):
             for key, value in (("dm_policy", "open"), ("dm_policy", "pairing"), ("group_policy", "open"),
+                               ("group_policy", "pairing"),
                                ("unauthorized_dm_behavior", "pair"), ("unauthorized_dm_behavior", "decline"),
                                ("allow_all_users", True), ("allow_bots", "all"), ("allow_bots", "mentions"),
                                ("allow_from", ["12345", "*"]), ("group_allow_from", "*"), ("allowed_users", "*"),
@@ -318,9 +319,21 @@ class Check(unittest.TestCase):
                     "gateway__platforms__api_server__enabled", "api_server__enabled"):
             self.assertTrue(self.reasons(**{key: True}), key)
 
+    def test_a_platform_whose_users_upstream_lets_in_without_an_allow_list_stops_the_start(self):
+        # The relay (GATEWAY_RELAY_URL or gateway.relay_url) and A2A authorize upstream
+        # (authorization_is_upstream, gateway/authz_mixin.py): Hermes checks no allow-list for them.
+        for kwargs in ({"env": {"GATEWAY_RELAY_URL": "wss://relay.example.com"}},
+                       {"environ": {"GATEWAY_RELAY_URL": "wss://relay.example.com"}},
+                       {"gateway__relay_url": "wss://relay.example.com"},
+                       {"platforms__relay__enabled": True}, {"platforms__a2a__enabled": True},
+                       {"gateway__platforms__a2a__enabled": True}):
+            self.assertTrue(self.reasons(**kwargs), kwargs)
+        self.assertEqual(self.reasons(env={"GATEWAY_RELAY_URL": ""}), [])
+        self.assertEqual(self.reasons(platforms__a2a__enabled=False), [])
+
     def test_env_policies_that_open_the_agent_stop_the_start(self):
         for env in ({"TELEGRAM_ALLOW_BOTS": "all"}, {"DISCORD_ALLOW_BOTS": "mentions"}, {"WHATSAPP_DM_POLICY": "open"},
-                    {"WEIXIN_DM_POLICY": "pairing"}, {"SLACK_GROUP_POLICY": "open"},
+                    {"WEIXIN_DM_POLICY": "pairing"}, {"SLACK_GROUP_POLICY": "open"}, {"WHATSAPP_GROUP_POLICY": "pairing"},
                     {"TELEGRAM_UNAUTHORIZED_DM_BEHAVIOR": "pair"}, {"WEBHOOK_ENABLED": "true"}):
             self.assertTrue(self.reasons(env=env), env)
             self.assertTrue(self.reasons(environ=env), env)
@@ -364,19 +377,45 @@ class Resolved(unittest.TestCase):
     def test_whatsapp_left_on_its_own_default_policy_stops_the_start_with_the_fix(self):
         # WhatsApp's adapter defaults to dm_policy pairing, WhatsApp Cloud's to open without allow_from:
         # what rc hermes setup leaves when the customer adds WhatsApp there.
+        # Their group_policy defaults the same way: pairing for WhatsApp, open for WhatsApp Cloud.
         ok = {"enabled": True, "unauthorized_dm_behavior": "ignore"}
+        closed = dict(ok, dm_policy="allowlist", group_policy="allowlist")
         for name in ("whatsapp", "whatsapp_cloud"):
+            for conf in (dict(ok), dict(ok, dm_policy="allowlist"), dict(ok, group_policy="allowlist"),
+                         dict(closed, group_policy="pairing"), dict(closed, group_policy="open")):
+                reasons = self.reasons(platforms={name: conf})
+                self.assertTrue(reasons, (name, conf))
+            # The reason names every setting the fix needs.
             reasons = self.reasons(platforms={name: dict(ok)})
-            self.assertTrue(reasons, name)
-            self.assertTrue(any(f"platforms.{name}.extra.dm_policy" in r and "allowlist" in r for r in reasons), reasons)
-            self.assertEqual(self.reasons(platforms={name: dict(ok, dm_policy="allowlist")}), [], name)
-            self.assertEqual(self.reasons(platforms={name: dict(ok, dm_policy="disabled")}), [], name)
+            self.assertTrue(any(all(s in r for s in (f"platforms.{name}.extra.dm_policy", f"platforms.{name}.extra.group_policy",
+                                                     "allowlist", "allow_from", "group_allow_from", f"turn {name} off"))
+                                for r in reasons), reasons)
+            self.assertEqual(self.reasons(platforms={name: dict(closed)}), [], name)
+            self.assertEqual(self.reasons(platforms={name: dict(ok, dm_policy="disabled", group_policy="disabled")}), [], name)
             self.assertEqual(self.reasons(platforms={name: dict(ok, enabled=False)}), [], name)
-        # The environment's policy counts as Hermes reads it, and is checked on its own.
-        self.assertEqual(self.reasons(env={"WHATSAPP_DM_POLICY": "allowlist"}, platforms={"whatsapp": dict(ok)}), [])
+        # The environment's policies count as Hermes reads them, and are checked on their own.
+        self.assertEqual(self.reasons(env={"WHATSAPP_DM_POLICY": "allowlist", "WHATSAPP_GROUP_POLICY": "disabled"},
+                                      platforms={"whatsapp": dict(ok)}), [])
+        self.assertTrue(self.reasons(env={"WHATSAPP_DM_POLICY": "allowlist"}, platforms={"whatsapp": dict(ok)}))
         self.assertTrue(self.reasons(env={"WHATSAPP_DM_POLICY": "pairing"}, platforms={"whatsapp": dict(ok)}))
-        # WhatsApp Cloud with its own allow-list defaults to allowlist.
-        self.assertEqual(self.reasons(platforms={"whatsapp_cloud": dict(ok, allow_from=["4912345"])}), [])
+        self.assertEqual(self.reasons(env={"WHATSAPP_CLOUD_GROUP_POLICY": "allowlist"},
+                                      platforms={"whatsapp_cloud": dict(ok, allow_from=["4912345"])}), [])
+        # WhatsApp Cloud with its own allow-list defaults to allowlist for DMs, its groups still open.
+        self.assertTrue(self.reasons(platforms={"whatsapp_cloud": dict(ok, allow_from=["4912345"])}))
+
+    def test_platforms_upstream_authorizes_without_an_allow_list_stop_the_start(self):
+        ok = {"enabled": True, "unauthorized_dm_behavior": "ignore"}
+        for platforms in ({"relay": dict(ok)}, {"a2a": dict(ok)}, {"someplugin": dict(ok, trusted_inbound=True)}):
+            self.assertTrue(self.reasons(platforms=platforms), platforms)
+        self.assertEqual(self.reasons(platforms={"someplugin": dict(ok, trusted_inbound=False)}), [])
+        self.assertEqual(self.reasons(platforms={"a2a": dict(ok, enabled=False)}), [])
+        f = hardened()
+        f.resolved_cfg = {"env": {}, "platforms": {}, "relay_url": True}
+        self.assertTrue(any("relay" in r for r in ctl.check(f, {})))
+
+    def test_a_group_policy_of_pairing_stops_the_start(self):
+        self.assertTrue(self.reasons(platforms={"matrix": {"enabled": True, "unauthorized_dm_behavior": "ignore",
+                                                           "group_policy": "pairing"}}))
 
     def test_a_reason_about_a_policy_says_what_to_set(self):
         reasons = self.reasons(platforms={"matrix": {"enabled": True, "unauthorized_dm_behavior": "ignore",

@@ -97,6 +97,11 @@ HERMES_PLATFORMS = ("local", "telegram", "discord", "whatsapp", "whatsapp_cloud"
 # The platforms that take requests over HTTP: none may be on. Nothing of the container is published,
 # and a webhook platform's requests are authorized without an allow-list (gateway/authz_mixin.py).
 WEB_DOORS = ("api_server", "webhook", "msgraph_webhook")
+# The platforms whose users are authorized upstream, so Hermes checks no allow-list for them
+# (authorization_is_upstream: the relay, gateway/relay/adapter.py, and A2A, plugins/platforms/a2a).
+UPSTREAM_AUTHZ = ("relay", "a2a")
+# The policies that let strangers in: a DM or group policy of open, or pairing (a code to ask for).
+OPEN_POLICIES = ("open", "pairing")
 # The allow_bots values that let no other bot in (none|mentions|all, Discord, Slack, Mattermost).
 NO_BOTS = ("", "none", "false", "0", "no", "off")
 # The settings in a platform block that decide who gets in (gateway/authz_mixin.py).
@@ -145,6 +150,7 @@ class Hermes:
         for key, value in self.env().items():
             if isinstance(value, str):
                 os.environ[key] = value
+        from gateway.authz_mixin import _registry_entry
         from gateway.config import load_gateway_config
 
         cfg = load_gateway_config(strict=True)
@@ -154,8 +160,14 @@ class Hermes:
             entry = {k: extra[k] for k in POLICY_KEYS if k in extra}
             entry["enabled"] = bool(conf.enabled)
             entry["unauthorized_dm_behavior"] = cfg.get_unauthorized_dm_behavior(platform)
+            # A plugin platform registered trusted_inbound skips allow-lists and pairing; upstream asks
+            # its registry entry the same way (gateway/authz_mixin.py, _registry_entry).
+            entry["trusted_inbound"] = getattr(_registry_entry(platform), "trusted_inbound", False) is True
             platforms[str(getattr(platform, "value", platform))] = entry
-        return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms}
+        from gateway.relay import relay_url
+
+        return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms,
+                "relay_url": bool(relay_url())}
 
     def profile_reasons(self):
         """[(profile, reasons)] for each profile under <home>/profiles whose own check fails, each
@@ -254,8 +266,9 @@ def block_reasons(where, conf):
     if word(conf.get("dm_policy")) in ("open", "pairing"):
         reasons.append(f"strangers can start a chat ({where}: dm_policy is {word(conf.get('dm_policy'))}); "
                        "set it to allowlist, with the allowed users in allow_from, or turn the platform off")
-    if word(conf.get("group_policy")) == "open":
-        reasons.append(f"anyone in a group can use the agent ({where}: group_policy is open)")
+    if word(conf.get("group_policy")) in OPEN_POLICIES:
+        reasons.append(f"anyone in a group can use the agent ({where}: group_policy is {word(conf.get('group_policy'))}); "
+                       "set it to allowlist, with the allowed users in group_allow_from, or turn the platform off")
     if truthy(conf.get("allow_all_users")):
         reasons.append(f"everyone is allowed ({where}: allow_all_users)")
     if "allow_bots" in conf and word(conf.get("allow_bots")) not in NO_BOTS:
@@ -299,9 +312,13 @@ def raw_reasons(raw, merged):
             reasons.append(f"everyone is allowed ({key})")
     if word(get(merged, "unauthorized_dm_behavior")) != "ignore":
         reasons.append("strangers get an answer (unauthorized_dm_behavior is not ignore)")
+    if str(get(merged, "gateway.relay_url") or "").strip():
+        reasons.append("the gateway relay is set (gateway.relay_url): its users are let in without an allow-list")
     for where, name, conf in platform_blocks(raw):
         if name in WEB_DOORS and truthy(conf.get("enabled")):
             reasons.append(f"a web service is turned on ({where}.enabled)")
+        if name in UPSTREAM_AUTHZ and truthy(conf.get("enabled")):
+            reasons.append(f"{name} is turned on ({where}.enabled): its users are let in without an allow-list")
         reasons += block_reasons(where, conf)
     return reasons
 
@@ -319,26 +336,32 @@ def env_reasons(env, where=""):
             reasons.append(f"other bots are let in ({key}{where})")
         elif DM_POLICY.fullmatch(key) and word(value) in ("open", "pairing"):
             reasons.append(f"strangers can start a chat ({key}{where})")
-        elif GROUP_POLICY.fullmatch(key) and word(value) == "open":
+        elif GROUP_POLICY.fullmatch(key) and word(value) in OPEN_POLICIES:
             reasons.append(f"anyone in a group can use the agent ({key}{where})")
         elif DM_BEHAVIOR.fullmatch(key) and word(value) not in ("", "ignore"):
             reasons.append(f"strangers get an answer ({key}{where})")
         elif WEB_SERVICE.fullmatch(key) and truthy(value):
             reasons.append(f"{key} turns on a web service{where}")
+        elif key == "GATEWAY_RELAY_URL" and value.strip():
+            reasons.append(f"the gateway relay is set (GATEWAY_RELAY_URL{where}): its users are let in without an allow-list")
     return reasons
 
 
-def adapter_dm_policy(name, conf, env):
-    """The dm_policy a platform's own adapter falls back to when config.yaml sets none, for the
-    platforms that gate DMs themselves (v1.0.8): WhatsApp reads WHATSAPP_DM_POLICY, else pairing
-    (plugins/platforms/whatsapp/adapter.py); WhatsApp Cloud reads WHATSAPP_CLOUD_DM_POLICY, then
-    WHATSAPP_DM_POLICY, else allowlist with an allow_from and open without one
-    (plugins/platforms/whatsapp_cloud/adapter.py). None for every other platform."""
+def adapter_policies(name, conf, env):
+    """(dm_policy, group_policy) as a platform's own adapter resolves them, for the platforms that
+    gate chats themselves (v1.0.8), None for every other platform. config.yaml's extra comes first.
+    WhatsApp (plugins/platforms/whatsapp/adapter.py): WHATSAPP_DM_POLICY, else pairing;
+    WHATSAPP_GROUP_POLICY, else pairing. WhatsApp Cloud (plugins/platforms/whatsapp_cloud/adapter.py):
+    WHATSAPP_CLOUD_DM_POLICY, then WHATSAPP_DM_POLICY, else allowlist with an allow_from and open
+    without one; WHATSAPP_CLOUD_GROUP_POLICY, then WHATSAPP_GROUP_POLICY, else open."""
+    dm, group = word(conf.get("dm_policy")), word(conf.get("group_policy"))
     if name == "whatsapp":
-        return word(env.get("WHATSAPP_DM_POLICY")) or "pairing"
+        return (dm or word(env.get("WHATSAPP_DM_POLICY")) or "pairing",
+                group or word(env.get("WHATSAPP_GROUP_POLICY")) or "pairing")
     if name == "whatsapp_cloud":
-        return (word(env.get("WHATSAPP_CLOUD_DM_POLICY")) or word(env.get("WHATSAPP_DM_POLICY"))
-                or ("allowlist" if allow_set(conf.get("allow_from")) - {""} else "open"))
+        return (dm or word(env.get("WHATSAPP_CLOUD_DM_POLICY")) or word(env.get("WHATSAPP_DM_POLICY"))
+                or ("allowlist" if allow_set(conf.get("allow_from")) - {""} else "open"),
+                group or word(env.get("WHATSAPP_CLOUD_GROUP_POLICY")) or word(env.get("WHATSAPP_GROUP_POLICY")) or "open")
     return None
 
 
@@ -347,20 +370,27 @@ def resolved_reasons(resolved):
     where = " as Hermes reads its settings"
     env = resolved.get("env") or {}
     reasons = env_reasons(env, where)
+    if resolved.get("relay_url"):
+        reasons.append(f"the gateway relay is set{where}: its users are let in without an allow-list")
     for name, conf in sorted((resolved.get("platforms") or {}).items()):
         if not isinstance(conf, dict) or not conf.get("enabled"):
             continue
         if name in WEB_DOORS:
             reasons.append(f"a web service is turned on ({name}{where})")
             continue
+        if name in UPSTREAM_AUTHZ or conf.get("trusted_inbound"):
+            reasons.append(f"{name} is turned on{where}, and its users are let in without an allow-list; turn {name} off")
+            continue
         if name == "local":
             continue
         reasons += block_reasons(f"{name}{where}", conf)
-        default = None if "dm_policy" in conf else adapter_dm_policy(name, conf, env)
-        if default in ("open", "pairing"):
-            reasons.append(f"strangers can start a chat ({name}{where}: no dm_policy is set, and {name} then uses "
-                           f"{default}); set platforms.{name}.extra.dm_policy to allowlist, with the allowed users "
-                           f"in allow_from, or turn {name} off")
+        policies = adapter_policies(name, conf, env)
+        if policies and (policies[0] in OPEN_POLICIES or policies[1] in OPEN_POLICIES):
+            reasons.append(f"strangers can reach the agent on {name} ({name}{where}: dm_policy is {policies[0]} and "
+                           f"group_policy is {policies[1]}, {name}'s own defaults where none is set); set "
+                           f"platforms.{name}.extra.dm_policy and platforms.{name}.extra.group_policy to allowlist (or "
+                           f"disabled), with the allowed users in platforms.{name}.extra.allow_from and "
+                           f"platforms.{name}.extra.group_allow_from, or turn {name} off")
     return reasons
 
 
