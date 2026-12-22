@@ -347,6 +347,51 @@ class Harden(unittest.TestCase):
         self.assertIs(f.raw()["platforms"]["api_server"]["enabled"], True)
 
 
+    def test_harden_in_a_profile_writes_the_lock_down_keys_alone(self):
+        with unittest.mock.patch.dict(os.environ, {"VPS_APPS_PROFILE": "work"}):
+            f = hardened()
+        raw = f.raw()
+        for key, value in ctl.LOCKDOWN:
+            self.assertEqual(ctl.get(raw, key), value, key)
+        # The Webapp and the API server are the main home's.
+        self.assertNotIn("webapp", raw)
+        self.assertNotIn("platforms", raw)
+
+    def test_harden_profiles_runs_harden_in_each_profile_as_its_own_home(self):
+        import tempfile
+        home = tempfile.mkdtemp()
+        for name in ("work", "play", ".trash"):
+            os.makedirs(os.path.join(home, "profiles", name))
+        with open(os.path.join(home, "profiles", "notes.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        seen, codes = [], {}
+
+        class R:
+            def __init__(self, rc):
+                self.returncode, self.stdout, self.stderr = rc, "", ""
+
+        def run(cmd, **kw):
+            seen.append((cmd[-1], kw["env"]["HERMES_HOME"], kw["env"]["VPS_APPS_PROFILE"]))
+            return R(codes.get(kw["env"]["VPS_APPS_PROFILE"], 0))
+
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl.subprocess, "run", run):
+            self.assertEqual(ctl.harden_profiles(), 0)
+            self.assertEqual(seen, [("harden", os.path.join(home, "profiles", n), n) for n in ("play", "work")])
+            for got, want in (({"work": 1}, 1), ({"work": ctl.EX_SOFTWARE}, ctl.EX_SOFTWARE),
+                              ({"play": ctl.EX_SOFTWARE, "work": 1}, ctl.EX_SOFTWARE)):
+                codes.clear()
+                codes.update(got)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(ctl.harden_profiles(), want, got)
+                for name in got:
+                    self.assertIn(f"could not be written in the profile {name}", err.getvalue())
+        # No profiles at all: nothing to do.
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", tempfile.mkdtemp()), \
+                unittest.mock.patch.object(ctl.subprocess, "run", run):
+            self.assertEqual(ctl.harden_profiles(), 0)
+
+
 class Check(unittest.TestCase):
     """The start guard: the agent does not start while any of these holds."""
 
@@ -378,9 +423,27 @@ class Check(unittest.TestCase):
             self.assertEqual(self.reasons(**{key.replace(".", "__"): ctl.text(value)}), [], key)
         self.assertIn("a lock-down setting was changed: security.redact_secrets is not true (each start sets it back)",
                       self.reasons(security__redact_secrets=False))
-        # A profile's own keys are its owner's: harden writes none of them, so none is held against it.
+        # A profile follows its own security keys (v1.0.8, agent/redact.py, _redact_enabled), so harden
+        # writes them there too and each profile's check holds them.
         with unittest.mock.patch.dict(os.environ, {"VPS_APPS_PROFILE": "work"}):
-            self.assertEqual(self.reasons(security__redact_secrets=False, updates__check=True), [])
+            self.assertTrue([r for r in self.reasons(security__redact_secrets=False) if "security.redact_secrets" in r])
+        # precheck (the update's pre-flight, the page's check before a restart) asks whether the next
+        # start passes, and that start writes these keys back first: drift alone is no refusal there.
+        for env in ({ctl.BEFORE_HARDEN: "1"}, {ctl.BEFORE_HARDEN: "1", "VPS_APPS_PROFILE": "work"}):
+            with unittest.mock.patch.dict(os.environ, env):
+                self.assertEqual(self.reasons(security__redact_secrets=False, updates__check=True,
+                                              security__allow_lazy_installs=True), [], env)
+                # What harden does not write is still refused.
+                self.assertTrue(self.reasons(env={"GATEWAY_ALLOW_ALL_USERS": "true"}), env)
+
+    def test_secrets_unredacted_through_the_env_stop_the_start(self):
+        # Hermes reads HERMES_REDACT_SECRETS before security.redact_secrets (agent/redact.py), so the
+        # key harden writes would not win over it.
+        for value in ("false", "0", "no", ""):
+            for where in ("env", "environ"):
+                reasons = self.reasons(**{where: {"HERMES_REDACT_SECRETS": value}})
+                self.assertTrue([r for r in reasons if "HERMES_REDACT_SECRETS" in r], (value, where, reasons))
+        self.assertEqual(self.reasons(env={"HERMES_REDACT_SECRETS": "true"}), [])
 
     def test_the_webapp_on_a_server_whose_webapp_is_off_stops_the_start(self):
         self.assertTrue(self.reasons(webapp__enabled=True))
@@ -1450,6 +1513,118 @@ class Main(unittest.TestCase):
         finally:
             ctl.HERMES_HOME, ctl.subprocess.run = old
         self.assertIs(subprocess.run, ctl.subprocess.run)
+
+    def test_a_profile_is_prechecked_when_the_home_is(self):
+        import tempfile
+        home = tempfile.mkdtemp()
+        os.makedirs(os.path.join(home, "profiles", "work"))
+        seen = []
+
+        class R:
+            returncode, stdout, stderr = 0, "", ""
+
+        def run(cmd, **kw):
+            seen.append((cmd[-1], kw["env"].get("HERMES_REDACT_SECRETS")))
+            return R()
+
+        # Reading the home's config.yaml bridged its security.redact_secrets into this process's
+        # environment (the pinned image, 22 Dec: a drifted home made every profile's precheck refuse,
+        # and its check blame the profile). A profile gets the key as the container set it.
+        bridged = {"HERMES_REDACT_SECRETS": "false"}
+        with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl.subprocess, "run", run):
+            for start_env in ({}, {"HERMES_REDACT_SECRETS": "true"}):
+                with unittest.mock.patch.object(ctl, "START_ENV", start_env), unittest.mock.patch.dict(os.environ, bridged):
+                    ctl.Hermes.profile_reasons(object.__new__(ctl.Hermes))
+                    with unittest.mock.patch.dict(os.environ, {ctl.BEFORE_HARDEN: "1"}):
+                        ctl.Hermes.profile_reasons(object.__new__(ctl.Hermes))
+        self.assertEqual(seen, [("check", None), ("precheck", None), ("check", "true"), ("precheck", "true")])
+
+    def test_precheck_leaves_out_what_harden_puts_back_and_never_rejects_on_its_own_failure(self):
+        # Live review, 22 Dec: security.redact_secrets: false set over SSH made the update's pre-flight
+        # (a check, 78) reject a release for good, though the start's harden writes it back first.
+        # precheck runs as the next start does: harden, then the check. Every lock-down key, the
+        # ones the check also refuses on their own (allow_all_users, pairing) included.
+        wrong = {bool: lambda v: not v, int: lambda v: v + 24, str: lambda v: "pair"}
+        for key, value in ctl.LOCKDOWN:
+            f = hardened()
+            node = f.raw_cfg
+            for part in key.split(".")[:-1]:
+                node = node.setdefault(part, {})
+            node[key.split(".")[-1]] = wrong[type(value)](value)
+            ctl.backend = lambda: f
+            with unittest.mock.patch.dict(os.environ):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(ctl.main(["check"]), 78, key)
+                self.assertIn(key, err.getvalue())
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(ctl.main(["precheck"]), 0, (key, err.getvalue()))
+            self.assertEqual(ctl.get(f.raw(), key), value, key)
+        self.assertNotIn(ctl.BEFORE_HARDEN, os.environ)
+        # A harden that fails (Hermes's writer exits on a value) is unchecked, not a refusal.
+        f = hardened()
+        f.raw_cfg["security"]["redact_secrets"] = False
+        f.fail_on = "security.redact_secrets"
+        ctl.backend = lambda: f
+        err = io.StringIO()
+        with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err):
+            self.assertEqual(ctl.main(["precheck"]), ctl.EX_SOFTWARE)
+        self.assertIn(ctl.UNCHECKED, err.getvalue())
+        f = hardened()
+        # What harden does not put right is still a refusal.
+        f.env_vals["GATEWAY_ALLOW_ALL_USERS"] = "true"
+        with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ctl.main(["precheck"]), 78)
+
+        # A check that failed in itself is unchecked (70, tried again), never a rejected release.
+        class ProfilesRaise(Fake):
+            def profile_reasons(self):
+                raise RuntimeError("boom")
+
+        g = ProfilesRaise()
+        ctl.harden(g)
+        ctl.backend = lambda: g
+        for cmd, rc in (("precheck", ctl.EX_SOFTWARE), ("check", 78)):
+            err = io.StringIO()
+            with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err):
+                self.assertEqual(ctl.main([cmd]), rc, cmd)
+            self.assertIn("the check failed (RuntimeError)", err.getvalue())
+            if cmd == "precheck":
+                self.assertIn(ctl.UNCHECKED, err.getvalue())
+
+    def test_the_fingerprint_reads_no_fifo_device_directory_or_huge_file(self):
+        # It runs with the lock held: a FIFO must not block it, /dev/zero must not fill the memory.
+        import tempfile
+        import threading
+        # Room for hermesctl.py and rules.py, which it reads too, and not one byte more.
+        limit = max(os.path.getsize(ctl.__file__), os.path.getsize(ctl.rules.__file__))
+        for kind in ("fifo", "device", "directory", "huge"):
+            home = tempfile.mkdtemp()
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "FINGERPRINT_MAX", limit):
+                self.assertRegex(ctl.fingerprint(), "^[0-9a-f]{64}$")
+            path = os.path.join(home, "profiles", "work", "config.yaml") if kind == "huge" else os.path.join(home, ".env")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "device":
+                os.symlink("/dev/zero", path)
+            elif kind == "directory":
+                os.mkdir(path)
+            else:
+                with open(path, "wb") as fh:
+                    fh.write(b"a" * (limit + 1))
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "FINGERPRINT_MAX", limit):
+                got = []
+                t = threading.Thread(target=lambda: got.append(ctl.fingerprint()), daemon=True)
+                t.start()
+                t.join(10)
+                self.assertFalse(t.is_alive(), kind)
+                self.assertEqual(got, [""], kind)
+                if kind == "huge":
+                    with open(path, "wb") as fh:
+                        fh.write(b"a" * limit)
+                    self.assertRegex(ctl.fingerprint(), "^[0-9a-f]{64}$")
 
     def test_watch_asks_the_guard_then_checks_and_says_the_webapps_mode_in_one_process(self):
         import tempfile

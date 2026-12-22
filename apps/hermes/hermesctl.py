@@ -20,13 +20,20 @@ Commands:
                    the root unit read it (app.sh, hermes_guard_state).
   harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ, the
                    API server's off switch while nothing is set, and the Webapp's settings for the
-                   server's mode (webapp_target).
+                   server's mode (webapp_target); then the lock-down keys alone in each profile
+                   (harden_profiles).
   check            Exits 0 when the settings are safe to run, else 78 (EX_CONFIG) with the reasons on
                    stderr, so a caller tells a refusal from a check that could not run. Two
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
                    (raw_reasons, env_reasons), then the settings as Hermes's own gateway loader
                    resolves them (Hermes.resolved, resolved_reasons). Each profile under
                    /opt/data/profiles is checked the same way, in a process of its own.
+  precheck         As the next start: harden, then the check, in this home and (each in a process
+                   of its own) in every profile, the lock-down keys left out of the check; a failure
+                   of harden or of the check itself is 70 (unchecked), never 78. For the update's
+                   pre-flight and the page's check before a restart (app.sh), so a lock-down key
+                   changed over SSH, which that start writes back, never refuses a release or a
+                   change.
   watch            The check for rc hermes watch, once the start guard passed, as JSON on stdout:
                    the reasons, the Webapp's mode and, when it passes, the fingerprint below.
   fingerprint      The start guard's state and the SHA-256 of what the check reads (fingerprint),
@@ -58,6 +65,7 @@ import os
 import pwd
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -79,6 +87,16 @@ EX_CONFIG = 78
 # with UNCHECKED, and rc update and rc hermes update go back to the image before without holding it
 # against the release: they try it again later (app.sh, app_update_config, hermes_restart_agent).
 EX_SOFTWARE = 70
+# Set by "precheck" for its whole run, its profiles' included: the check as the next start sees it,
+# after harden wrote the lock-down keys back (lockdown_reasons is left out).
+BEFORE_HARDEN = "VPS_APPS_BEFORE_HARDEN"
+# The environment as the container started this process, before Hermes's code changed it: reading
+# the home's config.yaml bridges its security.redact_secrets into HERMES_REDACT_SECRETS (v1.0.8,
+# hermes_cli/cli_config_load.py). A profile's check gets that key from here (Hermes.profile_reasons),
+# since a profile the gateway serves follows its own (agent/redact.py, _redact_enabled); the home's
+# own value is the home's check's to judge.
+START_ENV = dict(os.environ)
+BRIDGED_ENV = ("HERMES_REDACT_SECRETS",)
 UNCHECKED = "the settings could not be checked"
 # The start guard's state, on a tmpfs of the container's own (compose.yml): "checking", "passed", or
 # "refused" and one reason a line.
@@ -326,7 +344,13 @@ class Hermes:
             if name.startswith(".") or not os.path.isdir(path):
                 continue
             env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
-            r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "check"], env=env,
+            cmd = "precheck" if os.environ.get(BEFORE_HARDEN) else "check"
+            for key in BRIDGED_ENV:
+                if key in START_ENV:
+                    env[key] = START_ENV[key]
+                else:
+                    env.pop(key, None)
+            r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), cmd], env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             if r.returncode == EX_SOFTWARE:
                 raise Unchecked(f"the profile {name}")
@@ -432,6 +456,9 @@ def harden(b, environ=None):
     for key, value in LOCKDOWN:
         if not same(get(raw, key), value):
             quiet(b.set, key, text(value))
+    if os.environ.get("VPS_APPS_PROFILE"):
+        # A profile gets the lock-down keys alone: the Webapp and the API server are the main home's.
+        return
     if get(raw, "platforms.api_server.enabled") is None:
         quiet(b.set, "platforms.api_server.enabled", "false")
     target = webapp_target(environ, signins(b, merged_env(b, environ)))
@@ -446,6 +473,34 @@ def harden(b, environ=None):
         quiet(b.set, key, json.dumps(value) if isinstance(value, list) else text(value))
     if enabled and not on:
         quiet(b.set, "webapp.enabled", "true")
+
+
+def harden_profiles():
+    """harden in each profile under <home>/profiles, in a process of its own with that profile as its
+    home: a profile the gateway serves follows its own security keys (v1.0.8: agent/redact.py,
+    _redact_enabled and _CONFIG_POLICY_BY_HOME; hermes_cli/default_plugins.py, fetch_policy), so the
+    one LOCKDOWN list holds in every home. 0, EX_SOFTWARE when Hermes's code is not what the lock-down
+    knows in one of them, 1 when another one failed."""
+    root = os.path.join(HERMES_HOME, "profiles")
+    try:
+        names = sorted(os.listdir(root))
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        print(f"vps-apps: the profiles in {root} cannot be read, so their lock-down was not written", file=sys.stderr)
+        return 1
+    rc = 0
+    for name in names:
+        path = os.path.join(root, name)
+        if name.startswith(".") or not os.path.isdir(path):
+            continue
+        env = dict(os.environ, HERMES_HOME=path, VPS_APPS_PROFILE=name)
+        r = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "harden"], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+        if r.returncode != 0:
+            print(f"vps-apps: the lock-down settings could not be written in the profile {name}", file=sys.stderr)
+            rc = EX_SOFTWARE if r.returncode == EX_SOFTWARE or rc == EX_SOFTWARE else 1
+    return rc
 
 
 def merged_env(b, environ):
@@ -627,9 +682,11 @@ def raw_reasons(raw, merged):
 
 
 def lockdown_reasons(merged):
-    """Every LOCKDOWN key (the one list harden writes) holding its value, so a change while the agent
-    runs (rc hermes setup, SSH, the agent itself) is caught by the watch, not only undone at the next
-    start. The agent's own home only: harden writes no profile, whose own keys are its owner's."""
+    """Every LOCKDOWN key (the one list harden writes, in the home and every profile) holding its
+    value, so a change while the agent runs (rc hermes setup, SSH, the agent itself) is caught by the
+    watch, not only undone at the next start. Left out by "precheck" (BEFORE_HARDEN): the update's
+    pre-flight and the page's check before a restart ask whether the next start passes, and that
+    start runs harden first, which writes these keys back."""
     reasons = []
     for key, value in LOCKDOWN:
         current = get(merged, key)
@@ -660,6 +717,9 @@ def env_reasons(env, where=""):
             reasons.append(f"strangers get an answer ({key}{where})")
         elif WEB_SERVICE.fullmatch(key) and truthy(value):
             reasons.append(f"{key} turns on a web service{where}")
+        elif key == "HERMES_REDACT_SECRETS" and not truthy(value):
+            # Hermes reads it before security.redact_secrets (agent/redact.py), so harden cannot win.
+            reasons.append(f"secrets are not redacted (HERMES_REDACT_SECRETS{where} is not true); remove it")
         elif key == "GATEWAY_RELAY_URL" and value.strip():
             reasons.append(f"the gateway relay is set (GATEWAY_RELAY_URL{where}): its users are let in without an allow-list")
         elif key == "API_SERVER_HOST" and value.strip() and not LOOPBACK.fullmatch(value.strip()):
@@ -836,7 +896,7 @@ def check(b, environ):
         return [f"Hermes's .env cannot be read ({type(e).__name__}), so the settings could not be checked"]
     try:
         reasons = raw_reasons(b.raw(), b.merged())
-        if not os.environ.get("VPS_APPS_PROFILE"):
+        if not os.environ.get(BEFORE_HARDEN):
             reasons += lockdown_reasons(b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, env))
     except Unchecked:
@@ -862,14 +922,33 @@ def check(b, environ):
 # The files of a home the check reads, through Hermes's own code or this file's (its settings, its
 # keys, its providers' sign-ins, the Webapp's sign-in registration, the AI provider kept for a Nous
 # Portal sign-in), relative to the home. The watch's routine run (fingerprint) compares these with
-# those of its last full check that passed, so a file the check reads belongs here.
+# those of its last full check that passed, so a file the check reads belongs here. Not covered
+# between two full checks (one a day, and at every start and apply): what the check reads outside
+# these files, such as plugins/ and its code, a managed (administrator) config overlay, or the
+# image's own files. The watch catches settings that drifted, not an agent that turned hostile: the
+# agent can change anything in its container, this file's reading of it included.
 CHECKED_FILES = ("config.yaml", ".env", "auth.json", "gateway.json", REGISTRATION, ".vps-apps-model.json")
+# The largest file the fingerprint reads; a larger one, or one that is not a regular file (a FIFO, a
+# device, a directory), makes it empty, so the watch runs the full check.
+FINGERPRINT_MAX = 4 * 1024 * 1024
+
+
+class Unstable(Exception):
+    """A file the fingerprint will not read."""
 
 
 def fingerprint():
     """The SHA-256 of what the check reads: CHECKED_FILES in the home and in each profile, the list
     of profiles, this file and rules.py, and the container's environment. Reads no code of Hermes,
-    so it costs a fraction of a second where the check costs many (app.sh, hermes_watch)."""
+    so it costs a fraction of a second where the check costs many (app.sh, hermes_watch). "" when a
+    file is one it does not read (Unstable): then the watch runs the full check."""
+    try:
+        return _fingerprint()
+    except Unstable:
+        return ""
+
+
+def _fingerprint():
     h = hashlib.sha256()
 
     def add(label, data):
@@ -877,13 +956,25 @@ def fingerprint():
         h.update(len(label).to_bytes(4, "big") + label + len(data).to_bytes(8, "big") + data)
 
     def content(path):
+        # Opened without blocking (a FIFO), then read only when it is a regular file of
+        # FINGERPRINT_MAX bytes at most (never /dev/zero): the watch holds the lock meanwhile.
         try:
-            with open(path, "rb") as f:
-                return b"file\0" + f.read()
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
         except FileNotFoundError:
             return b"missing"
         except OSError as e:
             return b"unreadable\0" + type(e).__name__.encode()
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > FINGERPRINT_MAX:
+                raise Unstable(path)
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                data = f.read(FINGERPRINT_MAX + 1)
+        finally:
+            os.close(fd)
+        if len(data) > FINGERPRINT_MAX:
+            raise Unstable(path)
+        return b"file\0" + data
 
     for path in (os.path.abspath(__file__), os.path.abspath(rules.__file__)):
         add(path, content(path))
@@ -1190,8 +1281,9 @@ def start(args):
             if step == "harden" and r.returncode == EX_SOFTWARE:
                 reasons = [f"{UNCHECKED}: Hermes Agent's code is not what the lock-down knows"]
             elif step == "harden":
-                reasons = ["the lock-down settings could not be written into config.yaml (Hermes's own writer "
-                           "failed on it): fix config.yaml with rc hermes setup or over SSH"]
+                reasons = ["the lock-down settings could not be written into config.yaml or a profile's "
+                           "(Hermes's own writer failed on it; rc logs hermes names it): fix that config.yaml "
+                           "with rc hermes setup or over SSH"]
             elif r.returncode == EX_CONFIG:
                 reasons = [line.split(REFUSING, 1)[1] for line in (r.stderr or "").splitlines() if REFUSING in line]
             else:
@@ -1220,14 +1312,18 @@ def main(argv):
             print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what the lock-down knows ({e})", file=sys.stderr)
             return EX_SOFTWARE
         quiet(harden, b, dict(os.environ))
-        return 0
+        if os.environ.get("VPS_APPS_PROFILE"):
+            return 0
+        return harden_profiles()
     if cmd == "webapp-ready":
         return 0 if webapp_ready(dict(os.environ)) else 1
     if cmd == "fingerprint":
         # The watch's routine run: the guard's state and what the check reads, without Hermes's code.
         print(json.dumps({"guard": guard_state(), "fingerprint": fingerprint()}, sort_keys=True))
         return 0
-    if cmd in ("check", "watch"):
+    if cmd in ("check", "watch", "precheck"):
+        if cmd == "precheck":
+            os.environ[BEFORE_HARDEN] = "1"
         if cmd == "watch" and (state := guard_state()) != "passed":
             # Nothing to check: the agent's own start has not passed (yet).
             print(json.dumps({"guard": state, "reasons": [], "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
@@ -1239,6 +1335,10 @@ def main(argv):
             # The import boundary: every upstream name, before any setting is read.
             b = backend()
             b.resolve_all()
+            if cmd == "precheck":
+                # As the start does: the lock-down keys written back first, here (a profile's
+                # precheck writes its own).
+                quiet(harden, b, dict(os.environ))
             out = quiet(watch if cmd == "watch" else check, b, dict(os.environ))
         except (Unchecked, ImportError) as e:
             said = f"{UNCHECKED}: Hermes Agent's code is not what this check knows ({e})"
@@ -1248,6 +1348,12 @@ def main(argv):
                                   "webapp": {"mode": "", "enabled": False}}, sort_keys=True))
             return EX_SOFTWARE
         except (Exception, SystemExit) as e:  # noqa: BLE001 - never a traceback the watch reads as "nothing changed"
+            if cmd == "precheck":
+                # Before an update or a restart, an error of the moment (or a harden that failed) is
+                # not a verdict on the settings: unchecked (tried again), never a release rejected
+                # for good.
+                print(f"vps-apps: {UNCHECKED}: the check failed ({type(e).__name__})", file=sys.stderr)
+                return EX_SOFTWARE
             reasons = [f"the check failed ({type(e).__name__}), so the settings are not known to be safe"]
             out = {"guard": "passed", "reasons": reasons, "webapp": {"mode": "", "enabled": False}} if cmd == "watch" else reasons
         reasons = out["reasons"] if cmd == "watch" else out
@@ -1288,7 +1394,7 @@ def main(argv):
         if changed:
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
-    print("usage: hermesctl.py start <args...> | harden | check | watch | fingerprint | webapp-ready | apply | describe | "
+    print("usage: hermesctl.py start <args...> | harden | check | precheck | watch | fingerprint | webapp-ready | apply | describe | "
           "model-save | model-restore", file=sys.stderr)
     return 2
 
