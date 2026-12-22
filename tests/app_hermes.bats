@@ -141,8 +141,8 @@ fake_host() {
 #   model-save and         model-restore says it restored something when $F/model_changed exists, and
 #                          fails, saying so on stderr, when $F/model_restore_fail exists
 #   model-restore
-#   hermes backup          logged in $F/order; prints the archive's path; fails when
-#                          $F/backup_fail exists
+#   hermes backup          logged in $F/order, the image it runs from (HERMES_IMAGE) in
+#                          $F/backup_image; prints the archive's path; fails when $F/backup_fail exists
 #   ps ... hermes          an id, unless $F/agent_down exists
 #   cat of the guard file  $F/guard (one state a line, the next one at each call, the last one
 #                          again when none is left; refused is followed by $F/guard_reasons),
@@ -246,6 +246,7 @@ stub_agent() {
       *" hermes-run backup -k 3")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo backup >>"$F/order"
+        printf '%s\n' "${HERMES_IMAGE:-}" >>"$F/backup_image"
         if [ -e "$F/backup_fail" ]; then
           echo "Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'"
           return 1
@@ -878,7 +879,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "$(label "$cfg" caddy.@hermes_webapp.not route)" = "remote_ip 172.30.255.0/29" ]
   # The path as the client sent it, before any unescaping or case folding: /app%2fx, /APP/x, //app/x
   # and /%61pp/x stay on the page.
-  [ "$(label "$cfg" caddy.@hermes_webapp.expression route)" = "{http.request.orig_uri}.matches('^/app(/|[?]|\$)')" ]
+  [ "$(label "$cfg" caddy.@hermes_webapp.expression route)" = "{http.request.orig_uri}.matches('^/app/')" ]
   [ "$(label "$cfg" caddy.handle route)" = "@hermes_webapp" ]
   [ "$(label "$cfg" caddy.handle.uri route)" = "strip_prefix /app" ]
   [ "$(label "$cfg" caddy.handle.reverse_proxy route)" = "172.30.255.2:9120" ]
@@ -1375,6 +1376,8 @@ updated() {
   [[ "$output" == *"Hermes Agent moves to nousresearch/hermes-agent:v1.0.9; its data was backed up first"* ]]
   [ "$(cat "$F/order")" = backup ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3" "$STUB_TMP/docker.log"
+  # From the image the agent runs now, named to compose over the .env's.
+  [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   # What the backup said (paths only) is in the install log.
   grep -qF 'hermes: hermes backup: Backup complete: /opt/data/hermes-backup-x.zip' "$(p /var/log/vps-apps-install.log)"
   # The image it replaces, for app_update_config, root's only.
@@ -2091,17 +2094,18 @@ nous_link() {
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$(printf '%s' nousresearch/hermes-agent:v1.0.9 | sha256sum | cut -d' ' -f1)" "$(hermes_unchecked_record)"
   [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_CHECK_CODE)" = "$(hermes_check_code)" ]
   [ "$(grep -cx backup "$F/order")" = 1 ]
-  # The next day it is tried again, without a new backup (the release never ran), and the same state
-  # again does not fail the unit.
+  # The next day it is tried again, backed up only once its pre-flight check passed (just before its
+  # start, so the backup is of the data as it is then), and the same state again does not fail the
+  # unit.
   printf 'checking\nrefused\npassed\n' >"$F/guard"
   rm -f "$F/guarded" "$F/order"
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
   grep -q ' pull hermes' "$STUB_TMP/docker.log"
-  refute_grep -qx backup "$F/order"
+  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden recreate recreate " ]
   grep -qxF "$old" "$DATA/.env"
-  grep -qF 'is tried again after its check could not run; no new backup' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'is tried again after its check could not run; its backup is made once its check passes' "$(p /var/log/vps-apps-install.log)"
   # The day it starts: moved, and the record gone.
   rm -f "$F/guard" "$F/guarded" "$F/order"
   run hermes_update_image
@@ -2110,9 +2114,10 @@ nous_link() {
   [ ! -e "$(hermes_unchecked_record)" ]
 }
 
-@test "rc hermes update: a pre-flight check that cannot run is retried daily without a new backup, failing the unit once" {
+@test "rc hermes update: a pre-flight check that cannot run is retried daily, failing the unit once, backed up only once its check passes" {
   prepared
   hub_tags v1.0.8 v1.0.9
+  old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
   : >"$F/check_unchecked"
   rm -f "$F/order"
   run hermes_update_image
@@ -2120,22 +2125,125 @@ nous_link() {
   [ "$(grep -cx backup "$F/order")" = 1 ]
   [ -e "$(hermes_unchecked_record)" ]
   [ ! -e "$(hermes_rejected_record)" ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$(hermes_unchecked_record)"
+  since="$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)"
+  [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+  # rc status names the release held back, and since when.
+  run app_status
+  [[ "$output" == *"  Update: nousresearch/hermes-agent:v1.0.9 is tried again every day; its check could not run on this server since $since"* ]]
+  # The next days: no backup while the check still cannot run, the unit does not fail, the date kept.
   rm -f "$F/order"
+  sleep 1
   run hermes_update_image
   [ "$status" -eq 0 ]
   refute_grep -qx backup "$F/order"
   grep -qF 'the check of nousresearch/hermes-agent:v1.0.9 still could not run on this server; tried again tomorrow' "$(p /var/log/vps-apps-install.log)"
-  # A record by another check's code (a newer vps-apps) backs up again.
+  [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)" = "$since" ]
+  # A record by another check's code (a newer vps-apps) backs up again, and keeps its date.
   hermes_env_set "$(hermes_unchecked_record)" HERMES_CHECK_CODE 0000
   rm -f "$F/order"
   run hermes_update_image
+  [ "$status" -ne 0 ]
   [ "$(grep -cx backup "$F/order")" = 1 ]
-  # It passes: moved, the record gone.
+  [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)" = "$since" ]
+  # Its check passes, but the backup fails: nothing moves, and the unit fails.
   rm -f "$F/check_unchecked" "$F/order"
+  : >"$F/backup_fail"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "check backup " ]
+  grep -qxF "$old" "$DATA/.env"
+  grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 passed its check, but its backup failed; back on nousresearch/hermes-agent:v1.0.8' "$(p /var/log/vps-apps-install.log)"
+  # The check ran, so the record is gone, and the next try is an ordinary one.
+  [ ! -e "$(hermes_unchecked_record)" ]
+  # It passes on a retry: the backup after the check, from the image it replaces, before the start.
+  rm -f "$F/backup_fail" "$F/order" "$F/backup_image"
+  : >"$F/check_unchecked"
+  run hermes_update_image
+  rm -f "$F/check_unchecked" "$F/order" "$F/backup_image"
+  : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden recreate " ]
+  [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
   [ ! -e "$(hermes_unchecked_record)" ]
+  run app_status
+  [[ "$output" != *"Update:"* ]]
+}
+
+@test "rc hermes update: a release whose check could not run, then refuses (78), is rejected and fails the unit; the record is gone" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  : >"$F/check_unchecked"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ -e "$(hermes_unchecked_record)" ]
+  rm -f "$F/check_unchecked" "$F/order"
+  : >"$F/check_fail"
+  : >"$(p /var/log/vps-apps-install.log)"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ ! -e "$(hermes_unchecked_record)" ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$(hermes_rejected_record)"
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
+  refute_grep -q 'still could not run' "$(p /var/log/vps-apps-install.log)"
+  grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent' "$(p /var/log/vps-apps-install.log)"
+  # Refused, it is not taken again, and no backup was made for it.
+  refute_grep -qx backup "$F/order"
+}
+
+@test "rc hermes update: a release whose check could not run, then whose lock-down fails, fails the unit; the record is gone and the next try backs up first" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  : >"$F/check_unchecked"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  rm -f "$F/check_unchecked" "$F/order"
+  : >"$F/harden_fail"
+  : >"$(p /var/log/vps-apps-install.log)"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden " ]
+  [ ! -e "$(hermes_unchecked_record)" ]
+  [ ! -e "$(hermes_rejected_record)" ]
+  grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
+  refute_grep -q 'still could not run' "$(p /var/log/vps-apps-install.log)"
+  rm -f "$F/harden_fail" "$F/order"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup check harden recreate " ]
+}
+
+@test "rc update: a release whose check could not run is backed up once its check passes, and the record goes once it passed or the agent started" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
+  : >"$F/check_unchecked"
+  run hermes_update_image
+  [ -e "$(hermes_unchecked_record)" ]
+  rm -f "$F/check_unchecked" "$F/order" "$F/backup_image"
+  # rc update's hooks, in its order: no backup before the pull, one after the check.
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Hermes Agent tries nousresearch/hermes-agent:v1.0.9 again; its data is backed up once its check passes, before it starts"* ]]
+  [ ! -e "$F/order" ]
+  apply_env_images "$DATA/.env" "$F/out"
+  run app_update_config
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "check backup harden " ]
+  [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
+  [ ! -e "$(hermes_unchecked_record)" ]
+  # A record that names the release the agent now runs goes once rc update saw it start.
+  hermes_mark_unchecked "$(hermes_env_get "$DATA/.env" HERMES_IMAGE)" nousresearch/hermes-agent:v1.0.9
+  app_ready_check() { return 0; }
+  run app_update_check
+  [ "$status" -eq 0 ]
+  [ ! -e "$(hermes_unchecked_record)" ]
+  # One that names another release stays.
+  hermes_mark_unchecked "nousresearch/hermes-agent@sha256:$(printf '%064d' 7)" nousresearch/hermes-agent:v1.0.10
+  run app_update_check
+  [ -e "$(hermes_unchecked_record)" ]
 }
 
 @test "rc hermes update: a release that Docker could not start, or that stopped, is rolled back and tried again the next day" {
@@ -2211,21 +2319,36 @@ nous_link() {
   grep -qF "hermes: the agent's AI provider could not be put back after the Nous Portal sign-in (exit 1): the AI provider could not be put back (OSError); its snapshot is kept for the next try (the next apply or start)" "$(p /var/log/vps-apps-install.log)"
 }
 
-@test "Nous Portal: the wait lasts VA_HERMES_NOUS_WAIT seconds of real time, whatever the poll" {
+@test "Nous Portal: the wait lasts VA_HERMES_NOUS_WAIT seconds of real time, to the fraction, whatever the poll" {
   stub_nous
   app_prepare
   nous_link "https://portal.nousresearch.com/device?user_code=ABCD-EFGH" ABCD-EFGH
-  export VA_HERMES_NOUS_WAIT=2 VA_HERMES_NOUS_POLL=0.1
+  # 1.5 s: a whole-second clock (SECONDS) cannot even read it, and counting polls of 0.1 s as anything
+  # but their real time would end far from it.
+  export VA_HERMES_NOUS_WAIT=1.5 VA_HERMES_NOUS_POLL=0.1
   : >"$F/nous_hang"
-  started="$(date +%s%N)"
+  started="$(hermes_now_us)"
   rc=0
   hermes_with_lock hermes_nous_signin || rc=$?
-  ended="$(date +%s%N)"
+  ended="$(hermes_now_us)"
   rm -f "$F/nous_hang"
   [ "$rc" -ne 0 ]
   [ "$HERMES_MESSAGE" = "The Nous Portal sign-in was not finished in time. Start it again when you are ready." ]
-  # At least the 2 s asked for (counting polls of 0.1 s as 3 s each ended it after one poll).
-  [ $(((ended - started) / 1000000)) -ge 1900 ]
+  took=$(((ended - started) / 1000))
+  [ "$took" -ge 1500 ]
+  [ "$took" -lt 5000 ]
+}
+
+@test "hermes_us reads seconds, whole or with up to six decimals, and nothing else" {
+  [ "$(hermes_us 900)" = 900000000 ]
+  [ "$(hermes_us 1.5)" = 1500000 ]
+  [ "$(hermes_us 0.000001)" = 1 ]
+  [ "$(hermes_us 08.09)" = 8090000 ]
+  for bad in "" 1e3 -1 1. .5 1.0000001 abc "1 2"; do
+    run hermes_us "$bad"
+    [ "$status" -ne 0 ]
+  done
+  [[ "$(hermes_now_us)" =~ ^[0-9]{16,}$ ]]
 }
 
 @test "Nous Portal: the wait holds no lock, and rc hermes webapp cancel or a request from the page stops it" {
@@ -2406,7 +2529,7 @@ nous_link() {
   refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
   grep -qF "hermes: the watch could not check the running agent's settings: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone); the Webapp is off the internet until a check passes, and the agent keeps running" "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "The running agent's settings could not be checked (Hermes Agent's code is not what the check knows), so the Webapp is off the internet; the agent keeps running. $(p /var/log/vps-apps-install.log) says more." ]
+  [ "$(status_field message)" = "$VA_HERMES_WATCH_UNCHECKED_NOTE $(p /var/log/vps-apps-install.log) says more." ]
   # The next turns: still off, said once.
   : >"$(p /var/log/vps-apps-install.log)"
   run hermes_watch
@@ -2427,6 +2550,51 @@ nous_link() {
   run hermes_watch
   [ "$status" -eq 0 ]
   [ "$(status_field state)" = done ]
+}
+
+@test "the watch: while its check cannot run, rc update, rc domain add and every change keep the Webapp off; rc status and the page say why" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  : >"$F/check_unchecked"
+  run hermes_watch
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  rm -f "$F/order"
+  # Every path that puts the route where it belongs keeps the page on the root and the proxy off.
+  run hermes_sync_route
+  [ "$status" -eq 0 ]
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  app_ready_check() { return 0; }
+  run app_update_check
+  [ "$status" -eq 0 ]
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  run app_domain_added
+  [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
+  refute_grep -qx route "$F/order"
+  run app_status
+  [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent cannot be checked (the code of Hermes Agent is not what the check knows); the agent keeps running"* ]]
+  [[ "$output" != *"Webapp: on at"* ]]
+  # A change from the page or over SSH keeps the page's word that the Webapp is off.
+  hermes_refresh_status "Changed over SSH (rc hermes setup)."
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Changed over SSH (rc hermes setup). $VA_HERMES_WATCH_UNCHECKED_NOTE" ]
+  hermes_write_status failed "The agent did not restart."
+  [ "$(status_field message)" = "The agent did not restart. $VA_HERMES_WATCH_UNCHECKED_NOTE" ]
+  hermes_write_status working "Applying the settings."
+  [ "$(status_field state)" = working ]
+  [ "$(status_field message)" = "Applying the settings." ]
+  # Once the check passes again, everything is back, and nothing more is added.
+  rm -f "$F/check_unchecked"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ -e "$F/route_up" ] && [ "$(cat "$F/proxy_ip")" = 172.30.255.3 ]
+  [ "$(status_field state)" = done ]
+  hermes_refresh_status "Saved."
+  [ "$(status_field message)" = "Saved." ]
+  run app_status
+  [[ "$output" == *"Webapp: on at https://"* ]]
 }
 
 @test "the watch: a start guard that already refused, or is still checking, is left to the agent: no restart, nothing said again" {

@@ -127,6 +127,9 @@ VA_HERMES_WEBAPP_PATH=/app
 # How the start guard's first reason begins when the check could not run at all (hermesctl.py,
 # UNCHECKED): not a verdict on the settings.
 VA_HERMES_UNCHECKED="the settings could not be checked"
+# What the page and the status say while the watch cannot check the running agent
+# (hermes_watch_unchecked_marker), whatever else was written since.
+VA_HERMES_WATCH_UNCHECKED_NOTE="The Webapp is off the internet: the running agent's settings cannot be checked (Hermes Agent's code is not what the check knows). The agent keeps running."
 # How long a link from rc hermes page opens the page (page.py, LINK_TTL, takes no longer one).
 VA_HERMES_LINK_TTL=600
 # The base proxy's container (base/proxy/compose.yml).
@@ -278,15 +281,25 @@ hermes_mem_limit() {
 # extra is an object whose keys go at the top of the status (nous: the link and code of a Nous
 # Portal sign-in the root unit waits for); the next status drops them.
 hermes_write_status() {
-  local f settings="${3:-}" extra="${4:-}"
+  local f settings="${3:-}" extra="${4:-}" state="$1" message="$2"
   f="$(hermes_status_file)"
+  # While the watch cannot check the running agent, every outcome says so: a later change does not
+  # hide that the Webapp is off (hermes_watch_unchecked).
+  case "$state" in
+    done | failed)
+      if [ -e "$(hermes_watch_unchecked_marker)" ] && [[ "$message" != *"$VA_HERMES_WATCH_UNCHECKED_NOTE"* ]]; then
+        state=failed
+        message="${message:+$message }$VA_HERMES_WATCH_UNCHECKED_NOTE"
+      fi
+      ;;
+  esac
   mkdir -p "$(dirname "$f")"
   if [ -z "$settings" ] || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$settings"; then
     settings="$(jq -c '.settings // {} | objects' "$f" 2>/dev/null)" || settings=""
     [ -n "$settings" ] || settings='{}'
   fi
   jq -e 'type == "object"' >/dev/null 2>&1 <<<"$extra" || extra='{}'
-  jq -n --arg s "$1" --arg m "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson st "$settings" \
+  jq -n --arg s "$state" --arg m "$message" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson st "$settings" \
     --argjson x "$extra" '$x + {state: $s, message: $m, updated: $t, settings: $st}' | write_atomic "$f" 0644
 }
 
@@ -588,15 +601,16 @@ app_domain_added() {
   hermes_sync_route || log "hermes: the site's root stays on the page for now (hermes_sync_route)"
 }
 
-# hermes_backup: "hermes backup" as the user hermes, from the image the agent runs now, with its
-# data volume: a zip of the whole of /opt/data (settings, secrets, sessions, skills) in /opt/data
-# itself (hermes-backup-<time>.zip, mode 0600), the newest three kept (-k 3). Restore with
-# "hermes import <zip>" (website/docs/user-guide/backup-and-transfer.md). What it says (counts,
-# paths and an error, never a file's content: hermes_cli/backup.py, run_backup) goes to the install
-# log, its last 20 lines.
+# hermes_backup <image>: "hermes backup" as the user hermes, from <image> (the one the agent runs now:
+# the .env may already name the new one), with its data volume: a zip of the whole of /opt/data
+# (settings, secrets, sessions, skills) in /opt/data itself (hermes-backup-<time>.zip, mode 0600),
+# the newest three kept (-k 3). Restore with "hermes import <zip>"
+# (website/docs/user-guide/backup-and-transfer.md). What it says (counts, paths and an error, never a
+# file's content: hermes_cli/backup.py, run_backup) goes to the install log, its last 20 lines.
 hermes_backup() {
   local out rc=0
-  out="$(app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
+  [ -n "${1:-}" ] || return 1
+  out="$(HERMES_IMAGE="$1" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3 </dev/null 2>&1)" || rc=$?
   out="$(printf '%s\n' "$out" | tr -cd '[:print:]\n' | grep . | tail -n 20 | tr '\n' ' ')"
   if [ "$rc" -ne 0 ]; then
@@ -630,17 +644,27 @@ hermes_reject_release() {
 }
 
 # hermes_unchecked_record: the release whose check could not run on this server (hermesctl.py exit 70,
-# in the pre-flight or at its start), with the check's code: it is tried again at the next update,
-# without a new backup (the one made before its first try is kept, and it never ran), and the daily
-# update does not fail again for it.
+# in the pre-flight or at its start), with its tag, the check's code and since when (UTC): it is
+# tried again at the next update, backed up only once its check passed, right before its start (the
+# agent ran the old release meanwhile, so an older backup would miss what changed since; a check that
+# keeps failing makes none), and the daily update does not fail again for it. rc status names it. Any
+# other outcome of its pre-flight check drops it (app_update_config); a start guard that could not run
+# marks it again (hermes_update_image), and a start rc update saw pass drops it (app_update_check).
 hermes_unchecked_record() {
   printf '%s/unchecked-release\n' "$(app_data_dir)"
 }
 
-# hermes_mark_unchecked <image>: the release recorded as one whose check could not run here.
+# hermes_mark_unchecked <image> <ref> [<since>]: the release recorded as one whose check could not run
+# here, since <since>, or since the time the record already has for the same image, or now.
 hermes_mark_unchecked() {
-  printf 'HERMES_IMAGE=%s\nHERMES_CHECK_CODE=%s\n' "$1" "$(hermes_check_code)" |
-    write_atomic "$(hermes_unchecked_record)" 0600
+  local f since="${3:-}"
+  f="$(hermes_unchecked_record)"
+  if [ -z "$since" ] && [ -f "$f" ] && [ "$(hermes_env_get "$f" HERMES_IMAGE)" = "$1" ]; then
+    since="$(hermes_env_get "$f" HERMES_SINCE)"
+  fi
+  [ -n "$since" ] || since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_CHECK_CODE=%s\nHERMES_SINCE=%s\n' \
+    "$1" "$2" "$(hermes_check_code)" "$since" | write_atomic "$f" 0600
 }
 
 # hermes_retried_unchecked <image>: the image is the one recorded as unchecked, by this same check.
@@ -735,16 +759,21 @@ app_update_env() {
     return 0
   fi
   if hermes_retried_unchecked "$new"; then
-    # Its check could not run here last time, so it never ran: the backup made before that try is
-    # the one to go back to.
-    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run; no new backup (the one before its first try is kept)"
-    printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\n' "$cur" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$new" |
-      write_atomic "$record" 0600 || return 1
-    echo "rc update: Hermes Agent tries $(hermes_env_get "$2" HERMES_IMAGE_REF) again; its data was backed up before its first try"
+    # Its check could not run here last time: the backup waits until the check passes
+    # (app_update_config), right before the start, so a check that keeps failing makes none and the
+    # one made holds what the agent did on the old release meanwhile.
+    log "hermes: $(hermes_env_get "$2" HERMES_IMAGE_REF) is tried again after its check could not run; its backup is made once its check passes"
+    printf 'HERMES_IMAGE=%s\nHERMES_IMAGE_REF=%s\nHERMES_IMAGE_NEW=%s\nHERMES_BACKUP_PENDING=yes\n' \
+      "$cur" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$new" | write_atomic "$record" 0600 || return 1
+    echo "rc update: Hermes Agent tries $(hermes_env_get "$2" HERMES_IMAGE_REF) again; its data is backed up once its check passes, before it starts"
     return 0
   fi
-  rm -f -- "$(hermes_unchecked_record)"
-  if ! hermes_backup; then
+  # Another release, or the same one by another check's code (a newer vps-apps): backed up now. The
+  # record of the same release is kept for its date (rc status), and dropped by its check's outcome.
+  if [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_IMAGE 2>/dev/null)" != "$new" ]; then
+    rm -f -- "$(hermes_unchecked_record)"
+  fi
+  if ! hermes_backup "$cur"; then
     echo "rc update: Hermes Agent's backup (hermes backup) failed, so its image stays as it is; what it said is in $(p /var/log/vps-apps-install.log)" >&2
     return 1
   fi
@@ -756,20 +785,25 @@ app_update_env() {
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
 # app_update_env moved Hermes to a new image (its record names the image the .env names now), the
 # check and the settings the page shows run in throwaway containers of the new image with the
-# agent's own volume, then, once both pass, the lock-down (which writes config.yaml). When one fails:
+# agent's own volume; once both pass, the backup app_update_env left for this point when the release
+# is tried again after its check could not run (HERMES_BACKUP_PENDING, taken from the image it
+# replaces), then the lock-down (which writes config.yaml). Sets HERMES_PREFLIGHT_RC to the check's
+# exit (0 when it passed or did not run). When one fails:
 #   - the .env gets the image it replaced back, so the agent keeps running the old image and a later
 #     start uses it too;
 #   - when the check refused the settings (its exit 78), the new release is remembered
 #     (hermes_rejected_record), so it is not tried again; anything else (a container that could not
-#     run, a describe or harden that failed) is tried again at the next update;
+#     run, a describe, backup or harden that failed) is tried again at the next update;
 #   - what the check said goes to the install log (the reasons name settings, never a value);
 #   - it returns VA_UPDATE_KEPT: rc update goes on with everything else and fails at the end with
 #     its message.
 # A check that could not run at all (hermesctl.py exit 70, EX_SOFTWARE: Hermes's own code is not what
-# it knows) is tried again at the next update, as anything else that is not a refusal.
+# it knows) is recorded (hermes_mark_unchecked) and tried again at the next update; any other outcome
+# of the check drops that record, since the check did run.
 # A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
-  local record env new new_ref old old_ref said="" ok=no check_rc=0
+  local record env new new_ref old old_ref said="" ok=no check_rc=0 step=check
+  HERMES_PREFLIGHT_RC=0
   record="$(hermes_update_record)"
   env="$(app_data_dir)/.env"
   [ -f "$record" ] || return 0
@@ -778,27 +812,37 @@ app_update_config() {
     rm -f -- "$record"
     return 0
   fi
+  old="$(hermes_env_get "$record" HERMES_IMAGE)"
+  old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
+  new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
   said="$(hermes_ctl_image check </dev/null 2>&1)" || check_rc=$?
-  if [ "$check_rc" -eq 0 ] &&
-    hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1 &&
-    hermes_ctl_image harden </dev/null >/dev/null 2>&1; then
-    ok=yes
+  HERMES_PREFLIGHT_RC="$check_rc"
+  if [ "$check_rc" -eq 0 ] && hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
+    step=backup
+    if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_backup "$old"; then
+      step=harden
+      hermes_ctl_image harden </dev/null >/dev/null 2>&1 && ok=yes
+    fi
+  fi
+  if [ "$check_rc" -eq 70 ]; then
+    hermes_mark_unchecked "$new" "$new_ref" || true
+  else
+    rm -f -- "$(hermes_unchecked_record)"
   fi
   if [ "$ok" = yes ]; then
     rm -f -- "$record" "$(hermes_rejected_record)"
     return 0
   fi
-  if [ "$check_rc" -eq 70 ]; then
-    hermes_mark_unchecked "$new" || true
-  fi
-  old="$(hermes_env_get "$record" HERMES_IMAGE)"
-  old_ref="$(hermes_env_get "$record" HERMES_IMAGE_REF)"
-  new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
   if [ -z "$old" ] || ! hermes_env_set "$env" HERMES_IMAGE "$old" HERMES_IMAGE_REF "$old_ref"; then
     echo "rc update: Hermes Agent's new release $new_ref does not pass its check with this server's settings, and the image it replaced could not be put back in $env" >&2
     return 1
   fi
   rm -f -- "$record"
+  if [ "$step" = backup ]; then
+    log "hermes: the new release $new_ref passed its check, but its backup failed; back on $old_ref, and tried again at the next update"
+    echo "rc update: Hermes Agent's backup (hermes backup) failed, so it stays on $old_ref; the next update tries $new_ref again. What it said is in $(p /var/log/vps-apps-install.log)" >&2
+    return "$VA_UPDATE_KEPT"
+  fi
   if [ "$check_rc" -ne 78 ]; then
     said="$(printf '%s\n' "$said" | tr -cd '[:print:]\n' | grep . | tail -n 5 | tr '\n' ' ')"
     log "hermes: the new release $new_ref could not be checked (hermesctl.py check exit $check_rc, or describe or harden failed): ${said:-nothing said}; back on $old_ref, and tried again at the next update"
@@ -851,10 +895,17 @@ app_update_host() {
 # app_update_check: rc update's last hook: the proxy back on the Webapp's network and the site's root
 # where it belongs (rc update may have made a new proxy container: hermes_sync_route), then the page's
 # login proven over HTTPS (page_retry, while the proxy reads the new labels). When it cannot be
-# proven, the page is stopped and the Webapp's route taken away, so the site stays closed.
+# proven, the page is stopped and the Webapp's route taken away, so the site stays closed. Once the
+# agent started (its start guard passed), a record that its release's check could not run
+# (hermes_unchecked_record) is dropped: that check ran.
 app_update_check() {
   hermes_sync_route || log "hermes: the site's root stays on the page for now (hermes_sync_route)"
-  page_retry app_ready_check && return 0
+  if page_retry app_ready_check; then
+    if [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_IMAGE 2>/dev/null)" = "$(hermes_env_get "$(app_data_dir)/.env" HERMES_IMAGE)" ]; then
+      rm -f -- "$(hermes_unchecked_record)"
+    fi
+    return 0
+  fi
   log "hermes: the page login cannot be proven after rc update, or the agent does not run; the page is stopped"
   hermes_route_down || true
   app_compose stop page || true
@@ -877,8 +928,9 @@ app_restart_check() {
 # platform, asked of the running agent once its start guard passed, else what the page last read
 # (without connections); and why the agent does not start, when its guard refused.
 app_status() {
-  local f g settings=""
+  local f g settings="" held="" u
   f="$(hermes_status_file)"
+  [ ! -e "$(hermes_watch_unchecked_marker)" ] || held=yes
   g="$(hermes_guard_state)" || g=""
   if [ "$(head -n 1 <<<"$g")" = passed ]; then
     settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
@@ -904,11 +956,19 @@ app_status() {
                  elif $k.state == "failed" then ", could not connect (rc logs hermes says why)"
                  else "" end)),
         ((.webapp // {}) as $w
-          | if ($w.mode // "") == "" then empty
+          | if $held == "yes" and ($w.mode // "") != "private" and ($w.mode // "") != "off"
+              then "  Webapp: off the internet, because the settings of the running agent cannot be checked (the code of Hermes Agent is not what the check knows); the agent keeps running"
+            elif ($w.mode // "") == "" then empty
             elif $w.mode == "public" and $w.enabled then "  Webapp: on at " + $url + "/app/ (sign-in: " + (($w.signin // []) | map(select(. == "nous" or . == "oidc")) | join(", ")) + ")"
             elif $w.mode == "public" then "  Webapp: public, and off until a sign-in through Nous Portal or OIDC is set up (the server page, " + $url + "/_server/)"
             elif $w.mode == "private" then "  Webapp: private, through an SSH tunnel to " + $addr + ":9120" + (if $w.enabled then "" else ", off until a sign-in is set up" end)
-            else "  Webapp: off" end)' --arg url "https://$VA_HOST" --arg addr "$VA_HERMES_WEB_ADDRESS" <<<"$settings" 2>/dev/null || true
+            else "  Webapp: off" end)' --arg url "https://$VA_HOST" --arg addr "$VA_HERMES_WEB_ADDRESS" --arg held "$held" \
+      <<<"$settings" 2>/dev/null || true
+  fi
+  u="$(hermes_unchecked_record)"
+  if [ -f "$u" ]; then
+    printf '  Update: %s is tried again every day; its check could not run on this server since %s\n' \
+      "$(hermes_env_get "$u" HERMES_IMAGE_REF | tr -cd '[:print:]')" "$(hermes_env_get "$u" HERMES_SINCE | tr -cd '[:print:]')"
   fi
   if [ "$(head -n 1 <<<"$g")" = refused ]; then
     hermes_refusal "$g"
@@ -1083,11 +1143,17 @@ hermes_route_down() {
 # Webapp, the page's root login is closed for good (hermes_close_root_login). Fails when the proxy
 # could not join or the route could not change; the root then stays on the page. With <want> (page or
 # webapp, from the watch, which asked the agent itself), the agent is not asked again, and a route
-# that runs is left as it is.
+# that runs is left as it is. Without it, while the watch cannot check the running agent
+# (hermes_watch_unchecked_marker), the page keeps the root and the proxy stays off the Webapp's
+# network: only a watch whose check passed again brings them back.
 hermes_sync_route() {
   local env mode want=page given="${1:-}" settings rc=0
   env="$(app_data_dir)/.env"
   mode="$(hermes_env_get "$env" HERMES_WEBAPP)"
+  if [ -z "$given" ] && [ -e "$(hermes_watch_unchecked_marker)" ]; then
+    given=held
+    mode=off
+  fi
   hermes_proxy_join "${mode:-off}" || rc=1
   if [ -n "$given" ]; then
     [ "$mode" != public ] || [ "$rc" -ne 0 ] || [ "$given" != webapp ] || want=webapp
@@ -1181,18 +1247,34 @@ hermes_nous_cancel_marker() {
   printf '%s/work/nous-cancel\n' "$(hermes_run_dir)"
 }
 
+# hermes_now_us: the time now in microseconds (EPOCHREALTIME, whatever the locale's decimal point).
+hermes_now_us() {
+  printf '%s\n' "${EPOCHREALTIME//[!0-9]/}"
+}
+
+# hermes_us <seconds>: <seconds> (whole, or with up to six decimals) in microseconds; fails on
+# anything else.
+hermes_us() {
+  local frac
+  [[ "$1" =~ ^([0-9]{1,9})(\.([0-9]{1,6}))?$ ]] || return 1
+  frac="${BASH_REMATCH[3]}000000"
+  printf '%s\n' "$((10#${BASH_REMATCH[1]} * 1000000 + 10#${frac:0:6}))"
+}
+
 # hermes_nous_wait <pid>: waits until the sign-in's process <pid> ends, at most VA_HERMES_NOUS_WAIT
-# seconds (900) of real time, looking every VA_HERMES_NOUS_POLL seconds (3). It ends early, with the
-# process stopped, when rc hermes webapp cancel asked (its marker) or a request from the page is
-# waiting (the page's Stop button, or any other change: the agent may restart for it). Prints why it
-# ended: finished, timeout, cancelled or request. Runs without the lock (fd 8), which the caller let go
-# before it showed the link, so the page's other requests, rc and the timers are not held up for a
-# quarter of an hour; takes it again before it returns, and prints "lock" when it cannot be had again.
+# seconds (900, decimals taken) of real time (the clock, to the microsecond), looking every
+# VA_HERMES_NOUS_POLL seconds (3). It ends early, with the process stopped, when rc hermes webapp
+# cancel asked (its marker) or a request from the page is waiting (the page's Stop button, or any
+# other change: the agent may restart for it). Prints why it ended: finished, timeout, cancelled or
+# request. Runs without the lock (fd 8), which the caller let go before it showed the link, so the
+# page's other requests, rc and the timers are not held up for a quarter of an hour; takes it again
+# before it returns, and prints "lock" when it cannot be had again.
 hermes_nous_wait() {
   local pid="$1" why=timeout inbox end
   inbox="$(hermes_run_dir)/inbox/request"
-  end=$((SECONDS + ${VA_HERMES_NOUS_WAIT:-900}))
-  while [ "$SECONDS" -lt "$end" ]; do
+  end="$(hermes_us "${VA_HERMES_NOUS_WAIT:-900}")" || end=900000000
+  end=$(($(hermes_now_us) + end))
+  while [ "$(hermes_now_us)" -lt "$end" ]; do
     if ! kill -0 "$pid" 2>/dev/null; then
       why=finished
       break
@@ -1475,8 +1557,10 @@ hermes_agent_id() {
 #     for its next try; the route is taken away, and nothing is restarted or said again.
 #   - The guard passed, but the check cannot run against the agent's code (70: a module or name it
 #     uses is gone): the route is taken away, the agent keeps running (nothing says its settings are
-#     wrong), and the log and the page say why, once (hermes_watch_unchecked_marker). A later check
-#     that passes brings the route back and says so.
+#     wrong), and the log and the page say why, once (hermes_watch_unchecked_marker). Until a later
+#     check passes, nothing else brings the route back (hermes_sync_route), every status the page
+#     shows keeps saying so (hermes_write_status) and so does rc status; the check that passes
+#     brings the route back and says so.
 #   - The check refuses (78): settings changed while the agent ran that it must not run with. The
 #     Webapp's route goes and the proxy leaves its network at once, then the agent restarts; its
 #     lock-down may put them right (then it runs again and the route comes back at once), or its
@@ -1565,7 +1649,7 @@ hermes_watch_unchecked() {
   [ ! -e "$(hermes_watch_unchecked_marker)" ] || return 0
   mkdir -p "$(dirname "$(hermes_watch_unchecked_marker)")" && : >"$(hermes_watch_unchecked_marker)"
   log "hermes: the watch could not check the running agent's settings: ${1:-$VA_HERMES_UNCHECKED}; the Webapp is off the internet until a check passes, and the agent keeps running"
-  hermes_write_status failed "The running agent's settings could not be checked (Hermes Agent's code is not what the check knows), so the Webapp is off the internet; the agent keeps running. $(p /var/log/vps-apps-install.log) says more."
+  hermes_write_status failed "$VA_HERMES_WATCH_UNCHECKED_NOTE $(p /var/log/vps-apps-install.log) says more."
 }
 
 # hermes_update_image: rc hermes update, run daily by vps-apps-hermes-update.timer: Hermes's image alone
@@ -1576,7 +1660,7 @@ hermes_watch_unchecked() {
 # with it and the release is not tried again (hermes_rejected_record). Says what it did on stdout and
 # in the install log. Every other image stays as it is (rc update moves them).
 hermes_update_image() {
-  local env tmp cur cur_ref new new_ref rc=0 said retry=no
+  local env tmp cur cur_ref new new_ref rc=0 said retry=no since=""
   env="$(app_data_dir)/.env"
   tmp="$(mktemp)"
   cp -p -- "$env" "$tmp" || return 1
@@ -1594,9 +1678,12 @@ hermes_update_image() {
     echo "rc hermes update: Hermes Agent stays on $cur_ref"
     return 0
   fi
-  # Its check could not run here the last time (hermes_unchecked_record): tried again without a new
-  # backup, and the unit does not fail again for the same state.
-  hermes_retried_unchecked "$new" && retry=yes
+  # Its check could not run here the last time (hermes_unchecked_record): tried again, backed up only
+  # once its check passes, and the unit does not fail again while the check still cannot run.
+  if hermes_retried_unchecked "$new"; then
+    retry=yes
+    since="$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)"
+  fi
   hermes_env_set "$env" HERMES_IMAGE "$new" HERMES_IMAGE_REF "$new_ref" || return 1
   if ! app_compose pull hermes >/dev/null 2>&1; then
     hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || true
@@ -1608,7 +1695,9 @@ hermes_update_image() {
   app_update_config || rc=$?
   if [ "$rc" -ne 0 ]; then
     log "hermes: the daily update: $new_ref did not pass its check, or it could not run; it stays on $cur_ref"
-    if [ "$retry" = yes ] && hermes_retried_unchecked "$new"; then
+    # The check itself, not the record, says whether it still could not run: a refusal (78), or a
+    # backup, describe or harden that failed, fails the unit.
+    if [ "$retry" = yes ] && [ "${HERMES_PREFLIGHT_RC:-0}" -eq 70 ]; then
       log "hermes: the daily update: the check of $new_ref still could not run on this server; tried again tomorrow"
       return 0
     fi
@@ -1623,7 +1712,7 @@ hermes_update_image() {
     fi
     hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || true
     if [ "$rc" -eq 4 ]; then
-      hermes_mark_unchecked "$new" || true
+      hermes_mark_unchecked "$new" "$new_ref" "$since" || true
     else
       # It ran (2 or 1), so a later try backs up again; or it was refused (3), and is not tried again.
       rm -f -- "$(hermes_unchecked_record)"
