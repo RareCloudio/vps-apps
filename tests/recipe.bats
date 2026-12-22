@@ -358,6 +358,31 @@ refs_body() {
   [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$SHA" ]
 }
 
+@test "the README's move to newer code leaves the code directory root's alone (0700), as the recipe does" {
+  local new=89abcdef0123456789abcdef0123456789abcdef block
+  install_recipe
+  run bootstrap
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT/opt/vps-apps/$SHA")" = 700 ]
+  # The README's steps, run against this test's root: git names the new commit, curl hands over its
+  # tarball (a top directory of mode 0775, as GitHub's), rc logs.
+  mkdir -p "$BATS_TEST_TMPDIR/bin" "$BATS_TEST_TMPDIR/tar/vps-apps-$new"
+  printf '#!/bin/sh\nprintf "%%s\\trefs/heads/stable\\n" %s\n' "$new" >"$BATS_TEST_TMPDIR/bin/git"
+  printf '#!/bin/sh\necho "$*" >>"%s/rc.log"\n' "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/rc"
+  chmod +x "$BATS_TEST_TMPDIR/bin/git" "$BATS_TEST_TMPDIR/bin/rc"
+  touch "$BATS_TEST_TMPDIR/tar/vps-apps-$new/install.sh"
+  chmod 0775 "$BATS_TEST_TMPDIR/tar/vps-apps-$new"
+  tar -C "$BATS_TEST_TMPDIR/tar" -czf "$STUB_TMP/curl_body" "vps-apps-$new"
+  block="$(sed -n '/^## Move a server to newer code$/,/^## /p' "$BATS_TEST_DIRNAME/../README.md" | sed -n '/^```bash$/,/^```$/p' | sed '1d;$d')"
+  [ -n "$block" ]
+  block="${block//\/opt\/vps-apps/$VPS_APPS_ROOT/opt/vps-apps}"
+  PATH="$BATS_TEST_TMPDIR/bin:$PATH" run bash -c "$block"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$VPS_APPS_ROOT/opt/vps-apps/current")" = "$VPS_APPS_ROOT/opt/vps-apps/$new" ]
+  [ "$(stat -c %a "$VPS_APPS_ROOT/opt/vps-apps/$new")" = 700 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/rc.log")" = update ]
+}
+
 @test "n8n mode is passed through to install.sh" {
   run_recipe 'Secret9A' --app n8n --mode pro
   run bootstrap
