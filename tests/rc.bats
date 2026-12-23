@@ -632,6 +632,21 @@ APP
   # The app's own reason comes last, where the customer reads it, and once.
   [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
   [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
+  # A later step that stops rc update still leaves the reason last, once: a check that fails...
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_check() { echo "the check failed" >&2; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"did not pass its check after the update"* ]]
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
+  # ...and a start that fails under set -e, with no message of its own.
+  : >"$STUB_TMP/compose_up_fail"
+  run "$RC" update
+  [ "$status" -ne 0 ]
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
 }
 
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {

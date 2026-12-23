@@ -22,7 +22,8 @@
 #      A hook that returns VA_UPDATE_KEPT (lib/common.sh) kept the app's previous release on purpose
 #      (Hermes Agent's new release did not pass its check with the server's settings) and put its
 #      .env back: rc update goes on with everything else, then fails at the end with what the hook
-#      said on stderr.
+#      said on stderr. That reason is said once, last, also when a later step stops rc update (a
+#      message of its own, or a command that fails under set -e): an EXIT trap says it then.
 #   5. An app with an app_update_lock hook takes its own lock first, the one its other changes take
 #      (Hermes Agent's page and timers), held until rc update ends, so no change of theirs runs in
 #      between; a failure (another change holds it too long) stops rc update before anything. An
@@ -120,9 +121,11 @@ rc_update() {
     tmp="$(mktemp)"
     app_update_config 2>"$tmp" || config_rc=$?
     if [ "$config_rc" -eq "$VA_UPDATE_KEPT" ]; then
-      # Said once, at the end, where the customer reads it.
+      # Said once, at the end, where the customer reads it, whatever step ends rc update.
       kept="$(cat "$tmp")"
       [ -n "$kept" ] || kept="rc update: $VA_APP kept its previous release"
+      RC_UPDATE_KEPT="$kept"
+      trap rc_update_say_kept EXIT
     else
       cat "$tmp" >&2
     fi
@@ -151,10 +154,16 @@ rc_update() {
     exit 1
   fi
   if [ -n "$kept" ]; then
-    printf '%s\n' "$kept" >&2
     exit 1
   fi
   echo "updated"
+}
+
+# rc_update_say_kept: the EXIT trap rc_update sets once a hook kept the app's previous release; says
+# the hook's reason (RC_UPDATE_KEPT) on stderr, once, as the last line, whichever step ended rc update.
+rc_update_say_kept() {
+  [ -z "${RC_UPDATE_KEPT:-}" ] || printf '%s\n' "$RC_UPDATE_KEPT" >&2
+  RC_UPDATE_KEPT=""
 }
 
 # rc_update_images <app-env> <app-images> <own-proxy> <proxy-env> <proxy-images>: the image lines of
