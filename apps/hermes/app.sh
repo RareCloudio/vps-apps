@@ -652,20 +652,25 @@ app_domain_added() {
 # (settings, secrets, sessions, skills) in /opt/data itself (hermes-backup-<time>.zip, mode 0600),
 # the newest three kept (-k 3). Restore with "hermes import <zip>"
 # (website/docs/user-guide/backup-and-transfer.md). What it says (counts, paths and an error, never a
-# file's content: hermes_cli/backup.py, run_backup) goes to the install log, its last 20 lines.
+# file's content: hermes_cli/backup.py, run_backup) goes to the install log, its last 20 lines. Sets
+# HERMES_BACKUP_NAME to the archive it says it completed (nothing for one it calls incomplete).
 hermes_backup() {
-  local out rc=0
+  local raw out rc=0
   HERMES_BACKUP_NAME=""
   [ -n "${1:-}" ] || return 1
-  out="$(HERMES_IMAGE="$1" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
+  raw="$(HERMES_IMAGE="$1" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3 </dev/null 2>&1)" || rc=$?
-  out="$(printf '%s\n' "$out" | tr -cd '[:print:]\n' | grep . | tail -n 20 | tr '\n' ' ')"
+  raw="$(printf '%s\n' "$raw" | tr -cd '[:print:]\n')"
+  out="$(printf '%s\n' "$raw" | grep . | tail -n 20 | tr '\n' ' ')"
   if [ "$rc" -ne 0 ]; then
     log "hermes: hermes backup failed (exit $rc): ${out% }"
     return 1
   fi
   log "hermes: hermes backup: ${out% }"
-  HERMES_BACKUP_NAME="$(grep -o 'hermes-backup-[A-Za-z0-9._-]*\.zip' <<<"$out" | tail -n 1)"
+  # The archive it made, from the one line that names it (hermes_cli/backup.py, run_backup: "Backup
+  # complete: <path>"); the prune line after it gives a count, never a name, and no other line counts.
+  HERMES_BACKUP_NAME="$(sed -n 's#^Backup complete: /opt/data/\(hermes-backup-[A-Za-z0-9._-]*\.zip\)$#\1#p' <<<"$raw" | tail -n 1)"
+  [ -n "$HERMES_BACKUP_NAME" ] || log "hermes: hermes backup did not say it completed an archive; no earlier try's backup is replaced by name"
 }
 
 # hermes_move_backup_record: the move the last backup before a move was made for (its new image) and

@@ -151,9 +151,9 @@ fake_host() {
 #                          fails, saying so on stderr, when $F/model_restore_fail exists
 #   model-restore
 #   hermes backup          logged in $F/order, the image it runs from (HERMES_IMAGE) in
-#                          $F/backup_image; prints the archive's path (hermes-backup-<n>.zip, n
-#                          counting the backups); fails when $F/backup_fail exists; rm of one is
-#                          logged only
+#                          $F/backup_image; prints what the real one prints, its archive
+#                          hermes-backup-<n>.zip (n counting the backups), or $F/backup_out; fails
+#                          when $F/backup_fail exists; rm of one is logged only
 #   ps ... hermes          an id, unless $F/agent_down exists
 #   cat of the guard file  $F/guard (one state a line, the next one at each call, the last one
 #                          again when none is left; refused is followed by $F/guard_reasons),
@@ -308,7 +308,15 @@ stub_agent() {
           echo "Error: [Errno 28] No space left on device: '/opt/data/hermes-backup-x.zip'"
           return 1
         fi
-        echo "Backup complete: /opt/data/hermes-backup-$(wc -l <"$F/backup_image").zip"
+        if [ -e "$F/backup_out" ]; then
+          cat "$F/backup_out"
+          return 0
+        fi
+        # As hermes backup -k 3 prints it (v1.0.8, checked on the real image): the archive it made,
+        # then, past the third, a count of the older ones it pruned, never their names.
+        n="$(wc -l <"$F/backup_image")"
+        printf 'Scanning ~/. ...\nBacking up 6 files ...\n\nBackup complete: /opt/data/hermes-backup-%s.zip\n  Files:       6\n\n  Excluded directories:\n    backups/\n\nRestore with: hermes import hermes-backup-%s.zip\n' "$n" "$n"
+        [ "$n" -le 3 ] || echo "  Pruned 1 older hermes-backup-*.zip (keeping 3)."
         ;;
       *" --entrypoint rm hermes-run -f -- /opt/data/"*)
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -1634,7 +1642,25 @@ HERMES_BACKUP_PENDING=yes" ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3" "$STUB_TMP/docker.log"
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   # What the backup said (paths only) is in the install log.
-  grep -qF 'hermes: hermes backup: Backup complete: /opt/data/hermes-backup-1.zip' "$(p /var/log/vps-apps-install.log)"
+  grep -qE 'hermes: hermes backup: Scanning .* Backup complete: /opt/data/hermes-backup-1\.zip ' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "the backup's name is the archive hermes backup says it made, whatever else its output names" {
+  prepared
+  hermes_backup img1
+  [ "$HERMES_BACKUP_NAME" = hermes-backup-1.zip ]
+  # Past the third, the prune line follows; the name is still the archive made.
+  for i in 2 3 4; do hermes_backup img1; done
+  [ "$HERMES_BACKUP_NAME" = hermes-backup-4.zip ]
+  # Any other archive name in the output (a folder the backup skipped, a later line) is not it.
+  printf 'Scanning ~/. ...\n\nBackup complete: /opt/data/hermes-backup-2026-12-23-014716.zip\n\n  Excluded directories:\n    plugins/hermes-backup-9999.zip/\n\nRestore with: hermes import hermes-backup-2026-12-23-014716.zip\n  Pruned hermes-backup-0001.zip\n' >"$F/backup_out"
+  hermes_backup img1
+  [ "$HERMES_BACKUP_NAME" = hermes-backup-2026-12-23-014716.zip ]
+  # An incomplete backup (errors) names nothing to replace later, and the log says so.
+  printf 'Backup incomplete: /opt/data/hermes-backup-2026-12-23-020000.zip\n' >"$F/backup_out"
+  hermes_backup img1
+  [ -z "$HERMES_BACKUP_NAME" ]
+  grep -qF "hermes: hermes backup did not say it completed an archive" "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "tries of the same move that fail again replace their own backup, so the newest three stay ones worth keeping" {
