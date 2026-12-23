@@ -159,6 +159,127 @@ app_data_dir() {
   p /opt/vps-apps-data/hermes
 }
 
+# The values the server pins whatever hermesctl.py pin composes (hermesctl.py, MANAGED_FIXED, which
+# tests/py/test_hermes.py keeps equal to this): root writes no managed .env without each of them, as
+# here, and with every *_ALLOW_ALL_USERS false (hermes_managed_valid).
+declare -gA VA_HERMES_PINNED=(
+  [GATEWAY_ALLOW_ALL_USERS]="false"
+  [GATEWAY_RELAY_URL]=""
+  [HERMES_IGNORE_USER_CONFIG]=""
+  [HERMES_CONFIG_BACKEND]="file"
+  [HERMES_REDACT_SECRETS]="true"
+  [HERMES_DISABLE_LAZY_INSTALLS]="1"
+  [API_SERVER_HOST]="127.0.0.1"
+  [WEBHOOK_ENABLED]="false"
+  [MSGRAPH_WEBHOOK_ENABLED]="false"
+  [HERMES_DASHBOARD]=""
+  [HERMES_DASHBOARD_OAUTH_CLIENT_ID]=""
+  [HERMES_DASHBOARD_PORTAL_URL]=""
+  [HERMES_DASHBOARD_PUBLIC_URL]=""
+  [HERMES_DASHBOARD_WS_HOST]=""
+  [HERMES_DASHBOARD_FILES_ROOT]=""
+  [HERMES_DASHBOARD_OIDC_ISSUER]=""
+  [HERMES_DASHBOARD_OIDC_CLIENT_ID]=""
+  [HERMES_DASHBOARD_BASIC_AUTH_USERNAME]=""
+  [HERMES_DASHBOARD_BASIC_AUTH_PASSWORD]=""
+  [HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]=""
+  [HERMES_DASHBOARD_BASIC_AUTH_SECRET]=""
+  [HERMES_DASHBOARD_SESSION_TOKEN]=""
+  [HERMES_DASHBOARD_DRAIN_SECRET]=""
+)
+
+# hermes_managed_dir: the folder of the server's pinned settings (compose.yml mounts it read-only at
+# /opt/vps-apps-managed, HERMES_MANAGED_DIR): root's, 0755, its .env 0644.
+hermes_managed_dir() {
+  printf '%s/managed\n' "$(app_data_dir)"
+}
+
+# hermes_managed_valid: whether stdin is a managed .env the server writes: NAME=value lines (and
+# comments), a value of letters, digits and @:.+_,=/- only (nothing Hermes's dotenv parser would
+# expand or unquote), no name twice, every *_ALLOW_ALL_USERS false and every VA_HERMES_PINNED key
+# with its value. Says the first fault on stdout.
+hermes_managed_valid() {
+  local line name value
+  local -A seen=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in '' | '#'*) continue ;; esac
+    if [ "${#line}" -gt 8400 ] || [[ ! "$line" =~ ^([A-Z][A-Z0-9_]*)=([A-Za-z0-9@:.+_,=/-]*)$ ]]; then
+      echo "a line that is not NAME=value"
+      return 1
+    fi
+    name="${BASH_REMATCH[1]}" value="${BASH_REMATCH[2]}"
+    if [ -n "${seen[$name]+x}" ]; then
+      echo "$name twice"
+      return 1
+    fi
+    seen[$name]="$value"
+    if [[ "$name" == *ALLOW_ALL_USERS ]] && [ "$value" != false ]; then
+      echo "$name is not false"
+      return 1
+    fi
+  done
+  for name in "${!VA_HERMES_PINNED[@]}"; do
+    if [ -z "${seen[$name]+x}" ] || [ "${seen[$name]}" != "${VA_HERMES_PINNED[$name]}" ]; then
+      echo "$name is not ${VA_HERMES_PINNED[$name]:-empty}"
+      return 1
+    fi
+  done
+}
+
+# hermes_managed_write <what> [image]: the server's pinned settings written, as root, from what
+# hermesctl.py pin composes (in the agent's container, or with "image" in one of its own from the
+# image the .env names: rc update's): <what> says what it takes over from the agent's .env ("all",
+# "keep", or a platform of the page: its allow-list). Checked (hermes_managed_valid) and written
+# whole (write_atomic), 0644 in a 0755 folder; the agent's container mounts the folder read-only.
+# Its notes (names, never a value) go to the install log. Fails, writing nothing, with pin's exit
+# (70: Hermes's code is not what it knows) or 1.
+hermes_managed_write() {
+  local dir tmp said rc=0 fault
+  dir="$(hermes_managed_dir)"
+  if ! { mkdir -p "$dir" && chmod 0755 "$dir"; }; then
+    log "hermes: cannot make $dir"
+    return 1
+  fi
+  tmp="$(mktemp)" || return 1
+  if [ "${2:-}" = image ]; then
+    said="$(printf '%s\n' "$1" | hermes_ctl_image pin 2>&1 >"$tmp")" || rc=$?
+  else
+    said="$(printf '%s\n' "$1" | hermes_ctl pin 2>&1 >"$tmp")" || rc=$?
+  fi
+  while IFS= read -r fault; do
+    log "hermes: hermesctl.py pin: $fault"
+  done < <(printf '%s\n' "$said" | sed -n 's/^vps-apps: //p' | tr -cd '[:print:]\n' | tail -n 40)
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$tmp"
+    log "hermes: the server's pinned settings could not be composed (hermesctl.py pin exit $rc); they stay as they were"
+    return "$rc"
+  fi
+  if ! fault="$(hermes_managed_valid <"$tmp")"; then
+    rm -f -- "$tmp"
+    log "hermes: hermesctl.py pin printed settings the server does not write ($fault); the pinned settings stay as they were"
+    return 1
+  fi
+  if ! write_atomic "$dir/.env" 0644 <"$tmp"; then
+    rm -f -- "$tmp"
+    log "hermes: cannot write $dir/.env"
+    return 1
+  fi
+  rm -f -- "$tmp"
+  log "hermes: the server's pinned settings for Hermes Agent were written ($dir/.env, $1)"
+}
+
+# hermes_managed_refresh [image]: the pins written again with the names this code and Hermes know,
+# their values kept ("keep"); the first time (a server installed before the pins, or a new one),
+# taken over from the agent's .env whole ("all"), so nothing changes for a working setup.
+hermes_managed_refresh() {
+  if [ -f "$(hermes_managed_dir)/.env" ]; then
+    hermes_managed_write keep "$@"
+    return
+  fi
+  log "hermes: the server pins Hermes Agent's access settings from now on; the allow-lists are taken over from its .env"
+  hermes_managed_write all "$@"
+}
+
 hermes_run_dir() {
   p /run/vps-apps-hermes
 }
@@ -516,9 +637,11 @@ app_prepare() {
   printf '%s' "$out" | write_atomic "$data/.env" 0600
 }
 
-# app_up_setup: the agent and the page, the page without exposure. The agent starts with nothing to
-# talk to until the page sets a provider and a chat platform.
+# app_up_setup: the agent and the page, the page without exposure, the server's pinned settings
+# written first (hermes_managed_refresh: the agent's start guard refuses without them). The agent
+# starts with nothing to talk to until the page sets a provider and a chat platform.
 app_up_setup() {
+  hermes_managed_refresh || return 1
   app_compose up -d
 }
 
@@ -1035,7 +1158,16 @@ app_update_config() {
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
   if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_move_backup "$new" "$old"; then
     step=check
-    said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
+    # The pins with the names the new release reads (its registry), the values kept, before its
+    # check, which refuses a name they miss. Pins that cannot be composed are a check that could not
+    # run: 70 when Hermes's code is not what they know, else 75 (tried again).
+    hermes_managed_refresh image || check_rc=$?
+    if [ "$check_rc" -ne 0 ]; then
+      [ "$check_rc" -eq 70 ] || check_rc=75
+      said="vps-apps: the server's pinned settings could not be composed with the new release"
+    else
+      said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
+    fi
     HERMES_PREFLIGHT_RC="$check_rc"
     if [ "$check_rc" -eq 0 ] && hermes_ctl_image describe </dev/null 2>/dev/null | jq -e 'type == "object"' >/dev/null 2>&1; then
       ok=yes
@@ -1114,10 +1246,13 @@ app_fill_env() {
   } | write_atomic "$1" 0600
 }
 
-# app_update_host: rc update's first hook: the page's host side and the apply unit, as this code
-# writes them.
+# app_update_host: rc update's first hook, under its lock: the page's host side and the apply unit,
+# as this code writes them, then the server's pinned settings (hermes_managed_refresh, in a container
+# of the image the agent runs, with this code): before anything makes the agent again, so a server
+# installed before the pins gets them, its allow-lists taken over from the agent's .env.
 app_update_host() {
-  hermes_prepare_page
+  hermes_prepare_page || return 1
+  hermes_managed_refresh image
 }
 
 # app_update_check: rc update's last hook: the proxy back on the Webapp's network and the site's root
@@ -1240,8 +1375,10 @@ app_status() {
 }
 
 # hermes_setup: rc hermes setup. Hermes's own interactive setup in a container of its own as the user
-# hermes, then the lock-down settings again and the check (the setup may turn on what this app keeps
-# off, as WhatsApp's pairing default), then the agent restarted and the page's status read again.
+# hermes, then the lock-down settings again, the server's pins taken over from the agent's .env
+# (hermes_managed_write all: the way to set an allow-list over SSH) and the check (the setup may turn
+# on what this app keeps off, as WhatsApp's pairing default), then the agent restarted and the page's
+# status read again.
 # Settings the check refuses are not restarted into: the agent keeps running with the ones it had,
 # the check's lines say what to change, and the page shows the failure.
 hermes_setup() {
@@ -1250,6 +1387,14 @@ hermes_setup() {
   app_compose run --rm --no-deps --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run setup || rc=$?
   hermes_ctl harden </dev/null || return 1
+  # What the setup (or the customer, over SSH) wrote in the agent's .env becomes the server's pins:
+  # the allow-lists, and a sign-in moved into config.yaml.
+  if ! hermes_managed_write all; then
+    echo "rc hermes setup: the server could not pin the settings for Hermes Agent, so it was not restarted and keeps running with the ones it had; $(p /var/log/vps-apps-install.log) says why" >&2
+    hermes_write_status failed "Changed over SSH (rc hermes setup), but the server could not pin the settings, so the agent keeps running with the ones before." \
+      "$(hermes_ctl describe </dev/null 2>/dev/null)"
+    return 1
+  fi
   if ! hermes_ctl check </dev/null; then
     echo "rc hermes setup: Hermes Agent would not start with these settings, so it was not restarted and keeps running with the ones it had. The lines above say which setting to change and to what; run rc hermes setup again and change it there. Until then it would not start after a reboot either." >&2
     hermes_write_status failed "Changed over SSH (rc hermes setup), to settings Hermes Agent would not start with; it keeps running with the ones before." \
@@ -2550,7 +2695,7 @@ hermes_handle_request() {
 }
 
 hermes_handle_locked() {
-  local rc=0 section out msg settings since conn label inbox note="" said=""
+  local rc=0 section out msg settings since conn label inbox note="" said="" pinned=""
   flock -w "$VA_HERMES_LOCK_WAIT" 8 || return 1
   # Working before the request leaves the inbox: the page shows a request waiting while it is there,
   # and would otherwise show the last outcome as this one's for a moment.
@@ -2580,14 +2725,31 @@ hermes_handle_locked() {
     return
   fi
   out="$(hermes_run_dir)/work/out"
+  # The platform whose allow-list the change pins (hermes_managed_write): a chat platform's section,
+  # or the one a removal names.
+  pinned=""
+  case "$section" in
+    telegram | discord | slack) pinned="$section" ;;
+    remove) pinned="$(jq -r '.platform // empty' "$HERMES_REQUEST_FILE" 2>/dev/null)" ;;
+  esac
+  case "$pinned" in telegram | discord | slack) ;; *) pinned="" ;; esac
   hermes_ctl apply <"$HERMES_REQUEST_FILE" >"$out" 2>&1 || rc=$?
   rm -f -- "$HERMES_REQUEST_FILE"
   msg="$(hermes_message "$out")"
   rm -f -- "$out"
+  # The allow-list just saved becomes the server's pin before anything reads the settings again.
+  if [ "$rc" -eq 0 ] && [ -n "$pinned" ] && ! hermes_managed_write "$pinned"; then
+    pinned=failed
+  fi
   settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
   if [ "$rc" -ne 0 ]; then
     hermes_say "the $section settings were not applied (exit $rc)"
     hermes_write_status failed "${msg:-The settings could not all be saved, so they may be partly applied. Send the form again.}" "$settings"
+    return 1
+  fi
+  if [ "$pinned" = failed ]; then
+    hermes_say "the $section settings were saved, the server could not pin the allow-list, so the agent was not restarted"
+    hermes_write_status failed "${msg:-Saved.} The server could not pin the allow-list for the agent, so it was not restarted and runs with the ones before. Send the form again; if it happens again, /var/log/vps-apps-install.log says why." "$settings"
     return 1
   fi
   # The check as the next start runs it (precheck: the lock-down keys written back first), so a

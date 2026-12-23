@@ -81,6 +81,22 @@ class Fake:
         # webapp/sign-in-registration.json as "hermes webapp register" wrote it, None when absent.
         self.reg = None
         self.passwords = []
+        # The access names Hermes's own registry declares (Hermes.access_names), {name: field}.
+        self.derived = {}
+        # The server's managed .env as the check reads it (Hermes.managed_file): None stands for a
+        # file root wrote from this .env (pin, "all"), in step with it; managed_faults its faults.
+        self.pins = None
+        self.managed_faults = []
+
+    def access_names(self):
+        return dict(self.derived)
+
+    def managed_file(self, environ=None):
+        if self.pins is None:
+            pins = ctl.compose_pins(self.derived, {}, self.env_vals, "all")[0]
+        else:
+            pins = dict(self.pins)
+        return pins, list(self.managed_faults)
 
     def gateway_state(self):
         return json.loads(json.dumps(self.gateway)) if self.gateway is not None else None
@@ -832,9 +848,7 @@ class Webapp(EnvRestoring):
     OIDC provider, private (an SSH tunnel) with any sign-in, or off."""
 
     def test_public_with_nous_or_oidc_turns_the_webapp_on_behind_the_proxy_only(self):
-        for f in (webapp(PUBLIC, reg=NOUS_REG), webapp(PUBLIC, dashboard__oauth__self_hosted=dict(OIDC)),
-                  webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": OIDC["issuer"],
-                                      "HERMES_DASHBOARD_OIDC_CLIENT_ID": OIDC["client_id"]})):
+        for f in (webapp(PUBLIC, reg=NOUS_REG), webapp(PUBLIC, dashboard__oauth__self_hosted=dict(OIDC))):
             raw = f.raw()
             self.assertEqual(raw["webapp"], {"enabled": True, "host": "172.30.255.2", "port": 9120,
                                              "public_url": "https://h1.example.net/app"})
@@ -846,28 +860,36 @@ class Webapp(EnvRestoring):
         for f in (webapp(PUBLIC), webapp(PUBLIC, reg=dict(NOUS_REG, own_client=False)),
                   webapp(PUBLIC, reg=dict(NOUS_REG, client_id="dashboard-client")),
                   webapp(PUBLIC, reg=NOUS_REG, dashboard__basic_auth__username="admin"),
-                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "x" * 16}),
-                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_SESSION_TOKEN": "t" * 64}),
-                  webapp(PUBLIC, reg=NOUS_REG, env={"HERMES_DASHBOARD_DRAIN_SECRET": "d" * 64}),
-                  webapp(PUBLIC, dashboard__oauth__self_hosted={"issuer": OIDC["issuer"]})):
+                  webapp(PUBLIC, dashboard__oauth__self_hosted={"issuer": OIDC["issuer"]}),
+                  # The server pins the Webapp's sign-in keys empty (MANAGED_FIXED): an OIDC client set
+                  # in the .env is no sign-in, config.yaml (the page's) decides.
+                  webapp(PUBLIC, env={"HERMES_DASHBOARD_OIDC_ISSUER": OIDC["issuer"],
+                                      "HERMES_DASHBOARD_OIDC_CLIENT_ID": OIDC["client_id"]})):
             self.assertIs(f.raw()["webapp"]["enabled"], False)
             self.assertEqual(ctl.check(f, PUBLIC), [])
 
-    def test_the_guard_refuses_a_public_webapp_with_a_password_or_a_token(self):
-        for env in ({"HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "admin"}, {"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "$x"},
-                    {"HERMES_DASHBOARD_SESSION_TOKEN": "t" * 64}, {"HERMES_DASHBOARD_DRAIN_SECRET": "d" * 64}):
-            f = webapp(PUBLIC, reg=NOUS_REG)
-            # Turned on by hand, after harden: the check alone must refuse it.
-            f.env_vals.update(env)
-            reasons = ctl.check(f, PUBLIC)
-            self.assertTrue(reasons, env)
-            self.assertTrue(any("public" in r for r in reasons), reasons)
+    def test_a_password_or_a_token_in_the_env_has_no_effect_under_the_pins(self):
+        # Pinned empty for Hermes (MANAGED_FIXED), so the gateway takes no such sign-in: the public
+        # Webapp runs with Nous Portal alone, and nothing is refused.
+        for env in ({"HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "x" * 16}, {"HERMES_DASHBOARD_SESSION_TOKEN": "t" * 64},
+                    {"HERMES_DASHBOARD_DRAIN_SECRET": "d" * 64}):
+            f = webapp(PUBLIC, reg=NOUS_REG, env=env)
+            self.assertIs(f.raw()["webapp"]["enabled"], True, env)
+            self.assertEqual(ctl.check(f, PUBLIC), [], env)
+
+    def test_the_guard_refuses_a_public_webapp_with_a_password(self):
+        # Turned on by hand in config.yaml, after harden: the check alone must refuse it. (In the .env
+        # or the container's environment the server's pins make it no sign-in at all.)
         f = webapp(PUBLIC, reg=NOUS_REG)
         f.raw_cfg["dashboard"]["basic_auth"] = {"username": "admin", "password_hash": "$x"}
-        self.assertTrue(ctl.check(f, PUBLIC))
-        # The same from the container's environment.
+        reasons = ctl.check(f, PUBLIC)
+        self.assertTrue(any("public" in r for r in reasons), reasons)
         f = webapp(PUBLIC, reg=NOUS_REG)
-        self.assertTrue(ctl.check(f, dict(PUBLIC, HERMES_DASHBOARD_BASIC_AUTH_USERNAME="admin")))
+        f.raw_cfg["webapp"]["enabled"] = True
+        self.assertEqual(ctl.check(f, dict(PUBLIC, HERMES_DASHBOARD_BASIC_AUTH_USERNAME="admin")), [])
+        # Without the pins (a file missing), the check refuses for them first.
+        f.managed_faults = ["the server's pinned settings are missing; run rc update"]
+        self.assertIn("the server's pinned settings are missing; run rc update", ctl.check(f, PUBLIC))
 
     def test_the_guard_refuses_a_public_webapp_without_a_sign_in(self):
         f = webapp(PUBLIC)
@@ -1109,6 +1131,7 @@ class Describe(EnvRestoring):
 
     def test_describe_drops_what_is_not_an_id_and_a_provider_it_does_not_know(self):
         f = hardened(TELEGRAM_ALLOWED_USERS="12345,<b>x</b>,*")
+        f.pins = dict(ctl.compose_pins({}, {}, {}, "all")[0], TELEGRAM_ALLOWED_USERS="12345,<b>x</b>,*")
         f.raw_cfg["model"] = {"provider": "nous", "default": "x" * 500}
         d = ctl.describe(f)
         self.assertEqual(d["platforms"]["telegram"]["allowed_users"], ["12345"])
@@ -1495,7 +1518,7 @@ class Main(EnvRestoring):
             return imp
 
         names = ctl.resolve_module("gateway.config", importer())
-        self.assertEqual(set(names), {"gateway.config.load_gateway_config"})
+        self.assertEqual(set(names), {"gateway.config.load_gateway_config", "gateway.config.Platform"})
         with self.assertRaises(ctl.Unchecked):
             ctl.resolve_module("gateway.config", importer(missing_module="gateway.config"))
         with self.assertRaises(ctl.Unchecked):
@@ -3136,6 +3159,321 @@ class ProfileLinkAdvice(EnvRestoring):
             self.assertIn("put a real folder there", reason)
             # With "in the profile <name>: " before it, it still fits a line the page shows whole.
             self.assertLessEqual(len("in the profile " + "x" * 32 + ": " + reason), 300, reason)
+
+
+class ManagedPins(EnvRestoring):
+    """Option M (review round 14): a managed .env that root writes and the agent's container mounts
+    read-only (HERMES_MANAGED_DIR). Hermes applies it last, over the agent's .env, its .op.env,
+    config.yaml's top-level scalars and every secrets: source (checked on the real v1.0.8 image), so
+    the access-critical keys hold whatever a source adds. compose_pins makes its content: fixed
+    values for the keys this app owns, the customer's allow-lists (taken over from the .env only when
+    root asks: the page's section, or rc hermes setup and the upgrade, "all") and empty values for
+    every other access name Hermes reads."""
+
+    def test_the_fixed_keys_hold_their_values_whatever_the_env_says(self):
+        pins, _ = ctl.compose_pins({}, {}, {"GATEWAY_ALLOW_ALL_USERS": "true", "API_SERVER_HOST": "0.0.0.0",
+                                            "HERMES_REDACT_SECRETS": "false", "HERMES_CONFIG_BACKEND": "remote",
+                                            "GATEWAY_RELAY_URL": "https://relay.example"}, "all")
+        for name, value in ctl.MANAGED_FIXED.items():
+            self.assertEqual(pins[name], value, name)
+        self.assertEqual(pins["GATEWAY_ALLOW_ALL_USERS"], "false")
+        self.assertEqual(pins["API_SERVER_HOST"], "127.0.0.1")
+        self.assertEqual(pins["HERMES_REDACT_SECRETS"], "true")
+        self.assertEqual(pins["HERMES_CONFIG_BACKEND"], "file")
+        self.assertEqual(pins["GATEWAY_RELAY_URL"], "")
+        self.assertEqual(pins["HERMES_DISABLE_LAZY_INSTALLS"], "1")
+
+    def test_every_access_name_of_the_registry_and_of_the_floor_is_pinned(self):
+        derived = {"NEWCHAT_ALLOWED_USERS": "allowed_users_env", "NEWCHAT_ALLOW_ALL_USERS": "allow_all_env",
+                   "NEWCHAT_ALLOW_BOTS": "allow_bots_env", "NEWCHAT_DM_POLICY": "own_policy_env",
+                   "NEWCHAT_OPEN": "allow_all_env", "NEWCHAT_PEOPLE": "allowed_users_env"}
+        pins, _ = ctl.compose_pins(derived, {}, {}, "keep")
+        for name in ctl.MANAGED_FLOOR:
+            self.assertIn(name, pins)
+        self.assertEqual(pins["NEWCHAT_ALLOW_ALL_USERS"], "false")
+        # A name the patterns do not know is placed by the registry's field.
+        self.assertEqual(pins["NEWCHAT_OPEN"], "false")
+        self.assertEqual(pins["NEWCHAT_PEOPLE"], "")
+        self.assertEqual(pins["NEWCHAT_ALLOWED_USERS"], "")
+        self.assertEqual(pins["NEWCHAT_ALLOW_BOTS"], "")
+        self.assertEqual(pins["NEWCHAT_DM_POLICY"], "")
+        # Every per-platform allow-all of the floor is pinned false.
+        for name in ("TELEGRAM_ALLOW_ALL_USERS", "SIGNAL_ALLOW_ALL_USERS", "WHATSAPP_CLOUD_ALLOW_ALL_USERS",
+                     "IRC_ALLOW_ALL_USERS", "QQ_ALLOW_ALL_USERS"):
+            self.assertEqual(pins[name], "false", name)
+        # The allow-lists of every platform of v1.0.8, its narrowing lists left alone.
+        for name in ("TELEGRAM_ALLOWED_USERS", "TELEGRAM_GROUP_ALLOWED_USERS", "TELEGRAM_GROUP_ALLOWED_CHATS",
+                     "GATEWAY_ALLOWED_USERS", "DISCORD_ALLOWED_ROLES", "WHATSAPP_ALLOW_FROM", "SIGNAL_GROUP_ALLOWED_USERS",
+                     "WHATSAPP_DM_POLICY", "YUANBAO_GROUP_POLICY", "SLACK_ALLOW_BOTS"):
+            self.assertEqual(pins[name], "", name)
+        self.assertNotIn("DISCORD_ALLOWED_CHANNELS", pins)
+
+    def test_all_takes_the_envs_safe_values_over_and_never_a_wildcard(self):
+        env = {"TELEGRAM_ALLOWED_USERS": " 12345, 67890 ", "SIGNAL_ALLOWED_USERS": "+40712345678",
+               "MATRIX_ALLOWED_USERS": "@me:matrix.example.org", "EMAIL_ALLOWED_USERS": "me@example.com",
+               "DISCORD_ALLOWED_USERS": "123,*", "SLACK_ALLOWED_USERS": "U01 $(x)", "WHATSAPP_DM_POLICY": "allowlist",
+               "WHATSAPP_GROUP_POLICY": "open", "DISCORD_ALLOW_BOTS": "none", "SLACK_ALLOW_BOTS": "all",
+               "TELEGRAM_BOT_TOKEN": TG_TOKEN}
+        pins, notes = ctl.compose_pins({}, {}, env, "all")
+        self.assertEqual(pins["TELEGRAM_ALLOWED_USERS"], "12345,67890")
+        self.assertEqual(pins["SIGNAL_ALLOWED_USERS"], "+40712345678")
+        self.assertEqual(pins["MATRIX_ALLOWED_USERS"], "@me:matrix.example.org")
+        self.assertEqual(pins["EMAIL_ALLOWED_USERS"], "me@example.com")
+        self.assertEqual(pins["WHATSAPP_DM_POLICY"], "allowlist")
+        self.assertEqual(pins["DISCORD_ALLOW_BOTS"], "none")
+        for name in ("DISCORD_ALLOWED_USERS", "SLACK_ALLOWED_USERS", "WHATSAPP_GROUP_POLICY", "SLACK_ALLOW_BOTS"):
+            self.assertEqual(pins[name], "", name)
+            self.assertTrue(any(n.startswith(name + " in .env is not taken over") for n in notes), (name, notes))
+        # A token is no access key: never in the file.
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", pins)
+        self.assertNotIn(TG_TOKEN, ctl.render_pins(pins))
+
+    def test_keep_keeps_the_files_values_and_a_section_takes_over_only_its_own_list(self):
+        current = {"TELEGRAM_ALLOWED_USERS": "111", "DISCORD_ALLOWED_USERS": "222333444555666777",
+                   "GATEWAY_ALLOW_ALL_USERS": "true", "SIGNAL_ALLOWED_USERS": "*"}
+        env = {"TELEGRAM_ALLOWED_USERS": "999", "DISCORD_ALLOWED_USERS": "888"}
+        kept, _ = ctl.compose_pins({}, current, env, "keep")
+        self.assertEqual(kept["TELEGRAM_ALLOWED_USERS"], "111")
+        self.assertEqual(kept["DISCORD_ALLOWED_USERS"], "222333444555666777")
+        # A value the file must not hold is not kept.
+        self.assertEqual(kept["GATEWAY_ALLOW_ALL_USERS"], "false")
+        self.assertEqual(kept["SIGNAL_ALLOWED_USERS"], "")
+        one, _ = ctl.compose_pins({}, current, env, frozenset({"TELEGRAM_ALLOWED_USERS"}))
+        self.assertEqual(one["TELEGRAM_ALLOWED_USERS"], "999")
+        self.assertEqual(one["DISCORD_ALLOWED_USERS"], "222333444555666777")
+        # A platform turned off on the page: its list is gone from the .env, so it is pinned empty.
+        gone, _ = ctl.compose_pins({}, current, {}, frozenset({"TELEGRAM_ALLOWED_USERS"}))
+        self.assertEqual(gone["TELEGRAM_ALLOWED_USERS"], "")
+
+    def test_the_file_round_trips_and_a_line_root_would_not_write_is_refused(self):
+        pins, _ = ctl.compose_pins({}, {}, {"TELEGRAM_ALLOWED_USERS": "12345"}, "all")
+        text = ctl.render_pins(pins)
+        self.assertTrue(text.startswith("#"))
+        self.assertNotIn("$", text)
+        self.assertEqual(ctl.parse_pins(text), pins)
+        for bad in ("X=$HOME\n", "X=a b\n", "X='a'\n", "lower=1\n", "X\n", "X=\"\"\n", "export X=1\n", "X=a#b\n"):
+            with self.assertRaises(ValueError, msg=bad):
+                ctl.parse_pins(bad)
+
+    def managed_dir(self, d, mode=0o644, dmode=0o755, text=None):
+        os.chmod(d, dmode)
+        path = os.path.join(d, ".env")
+        if text is not None:
+            pathlib.Path(path).write_text(text)
+            os.chmod(path, mode)
+        return path
+
+    def test_the_file_is_read_only_from_the_servers_folder_root_alone_writes(self):
+        text = ctl.render_pins(ctl.compose_pins({}, {}, {}, "all")[0])
+        me = os.getuid()
+        with tempfile.TemporaryDirectory() as d:
+            self.managed_dir(d, text=text)
+            ro = lambda path: True
+            pins, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertEqual(faults, [])
+            self.assertEqual(pins["GATEWAY_ALLOW_ALL_USERS"], "false")
+            for environ in ({}, {"HERMES_MANAGED_DIR": d + "/x"}):
+                pins, faults = ctl.read_managed(environ, base=d, owner=me, read_only=ro)
+                self.assertIsNone(pins)
+                self.assertIn("HERMES_MANAGED_DIR", faults[0])
+            _, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me + 1, read_only=ro)
+            self.assertTrue(faults and "root" in faults[0], faults)
+            _, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=lambda path: False)
+            self.assertTrue(faults and "read-only" in faults[0], faults)
+            self.managed_dir(d, mode=0o664, text=text)
+            _, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertTrue(faults and "root" in faults[0], faults)
+            self.managed_dir(d, mode=0o644, dmode=0o775, text=text)
+            _, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertTrue(faults, faults)
+            os.chmod(d, 0o755)
+            os.unlink(os.path.join(d, ".env"))
+            os.symlink("/etc/hostname", os.path.join(d, ".env"))
+            _, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertTrue(faults, faults)
+            os.unlink(os.path.join(d, ".env"))
+            pins, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertIsNone(pins)
+            self.assertIn("missing", faults[0])
+            self.managed_dir(d, text="X=$HOME\n")
+            pins, faults = ctl.read_managed({"HERMES_MANAGED_DIR": d}, base=d, owner=me, read_only=ro)
+            self.assertIsNone(pins)
+            self.assertIn("cannot be read", faults[0])
+
+    def test_the_check_refuses_without_the_servers_pins(self):
+        f = hardened()
+        f.managed_faults = ["the server's pinned settings are missing; run rc update"]
+        self.assertIn("the server's pinned settings are missing; run rc update", ctl.check(f, {}))
+
+    def test_a_name_the_registry_declares_and_the_file_misses_is_refused(self):
+        f = hardened()
+        f.pins = ctl.compose_pins({}, {}, {}, "all")[0]
+        f.derived = {"NEWCHAT_ALLOWED_USERS": "allowed_users_env"}
+        reasons = ctl.check(f, {})
+        self.assertTrue(any("NEWCHAT_ALLOWED_USERS" in r and "rc update" in r for r in reasons), reasons)
+
+    def test_a_tampered_fixed_value_is_refused(self):
+        f = hardened()
+        f.pins = dict(ctl.compose_pins({}, {}, {}, "all")[0], GATEWAY_ALLOW_ALL_USERS="true")
+        reasons = ctl.check(f, {})
+        self.assertTrue(any("GATEWAY_ALLOW_ALL_USERS" in r and "rc update" in r for r in reasons), reasons)
+
+    def test_an_allow_list_changed_in_the_env_over_ssh_is_refused_with_the_way_to_set_it(self):
+        f = hardened(TELEGRAM_ALLOWED_USERS="12345")
+        f.pins = ctl.compose_pins({}, {}, {"TELEGRAM_ALLOWED_USERS": "12345"}, "all")[0]
+        self.assertEqual(ctl.check(f, {}), [])
+        f.env_vals["TELEGRAM_ALLOWED_USERS"] = "12345,67890"
+        reasons = ctl.check(f, {})
+        self.assertEqual(reasons, [ctl.PIN_DIFFERS.format(name="TELEGRAM_ALLOWED_USERS")])
+        self.assertIn("server page", reasons[0])
+        self.assertIn("rc hermes setup", reasons[0])
+        # The same list in another spelling is the same list.
+        f.env_vals["TELEGRAM_ALLOWED_USERS"] = " 12345 "
+        self.assertEqual(ctl.check(f, {}), [])
+        # A wildcard keeps the reason it had before the pins.
+        f.env_vals["TELEGRAM_ALLOWED_USERS"] = "*"
+        self.assertIn("an allow-list lets everyone in (TELEGRAM_ALLOWED_USERS has *)", ctl.check(f, {}))
+
+    def test_a_fixed_key_in_the_env_keeps_the_reason_it_had_and_a_safe_one_passes(self):
+        f = hardened(GATEWAY_ALLOW_ALL_USERS="true", API_SERVER_HOST="0.0.0.0")
+        f.pins = ctl.compose_pins({}, {}, {}, "all")[0]
+        reasons = ctl.check(f, {})
+        self.assertIn("everyone is allowed (GATEWAY_ALLOW_ALL_USERS)", reasons)
+        self.assertTrue(any(r.startswith("the API server would listen beyond loopback (API_SERVER_HOST") for r in reasons))
+        g = hardened(GATEWAY_ALLOW_ALL_USERS="false", API_SERVER_HOST="localhost", HERMES_REDACT_SECRETS="True",
+                     HERMES_DASHBOARD_SESSION_TOKEN="t" * 40)
+        g.pins = ctl.compose_pins({}, {}, {}, "all")[0]
+        self.assertEqual(ctl.check(g, {}), [])
+
+    def test_a_sign_in_set_in_the_env_counts_no_more_the_pins_take_it_away(self):
+        f = hardened(HERMES_DASHBOARD_BASIC_AUTH_USERNAME="admin", HERMES_DASHBOARD_SESSION_TOKEN="t" * 40)
+        self.assertEqual(ctl.signins(f, ctl.merged_env(f, {})), set())
+        f.raw_cfg.setdefault("dashboard", {})["basic_auth"] = {"username": "admin", "password_hash": "$scrypt$x"}
+        self.assertEqual(ctl.signins(f, ctl.merged_env(f, {})), {"password"})
+
+    def test_describe_shows_the_pinned_allow_lists(self):
+        f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345,67890")
+        f.pins = ctl.compose_pins({}, {}, {"TELEGRAM_ALLOWED_USERS": "12345"}, "all")[0]
+        self.assertEqual(ctl.describe(f)["platforms"]["telegram"]["allowed_users"], ["12345"])
+
+    def test_pin_all_moves_a_sign_in_from_the_env_into_config_yaml_first(self):
+        f = hardened(HERMES_DASHBOARD_OAUTH_CLIENT_ID="abc123", HERMES_DASHBOARD_BASIC_AUTH_USERNAME="admin",
+                     HERMES_DASHBOARD_SESSION_TOKEN="t" * 40, TELEGRAM_ALLOWED_USERS="12345")
+        before = ctl.signins(f, f.env())
+        text, notes = ctl.pin(f, "all", {})
+        self.assertEqual(f.raw_cfg["dashboard"]["oauth"]["client_id"], "abc123")
+        self.assertEqual(f.raw_cfg["dashboard"]["basic_auth"]["username"], "admin")
+        self.assertNotIn("HERMES_DASHBOARD_OAUTH_CLIENT_ID", f.env_vals)
+        self.assertNotIn("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", f.env_vals)
+        f.pins = ctl.parse_pins(text)
+        self.assertEqual(f.pins["TELEGRAM_ALLOWED_USERS"], "12345")
+        # The same ways in as before, but the session token: no config.yaml key holds one.
+        self.assertEqual(ctl.signins(f, ctl.merged_env(f, {})), before - {"token"})
+        self.assertTrue(any("HERMES_DASHBOARD_SESSION_TOKEN" in n for n in notes), notes)
+
+    def test_pin_without_hermes_settings_pins_the_floor_and_keeps_the_files_lists(self):
+        with unittest.mock.patch.object(ctl, "read_managed", lambda environ, **kw: ({"TELEGRAM_ALLOWED_USERS": "111"}, [])):
+            text, _ = ctl.pin(None, "all", {})
+        pins = ctl.parse_pins(text)
+        self.assertEqual(pins["TELEGRAM_ALLOWED_USERS"], "111")
+        self.assertEqual(pins["HERMES_CONFIG_BACKEND"], "file")
+
+    def test_the_registry_derivation_is_hermess_own_and_listed_in_upstream(self):
+        for module, name in (("hermes_cli.plugins", "discover_plugins"), ("hermes_cli.plugins", "get_bundled_plugins_dir"),
+                             ("gateway.platform_registry", "platform_registry"), ("gateway.platform_env", "authz_field"),
+                             ("gateway.config", "Platform"), ("gateway.authz_mixin", "_GROUP_USER_ENV")):
+            self.assertIn(name, ctl.UPSTREAM[module], (module, name))
+
+    def test_access_names_asks_every_platform_of_the_registry_and_the_bundled_plugins(self):
+        import enum
+
+        class Platform(enum.Enum):
+            TELEGRAM = "telegram"
+            LOCAL = "local"
+
+        class Entry:
+            def __init__(self, name, **fields):
+                self.name = name
+                self.__dict__.update(fields)
+
+        class Registry:
+            def all_entries(self):
+                return [Entry("irc", allowed_users_env="IRC_ALLOWED_USERS", allow_all_env="IRC_ALLOW_ALL_USERS")]
+
+            def registered_names(self):
+                return {"irc", "teams"}
+
+        bundled = {"telegram": {"allowed_users_env": "TELEGRAM_ALLOWED_USERS", "allow_all_env": "TELEGRAM_ALLOW_ALL_USERS",
+                                "group_allowed_chats_env": "TELEGRAM_GROUP_ALLOWED_CHATS"},
+                   "whatsapp": {"own_policy_env": ("WHATSAPP_DM_POLICY", "WHATSAPP_GROUP_POLICY")},
+                   "teams": {"allowed_users_env": "TEAMS_ALLOWED_USERS"}}
+        asked = []
+
+        def authz_field(name, field, entry=None):
+            asked.append(name)
+            return getattr(entry, field, None) or bundled.get(name, {}).get(field)
+
+        discovered = []
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "platforms", "whatsapp"))
+            os.makedirs(os.path.join(d, "platforms", "__pycache__"))
+            b = object.__new__(ctl.Hermes)
+            b.names = {"hermes_cli.plugins.discover_plugins": lambda: discovered.append(1),
+                       "hermes_cli.plugins.get_bundled_plugins_dir": lambda: pathlib.Path(d),
+                       "gateway.platform_registry.platform_registry": Registry(),
+                       "gateway.platform_env.authz_field": authz_field,
+                       "gateway.config.Platform": Platform,
+                       "gateway.authz_mixin._GROUP_USER_ENV": {Platform.TELEGRAM: "TELEGRAM_GROUP_ALLOWED_USERS"}}
+            names = b.access_names()
+        self.assertEqual(discovered, [1])
+        self.assertEqual(names, {"IRC_ALLOWED_USERS": "allowed_users_env", "IRC_ALLOW_ALL_USERS": "allow_all_env",
+                                 "TELEGRAM_ALLOWED_USERS": "allowed_users_env", "TELEGRAM_ALLOW_ALL_USERS": "allow_all_env",
+                                 "TELEGRAM_GROUP_ALLOWED_CHATS": "group_allowed_chats_env",
+                                 "WHATSAPP_DM_POLICY": "own_policy_env", "WHATSAPP_GROUP_POLICY": "own_policy_env",
+                                 "TEAMS_ALLOWED_USERS": "allowed_users_env",
+                                 "TELEGRAM_GROUP_ALLOWED_USERS": "group_user_env"})
+        self.assertNotIn("__pycache__", asked)
+
+    def test_the_pin_command_reads_what_to_take_over_from_stdin(self):
+        f = hardened(TELEGRAM_ALLOWED_USERS="12345", DISCORD_ALLOWED_USERS="222333444555666777")
+        saved = ctl.backend
+        ctl.backend = lambda: f
+        try:
+            for mode, tg, dc in (("telegram\n", "12345", ""), ("all", "12345", "222333444555666777"), ("", "", "")):
+                out, err = io.StringIO(), io.StringIO()
+                with unittest.mock.patch.object(sys, "stdin", io.StringIO(mode)), \
+                        unittest.mock.patch.object(ctl, "read_managed", lambda environ, **kw: (None, ["missing"])), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = ctl.main(["pin"])
+                self.assertEqual(rc, 0, err.getvalue())
+                pins = ctl.parse_pins(out.getvalue())
+                self.assertEqual((pins["TELEGRAM_ALLOWED_USERS"], pins["DISCORD_ALLOWED_USERS"]), (tg, dc), mode)
+            with unittest.mock.patch.object(sys, "stdin", io.StringIO("evil")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ctl.main(["pin"]), 2)
+        finally:
+            ctl.backend = saved
+
+    def test_the_fingerprint_reads_the_managed_file(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as managed:
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home), unittest.mock.patch.object(ctl, "MANAGED_DIR", managed):
+                one = ctl.fingerprint()
+                pathlib.Path(managed, ".env").write_text("TELEGRAM_ALLOWED_USERS=1\n")
+                two = ctl.fingerprint()
+        self.assertNotEqual(one, two)
+
+    def test_root_checks_the_same_fixed_values_hermesctl_writes(self):
+        text = pathlib.Path(APP, "app.sh").read_text()
+        import re
+        block = re.search(r"declare -gA VA_HERMES_PINNED=\(\n(.*?)\n\)", text, re.S).group(1)
+        found = dict(re.findall(r"\[([A-Z0-9_]+)\]=\"([^\"]*)\"", block))
+        self.assertEqual(found, ctl.MANAGED_FIXED)
+
+    def test_the_compose_file_mounts_the_pins_read_only_with_hermes_managed_dir(self):
+        text = pathlib.Path(APP, "compose.yml").read_text()
+        self.assertIn(f"HERMES_MANAGED_DIR: {ctl.MANAGED_DIR}", text)
+        self.assertRegex(text, r"source: /opt/vps-apps-data/hermes/managed\n\s+target: " + ctl.MANAGED_DIR
+                         + r"\n\s+read_only: true\n\s+bind:\n\s+create_host_path: false")
 
 
 if __name__ == "__main__":

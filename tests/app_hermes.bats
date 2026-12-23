@@ -143,6 +143,9 @@ fake_host() {
 #                          passes the fingerprint (stub_fingerprint)
 #   hermesctl.py           logged in $F/order: the guard's state and stub_fingerprint; fails when
 #   fingerprint            $F/fingerprint_broken exists
+#   hermesctl.py pin       logged in $F/order, what it takes over (its stdin) in $F/pin_modes and the
+#                          image it runs from (HERMES_IMAGE) in $F/pin_image; prints a note on stderr
+#                          and $F/pin_out, else stub_pins; exits with $F/pin_fail's number when it exists
 #   hermesctl.py           logged in $F/order; the Webapp answers once it was asked more times than
 #   webapp-ready           $F/webapp_ready_after says (0: at once)
 #   ps -aq ... hermes      (a container of the agent, stopped ones too) 0123abcd, unless $F/agent_gone
@@ -184,6 +187,17 @@ fake_host() {
 stub_fingerprint() {
   { cat "$F/describe.json" "$F/settings" 2>/dev/null; ls "$F" | grep -x 'check_fail\|check_unchecked\|check_broken\|check_later'; } |
     sha256sum | cut -d ' ' -f 1
+}
+
+# stub_pins: what hermesctl.py pin prints by default in the stub: every value root insists on
+# (VA_HERMES_PINNED), a per-platform allow-all and an allow-list.
+stub_pins() {
+  local k
+  echo "# Hermes Agent's pinned settings, written by the server (vps-apps) as root."
+  for k in "${!VA_HERMES_PINNED[@]}"; do
+    printf '%s=%s\n' "$k" "${VA_HERMES_PINNED[$k]}"
+  done | sort
+  printf 'TELEGRAM_ALLOW_ALL_USERS=false\nTELEGRAM_ALLOWED_USERS=12345\n'
 }
 
 stub_agent() {
@@ -257,6 +271,23 @@ stub_agent() {
           echo "vps-apps: refusing to start Hermes Agent: a lock-down setting was changed: security.redact_secrets is not true (each start sets it back)" >&2
           return 78
         fi
+        ;;
+      *"/hermesctl.py pin")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        echo pin >>"$F/order"
+        head -c 64 | tr -d '\n' >>"$F/pin_modes"
+        echo >>"$F/pin_modes"
+        printf '%s\n' "${HERMES_IMAGE:-}" >>"$F/pin_image"
+        if [ -e "$F/pin_fail" ]; then
+          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what the pins know (x)" >&2
+          return "$(cat "$F/pin_fail")"
+        fi
+        echo "vps-apps: SLACK_ALLOWED_USERS in .env is not taken over: it lets everyone in (*); it is pinned empty" >&2
+        if [ -e "$F/pin_out" ]; then
+          cat "$F/pin_out"
+          return 0
+        fi
+        stub_pins
         ;;
       *"/hermesctl.py webapp-ready")
         echo webapp-ready >>"$F/order"
@@ -919,12 +950,85 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   [ "${lines[1]}" = "$APP_DIR/compose.expose.yml" ]
 }
 
-@test "app_up_setup starts the agent and the page without exposure" {
+@test "app_up_setup starts the agent and the page without exposure, its pinned settings written first" {
   prepared
   : >"$STUB_TMP/docker.log"
   app_up_setup
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env up -d" "$STUB_TMP/docker.log"
   [ ! -e "$DATA/exposed" ]
+  # The pins exist before the agent's first start: its start guard refuses without them.
+  [ "$(grep -n 'hermesctl.py pin$' "$STUB_TMP/docker.log" | cut -d: -f1)" -lt "$(grep -n ' up -d$' "$STUB_TMP/docker.log" | cut -d: -f1)" ]
+  [ "$(cat "$F/pin_modes")" = all ]
+  diff "$DATA/managed/.env" <(stub_pins)
+  # Pins that cannot be written: nothing starts.
+  rm -rf "$DATA/managed"
+  echo 1 >"$F/pin_fail"
+  : >"$STUB_TMP/docker.log"
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  refute_grep -q ' up -d' "$STUB_TMP/docker.log"
+}
+
+@test "the server's pinned settings: root writes what hermesctl.py pin prints, 0644 in a 0755 folder, never a value it does not write" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  hermes_managed_write all
+  [ "$(stat -c %a "$DATA/managed")" = 755 ]
+  [ "$(stat -c %a "$DATA/managed/.env")" = 644 ]
+  diff "$DATA/managed/.env" <(stub_pins)
+  [ "$(cat "$F/pin_modes")" = all ]
+  # In a container of the agent's image when it does not run, as the user hermes, what to take over
+  # on stdin; the agent's own container when it runs.
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env exec -T --user 10000:10000 -e HOME=/opt/data hermes /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py pin" "$STUB_TMP/docker.log"
+  # Its notes (names, never a value) go to the install log.
+  grep -qF "hermes: hermesctl.py pin: SLACK_ALLOWED_USERS in .env is not taken over" "$(p /var/log/vps-apps-install.log)"
+  grep -qF "hermes: the server's pinned settings for Hermes Agent were written ($DATA/managed/.env, all)" "$(p /var/log/vps-apps-install.log)"
+  cp "$DATA/managed/.env" "$F/good"
+  for bad in 'GATEWAY_ALLOW_ALL_USERS=true' 'SIGNAL_ALLOW_ALL_USERS=1' 'TELEGRAM_ALLOWED_USERS=$(id)' 'TELEGRAM_ALLOWED_USERS=a b' \
+    "TELEGRAM_ALLOWED_USERS='1'" 'TELEGRAM_ALLOWED_USERS=*' 'HERMES_CONFIG_BACKEND=remote' 'API_SERVER_HOST=0.0.0.0' \
+    'HERMES_REDACT_SECRETS=false' 'GATEWAY_RELAY_URL=https://relay.example' 'lower=1' 'export X=1'; do
+    { stub_pins | grep -v "^${bad%%=*}="; printf '%s\n' "$bad"; } >"$F/pin_out"
+    run hermes_managed_write all
+    [ "$status" -ne 0 ]
+    cmp "$DATA/managed/.env" "$F/good"
+  done
+  # A fixed key missing, or a key twice.
+  stub_pins | grep -v '^HERMES_REDACT_SECRETS=' >"$F/pin_out"
+  run hermes_managed_write all
+  [ "$status" -ne 0 ]
+  { stub_pins; echo TELEGRAM_ALLOWED_USERS=1; } >"$F/pin_out"
+  run hermes_managed_write all
+  [ "$status" -ne 0 ]
+  cmp "$DATA/managed/.env" "$F/good"
+  grep -qF "hermes: hermesctl.py pin printed settings the server does not write (HERMES_REDACT_SECRETS is not true); the pinned settings stay as they were" "$(p /var/log/vps-apps-install.log)"
+  # A pin that fails writes nothing either, and says its exit.
+  rm -f "$F/pin_out"
+  echo 70 >"$F/pin_fail"
+  run hermes_managed_write telegram
+  [ "$status" -eq 70 ]
+  cmp "$DATA/managed/.env" "$F/good"
+  grep -qF "hermes: the server's pinned settings could not be composed (hermesctl.py pin exit 70)" "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "the pins are first taken over from the agent's .env whole, then kept as they are; rc update composes them in a container of the image" {
+  prepared
+  : >"$STUB_TMP/docker.log"
+  hermes_managed_refresh image
+  [ "$(cat "$F/pin_modes")" = all ]
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py pin" "$STUB_TMP/docker.log"
+  grep -qF "hermes: the server pins Hermes Agent's access settings from now on; the allow-lists are taken over from its .env" "$(p /var/log/vps-apps-install.log)"
+  hermes_managed_refresh image
+  [ "$(tail -n 1 "$F/pin_modes")" = keep ]
+  # rc update's first hook, under its lock: before anything else changes, so the agent is never made
+  # again without them (an upgrade from a version before the pins).
+  rm -rf "$DATA/managed"
+  : >"$F/pin_modes"
+  app_update_host
+  [ "$(cat "$F/pin_modes")" = all ]
+  [ -f "$DATA/managed/.env" ]
+  echo 1 >"$F/pin_fail"
+  run app_update_host
+  [ "$status" -ne 0 ]
 }
 
 # --- The containers ------------------------------------------------------------------------------
@@ -960,7 +1064,7 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   cfg="$(COMPOSE_PROFILES=run merged_config compose.yml)"
   [ "$(jq -r '.services["hermes-run"].networks | keys | join(",")' <<<"$cfg")" = agent ]
   [ "$(jq -r '.services["hermes-run"].image' <<<"$cfg")" = "$(jq -r '.services.hermes.image' <<<"$cfg")" ]
-  [ "$(jq -r '.services["hermes-run"].volumes | length' <<<"$cfg")" = 3 ]
+  [ "$(jq -r '.services["hermes-run"].volumes | length' <<<"$cfg")" = 4 ]
   [ "$(jq -r '.services["hermes-run"].cap_drop | join(",")' <<<"$cfg")" = ALL ]
   [ "$(jq -r '.services["hermes-run"].ports // [] | length' <<<"$cfg")" = 0 ]
   refute_grep -q 'docker.sock' "$APP_DIR/compose.yml" "$APP_DIR/compose.expose.yml"
@@ -989,14 +1093,18 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   need_real_docker
   prepared
   cfg="$(merged_config compose.yml)"
-  [ "$(jq -r '.services.hermes.volumes | length' <<<"$cfg")" = 3 ]
+  [ "$(jq -r '.services.hermes.volumes | length' <<<"$cfg")" = 4 ]
   [ "$(jq -r '.services.hermes.volumes[0] | "\(.type) \(.source) \(.target)"' <<<"$cfg")" = "volume data /opt/data" ]
   [ "$(jq -r '.volumes | keys | join(",")' <<<"$cfg")" = data ]
-  for i in 1 2; do
+  for i in 1 2 3; do
     [ "$(jq -r ".services.hermes.volumes[$i] | \"\(.type) \(.read_only)\"" <<<"$cfg")" = "bind true" ]
   done
   [ "$(jq -r '.services.hermes.volumes[1].target' <<<"$cfg")" = /opt/vps-apps/hermesctl.py ]
   [ "$(jq -r '.services.hermes.volumes[2].target' <<<"$cfg")" = /opt/vps-apps/rules.py ]
+  # The server's pinned settings: root's folder, read-only, named to Hermes by the container's
+  # environment alone.
+  [ "$(jq -r '.services.hermes.volumes[3] | "\(.source) \(.target)"' <<<"$cfg")" = "/opt/vps-apps-data/hermes/managed /opt/vps-apps-managed" ]
+  [ "$(jq -r '.services.hermes.environment.HERMES_MANAGED_DIR' <<<"$cfg")" = /opt/vps-apps-managed ]
   [ "$(jq -r '[.services[].volumes[] | select(.type == "bind") | .bind.create_host_path // false] | unique | join(",")' <<<"$cfg")" = false ]
 }
 
@@ -1321,6 +1429,35 @@ ready_curl() {
   [ ! -s "$STUB_TMP/docker.log" ]
 }
 
+@test "a chat platform's change pins its allow-list for the agent before the check; a pin that fails restarts nothing" {
+  prepared
+  queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  run hermes_handle_request
+  [ "$status" -eq 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin precheck restart " ]
+  [ "$(cat "$F/pin_modes")" = telegram ]
+  diff "$DATA/managed/.env" <(stub_pins)
+  # Turning a platform off pins its list empty, by its own name.
+  rm -f "$F/order" "$F/pin_modes"
+  queue_request '{"section":"remove","platform":"discord"}'
+  run hermes_handle_request
+  [ "$(cat "$F/pin_modes")" = discord ]
+  # Any other section changes no allow-list: nothing is pinned.
+  rm -f "$F/order" "$F/pin_modes"
+  queue_request '{"section":"provider","provider":"openrouter","model":"m","base_url":"","api_key":""}'
+  run hermes_handle_request
+  [ ! -e "$F/pin_modes" ]
+  # A pin that fails: saved, not pinned, not restarted, and the page says so.
+  rm -f "$F/order"
+  echo 1 >"$F/pin_fail"
+  queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin " ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The server could not pin the allow-list for the agent, so it was not restarted and runs with the ones before. Send the form again; if it happens again, /var/log/vps-apps-install.log says why." ]
+}
+
 @test "a request reaches hermesctl.py on stdin, as the user hermes; the agent restarts; the page gets the message and the settings" {
   prepared
   req="{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
@@ -1334,7 +1471,7 @@ ready_curl() {
   refute_grep -qF -- "run --rm" "$STUB_TMP/docker.log"
   # The settings are checked before the agent restarts (as its next start sees them, precheck), and
   # the agent is seen running after.
-  [ "$(tr '\n' ' ' <"$F/order")" = "precheck restart " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin precheck restart " ]
   grep -qxF 'inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd' "$STUB_TMP/docker.log"
   [ "$(status_field state)" = done ]
   # No word from the gateway on Telegram within the wait (this describe has no connections).
@@ -1394,7 +1531,7 @@ ready_curl() {
   : >"$F/lockdown_drift"
   run hermes_handle_request
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "precheck restart " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin precheck restart " ]
   [ "$(status_field state)" = done ]
   # The check could not run (70: Hermes's code is not what it knows): nothing restarted, and the page
   # does not blame the settings, nor promise that a few minutes put it right.
@@ -1403,7 +1540,7 @@ ready_curl() {
   queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
   run hermes_handle_request
   [ "$status" -eq 1 ]
-  [ "$(cat "$F/order")" = precheck ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin precheck " ]
   [ "$(status_field state)" = failed ]
   [[ "$(status_field message)" == *"The settings could not be checked (Hermes Agent's code is not what the check knows), so the agent was not restarted and runs with the ones before. rc status and rc logs hermes say more." ]]
   [[ "$(status_field message)" != *"would not start"* ]]
@@ -1415,7 +1552,7 @@ ready_curl() {
   queue_request "{\"section\":\"telegram\",\"token\":\"$TG_TOKEN\",\"allowed_users\":[\"12345\"]}"
   run hermes_handle_request
   [ "$status" -eq 1 ]
-  [ "$(cat "$F/order")" = precheck ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "pin precheck " ]
   [ "$(status_field state)" = failed ]
   [[ "$(status_field message)" == *"The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Send the form again; if it happens again, rc logs hermes says why." ]]
   [[ "$(status_field message)" != *"would not start"* ]]
@@ -1670,7 +1807,13 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   apply_env_images "$DATA/.env" "$F/out"
   run app_update_config
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
+  # The pins are composed by the new release (its registry's names), the values kept: no image is
+  # named over the .env's, which names the new one, as for the precheck.
+  [ "$(cat "$F/pin_image")" = "" ]
+  grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$DATA/.env"
+  # This server had no pins yet (a version before them), so the .env's allow-lists are taken over.
+  [ "$(cat "$F/pin_modes")" = all ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py backup" "$STUB_TMP/docker.log"
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   # What the backup said (paths only) is in the install log.
@@ -1990,7 +2133,7 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   # now, the new one, with the agent's volume: the precheck (which writes the lock-down first, as
   # the start does) and describe. No harden of
   # its own after them: the precheck's is the start's (review round 8).
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   refute_grep -q 'hermesctl.py harden$' "$STUB_TMP/docker.log"
   for cmd in precheck describe; do
     grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py $cmd" "$STUB_TMP/docker.log"
@@ -2043,7 +2186,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   done
   # A lock-down that cannot be written fails the precheck (after the backup), which writes it first
   # as the start does, with its reason (78, as the start would refuse it), and nothing runs after it.
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   grep -qF 'did not pass: vps-apps: refusing to start Hermes Agent: the lock-down settings could not be written into config.yaml (SystemExit)' "$(p /var/log/vps-apps-install.log)"
   rm -rf "$DATA" "${F:?}"/*
   prepared
@@ -2051,7 +2194,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   rm -f "$F/order"
   : >"$F/check_fail"
   run app_update_config
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
 }
 
@@ -2064,7 +2207,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   : >"$F/lockdown_drift"
   run app_update_config
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   # The precheck's harden wrote the key back before the start.
   [ ! -e "$F/lockdown_drift" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
@@ -2282,7 +2425,9 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   prepared
   : >"$STUB_TMP/docker.log"
   hermes_setup
-  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden check restart " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden pin check restart " ]
+  # rc hermes setup is root's, so the pins take over the .env's allow-lists whole.
+  [ "$(cat "$F/pin_modes")" = all ]
   grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run setup" "$STUB_TMP/docker.log"
   [ "$(status_field message)" = "Changed over SSH (rc hermes setup)." ]
   # Settings the agent would not start with: the agent keeps running with the ones it has, and the
@@ -2292,7 +2437,7 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   run hermes_setup
   [ "$status" -ne 0 ]
   [ "${lines[-1]}" = "rc hermes setup: Hermes Agent would not start with these settings, so it was not restarted and keeps running with the ones it had. The lines above say which setting to change and to what; run rc hermes setup again and change it there. Until then it would not start after a reboot either." ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden check " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "setup harden pin check " ]
   [ "$(status_field state)" = failed ]
 }
 
@@ -2837,7 +2982,7 @@ nous_link() {
   run hermes_update_image
   [ "$status" -eq 0 ]
   grep -q ' pull hermes' "$STUB_TMP/docker.log"
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck recreate recreate " ]
   grep -qxF "$old" "$DATA/.env"
   grep -qF 'is tried again after its check could not run' "$(p /var/log/vps-apps-install.log)"
   # The day it starts: moved, and the record gone.
@@ -2871,7 +3016,7 @@ nous_link() {
   sleep 1
   run hermes_update_image
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   grep -qF 'the check of nousresearch/hermes-agent:v1.0.9 still could not run on this server; tried again tomorrow' "$(p /var/log/vps-apps-install.log)"
   [ "$(hermes_env_get "$(hermes_unchecked_record)" HERMES_SINCE)" = "$since" ]
   # A record by another check's code (a newer vps-apps) backs up again, and keeps its date.
@@ -2896,7 +3041,7 @@ nous_link() {
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck recreate " ]
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$DATA/.env"
   [ ! -e "$(hermes_unchecked_record)" ]
@@ -2922,7 +3067,7 @@ nous_link() {
   refute_grep -q 'still could not run' "$(p /var/log/vps-apps-install.log)"
   grep -qF 'hermes: the new release nousresearch/hermes-agent:v1.0.9 did not pass: vps-apps: refusing to start Hermes Agent' "$(p /var/log/vps-apps-install.log)"
   # Refused, it is not taken again; the backup was made before its check, as on every retry.
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
 }
 
 @test "rc hermes update: a release whose check could not run, then whose lock-down cannot be written, is refused with that reason (78)" {
@@ -2939,7 +3084,7 @@ nous_link() {
   : >"$(p /var/log/vps-apps-install.log)"
   run hermes_update_image
   [ "$status" -ne 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   [ ! -e "$(hermes_unchecked_record)" ]
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.9' "$(hermes_rejected_record)"
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
@@ -2963,7 +3108,7 @@ nous_link() {
   apply_env_images "$DATA/.env" "$F/out"
   run app_update_config
   [ "$status" -eq 0 ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck " ]
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   [ ! -e "$(hermes_unchecked_record)" ]
   # A record that names the release the agent now runs goes once rc update saw it start.
@@ -2994,7 +3139,7 @@ nous_link() {
   run hermes_update_image
   [ "$status" -ne 0 ]
   [ "$(cat "$F/backup_image")" = "$running" ]
-  [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate recreate " ]
+  [ "$(tr '\n' ' ' <"$F/order")" = "backup pin precheck recreate recreate " ]
   # Its start guard refused: back on the image the agent ran, by its own tag, never on v1.0.8.
   [ "${lines[-1]}" = "rc hermes update: nousresearch/hermes-agent:v1.0.8 did not start with this server's settings, so Hermes Agent is back on nousresearch/hermes-agent:v1.0.7" ]
   # The .env named v1.0.8 before the update; it names v1.0.7 now: said, on screen and in the log.
@@ -4152,6 +4297,10 @@ py_class() {
 
 @test "hermesctl.py: backups go to a folder Hermes leaves out of every backup, and earlier nested ones are moved there" {
   py_class test_hermes.BackupOutside
+}
+
+@test "hermesctl.py: a root-owned managed .env pins every access key Hermes reads, whatever a secrets source adds" {
+  py_class test_hermes.ManagedPins
 }
 
 @test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {
