@@ -151,7 +151,7 @@ fake_host() {
 #   model-save and         model-restore says it restored something when $F/model_changed exists, and
 #                          fails, saying so on stderr, when $F/model_restore_fail exists
 #   model-restore
-#   hermes backup          logged in $F/order, the image it runs from (HERMES_IMAGE) in
+#   hermes backup          (hermesctl.py backup) logged in $F/order, the image it runs from (HERMES_IMAGE) in
 #                          $F/backup_image; prints what the real one prints, its archive
 #                          hermes-backup-<n>.zip (n counting the backups), or $F/backup_out; fails
 #                          when $F/backup_fail exists; rm of one is logged only
@@ -160,8 +160,8 @@ fake_host() {
 #                          again when none is left; refused is followed by $F/guard_reasons),
 #                          or "passed"
 #   restart hermes         logged in $F/order; fails when $F/restart_fail exists
-#   inspect (the state)    "<running> <restarting> <restart count>": once the agent was restarted
-#                          and $F/state_after exists, its next line at each call (the last one
+#   inspect (the state)    "<running> <restarting> <restart count>": $F/state_now when it exists;
+#                          once the agent was restarted and $F/state_after exists, its next line at each call (the last one
 #                          again when none is left), else "true false 0"
 #   inspect (the image)    the image the agent runs: $F/agent_image, else the one the .env names;
 #                          its label vps-apps.image-ref: $F/agent_ref when $F/agent_image exists
@@ -272,9 +272,17 @@ stub_agent() {
       *"/hermesctl.py watch")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo watch >>"$F/order"
+        # The container stopped while the check ran: docker exec fails, and no container of it runs.
+        if [ -e "$F/gone_on_watch" ]; then
+          : >"$F/agent_down"
+          echo "Error response from daemon: container 0123abcd is not running" >&2
+          return 1
+        fi
         [ ! -e "$F/check_broken" ] || return 1
         # Killed (137, the OOM killer) or any other exit, with no outcome printed.
         [ ! -e "$F/watch_exit" ] || return "$(cat "$F/watch_exit")"
+        # Bytes before the outcome (a line Hermes's code printed): only the last line is the JSON.
+        [ ! -e "$F/watch_prefix" ] || cat "$F/watch_prefix"
         local wg
         wg="$(cat "$F/watch_guard" 2>/dev/null || echo passed)"
         if [ -e "$F/check_later" ] && [ "$wg" = passed ]; then
@@ -283,8 +291,8 @@ stub_agent() {
           return 75
         fi
         if [ -e "$F/check_unchecked" ] && [ "$wg" = passed ]; then
-          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone)" >&2
-          echo '{"guard":"passed","reasons":[],"unchecked":"the settings could not be checked: Hermes Agent'"'"'s code is not what this check knows (gateway.relay.relay_url is gone)","webapp":{"mode":"","enabled":false}}'
+          echo "vps-apps: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.config.load_gateway_config is gone)" >&2
+          echo '{"guard":"passed","reasons":[],"unchecked":"the settings could not be checked: Hermes Agent'"'"'s code is not what this check knows (gateway.config.load_gateway_config is gone)","webapp":{"mode":"","enabled":false}}'
           return 70
         fi
         if [ "$wg" != passed ]; then
@@ -307,7 +315,7 @@ stub_agent() {
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         [ -e "$F/agent_gone" ] || echo 0123abcd
         ;;
-      *" hermes-run backup -k 3")
+      *" hermes-run -I /opt/vps-apps/hermesctl.py backup")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo backup >>"$F/order"
         printf '%s\n' "${HERMES_IMAGE:-}" >>"$F/backup_image"
@@ -322,7 +330,7 @@ stub_agent() {
         # As hermes backup -k 3 prints it (v1.0.8, checked on the real image): the archive it made,
         # then, past the third, a count of the older ones it pruned, never their names.
         n="$(wc -l <"$F/backup_image")"
-        printf 'Scanning ~/. ...\nBacking up 6 files ...\n\nBackup complete: /opt/data/hermes-backup-%s.zip\n  Files:       6\n\n  Excluded directories:\n    backups/\n\nRestore with: hermes import hermes-backup-%s.zip\n' "$n" "$n"
+        printf 'Scanning ~/. ...\nBacking up 6 files ...\n\nBackup complete: /opt/data/backups/hermes-backup-%s.zip\n  Files:       6\n\n  Excluded directories:\n    backups/\n\nRestore with: hermes import hermes-backup-%s.zip\n' "$n" "$n"
         [ "$n" -le 3 ] || echo "  Pruned 1 older hermes-backup-*.zip (keeping 3)."
         ;;
       *" --entrypoint rm hermes-run -f -- /opt/data/"*)
@@ -358,7 +366,9 @@ stub_agent() {
         ;;
       "inspect --format {{.State.Running}} {{.State.Restarting}} {{.RestartCount}} 0123abcd")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
-        if [ -e "$F/state_after" ] && grep -qx restart "$F/order" 2>/dev/null; then
+        if [ -e "$F/state_now" ]; then
+          cat "$F/state_now"
+        elif [ -e "$F/state_after" ] && grep -qx restart "$F/order" 2>/dev/null; then
           echo x >>"$F/inspected"
           sed -n "$(wc -l <"$F/inspected")p" "$F/state_after" | grep . || tail -n 1 "$F/state_after"
         else
@@ -1251,6 +1261,18 @@ ready_curl() {
   rm -f "$F/guard"
   run app_restart_check
   [ "$status" -eq 0 ]
+  # A page that says the agent does not run (stopped by hand) or does not start: once rc restart's
+  # wait passes, rc restart itself says it runs again, never the watch as the guard's own next try.
+  hermes_status_agent_gone
+  app_restart_check
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The agent was restarted over SSH (rc restart), and it runs again." ]
+  [ ! -e "$(hermes_agent_down_marker)" ]
+  grep -qF "hermes: rc restart restarted the agent, and it runs again" "$(p /var/log/vps-apps-install.log)"
+  # Nothing is written when the page said nothing of the agent being down.
+  hermes_write_status done "Saved."
+  app_restart_check
+  [ "$(status_field message)" = "Saved." ]
   stop_auth
 }
 
@@ -1629,7 +1651,7 @@ updated() {
   want="$(printf '%s' nousresearch/hermes-agent:v1.0.9 | sha256sum | cut -d' ' -f1)"
   grep -qxF "HERMES_IMAGE=nousresearch/hermes-agent@sha256:$want" "$F/out"
   # What rc update prints once the move happened (never before: bin/rc.d/update.sh).
-  [ "$output" = "rc update: Hermes Agent moved to nousresearch/hermes-agent:v1.0.9; its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)" ]
+  [ "$output" = "rc update: Hermes Agent moved to nousresearch/hermes-agent:v1.0.9; its data was backed up first, to /opt/data/backups/hermes-backup-<time>.zip in its volume (the newest three are kept)" ]
   # No backup before the pull: a pull that fails makes none.
   [ ! -e "$F/order" ]
   # The image it replaces, for app_update_config, root's only.
@@ -1649,10 +1671,10 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   run app_update_config
   [ "$status" -eq 0 ]
   [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck " ]
-  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3" "$STUB_TMP/docker.log"
+  grep -qxF "compose -f $APP_DIR/compose.yml --env-file $DATA/.env run --rm --no-deps -T --user 10000:10000 -e HOME=/opt/data --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py backup" "$STUB_TMP/docker.log"
   [ "$(cat "$F/backup_image")" = "${old#HERMES_IMAGE=}" ]
   # What the backup said (paths only) is in the install log.
-  grep -qE 'hermes: hermes backup: Scanning .* Backup complete: /opt/data/hermes-backup-1\.zip ' "$(p /var/log/vps-apps-install.log)"
+  grep -qE 'hermes: hermes backup: Scanning .* Backup complete: /opt/data/backups/hermes-backup-1\.zip ' "$(p /var/log/vps-apps-install.log)"
 }
 
 @test "the backup's name is the archive hermes backup says it made, whatever else its output names" {
@@ -1663,11 +1685,16 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   for i in 2 3 4; do hermes_backup img1; done
   [ "$HERMES_BACKUP_NAME" = hermes-backup-4.zip ]
   # Any other archive name in the output (a folder the backup skipped, a later line) is not it.
-  printf 'Scanning ~/. ...\n\nBackup complete: /opt/data/hermes-backup-2026-12-23-014716.zip\n\n  Excluded directories:\n    plugins/hermes-backup-9999.zip/\n\nRestore with: hermes import hermes-backup-2026-12-23-014716.zip\n  Pruned hermes-backup-0001.zip\n' >"$F/backup_out"
+  printf 'Scanning ~/. ...\n\nBackup complete: /opt/data/backups/hermes-backup-2026-12-23-014716.zip\n\n  Excluded directories:\n    plugins/hermes-backup-9999.zip/\n\nRestore with: hermes import hermes-backup-2026-12-23-014716.zip\n  Pruned hermes-backup-0001.zip\n' >"$F/backup_out"
   hermes_backup img1
   [ "$HERMES_BACKUP_NAME" = hermes-backup-2026-12-23-014716.zip ]
+  # One written at the top of /opt/data (as before live test 8, where each held every earlier one)
+  # is not one hermesctl.py backup made: nothing to replace later.
+  printf 'Backup complete: /opt/data/hermes-backup-2026-12-23-015000.zip\n' >"$F/backup_out"
+  hermes_backup img1
+  [ -z "$HERMES_BACKUP_NAME" ]
   # An incomplete backup (errors) names nothing to replace later, and the log says so.
-  printf 'Backup incomplete: /opt/data/hermes-backup-2026-12-23-020000.zip\n' >"$F/backup_out"
+  printf 'Backup incomplete: /opt/data/backups/hermes-backup-2026-12-23-020000.zip\n' >"$F/backup_out"
   hermes_backup img1
   [ -z "$HERMES_BACKUP_NAME" ]
   grep -qF "hermes: hermes backup did not say it completed an archive" "$(p /var/log/vps-apps-install.log)"
@@ -1685,8 +1712,8 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   updated v1.0.8 v1.0.9
   run app_update_config
   [ "$status" -eq "$VA_UPDATE_KEPT" ]
-  rm_at="$(grep -n -- '--entrypoint rm hermes-run -f -- /opt/data/hermes-backup-1.zip$' "$STUB_TMP/docker.log" | cut -d: -f1)"
-  backup_at="$(grep -n 'hermes-run backup -k 3$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  rm_at="$(grep -n -- '--entrypoint rm hermes-run -f -- /opt/data/backups/hermes-backup-1.zip$' "$STUB_TMP/docker.log" | cut -d: -f1)"
+  backup_at="$(grep -n 'hermes-run -I /opt/vps-apps/hermesctl.py backup$' "$STUB_TMP/docker.log" | cut -d: -f1)"
   [ -n "$rm_at" ]
   [ "$rm_at" -lt "$backup_at" ]
   # It passes; a later move to another release keeps this one's backup.
@@ -1696,7 +1723,7 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   : >"$STUB_TMP/docker.log"
   updated v1.0.8 v1.0.9 v1.0.10
   app_update_config
-  grep -q 'hermes-run backup -k 3$' "$STUB_TMP/docker.log"
+  grep -q 'hermes-run -I /opt/vps-apps/hermesctl.py backup$' "$STUB_TMP/docker.log"
   refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
 }
 
@@ -1712,7 +1739,7 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   : >"$STUB_TMP/docker.log"
   updated v1.0.8 v1.0.9
   app_update_config
-  grep -q 'hermes-run backup -k 3$' "$STUB_TMP/docker.log"
+  grep -q 'hermes-run -I /opt/vps-apps/hermesctl.py backup$' "$STUB_TMP/docker.log"
   refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
   # The daily update: a try whose new release does not start is unfinished, so its record stays and the
   # next try replaces that try's backup; the try that completes clears the record.
@@ -1730,7 +1757,7 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
-  grep -q -- "--entrypoint rm hermes-run -f -- /opt/data/$tried\$" "$STUB_TMP/docker.log"
+  grep -q -- "--entrypoint rm hermes-run -f -- /opt/data/backups/$tried\$" "$STUB_TMP/docker.log"
   [ ! -e "$(hermes_move_backup_record)" ]
 }
 
@@ -2194,6 +2221,12 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   : >"$(hermes_watch_unchecked_marker)"
   run app_status
   [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"* ]]
+  # An agent that is not running is never said to keep running (review round 13).
+  : >"$F/agent_down"
+  run app_status
+  [[ "$output" == *"  Webapp: off the internet, because the settings of the agent could not be checked; the agent is not running"* ]]
+  [[ "$output" != *"keeps running"* ]]
+  rm -f "$F/agent_down"
   # The running agent's own settings, once readable, win over the .env.
   rm -f "$F/guard" "$(hermes_watch_unchecked_marker)"
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
@@ -3340,7 +3373,7 @@ nous_link() {
   [ "$status" -ne 0 ]
   [ ! -e "$F/route_up" ] && [ ! -e "$F/proxy_ip" ]
   refute_grep -q ' restart hermes' "$STUB_TMP/docker.log"
-  grep -qF "hermes: the watch could not check the running agent's settings: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.relay.relay_url is gone); the Webapp is off the internet until a check passes, and the agent keeps running" "$(p /var/log/vps-apps-install.log)"
+  grep -qF "hermes: the watch could not check the running agent's settings: the settings could not be checked: Hermes Agent's code is not what this check knows (gateway.config.load_gateway_config is gone); the Webapp is off the internet until a check passes, and the agent keeps running" "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
   [ "$(status_field message)" = "$VA_HERMES_WATCH_UNCHECKED_NOTE $(p /var/log/vps-apps-install.log) says more." ]
   # The next turns: still off, said once.
@@ -3560,16 +3593,19 @@ nous_link() {
   run hermes_watch
   [ "$status" -eq 0 ]
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_GONE_NOTE" ]
   [ -e "$(hermes_agent_down_marker)" ]
   [ ! -e "$(hermes_agent_pending_marker)" ]
+  # Waiting does nothing for an agent that does not run (stopped by hand): only rc restart starts it.
+  [ "$VA_HERMES_AGENT_GONE_NOTE" = "Run rc restart over SSH to start it." ]
+  [[ "$(status_field message)" != *"wait"* ]]
   before="$(cat "$(hermes_status_file)")"
   run hermes_watch
   [ "$(cat "$(hermes_status_file)")" = "$before" ]
   # A page that said it did not start (the down marker alone) is told the same.
   hermes_status_agent_down "Hermes Agent refuses to start."
   run hermes_watch
-  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_GONE_NOTE" ]
   # Nothing said at all while no status said the agent was down.
   hermes_write_status done "Saved."
   run hermes_watch
@@ -3827,13 +3863,40 @@ watched() {
   run hermes_watch
   grep -qF "the watch could not check the running agent's settings 3 times in a row" "$(p /var/log/vps-apps-install.log)"
   [ -e "$(hermes_watch_later_restart_record)" ]
-  # A check that passes puts everything back.
+  # The same forced outcome turn after turn is logged once, when it begins (review round 13).
+  [ "$(grep -cF "hermes: the watch's check ended with exit 137" "$(p /var/log/vps-apps-install.log)")" -eq 1 ]
+  # A check that passes puts everything back, whatever it printed before its outcome (only the last
+  # line is read as the JSON).
   rm -f "$F/watch_exit"
+  printf 'a line Hermes printed {"guard":"refused"}\n' >"$F/watch_prefix"
   hermes_watch
   [ -e "$F/route_up" ]
   [ ! -e "$(hermes_watch_unchecked_marker)" ]
   [ ! -e "$(hermes_watch_later_record)" ]
   [ ! -e "$(hermes_watch_later_restart_record)" ]
+  rm -f "$F/watch_prefix"
+  # The agent's container stopped or restarted while the check ran (docker exec failed with it, or
+  # lost it): nothing of the settings is known, and it is no check that could not run, so it does
+  # not count toward the restart; the route follows the agent, and the next turn looks again.
+  echo 1 >"$F/watch_exit"
+  echo "false true 1" >"$F/state_now"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc hermes watch: the agent's container stopped or restarted while it was checked, so nothing was checked"* ]]
+  [ ! -e "$F/route_up" ]
+  [ ! -e "$(hermes_watch_later_record)" ]
+  [ ! -e "$(hermes_watch_unchecked_marker)" ]
+  refute_grep -q 'restart hermes' "$STUB_TMP/docker.log"
+  rm -f "$F/watch_exit" "$F/state_now"
+  : >"$F/gone_on_watch"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc hermes watch: the agent's container stopped or restarted while it was checked"* ]]
+  [ ! -e "$(hermes_watch_later_record)" ]
+  rm -f "$F/gone_on_watch" "$F/agent_down"
+  hermes_watch
+  [ -e "$F/route_up" ]
   # The agent down: no check, the route follows (the page keeps the root).
   : >"$F/agent_down"
   : >"$STUB_TMP/docker.log"
@@ -4065,6 +4128,30 @@ py_class() {
 
 @test "hermesctl.py: a profile that is a link is refused with the way out that works while Hermes's gateway runs" {
   py_class test_hermes.ProfileLinkAdvice
+}
+
+@test "hermesctl.py: the environment is built as the gateway builds it (.env, .op.env, top-level config.yaml lines) and judged" {
+  py_class test_hermes.LaunchEnv
+}
+
+@test "hermesctl.py: another config backend than config.yaml is refused, in every source of the environment" {
+  py_class test_hermes.ConfigBackend
+}
+
+@test "hermesctl.py: the environment is built by Hermes's own functions, in the gateway's order, without the secrets sources" {
+  py_class test_hermes.LaunchEnvUpstream
+}
+
+@test "hermesctl.py: the check never imports the gateway's start-up module, which runs the customer's secrets commands" {
+  py_class test_hermes.NoGatewayImport
+}
+
+@test "hermesctl.py: another config backend is refused before Hermes reads any setting, so no plane is contacted" {
+  py_class test_hermes.BackendFirst
+}
+
+@test "hermesctl.py: backups go to a folder Hermes leaves out of every backup, and earlier nested ones are moved there" {
+  py_class test_hermes.BackupOutside
 }
 
 @test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {

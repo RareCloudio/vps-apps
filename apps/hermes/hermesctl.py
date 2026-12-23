@@ -71,6 +71,7 @@ import importlib
 import io
 import json
 import os
+import pathlib
 import pwd
 import re
 import signal
@@ -287,13 +288,33 @@ UPSTREAM = {
                         "atomic_config_replace", "get_config_path"),
     "gateway.authz_mixin": ("_registry_entry",),
     "gateway.config": ("load_gateway_config",),
-    "gateway.relay": ("relay_url",),
     "hermes_constants": ("is_launch_only_env_key",),
+    # The environment as the gateway builds it at import (gateway/run.py): Hermes.launch_env.
+    "hermes_cli.env_loader": ("load_hermes_dotenv", "bridge_config_scalars", "selected_config_backend_name"),
+    "hermes_cli.config_effective": ("load_user_config_effective",),
+    "hermes_cli._startup_fast": ("project_root_str",),
 }
+
+# Where a key of the environment the gateway builds came from, said in a reason (env_reasons), for the
+# sources a customer would not think of; a key of the .env or the container is named alone.
+FROM_OP_ENV = " in .op.env"
+FROM_CONFIG_SCALAR = ", a top-level line of config.yaml"
+# The reason another config backend is refused (check, env_reasons).
+CONFIG_BACKEND_REASON = ("Hermes would take its settings from another config backend (HERMES_CONFIG_BACKEND), not "
+                         "from config.yaml; remove it")
 
 
 class Unchecked(Exception):
     """The check could not run: Hermes's own code is not what this file knows (EX_SOFTWARE)."""
+
+
+class ForeignBackend(Exception):
+    """Hermes would take its settings from another config backend than config.yaml: refused by name
+    (CONFIG_BACKEND_REASON) before any module of Hermes that reads them is imported (Hermes)."""
+
+
+class BackupRefused(Exception):
+    """The backup was not made: its text says why (backup_prepare)."""
 
 
 class CheckLater(Exception):
@@ -336,7 +357,18 @@ class Hermes:
     once, when first used (n), or all at once (resolve_all), always before a setting is read."""
 
     def __init__(self):
+        # gateway.run, at its import, builds the gateway's environment the way it starts: it runs
+        # every enabled secrets: source (a secrets.command included) and spawns its own helpers.
+        # The check must never run the customer's commands, so that import fails here (ImportError,
+        # a refusal), whatever Hermes module asks for it; launch_env builds the same environment
+        # without the secrets sources.
+        sys.modules.setdefault("gateway.run", None)
         self.names = {}
+        # hermes_cli.config reads the settings at its import, through the config backend Hermes
+        # selects; a remote one boots and fetches them from its plane. So the backend is decided
+        # first (hermes_cli.env_loader, whose import reads nothing) and another one stops here.
+        if word(self.config_backend()) not in ("", "file"):
+            raise ForeignBackend(CONFIG_BACKEND_REASON)
         self.n("hermes_cli.config.load_config")
 
     def n(self, dotted):
@@ -373,6 +405,45 @@ class Hermes:
         launch_only = self.n("hermes_constants.is_launch_only_env_key")
         return {k: v for k, v in self.n("hermes_cli.config.load_env")().items() if not launch_only(k)}
 
+    def config_backend(self):
+        """The config backend Hermes selects for this home, as load_hermes_dotenv selects it (its
+        .env, its .op.env, the managed .env, the environment; stripped and lowered, "file" when
+        empty), decided without loading or booting anything: a remote backend fetches its settings
+        from a plane as soon as it boots."""
+        return self.n("hermes_cli.env_loader.selected_config_backend_name")(pathlib.Path(HERMES_HOME))
+
+    def launch_env(self, environ=None):
+        """The environment Hermes's gateway builds at import (gateway/run.py, v1.0.8), built here by
+        the same functions in the same order, into this process's environment (os.environ, the
+        container's as main found it): load_hermes_dotenv (the .env over the environment, then the
+        .op.env filling gaps, the project .env, the managed .env; launch-only keys skipped as Hermes
+        skips them), then every top-level scalar of config.yaml where the environment has none
+        (bridge_config_scalars, over load_user_config_effective, as the gateway reads it). Never a
+        secrets: source (load_external_secrets=False): the check runs no command of the customer's.
+        The gateway's other bridges write fixed names (terminal, auxiliary models, max turns,
+        display, timezone, HERMES_REDACT_SECRETS from security.redact_secrets, media), none an access
+        setting the check would miss. Returns that environment and, for each key the .op.env or
+        config.yaml put there, FROM_OP_ENV or FROM_CONFIG_SCALAR; built once per run. environ is
+        unused: the test double takes the container's environment from it."""
+        if getattr(self, "_launched", None) is not None:
+            return self._launched
+        home = pathlib.Path(HERMES_HOME)
+        project = pathlib.Path(self.n("hermes_cli._startup_fast.project_root_str")()) / ".env"
+        dotenv = set(self.n("hermes_cli.config.load_env")())
+        before = dict(os.environ)
+        self.n("hermes_cli.env_loader.load_hermes_dotenv")(hermes_home=home, project_env=project,
+                                                           load_external_secrets=False)
+        loaded = dict(os.environ)
+        whence = {k: FROM_OP_ENV for k, v in loaded.items() if before.get(k) != v and k not in dotenv}
+        config = home / "config.yaml"
+        if os.path.exists(config):
+            cfg = self.n("hermes_cli.config_effective.load_user_config_effective")(config)
+            self.n("hermes_cli.env_loader.bridge_config_scalars")(cfg if isinstance(cfg, dict) else {}, os.environ)
+        env = {k: v for k, v in os.environ.items() if isinstance(v, str)}
+        whence.update({k: FROM_CONFIG_SCALAR for k in env if k not in loaded})
+        self._launched = (env, whence)
+        return self._launched
+
     def set(self, key, value):
         self.n("hermes_cli.config.set_config_value")(key, value)
 
@@ -387,8 +458,7 @@ class Hermes:
         environment after the load and, for each platform, whether it is on, its unauthorized DM
         behaviour as Hermes resolves it, and its POLICY_KEYS. Raises when Hermes cannot load them."""
         _registry_entry = self.n("gateway.authz_mixin._registry_entry")
-        relay_url = self.n("gateway.relay.relay_url")
-        publish_env(self)
+        self.launch_env()
         cfg = self.n("gateway.config.load_gateway_config")(strict=True)
         platforms = {}
         for platform, conf in cfg.platforms.items():
@@ -407,7 +477,14 @@ class Hermes:
                 entry["key_len"] = len(str(extra.get("key") or os.environ.get("API_SERVER_KEY") or "").strip())
             platforms[name] = entry
         return {"env": {k: v for k, v in os.environ.items() if isinstance(v, str)}, "platforms": platforms,
-                "relay_url": bool(relay_url())}
+                "relay_url": self.relay_set()}
+
+    def relay_set(self):
+        """Whether a relay connector is set, from what gateway.relay.relay_url reads (GATEWAY_RELAY_URL,
+        then gateway.relay_url of config.yaml), never through it: its config read imports gateway.run.
+        Its veto (a platform explicitly disabled) is not honoured: a set URL is refused either way."""
+        env = str(os.environ.get("GATEWAY_RELAY_URL") or "").strip()
+        return bool(env or str(get(self.merged(), "gateway.relay_url") or "").strip())
 
     def profile_reasons(self):
         return profiles_reasons()
@@ -659,16 +736,6 @@ def harden_profiles():
     return rc
 
 
-def publish_env(b):
-    """Load the agent's .env into this process's environment (as Hermes does, override=True), without
-    its launch-only keys (Hermes.env). The gateway loads its .env before it reads config.yaml, and a
-    key there can change how config.yaml is read (HERMES_IGNORE_USER_CONFIG=1 makes Hermes ignore
-    it), so check publishes it before its first read of the settings: it reads what the gateway reads."""
-    for key, value in b.env().items():
-        if isinstance(value, str):
-            os.environ[key] = value
-
-
 def merged_env(b, environ):
     """The environment Hermes runs with: the container's, then its .env over it (override=True)."""
     env = {k: v for k, v in environ.items() if isinstance(v, str)}
@@ -877,11 +944,14 @@ def lockdown_reasons(merged):
     return reasons
 
 
-def env_reasons(env, where=""):
-    """The environment Hermes runs with (the container's, then its .env over it)."""
+def env_reasons(env, where="", whence=None):
+    """The environment Hermes runs with, as its gateway builds it (Hermes.launch_env); whence says
+    where a key came from when it was not the .env or the container (FROM_OP_ENV, FROM_CONFIG_SCALAR)."""
     reasons = []
+    outer = where
     for key in sorted(env):
         value = env[key]
+        where = (whence or {}).get(key, outer)
         if ALLOW_ALL.fullmatch(key) and truthy(value):
             reasons.append(f"everyone is allowed ({key}{where})")
         elif ALLOW_LIST.fullmatch(key) and "*" in allow_set(value):
@@ -903,6 +973,10 @@ def env_reasons(env, where=""):
             # hermes_cli/config_backend.py (user_config_ignored) takes "1"; every truthy spelling is refused.
             reasons.append(f"config.yaml is ignored (HERMES_IGNORE_USER_CONFIG{where}): Hermes would run on its "
                            "defaults, with updates and plugin updates on; remove it")
+        elif key == "HERMES_CONFIG_BACKEND" and word(value) not in ("", "file"):
+            # hermes_cli/config_backend.py reads it stripped and lowered; empty is the file backend.
+            reasons.append(f"Hermes would take its settings from another config backend (HERMES_CONFIG_BACKEND{where}), "
+                           "not from config.yaml; remove it")
         elif key == "GATEWAY_RELAY_URL" and value.strip():
             reasons.append(f"the gateway relay is set (GATEWAY_RELAY_URL{where}): its users are let in without an allow-list")
         elif key == "API_SERVER_HOST" and value.strip() and not LOOPBACK.fullmatch(value.strip()):
@@ -1079,13 +1153,26 @@ def check(b, environ):
             reasons += [f"in the profile {name}: {r}" for r in found]
         return reasons
     try:
-        env = merged_env(b, environ)
-        publish_env(b)
+        backend = word(b.config_backend())
     except Unchecked:
         raise
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a .env Hermes cannot load is a refusal
         later_if_transient(e)
         return [f"Hermes's .env cannot be read ({type(e).__name__}), so the settings could not be checked"]
+    if backend not in ("", "file"):
+        # Nothing more is loaded: a remote backend fetches its settings as soon as it boots.
+        reasons = [CONFIG_BACKEND_REASON]
+        for name, found in b.profile_reasons():
+            reasons += [f"in the profile {name}: {r}" for r in found]
+        return reasons
+    try:
+        env, whence = b.launch_env(environ)
+    except Unchecked:
+        raise
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - an environment Hermes cannot build is a refusal
+        later_if_transient(e)
+        return [f"Hermes's .env, .op.env or config.yaml cannot be read ({type(e).__name__}), so the settings could "
+                "not be checked"]
     try:
         reasons = raw_reasons(b.raw(), b.merged())
         if not flag(BEFORE_HARDEN):
@@ -1096,7 +1183,7 @@ def check(b, environ):
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a file Hermes would run on defaults
         later_if_transient(e)
         reasons = [f"config.yaml cannot be read ({type(e).__name__}); Hermes would run on its defaults"]
-    reasons += env_reasons(env)
+    reasons += env_reasons(env, whence=whence)
     try:
         reasons += resolved_reasons(b.resolved())
     except Unchecked:
@@ -1121,7 +1208,7 @@ def check(b, environ):
 # these files, such as plugins/ and its code, a managed (administrator) config overlay, or the
 # image's own files. The watch catches settings that drifted, not an agent that turned hostile: the
 # agent can change anything in its container, this file's reading of it included.
-CHECKED_FILES = ("config.yaml", ".env", "auth.json", "gateway.json", REGISTRATION, ".vps-apps-model.json")
+CHECKED_FILES = ("config.yaml", ".env", ".op.env", "auth.json", "gateway.json", REGISTRATION, ".vps-apps-model.json")
 # The largest file the fingerprint reads; a larger one, or one that is not a regular file (a FIFO, a
 # device, a directory), makes it empty, so the watch runs the full check.
 FINGERPRINT_MAX = 4 * 1024 * 1024
@@ -1603,6 +1690,66 @@ def timed_out(cmd, limit, out=None, err=None):
     return 1
 
 
+# Where hermes backup writes (backup): a folder Hermes leaves out of every archive (hermes_cli/backup.py,
+# _EXCLUDED_DIRS, "backups"), so no backup holds an earlier one; -k keeps the newest BACKUP_KEEP there.
+BACKUP_DIR = "backups"
+BACKUP_KEEP = 3
+BACKUP_NAME = re.compile(r"hermes-backup-[A-Za-z0-9._-]+\.zip")
+
+
+def backup_prepare():
+    """The folder the backups go to (HERMES_HOME/backups, 0700), made when missing, and the zips an
+    earlier version left at the top of HERMES_HOME moved into it: each of those held every earlier one
+    (live test 8), so an older one that the newest holds as an entry is removed, and every other one
+    moved, the newest included (-k then keeps the newest BACKUP_KEEP). Returns what it did, a line
+    each. Raises BackupRefused when backups is not a folder (a link, a file)."""
+    import zipfile
+    out = os.path.join(HERMES_HOME, BACKUP_DIR)
+    try:
+        os.mkdir(out, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(out)
+    if not stat.S_ISDIR(st.st_mode):
+        raise BackupRefused(f"{out} is not a folder (a link or a file), so no backup was made; remove it")
+    said = []
+    top = sorted(n for n in os.listdir(HERMES_HOME) if BACKUP_NAME.fullmatch(n)
+                 and stat.S_ISREG(os.lstat(os.path.join(HERMES_HOME, n)).st_mode))
+    if not top:
+        return said
+    newest = top[-1]
+    try:
+        with zipfile.ZipFile(os.path.join(HERMES_HOME, newest)) as z:
+            held = set(z.namelist())
+    except (OSError, zipfile.BadZipFile):
+        held = set()
+    for name in top[:-1]:
+        if name in held:
+            os.unlink(os.path.join(HERMES_HOME, name))
+            said.append(f"removed {name} (the newest backup holds it)")
+        else:
+            os.replace(os.path.join(HERMES_HOME, name), os.path.join(out, name))
+            said.append(f"moved {name} into {BACKUP_DIR}")
+    os.replace(os.path.join(HERMES_HOME, newest), os.path.join(out, newest))
+    said.append(f"moved {newest} into {BACKUP_DIR}")
+    return said
+
+
+def backup():
+    """hermes backup into HERMES_HOME/backups (backup_prepare first), the newest BACKUP_KEEP kept: this
+    process becomes it (exec), so what it prints and its exit are hermes backup's own."""
+    try:
+        said = backup_prepare()
+    except (BackupRefused, OSError) as e:
+        print(f"Error: {e}")
+        return 1
+    for line in said:
+        print(f"vps-apps: an earlier backup at the top of {HERMES_HOME}: {line}")
+    sys.stdout.flush()
+    os.execv(HERMES_BIN, [HERMES_BIN, "backup", "-o", os.path.join(HERMES_HOME, BACKUP_DIR), "-k", str(BACKUP_KEEP)])
+    return 1
+
+
 def main(argv):
     """_main with this file's settings read once, from the environment as it is now (flag)."""
     global _START
@@ -1621,6 +1768,9 @@ def _main(argv):
         # Never an alarm here: it would outlive the exec into Hermes's entrypoint. Each step it runs
         # is a process of this file with its own.
         return start(argv[1:])
+    if cmd == "backup":
+        # No alarm either: it would outlive the exec into hermes backup, which may take long.
+        return backup()
     limit = time_limit(cmd)
     fired = []
 
@@ -1734,7 +1884,16 @@ def run_check(cmd):
         return refuse(cmd, faults + [f"in the profile {n}: {r}" for n, rs in found for r in rs])
     try:
         # The import boundary: every upstream name, before any setting is read.
-        b = backend()
+        try:
+            b = backend()
+        except ForeignBackend as e:
+            # Nothing of Hermes's settings loaded (Hermes): the profiles are still checked, each in
+            # its own process.
+            try:
+                found = profiles_reasons()
+            except (Unchecked, CheckLater):
+                found = []
+            return refuse(cmd, [str(e)] + [f"in the profile {n}: {r}" for n, rs in found for r in rs])
         b.resolve_all()
         unwritten = []
         if cmd == "precheck":
@@ -1789,6 +1948,10 @@ def run_other(cmd):
         try:
             b = backend()
             b.resolve_all()
+        except ForeignBackend:
+            # Nothing written in this home (the check refuses it, by name), and no settings of
+            # Hermes's loaded; the profiles are still hardened.
+            return 0 if flag("VPS_APPS_PROFILE") else harden_profiles()
         except (Unchecked, ImportError) as e:
             print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what the lock-down knows ({e})", file=sys.stderr)
             return EX_SOFTWARE
@@ -1811,20 +1974,31 @@ def run_other(cmd):
         if not isinstance(req, dict):
             print(f"hermesctl: {rules.MESSAGES['request']}")
             return 2
-        ok, msg = quiet(apply, backend(), req, start_env())
+        try:
+            b = backend()
+        except ForeignBackend as e:
+            print(f"hermesctl: {e}")
+            return 1
+        ok, msg = quiet(apply, b, req, start_env())
         # The one line the root unit shows on the page (app.sh, hermes_message).
         print(f"hermesctl: {msg}")
         return 0 if ok else 1
+    if cmd in ("describe", "model-save", "model-restore"):
+        try:
+            b = backend()
+        except ForeignBackend as e:
+            print(f"hermesctl: {e}", file=sys.stderr)
+            return 1
     if cmd == "describe":
-        settings = quiet(describe, backend(), start_env())
+        settings = quiet(describe, b, start_env())
         print(json.dumps(settings, sort_keys=True))
         return 0
     if cmd == "model-save":
-        quiet(model_save, backend())
+        quiet(model_save, b)
         return 0
     if cmd == "model-restore":
         try:
-            changed = quiet(model_restore, backend())
+            changed = quiet(model_restore, b)
         except Exception as e:  # noqa: BLE001 - said, and the snapshot kept for the next try
             print(f"hermesctl: the AI provider could not be put back ({type(e).__name__}); its snapshot is kept for "
                   "the next try (the next apply or start)", file=sys.stderr)
@@ -1832,7 +2006,7 @@ def run_other(cmd):
         if changed:
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
-    print("usage: hermesctl.py start <args...> | harden | check | precheck | watch | fingerprint | webapp-ready | apply | describe | "
+    print("usage: hermesctl.py start <args...> | backup | harden | check | precheck | watch | fingerprint | webapp-ready | apply | describe | "
           "model-save | model-restore", file=sys.stderr)
     return 2
 

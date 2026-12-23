@@ -648,9 +648,12 @@ app_domain_added() {
 }
 
 # hermes_backup <image>: "hermes backup" as the user hermes, from <image> (the one the agent runs now:
-# the .env may already name the new one), with its data volume: a zip of the whole of /opt/data
-# (settings, secrets, sessions, skills) in /opt/data itself (hermes-backup-<time>.zip, mode 0600),
-# the newest three kept (-k 3). Restore with "hermes import <zip>"
+# the .env may already name the new one), with its data volume (hermesctl.py backup): a zip of the
+# whole of /opt/data (settings, secrets, sessions, skills) in /opt/data/backups
+# (hermes-backup-<time>.zip, mode 0600), the newest three kept (-k 3). Hermes leaves that folder out
+# of every archive, so no backup holds an earlier one (live test 8: each held all the earlier ones,
+# 9.5 MB, then 17.8, 28.4, 57); the zips an earlier version left at the top of /opt/data are moved
+# there first, and an older one the newest holds is removed. Restore with "hermes import <zip>"
 # (website/docs/user-guide/backup-and-transfer.md). What it says (counts, paths and an error, never a
 # file's content: hermes_cli/backup.py, run_backup) goes to the install log, its last 20 lines. Sets
 # HERMES_BACKUP_NAME to the archive it says it completed (nothing for one it calls incomplete).
@@ -659,7 +662,7 @@ hermes_backup() {
   HERMES_BACKUP_NAME=""
   [ -n "${1:-}" ] || return 1
   raw="$(HERMES_IMAGE="$1" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
-    --entrypoint /opt/hermes/.venv/bin/hermes hermes-run backup -k 3 </dev/null 2>&1)" || rc=$?
+    --entrypoint /opt/hermes/.venv/bin/python hermes-run -I /opt/vps-apps/hermesctl.py backup </dev/null 2>&1)" || rc=$?
   raw="$(printf '%s\n' "$raw" | tr -cd '[:print:]\n')"
   out="$(printf '%s\n' "$raw" | grep . | tail -n 20 | tr '\n' ' ')"
   if [ "$rc" -ne 0 ]; then
@@ -669,7 +672,7 @@ hermes_backup() {
   log "hermes: hermes backup: ${out% }"
   # The archive it made, from the one line that names it (hermes_cli/backup.py, run_backup: "Backup
   # complete: <path>"); the prune line after it gives a count, never a name, and no other line counts.
-  HERMES_BACKUP_NAME="$(sed -n 's#^Backup complete: /opt/data/\(hermes-backup-[A-Za-z0-9._-]*\.zip\)$#\1#p' <<<"$raw" | tail -n 1)"
+  HERMES_BACKUP_NAME="$(sed -n 's#^Backup complete: /opt/data/backups/\(hermes-backup-[A-Za-z0-9._-]*\.zip\)$#\1#p' <<<"$raw" | tail -n 1)"
   [ -n "$HERMES_BACKUP_NAME" ] || log "hermes: hermes backup did not say it completed an archive; no earlier try's backup is replaced by name"
 }
 
@@ -693,7 +696,7 @@ hermes_move_backup() {
     prev="$(hermes_env_get "$rec" HERMES_BACKUP 2>/dev/null)"
     if [[ "$prev" =~ ^hermes-backup-[A-Za-z0-9._-]+\.zip$ ]] &&
       ! HERMES_IMAGE="$2" app_compose run --rm --no-deps -T --user "$VA_HERMES_UID:$VA_HERMES_UID" \
-        --entrypoint rm hermes-run -f -- "/opt/data/$prev" </dev/null >/dev/null 2>&1; then
+        --entrypoint rm hermes-run -f -- "/opt/data/backups/$prev" </dev/null >/dev/null 2>&1; then
       log "hermes: the backup an earlier try of this move made ($prev) could not be removed"
     fi
   fi
@@ -981,7 +984,7 @@ app_update_env() {
     "$cur" "$cur_ref" "$new" "$(hermes_env_get "$1" HERMES_IMAGE)" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" |
     write_atomic "$record" 0600 || return 1
   # Printed by rc update only once the move happened (bin/rc.d/update.sh).
-  echo "rc update: Hermes Agent moved to $(hermes_env_get "$2" HERMES_IMAGE_REF); its data was backed up first, to /opt/data/hermes-backup-<time>.zip in its volume (the newest three are kept)"
+  echo "rc update: Hermes Agent moved to $(hermes_env_get "$2" HERMES_IMAGE_REF); its data was backed up first, to /opt/data/backups/hermes-backup-<time>.zip in its volume (the newest three are kept)"
 }
 
 # app_update_config: rc update's hook once the new images are pulled, before anything restarts. When
@@ -1138,7 +1141,9 @@ app_update_check() {
 }
 
 # app_restart_check: rc restart waits for the page and the agent, as app_ready_check; a start guard
-# that refused ends the wait at once (VA_RESTART_REFUSED), with its reasons.
+# that refused ends the wait at once (VA_RESTART_REFUSED), with its reasons. Once it passes, a page
+# that says the agent does not run or does not start (hermes_agent_down_marker) is told it runs again,
+# by rc restart, which did it (the watch would otherwise say so as the guard's own next try).
 app_restart_check() {
   local g
   g="$(hermes_guard_state)" || g=""
@@ -1146,7 +1151,12 @@ app_restart_check() {
     echo "rc restart: $(hermes_refusal "$g")" >&2
     return "$VA_RESTART_REFUSED"
   fi
-  app_ready_check
+  app_ready_check || return
+  if [ -e "$(hermes_agent_down_marker)" ]; then
+    log "hermes: rc restart restarted the agent, and it runs again"
+    hermes_refresh_status "The agent was restarted over SSH (rc restart), and it runs again."
+  fi
+  return 0
 }
 
 # app_status: rc status's last lines: the agent's settings and whether the gateway connected each chat
@@ -1156,9 +1166,10 @@ app_restart_check() {
 # be read, the Webapp's mode is the one the .env names (HERMES_WEBAPP, which rc and the page write),
 # said as configured: what the page last read may be older than the last change.
 app_status() {
-  local f g settings="" held="" u configured=""
+  local f g settings="" held="" u configured="" running=yes
   f="$(hermes_status_file)"
   [ ! -e "$(hermes_watch_unchecked_marker)" ] || held=yes
+  [ -n "$(hermes_agent_id)" ] || running=no
   g="$(hermes_guard_state)" || g=""
   if [ "$(head -n 1 <<<"$g")" = passed ]; then
     settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
@@ -1190,7 +1201,8 @@ app_status() {
                  else "" end)),
         ((.webapp // {}) as $w
           | if $held == "yes" and ($w.mode // "") != "private" and ($w.mode // "") != "off" and $configured != "private" and $configured != "off"
-              then "  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"
+              then (if $running == "yes" then "  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"
+                    else "  Webapp: off the internet, because the settings of the agent could not be checked; the agent is not running" end)
             elif $configured == "public" then "  Webapp: public, as configured " + $unread
             elif $configured == "private" then "  Webapp: private, through an SSH tunnel to " + $addr + ":9120, as configured " + $unread
             elif $configured == "off" then "  Webapp: off, as configured " + $unread
@@ -1199,7 +1211,7 @@ app_status() {
             elif $w.mode == "public" then "  Webapp: public, and off until a sign-in through Nous Portal or OIDC is set up (the server page, " + $url + "/_server/)"
             elif $w.mode == "private" then "  Webapp: private, through an SSH tunnel to " + $addr + ":9120" + (if $w.enabled then "" else ", off until a sign-in is set up" end)
             else "  Webapp: off" end)' --arg url "https://$VA_HOST" --arg addr "$VA_HERMES_WEB_ADDRESS" --arg held "$held" \
-      --arg configured "$configured" --arg unread "(the agent's settings cannot be read right now)" \
+      --arg running "$running" --arg configured "$configured" --arg unread "(the agent's settings cannot be read right now)" \
       <<<"$settings" 2>/dev/null || true
   fi
   u="$(hermes_unchecked_record)"
@@ -1868,6 +1880,16 @@ hermes_agent_id() {
     --filter label=com.docker.compose.service=hermes 2>/dev/null | head -n 1
 }
 
+# hermes_agent_still_runs <id>: <id> is still the agent's running container, neither stopped nor
+# restarting nor replaced (the watch: a docker exec that failed with it is not a check that ran).
+hermes_agent_still_runs() {
+  [ -n "$1" ] && [ "$(hermes_agent_id)" = "$1" ] || return 1
+  case "$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$1" 2>/dev/null)" in
+    "true false "*) return 0 ;;
+  esac
+  return 1
+}
+
 # hermes_agent_container: the agent's container, running or stopped (its start guard refused and
 # Docker gave up, or it was stopped): the image it ran is still the one it was started from.
 hermes_agent_container() {
@@ -1984,8 +2006,12 @@ hermes_from() {
 #   - The check passes: the route is put where it belongs (after a reboot, a new proxy container),
 #     and a page that still says the agent does not start (hermes_agent_down_marker: its guard
 #     refused, then passed at its own next try) says it runs again.
-#   - A check that ends any other way (no JSON, any other exit: 137 when the kernel killed it, 1) is
-#     taken as one that could not run this time (75): nothing says the settings are fine.
+#   - A check that ends any other way (no JSON, any other exit: 137 when the kernel killed it, 1) in an
+#     agent that still runs is taken as one that could not run this time (75): nothing says the
+#     settings are fine. Its log line is said when it begins or its exit changes, not every turn.
+#     When the agent's container stopped, restarted or was replaced meanwhile (docker exec could not
+#     start the check, or lost it), nothing is counted: the route follows the agent as when none
+#     runs, and the next turn looks again. Only the last line of what the check prints is read.
 # It catches settings that drifted, not an agent that turned hostile: it runs in the agent's container.
 # Every turn ends with one line on stdout, "rc hermes watch: <what it did>" (the watch unit's journal
 # for the timer, the terminal by hand), the turns that change nothing too; the install log keeps one
@@ -2006,7 +2032,7 @@ hermes_watch_log() {
 
 # hermes_watch_turn: one turn of the watch (hermes_watch), which sets HERMES_WATCH_SAID.
 hermes_watch_turn() {
-  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted n=0 down=no pending=no
+  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted forced n=0 down=no pending=no
   # Every status it writes is the server's check, not a change (hermes_write_status).
   local HERMES_STATUS_SOURCE=watch
   id="$(hermes_agent_id)"
@@ -2016,7 +2042,7 @@ hermes_watch_turn() {
     # container of it runs: it says the agent does not run, once.
     if { [ -e "$(hermes_agent_pending_marker)" ] || [ -e "$(hermes_agent_down_marker)" ]; } &&
       [[ "$(jq -r '.message // ""' "$(hermes_status_file)" 2>/dev/null)" != "$VA_HERMES_AGENT_GONE"* ]]; then
-      hermes_status_agent_down "$VA_HERMES_AGENT_GONE"
+      hermes_status_agent_gone
     fi
     HERMES_WATCH_SAID="no container of the agent runs, so nothing was checked; the Webapp is off the internet"
     return 0
@@ -2028,6 +2054,8 @@ hermes_watch_turn() {
     [ $(($(date +%s) - r_at)) -ge 0 ] && [ $(($(date +%s) - r_at)) -lt "$VA_HERMES_WATCH_FULL_EVERY" ]; then
     out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
       /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py fingerprint </dev/null 2>/dev/null)" || out=""
+    # Only the last line is the JSON: a line Hermes's code printed before it is not parsed.
+    out="${out##*$'\n'}"
     if [ "$(jq -r '"\(.guard) \(.fingerprint)"' <<<"$out" 2>/dev/null)" = "passed $r_fp" ]; then
       HERMES_WATCH_SAID="nothing the check reads changed since its last full check, which passed; the Webapp stays where that check put it"
       hermes_sync_route "$r_want" || {
@@ -2040,13 +2068,31 @@ hermes_watch_turn() {
   rm -f -- "$rec"
   out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
     /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py watch </dev/null 2>/dev/null)" || rc=$?
+  # Only the last line is the JSON: a line Hermes's code printed before it is not parsed.
+  out="${out##*$'\n'}"
+  forced="$(hermes_watch_forced_record)"
   if { [ "$rc" -ne 0 ] && [ "$rc" -ne 78 ] && [ "$rc" -ne 70 ] && [ "$rc" -ne 75 ]; } ||
     ! guard="$(jq -er '.guard | strings' <<<"$out" 2>/dev/null)"; then
-    # Killed (137, the OOM killer), a traceback (1), or no outcome at all: nothing says the
-    # settings are fine, so the Webapp does not stay on. Taken as a check that could not run this
-    # time (75): off the internet, the agent left running, counted toward the one restart.
-    log "hermes: the watch's check ended with exit $rc and said nothing of the settings; taken as a check that could not run this time"
+    if ! hermes_agent_still_runs "$id"; then
+      # The container stopped, restarted or was replaced while the check ran (docker exec could not
+      # start the check, or lost it): nothing of the settings is known, and it is no check that
+      # could not run, so nothing is counted; the route follows the agent as when none runs, and
+      # the next turn looks again (a new start passes its own guard first).
+      hermes_sync_route page || true
+      HERMES_WATCH_SAID="the agent's container stopped or restarted while it was checked, so nothing was checked; the Webapp is off the internet until a turn finds it running and checks it"
+      return 0
+    fi
+    # Killed (137, the OOM killer), a traceback (1), or no outcome at all, in an agent that still
+    # runs: nothing says the settings are fine, so the Webapp does not stay on. Taken as a check that
+    # could not run this time (75): off the internet, the agent left running, counted toward the one
+    # restart. Logged when it begins, or when its exit changes, never every turn.
+    if [ "$(cat "$forced" 2>/dev/null)" != "$rc" ]; then
+      log "hermes: the watch's check ended with exit $rc and said nothing of the settings; taken as a check that could not run this time"
+      printf '%s\n' "$rc" | write_atomic "$forced" 0600 || true
+    fi
     rc=75 guard=passed out='{}'
+  else
+    rm -f -- "$forced"
   fi
   later="$(hermes_watch_later_record)"
   restarted="$(hermes_watch_later_restart_record)"
@@ -2153,6 +2199,13 @@ hermes_watch_later_record() {
   printf '%s/work/watch-later\n' "$(hermes_run_dir)"
 }
 
+# hermes_watch_forced_record: the exit of the watch's last check that ended with no outcome (taken as
+# one that could not run this time), so its log line is said once, when it begins or its exit
+# changes. Root's, on /run; dropped by the next check with an outcome.
+hermes_watch_forced_record() {
+  printf '%s/work/watch-forced\n' "$(hermes_run_dir)"
+}
+
 # hermes_watch_later_restart_record: the watch restarted the agent for checks that could not run
 # (restarted), and, once checks still could not run after it, stopped restarting it (held). Root's
 # (0600, in root's 0700 directory on /run, so a reboot clears it); dropped by the next check that
@@ -2232,6 +2285,15 @@ hermes_status_agent_down() {
   local msg="$1"
   shift
   hermes_write_status failed "$msg $VA_HERMES_AGENT_DOWN_NOTE" "$@"
+  mkdir -p "$(dirname "$(hermes_agent_down_marker)")" && : >"$(hermes_agent_down_marker)"
+}
+
+# hermes_status_agent_gone: the page's status when no container of the agent runs (stopped by hand,
+# or its container removed): nothing tries again on its own, so the page says to run rc restart, never
+# to wait. The down marker too: rc restart (app_restart_check) or the watch says it runs again.
+VA_HERMES_AGENT_GONE_NOTE="Run rc restart over SSH to start it."
+hermes_status_agent_gone() {
+  hermes_write_status failed "$VA_HERMES_AGENT_GONE $VA_HERMES_AGENT_GONE_NOTE"
   mkdir -p "$(dirname "$(hermes_agent_down_marker)")" && : >"$(hermes_agent_down_marker)"
 }
 

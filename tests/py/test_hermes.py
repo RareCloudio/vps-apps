@@ -3,11 +3,15 @@ apps/hermes/hermesctl.py (the settings side that runs inside the agent's contain
 stand-in for Hermes's own settings code. Run by tests/app_hermes.bats."""
 
 import contextlib
+import importlib
 import importlib.util
 import io
 import json
 import os
+import pathlib
 import sys
+import stat
+import tempfile
 import unittest
 import unittest.mock
 
@@ -58,9 +62,12 @@ class Fake:
                 "security": {"allow_lazy_installs": True, "redact_secrets": True},
                 "unauthorized_dm_behavior": "pair"}
 
-    def __init__(self, raw=None, env=None):
+    def __init__(self, raw=None, env=None, op_env=None):
         self.raw_cfg = raw or {}
         self.env_vals = env or {}
+        # The agent's .op.env (load_hermes_dotenv: after .env, filling gaps only).
+        self.op_env = op_env or {}
+        self.launched = 0
         self.calls = []
         # What Hermes's own gateway loader makes of the settings (Hermes.resolved): the environment
         # after it loaded them and each platform as it reads it. A safe default.
@@ -124,6 +131,31 @@ class Fake:
 
     def env(self):
         return dict(self.env_vals)
+
+    def config_backend(self):
+        """As hermes_cli.env_loader.selected_config_backend_name: .env, then .op.env, stripped and
+        lowered, "file" when empty."""
+        value = self.env_vals.get("HERMES_CONFIG_BACKEND") or self.op_env.get("HERMES_CONFIG_BACKEND") or ""
+        return str(value).strip().lower() or "file"
+
+    def launch_env(self, environ):
+        """As Hermes's gateway builds its environment at import (gateway/run.py): the container's, the
+        .env over it, the .op.env filling gaps (load_hermes_dotenv), then the top-level scalars of
+        config.yaml filling gaps (bridge_config_scalars). Published into os.environ, as the real one."""
+        self.launched += 1
+        env = dict(environ)
+        whence = {}
+        env.update(self.env_vals)
+        for key, value in self.op_env.items():
+            if key not in env:
+                env[key] = value
+                whence[key] = ctl.FROM_OP_ENV
+        for key, value in self.raw_cfg.items():
+            if isinstance(value, (str, int, float, bool)) and key not in env:
+                env[key] = str(value)
+                whence[key] = ctl.FROM_CONFIG_SCALAR
+        os.environ.update(env)
+        return env, whence
 
     def set(self, key, value):
         self.calls.append(("set", key))
@@ -706,11 +738,19 @@ class LaunchOnly(EnvRestoring):
             seen["TELEGRAM_ALLOWED_USERS"] = ctl.os.environ.get("TELEGRAM_ALLOWED_USERS")
             return Cfg()
 
+        def load_hermes_dotenv(**kw):
+            # As Hermes's own loader: a launch-only key in a .env is skipped (env_loader, v1.0.8).
+            for k, v in dotenv.items():
+                if k.upper() not in self.LAUNCH_ONLY:
+                    ctl.os.environ[k] = v
+
         b.names = {"hermes_cli.config.load_env": lambda: dict(dotenv),
                    "hermes_constants.is_launch_only_env_key": lambda n: n.upper() in self.LAUNCH_ONLY,
+                   "hermes_cli.env_loader.load_hermes_dotenv": load_hermes_dotenv,
+                   "hermes_cli._startup_fast.project_root_str": lambda: "/opt/hermes",
                    "gateway.config.load_gateway_config": load_gateway_config,
                    "gateway.authz_mixin._registry_entry": lambda p: None,
-                   "gateway.relay.relay_url": lambda: ""}
+                   "hermes_cli.config.load_config": lambda: {}}
         return b
 
     def test_a_launch_only_key_in_the_agents_env_never_reaches_hermess_loaders_in_the_check(self):
@@ -1457,7 +1497,7 @@ class Main(EnvRestoring):
         names = ctl.resolve_module("gateway.config", importer())
         self.assertEqual(set(names), {"gateway.config.load_gateway_config"})
         with self.assertRaises(ctl.Unchecked):
-            ctl.resolve_module("gateway.relay", importer(missing_module="gateway.relay"))
+            ctl.resolve_module("gateway.config", importer(missing_module="gateway.config"))
         with self.assertRaises(ctl.Unchecked):
             ctl.resolve_module("gateway.authz_mixin", importer(missing_name="_registry_entry"))
         # A module that raises anything while it imports is Hermes's code too.
@@ -1558,12 +1598,12 @@ class Main(EnvRestoring):
         # runs: a name that is gone is 70 (unchecked), anything else 78 with a reason, never exit 1
         # with a traceback (app.sh, hermes_watch: anything but 0, 70 or 78 changes nothing).
         class EnvRaises(Fake):
-            def env(self):
+            def launch_env(self, environ):
                 raise AttributeError("'int' object has no attribute 'strip'")
 
         class EnvGone(Fake):
-            def env(self):
-                raise ctl.Unchecked("hermes_cli.config.load_env is gone")
+            def launch_env(self, environ):
+                raise ctl.Unchecked("hermes_cli.env_loader.load_hermes_dotenv is gone")
 
         class ProfilesRaise(Fake):
             def profile_reasons(self):
@@ -1576,7 +1616,7 @@ class Main(EnvRestoring):
         old = (ctl.GUARD_FILE, ctl.check)
         ctl.GUARD_FILE = guard
         try:
-            for make, rc, said in ((EnvRaises, 78, "Hermes's .env cannot be read (AttributeError)"),
+            for make, rc, said in ((EnvRaises, 78, "Hermes's .env, .op.env or config.yaml cannot be read (AttributeError)"),
                                    (EnvGone, ctl.EX_SOFTWARE, ctl.UNCHECKED),
                                    (ProfilesRaise, 78, "the check failed (RuntimeError)")):
                 f = make()
@@ -1734,7 +1774,7 @@ class Main(EnvRestoring):
 
         class Gone(Fake):
             def resolve_all(self):
-                raise ctl.Unchecked("gateway.relay.relay_url is gone")
+                raise ctl.Unchecked("gateway.config.load_gateway_config is gone")
 
         ctl.backend = Gone
         for cmd in ("precheck", "check"):
@@ -2766,6 +2806,321 @@ class ModelSnapshot(EnvRestoring):
         finally:
             ctl.backend = backend
         self.assertEqual(out.getvalue(), "hermesctl: restored the model settings\n")
+
+
+class LaunchEnv(EnvRestoring):
+    """Hermes's gateway builds its environment at import (gateway/run.py, v1.0.8) from more than the
+    .env: load_hermes_dotenv loads the .env (override), then the .op.env (filling gaps), and the
+    gateway then copies every top-level scalar of config.yaml into the environment where it is unset
+    (bridge_config_scalars); authz reads GATEWAY_ALLOW_ALL_USERS and the allow-lists from there
+    (gateway/authz_mixin.py). Review round 13 showed, on the real image with a hardened home, that
+    GATEWAY_ALLOW_ALL_USERS: true as a top-level line of config.yaml, or in .op.env, passed check,
+    watch and precheck while the gateway's environment held it. The check now builds its
+    environment with those same functions and judges what they leave."""
+
+    def reasons(self, env=None, op_env=None, flags=None, **raw):
+        f = Fake(env=dict(env or {}), op_env=dict(op_env or {}))
+        ctl.harden(f)
+        f.raw_cfg.update(raw)
+        with unittest.mock.patch.dict(os.environ, flags or {}):
+            return ctl.check(f, {}), f
+
+    def test_access_keys_in_the_op_env_are_refused_and_named_there(self):
+        reasons, _ = self.reasons(op_env={"GATEWAY_ALLOW_ALL_USERS": "true", "TELEGRAM_ALLOWED_USERS": "*",
+                                          "API_SERVER_HOST": "0.0.0.0", "HERMES_IGNORE_USER_CONFIG": "1"})
+        self.assertIn("everyone is allowed (GATEWAY_ALLOW_ALL_USERS in .op.env)", reasons)
+        self.assertIn("an allow-list lets everyone in (TELEGRAM_ALLOWED_USERS has * in .op.env)", reasons)
+        self.assertTrue([r for r in reasons if r.startswith("the API server would listen beyond loopback (API_SERVER_HOST in .op.env)")], reasons)
+        self.assertTrue([r for r in reasons if r.startswith("config.yaml is ignored (HERMES_IGNORE_USER_CONFIG in .op.env)")], reasons)
+
+    def test_the_op_env_fills_gaps_only_so_the_env_wins_as_in_hermes(self):
+        reasons, _ = self.reasons(env={"GATEWAY_ALLOW_ALL_USERS": "false", "API_SERVER_HOST": "127.0.0.1"},
+                                  op_env={"GATEWAY_ALLOW_ALL_USERS": "true", "API_SERVER_HOST": "0.0.0.0"})
+        self.assertEqual(reasons, [])
+
+    def test_access_keys_as_top_level_config_yaml_lines_are_refused_and_named_there(self):
+        reasons, _ = self.reasons(GATEWAY_ALLOW_ALL_USERS=True, TELEGRAM_ALLOWED_USERS="*",
+                                  API_SERVER_HOST="0.0.0.0", HERMES_IGNORE_USER_CONFIG=1)
+        where = ", a top-level line of config.yaml"
+        self.assertIn(f"everyone is allowed (GATEWAY_ALLOW_ALL_USERS{where})", reasons)
+        self.assertIn(f"an allow-list lets everyone in (TELEGRAM_ALLOWED_USERS has *{where})", reasons)
+        self.assertTrue([r for r in reasons if r.startswith(f"the API server would listen beyond loopback (API_SERVER_HOST{where})")], reasons)
+        self.assertTrue([r for r in reasons if r.startswith(f"config.yaml is ignored (HERMES_IGNORE_USER_CONFIG{where})")], reasons)
+
+    def test_a_top_level_line_never_overrides_the_env_as_in_hermes(self):
+        reasons, _ = self.reasons(env={"API_SERVER_HOST": "127.0.0.1"}, API_SERVER_HOST="0.0.0.0")
+        self.assertEqual(reasons, [])
+
+    def test_the_precheck_refuses_them_too(self):
+        reasons, _ = self.reasons(op_env={"GATEWAY_ALLOW_ALL_USERS": "true"}, flags={ctl.BEFORE_HARDEN: "1"})
+        self.assertIn("everyone is allowed (GATEWAY_ALLOW_ALL_USERS in .op.env)", reasons)
+        reasons, _ = self.reasons(GATEWAY_ALLOW_ALL_USERS=True, flags={ctl.BEFORE_HARDEN: "1"})
+        self.assertIn("everyone is allowed (GATEWAY_ALLOW_ALL_USERS, a top-level line of config.yaml)", reasons)
+
+    def test_the_op_env_is_a_file_the_check_reads(self):
+        self.assertIn(".op.env", ctl.CHECKED_FILES)
+
+
+class ConfigBackend(EnvRestoring):
+    """HERMES_CONFIG_BACKEND other than file makes Hermes take its settings from elsewhere (a remote
+    config plane: hermes_cli/config_backend.py) instead of config.yaml, which harden writes and the
+    check reads; review round 13 had a plane replace them while every file, and so the watch's
+    fingerprint, stayed the same. Refused in every source the gateway takes it from, before anything
+    of a remote backend is booted, as Hermes reads it (stripped, lowered, empty is file)."""
+
+    def reasons(self, env=None, op_env=None, environ=None, **raw):
+        f = Fake(env=dict(env or {}), op_env=dict(op_env or {}))
+        ctl.harden(f)
+        f.raw_cfg.update(raw)
+        return ctl.check(f, environ or {}), f
+
+    def test_another_backend_in_the_env_or_op_env_is_refused_before_anything_is_loaded(self):
+        for where in ("env", "op_env"):
+            for value in ("remote", " Remote ", "x"):
+                reasons, f = self.reasons(**{where: {"HERMES_CONFIG_BACKEND": value}})
+                self.assertEqual(reasons, [ctl.CONFIG_BACKEND_REASON], (where, value))
+                self.assertEqual(f.launched, 0, (where, value))
+
+    def test_the_file_backend_spelled_any_way_or_empty_passes(self):
+        for value in ("file", " FILE ", ""):
+            reasons, _ = self.reasons(env={"HERMES_CONFIG_BACKEND": value})
+            self.assertEqual(reasons, [], value)
+
+    def test_another_backend_in_any_environment_the_gateway_builds_is_refused(self):
+        reasons, _ = self.reasons(HERMES_CONFIG_BACKEND="remote")
+        self.assertIn("Hermes would take its settings from another config backend (HERMES_CONFIG_BACKEND, a top-level "
+                      "line of config.yaml), not from config.yaml; remove it", reasons)
+        self.assertEqual(ctl.env_reasons({"HERMES_CONFIG_BACKEND": "remote"}, " as Hermes reads its settings"),
+                         ["Hermes would take its settings from another config backend (HERMES_CONFIG_BACKEND as Hermes "
+                          "reads its settings), not from config.yaml; remove it"])
+        self.assertEqual(ctl.env_reasons({"HERMES_CONFIG_BACKEND": " File "}), [])
+
+
+class LaunchEnvUpstream(EnvRestoring):
+    """Hermes.launch_env runs Hermes's own functions in the gateway's order, never a secrets: source
+    (load_external_secrets=False: the check runs no command of the customer's), each name listed in
+    UPSTREAM so a release that renames one is unchecked (70)."""
+
+    def test_it_calls_the_gateways_functions_in_its_order_without_secret_sources(self):
+        calls = []
+        b = object.__new__(ctl.Hermes)
+
+        def load_hermes_dotenv(**kw):
+            calls.append(("load_hermes_dotenv", kw))
+            os.environ["FROM_DOTENV"] = "1"
+
+        def load_user_config_effective(path):
+            calls.append(("load_user_config_effective", str(path)))
+            return {"TOP": "x", "nested": {"a": 1}}
+
+        def bridge_config_scalars(cfg, target):
+            calls.append(("bridge_config_scalars", target is os.environ))
+            for k, v in cfg.items():
+                if isinstance(v, str) and k not in target:
+                    target[k] = v
+
+        with tempfile.TemporaryDirectory() as home:
+            pathlib.Path(home, "config.yaml").write_text("TOP: x\n")
+            b.names = {"hermes_cli.env_loader.load_hermes_dotenv": load_hermes_dotenv,
+                       "hermes_cli.config_effective.load_user_config_effective": load_user_config_effective,
+                       "hermes_cli.env_loader.bridge_config_scalars": bridge_config_scalars,
+                       "hermes_cli._startup_fast.project_root_str": lambda: "/opt/hermes",
+                       "hermes_cli.config.load_env": lambda: {},
+                       "hermes_constants.is_launch_only_env_key": lambda n: False}
+            with unittest.mock.patch.object(ctl, "HERMES_HOME", home):
+                env, whence = b.launch_env({})
+                again = b.launch_env({})
+        self.assertEqual([c[0] for c in calls], ["load_hermes_dotenv", "load_user_config_effective", "bridge_config_scalars"])
+        kw = calls[0][1]
+        self.assertIs(kw["load_external_secrets"], False)
+        self.assertEqual(str(kw["hermes_home"]), home)
+        self.assertEqual(str(kw["project_env"]), "/opt/hermes/.env")
+        self.assertTrue(calls[2][1])
+        self.assertEqual(env["FROM_DOTENV"], "1")
+        self.assertEqual(env["TOP"], "x")
+        self.assertEqual(whence["TOP"], ctl.FROM_CONFIG_SCALAR)
+        # Once per run: the second call loads nothing again.
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(again[0]["TOP"], "x")
+
+    def test_every_function_it_runs_is_listed_so_a_rename_is_unchecked(self):
+        self.assertEqual(set(ctl.UPSTREAM["hermes_cli.env_loader"]),
+                         {"load_hermes_dotenv", "bridge_config_scalars", "selected_config_backend_name"})
+        self.assertIn("load_user_config_effective", ctl.UPSTREAM["hermes_cli.config_effective"])
+        self.assertIn("project_root_str", ctl.UPSTREAM["hermes_cli._startup_fast"])
+
+
+class NoGatewayImport(EnvRestoring):
+    """gateway.run, at its import, builds the gateway's environment and runs every enabled secrets:
+    source, a secrets.command included (gateway/run.py, load_launch_home_dotenv). Review round 13
+    found, on the real image, that the check imported it through gateway.relay.relay_url (a late
+    import) and so ran the customer's command in the check. The check never imports it: Hermes()
+    makes that import fail, and the relay is judged from the environment and config.yaml."""
+
+    def test_a_hermes_backend_makes_the_gateway_module_unimportable(self):
+        with unittest.mock.patch.dict(sys.modules):
+            sys.modules.pop("gateway.run", None)
+            names = {"hermes_cli.config.load_config": lambda: {},
+                     "hermes_cli.env_loader.selected_config_backend_name": lambda home: "file"}
+            with unittest.mock.patch.object(ctl, "resolve_module", lambda m: names):
+                ctl.Hermes()
+            self.assertIn("gateway.run", sys.modules)
+            self.assertIsNone(sys.modules["gateway.run"])
+            with self.assertRaises(ImportError):
+                importlib.import_module("gateway.run")
+
+    def test_the_relay_is_not_asked_of_hermess_gateway_module(self):
+        self.assertNotIn("gateway.relay", ctl.UPSTREAM)
+
+
+class BackendFirst(EnvRestoring):
+    """Review round 13: hermes_cli.config reads config.yaml at its import, so a remote config backend
+    (HERMES_CONFIG_BACKEND in the .env or the .op.env) booted, and fetched its settings from a plane,
+    before the check got to refuse it; it then said only "the check failed (ConfigBackendUnavailable)".
+    The backend is decided first, by Hermes's own selected_config_backend_name (hermes_cli.env_loader,
+    whose import reads nothing), and another one is refused by name with no other module of Hermes
+    imported: no plane is contacted from the check, the harden, the page or a profile."""
+
+    def setUp(self):
+        self.backend = ctl.backend
+
+    def tearDown(self):
+        ctl.backend = self.backend
+
+    def make(self, selected):
+        modules = []
+
+        def resolve(module):
+            modules.append(module)
+            if module == "hermes_cli.env_loader":
+                return {"hermes_cli.env_loader.selected_config_backend_name": lambda home: selected}
+            return {"hermes_cli.config.load_config": lambda: {}}
+
+        with unittest.mock.patch.object(ctl, "resolve_module", resolve):
+            try:
+                ctl.Hermes()
+                return modules, None
+            except ctl.ForeignBackend as e:
+                return modules, e
+
+    def test_another_backend_is_refused_before_any_module_that_reads_the_config(self):
+        for selected in ("remote", " Remote ", "x"):
+            modules, e = self.make(selected)
+            self.assertIsNotNone(e, selected)
+            self.assertEqual(str(e), ctl.CONFIG_BACKEND_REASON)
+            self.assertEqual(modules, ["hermes_cli.env_loader"], selected)
+
+    def test_config_yaml_as_the_backend_goes_on(self):
+        for selected in ("file", " FILE ", ""):
+            modules, e = self.make(selected)
+            self.assertIsNone(e, selected)
+            self.assertEqual(modules, ["hermes_cli.env_loader", "hermes_cli.config"], selected)
+
+    def foreign(self):
+        raise ctl.ForeignBackend(ctl.CONFIG_BACKEND_REASON)
+
+    def test_check_watch_and_precheck_refuse_it_by_name_with_the_profiles(self):
+        ctl.backend = self.foreign
+        with unittest.mock.patch.object(ctl, "profiles_reasons", lambda: [("x", ["everyone is allowed"])]), \
+                unittest.mock.patch.object(ctl, "guard_state", lambda: "passed"), \
+                unittest.mock.patch.object(ctl, "fingerprint", lambda: "f"):
+            for cmd in ("check", "precheck", "watch"):
+                err, out = io.StringIO(), io.StringIO()
+                with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err), \
+                        contextlib.redirect_stdout(out):
+                    self.assertEqual(ctl.main([cmd]), 78, cmd)
+                self.assertIn(ctl.REFUSING + ctl.CONFIG_BACKEND_REASON, err.getvalue(), cmd)
+                self.assertIn(ctl.REFUSING + "in the profile x: everyone is allowed", err.getvalue(), cmd)
+                self.assertNotIn("the check failed", err.getvalue(), cmd)
+                if cmd == "watch":
+                    self.assertIn(ctl.CONFIG_BACKEND_REASON, json.loads(out.getvalue())["reasons"])
+
+    def test_the_harden_leaves_that_home_alone_and_hardens_the_profiles(self):
+        ctl.backend = self.foreign
+        called = []
+        with unittest.mock.patch.object(ctl, "harden_profiles", lambda: called.append(1) or 0):
+            with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ctl.main(["harden"]), 0)
+            self.assertEqual(called, [1])
+            with unittest.mock.patch.dict(os.environ, {"VPS_APPS_PROFILE": "x"}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ctl.main(["harden"]), 0)
+            self.assertEqual(called, [1])
+
+    def test_the_page_and_the_model_snapshot_say_it_and_read_nothing(self):
+        ctl.backend = self.foreign
+        for cmd in ("describe", "model-save", "model-restore"):
+            err = io.StringIO()
+            with unittest.mock.patch.dict(os.environ), contextlib.redirect_stderr(err), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ctl.main([cmd]), 1, cmd)
+            self.assertIn(ctl.CONFIG_BACKEND_REASON, err.getvalue(), cmd)
+        sys_stdin = sys.stdin
+        sys.stdin = io.StringIO(json.dumps({"section": "remove", "platform": "telegram"}))
+        out = io.StringIO()
+        try:
+            with unittest.mock.patch.dict(os.environ), contextlib.redirect_stdout(out):
+                self.assertEqual(ctl.main(["apply"]), 1)
+        finally:
+            sys.stdin = sys_stdin
+        self.assertIn(ctl.CONFIG_BACKEND_REASON, out.getvalue())
+
+
+class BackupOutside(EnvRestoring):
+    """Live test 8: hermes backup wrote its zip into /opt/data and archived /opt/data, so each backup
+    held every earlier one (9.5, 17.8, 28.4, 28.5, then 57 MB). Hermes skips a folder named backups
+    (hermes_cli/backup.py, _EXCLUDED_DIRS: "prior auto-backups, don't nest backups exponentially"), so
+    the backup is written there (-o /opt/data/backups, -k 3 keeps the newest three in it). The zips an
+    earlier version left at the top of /opt/data go there too, the newest first; an older one the
+    newest holds as an entry is removed, since it is in there whole."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.old_home = ctl.HERMES_HOME
+        ctl.HERMES_HOME = self.home
+
+    def tearDown(self):
+        ctl.HERMES_HOME = self.old_home
+        import shutil
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def zip(self, name, entries=()):
+        import zipfile
+        with zipfile.ZipFile(os.path.join(self.home, name), "w") as z:
+            z.writestr("config.yaml", "x: 1\n")
+            for e in entries:
+                z.writestr(e, "zip")
+
+    def test_old_zips_at_the_top_go_to_backups_and_the_ones_the_newest_holds_are_removed(self):
+        self.zip("hermes-backup-2026-12-01-000000.zip")
+        self.zip("hermes-backup-2026-12-02-000000.zip", ["hermes-backup-2026-12-01-000000.zip"])
+        self.zip("hermes-backup-2026-12-03-000000.zip", ["hermes-backup-2026-12-02-000000.zip"])
+        pathlib.Path(self.home, "notes.zip").write_text("mine")
+        said = ctl.backup_prepare()
+        top = sorted(os.listdir(self.home))
+        self.assertEqual(top, ["backups", "notes.zip"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.home, "backups"))),
+                         ["hermes-backup-2026-12-01-000000.zip", "hermes-backup-2026-12-03-000000.zip"])
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, "backups")).st_mode), 0o700)
+        self.assertIn("removed hermes-backup-2026-12-02-000000.zip (the newest backup holds it)", said)
+        self.assertIn("moved hermes-backup-2026-12-03-000000.zip into backups", said)
+        # Again: nothing left to do.
+        self.assertEqual(ctl.backup_prepare(), [])
+
+    def test_a_backups_that_is_not_a_folder_is_refused(self):
+        os.symlink(self.home, os.path.join(self.home, "backups"))
+        with self.assertRaises(ctl.BackupRefused):
+            ctl.backup_prepare()
+
+    def test_backup_runs_hermes_backup_into_backups_with_no_alarm(self):
+        calls, alarms = [], []
+        with unittest.mock.patch.object(ctl.os, "execv", lambda p, a: calls.append((p, a))), \
+                unittest.mock.patch.object(ctl.signal, "setitimer", lambda *a: alarms.append(a)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ctl.main(["backup"])
+        self.assertEqual(calls, [(ctl.HERMES_BIN, [ctl.HERMES_BIN, "backup", "-o",
+                                                   os.path.join(self.home, "backups"), "-k", "3"])])
+        self.assertEqual(alarms, [])
 
 
 class ProfileLinkAdvice(EnvRestoring):
