@@ -671,6 +671,61 @@ def webapp(environ, reg=None, env=None, **raw):
     return f
 
 
+class LaunchOnly(unittest.TestCase):
+    """The agent writes its .env. Hermes's own loaders never take a launch-only key from it
+    (hermes_constants.is_launch_only_env_key, v1.0.8: HERMES_HOME, HERMES_MANAGED_DIR and a few more),
+    so neither does the check: a HERMES_HOME= written there would point Hermes's loaders inside the
+    check at a decoy home while the gateway reads the real one (checked on the real image)."""
+
+    LAUNCH_ONLY = {"HERMES_HOME", "HERMES_MANAGED_DIR", "GATEWAY_STATUS_REPORT_URL"}
+
+    def hermes(self, dotenv, seen):
+        b = object.__new__(ctl.Hermes)
+
+        class Cfg:
+            platforms = {}
+
+        def load_gateway_config(strict=True):
+            seen["HERMES_HOME"] = ctl.os.environ.get("HERMES_HOME")
+            seen["HERMES_MANAGED_DIR"] = ctl.os.environ.get("HERMES_MANAGED_DIR")
+            seen["TELEGRAM_ALLOWED_USERS"] = ctl.os.environ.get("TELEGRAM_ALLOWED_USERS")
+            return Cfg()
+
+        b.names = {"hermes_cli.config.load_env": lambda: dict(dotenv),
+                   "hermes_constants.is_launch_only_env_key": lambda n: n.upper() in self.LAUNCH_ONLY,
+                   "gateway.config.load_gateway_config": load_gateway_config,
+                   "gateway.authz_mixin._registry_entry": lambda p: None,
+                   "gateway.relay.relay_url": lambda: ""}
+        return b
+
+    def test_a_launch_only_key_in_the_agents_env_never_reaches_hermess_loaders_in_the_check(self):
+        saved = dict(ctl.os.environ)
+        ctl.os.environ["HERMES_HOME"] = "/opt/data"
+        ctl.os.environ.pop("HERMES_MANAGED_DIR", None)
+        dotenv = {"HERMES_HOME": "/opt/data/decoy", "hermes_home": "/opt/data/decoy2",
+                  "HERMES_MANAGED_DIR": "/opt/data/policy", "TELEGRAM_ALLOWED_USERS": "12345"}
+        seen = {}
+        try:
+            b = self.hermes(dotenv, seen)
+            self.assertNotIn("HERMES_HOME", b.env())
+            self.assertNotIn("hermes_home", b.env())
+            self.assertNotIn("HERMES_MANAGED_DIR", b.env())
+            self.assertEqual(b.env()["TELEGRAM_ALLOWED_USERS"], "12345")
+            out = b.resolved()
+            self.assertEqual(seen["HERMES_HOME"], "/opt/data")
+            self.assertIsNone(seen["HERMES_MANAGED_DIR"])
+            self.assertEqual(seen["TELEGRAM_ALLOWED_USERS"], "12345")
+            self.assertEqual(out["env"]["HERMES_HOME"], "/opt/data")
+            # The environment Hermes runs with, as the sign-in checks read it, keeps the launch value.
+            self.assertEqual(ctl.merged_env(b, {"HERMES_HOME": "/opt/data"})["HERMES_HOME"], "/opt/data")
+        finally:
+            ctl.os.environ.clear()
+            ctl.os.environ.update(saved)
+
+    def test_the_launch_only_test_is_hermess_own_and_its_absence_is_unchecked(self):
+        self.assertIn("is_launch_only_env_key", ctl.UPSTREAM["hermes_constants"])
+
+
 class Webapp(unittest.TestCase):
     """The Webapp (port 9120) behind the server's proxy: public with Nous Portal or the customer's own
     OIDC provider, private (an SSH tunnel) with any sign-in, or off."""

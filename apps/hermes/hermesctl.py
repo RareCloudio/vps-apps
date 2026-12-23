@@ -288,6 +288,7 @@ UPSTREAM = {
     "gateway.authz_mixin": ("_registry_entry",),
     "gateway.config": ("load_gateway_config",),
     "gateway.relay": ("relay_url",),
+    "hermes_constants": ("is_launch_only_env_key",),
 }
 
 
@@ -364,7 +365,13 @@ class Hermes:
         return self.n("hermes_cli.config.load_config")()
 
     def env(self):
-        return dict(self.n("hermes_cli.config.load_env")())
+        """The agent's .env as Hermes's loaders take it: without a launch-only key (HERMES_HOME,
+        HERMES_MANAGED_DIR and the others hermes_constants names), which only the container's own
+        environment may set. The agent writes its .env; a HERMES_HOME= there, copied into the
+        environment (resolved), would point Hermes's loaders in this process at a home of the agent's
+        choosing while the gateway, which skips it, reads the real one."""
+        launch_only = self.n("hermes_constants.is_launch_only_env_key")
+        return {k: v for k, v in self.n("hermes_cli.config.load_env")().items() if not launch_only(k)}
 
     def set(self, key, value):
         self.n("hermes_cli.config.set_config_value")(key, value)
