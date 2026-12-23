@@ -674,7 +674,9 @@ hermes_backup() {
 }
 
 # hermes_move_backup_record: the move the last backup before a move was made for (its new image) and
-# that backup's name in the agent's volume.
+# that backup's name in the agent's volume. Only a try that did not complete keeps it: a move that
+# completed removes it (app_update_config for rc update, hermes_update_image once the new release
+# runs), so a later move to the same release never takes that move's backup for an earlier try's.
 hermes_move_backup_record() {
   printf '%s/update-backup\n' "$(app_data_dir)"
 }
@@ -683,7 +685,7 @@ hermes_move_backup_record() {
 # <old-image> (hermes_backup). The one an earlier try of the same move made (a check that could not
 # run, a release that did not keep running) is removed first: it holds less than the new one, and
 # tries that fail day after day would otherwise push every older backup out of the newest three. A
-# move to another release keeps it.
+# move to another release keeps it, and so does one after a move that completed (its record is gone).
 hermes_move_backup() {
   local rec prev
   rec="$(hermes_move_backup_record)"
@@ -1049,6 +1051,9 @@ app_update_config() {
   fi
   if [ "$ok" = yes ]; then
     rm -f -- "$record" "$(hermes_rejected_record)"
+    # rc update keeps the new release from here, so the move completed; the daily update completes it
+    # only once the release runs (hermes_update_image).
+    [ -n "${HERMES_MOVE_COMPLETES_LATER:-}" ] || rm -f -- "$(hermes_move_backup_record)"
     return 0
   fi
   if [ -z "$old" ] || ! hermes_env_set "$env" HERMES_IMAGE "$old" HERMES_IMAGE_REF "$old_ref"; then
@@ -2315,7 +2320,7 @@ hermes_update_image() {
     echo "rc hermes update: could not pull $new_ref; Hermes Agent stays on $cur_ref" >&2
     return 1
   fi
-  app_update_config || rc=$?
+  HERMES_MOVE_COMPLETES_LATER=yes app_update_config || rc=$?
   if [ "$rc" -ne 0 ]; then
     log "hermes: the daily update: $new_ref did not pass its check, or its backup or check could not run; it stays on $cur_ref"
     # The check itself, not the record, says whether it still could not run: a refusal (78), or a
@@ -2369,7 +2374,7 @@ hermes_update_image() {
     return 1
   fi
   hermes_sync_route || true
-  rm -f -- "$(hermes_unchecked_record)"
+  rm -f -- "$(hermes_unchecked_record)" "$(hermes_move_backup_record)"
   log "hermes: the daily update moved Hermes Agent from $cur_ref to $new_ref (backed up first)"
   echo "rc hermes update: Hermes Agent moved to $new_ref"
 }

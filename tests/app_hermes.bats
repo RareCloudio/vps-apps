@@ -1700,6 +1700,40 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
 }
 
+@test "a move that completed is no earlier try: a later move to the same release keeps that move's backup" {
+  prepared
+  old="$(grep '^HERMES_IMAGE=' "$DATA/.env")"
+  updated v1.0.8 v1.0.9
+  app_update_config
+  # The move completed: its record is gone, so nothing later takes its backup for an unfinished try's.
+  [ ! -e "$(hermes_move_backup_record)" ]
+  # Back on v1.0.8 by hand, then moved to v1.0.9 again: the first move's backup stays.
+  sed -i "s#^HERMES_IMAGE=.*#$old#; s#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8#" "$DATA/.env"
+  : >"$STUB_TMP/docker.log"
+  updated v1.0.8 v1.0.9
+  app_update_config
+  grep -q 'hermes-run backup -k 3$' "$STUB_TMP/docker.log"
+  refute_grep -q -- '--entrypoint rm' "$STUB_TMP/docker.log"
+  # The daily update: a try whose new release does not start is unfinished, so its record stays and the
+  # next try replaces that try's backup; the try that completes clears the record.
+  sed -i "s#^HERMES_IMAGE=.*#$old#; s#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8#" "$DATA/.env"
+  hub_tags v1.0.8 v1.0.9
+  printf 'checking\nrefused\npassed\n' >"$F/guard"
+  printf "the settings could not be checked: the check could not run (exit 70); rc logs hermes says why\n" >"$F/guard_reasons"
+  rm -f "$F/order"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  grep -qxF "$old" "$DATA/.env"
+  tried="$(hermes_env_get "$(hermes_move_backup_record)" HERMES_BACKUP)"
+  [[ "$tried" =~ ^hermes-backup-[0-9]+\.zip$ ]]
+  rm -f "$F/guard" "$F/guarded" "$F/order"
+  : >"$STUB_TMP/docker.log"
+  run hermes_update_image
+  [ "$status" -eq 0 ]
+  grep -q -- "--entrypoint rm hermes-run -f -- /opt/data/$tried\$" "$STUB_TMP/docker.log"
+  [ ! -e "$(hermes_move_backup_record)" ]
+}
+
 @test "rc update moves from the image the agent runs when the .env names one it never ran, so that image is checked first" {
   prepared
   hub_tags v1.0.8
