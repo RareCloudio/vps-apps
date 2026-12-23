@@ -2,7 +2,8 @@
 # Login message of a vps-apps server, run by pam_motd as /etc/update-motd.d/99-vps-apps.
 # It reads the app, the host and the owner email (the login of n8n, Open WebUI and Coolify) from the
 # settings install.sh records (as data; the bootstrap's env file on a server installed before those
-# existed) and the install status, nothing else. Every value is printed only when it has the expected shape.
+# existed), the install status and, on a Laravel server, the proxy's network from the host app's
+# record, nothing else. Every value is printed only when it has the expected shape.
 # set -e is deliberately off: a login must never fail because of this message.
 R="${VPS_APPS_ROOT:-}"
 
@@ -116,6 +117,31 @@ elif [ "$app" = python ]; then
   echo "      uv python upgrade 3.15 && cd ~/app && uv sync --frozen && systemctl restart app"
   echo "    A private repository: ssh-keygen -t ed25519 as python, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
   echo "    Logs: journalctl -u app -f (as python), rc logs (as root)"
+  echo "  Your own domain, as root: rc domain add <domain>"
+# A Laravel server is the same, with the proxy's network for trustProxies read from the host app's
+# record (lib/host-app.sh), printed only when it has a subnet's shape.
+elif [ "$app" = laravel ]; then
+  subnet=""
+  if [ -r "$R/etc/vps-apps/host-app" ]; then
+    subnet="$(sed -n 's/^SUBNET=//p' "$R/etc/vps-apps/host-app" | tail -n 1)"
+  fi
+  [[ "$subnet" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || subnet=""
+  echo "  Your Laravel app runs as the user laravel from /home/laravel/app: nginx serves ~/app/public, PHP-FPM runs PHP 8.5,"
+  echo "  the queue worker is the service laravel-queue, and laravel-schedule.timer runs the scheduler every minute."
+  echo "  Log in as laravel with root's SSH key (ssh laravel@<this server>), or su - laravel as root. Then:"
+  echo "    First deploy (your repository copied over ~/app, keeping ~/app/.env and the SQLite database):"
+  echo "      cd && rm -rf ~/new && git clone <your repository> ~/new && rsync -a --delete --exclude /.env --exclude /database/database.sqlite ~/new/ ~/app/ && rm -rf ~/new"
+  echo "      cd ~/app && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart"
+  if [ -n "$subnet" ]; then
+    echo "    Your bootstrap/app.php trusts the proxy, so your app sees https and the visitor's IP address, with this line in ->withMiddleware(...):"
+    echo "      \$middleware->trustProxies(at: ['$subnet']);"
+  else
+    echo "    Your bootstrap/app.php must trust the proxy's network (trustProxies), as the starter's does, so your app sees https."
+  fi
+  echo "    Update:"
+  echo "      cd ~/app && git pull && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart"
+  echo "    A private repository: ssh-keygen -t ed25519 as laravel, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
+  echo "    Logs: ~/app/storage/logs/laravel.log, journalctl -u laravel-queue -u laravel-schedule (as laravel), rc logs and rc logs queue (as root)"
   echo "  Your own domain, as root: rc domain add <domain>"
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
 elif [ "$app" = ghrunner ] || [ "$app" = glrunner ]; then

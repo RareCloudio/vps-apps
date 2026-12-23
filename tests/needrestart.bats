@@ -59,6 +59,9 @@ $nrconf{override_rc}->{qr(^vps-apps-valkey-newpass\.service$)} = 0;
 # The check at boot that makes the Valkey password files agree with the password in force: a
 # restart would cut it halfway, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-valkey-recover\.service$)} = 0;
+# The Laravel app's scheduler, a oneshot its timer starts every minute: a restart would run the
+# app's scheduled tasks once more.
+$nrconf{override_rc}->{qr(^laravel-schedule\.service$)} = 0;
 # The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
@@ -69,6 +72,8 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # the apps saved with pm2 save, as a reboot does, and it is how Node.js picks up a patched C library.
 # app.service, the python app's own app run as the user python, is restarted as usual too: it comes
 # back in about a second, and it is how the app picks up a patched Python or C library.
+# laravel-queue.service, the laravel app's queue worker run as the user laravel, is restarted as
+# usual too: it starts again at once, and it is how the worker picks up a patched PHP or C library.
 CONF
 }
 
@@ -102,10 +107,11 @@ UNITS=(
   "vps-apps-ipv6-onlink.service 1"
   # The host app's sync (lib/host-app.sh): a oneshot of the same kind, on a timer.
   "vps-apps-host-app.service 1"
-  # Root's SSH keys synced to the nodejs and python apps' users (lib/host-user.sh): oneshots of the
+  # Root's SSH keys synced to the nodejs, python and laravel apps' users (lib/host-user.sh): oneshots of the
   # same kind, started by a path unit.
   "vps-apps-node-keys.service 1"
   "vps-apps-python-keys.service 1"
+  "vps-apps-laravel-keys.service 1"
   # PM2 for the nodejs app's user node: restarted as usual, as a reboot would. It brings back the
   # apps saved with pm2 save, which the guide ends every deploy with, and a restart is how Node.js
   # picks up a patched C library.
@@ -113,6 +119,11 @@ UNITS=(
   # The python app's own app, run as the user python: restarted as usual, as a reboot would. It
   # comes back in about a second, and a restart is how it picks up a patched Python or C library.
   "app.service 1"
+  # The laravel app's queue worker, run as the user laravel: restarted as usual, as a reboot would.
+  "laravel-queue.service 1"
+  # The laravel app's scheduler, a oneshot its timer starts every minute: a restart would run the
+  # scheduled tasks once more.
+  "laravel-schedule.service 0"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart
@@ -220,12 +231,13 @@ recipe_copy_ok() {
     vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice vps-apps-postgresql-newpassXservice
     vps-apps-postgresql-recoverXservice vps-apps-mariadb-certXservice vps-apps-mariadb-newpassXservice
     vps-apps-mariadb-recoverXservice vps-apps-valkey-certXservice vps-apps-valkey-newpassXservice
-    vps-apps-valkey-recoverXservice)
+    vps-apps-valkey-recoverXservice laravel-scheduleXservice xlaravel-schedule.service)
   want+=$'vps-apps-installXservice 1\nxvps-apps-install.service 1\nvps-apps-install.service.bak 1\nvps-apps-ghrunner-registerXservice 1\n'
   want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\nvps-apps-postgresql-newpassXservice 1\n'
   want+=$'vps-apps-postgresql-recoverXservice 1\n'
   want+=$'vps-apps-mariadb-certXservice 1\nvps-apps-mariadb-newpassXservice 1\nvps-apps-mariadb-recoverXservice 1\n'
   want+=$'vps-apps-valkey-certXservice 1\nvps-apps-valkey-newpassXservice 1\nvps-apps-valkey-recoverXservice 1\n'
+  want+=$'laravel-scheduleXservice 1\nxlaravel-schedule.service 1\n'
   run nr_decide "$NR_SRC" "${names[@]}"
   [ "$status" -eq 0 ]
   [ "$output" = "${want%$'\n'}" ]
@@ -235,7 +247,7 @@ recipe_copy_ok() {
   local entry known="" found
   for entry in "${UNITS[@]}"; do known+="${entry% *}"$'\n'; done
   # vps-apps-$app-register.service is written for both runner apps, vps-apps-$user-keys.service for
-  # the users node and python.
+  # the users node, python and laravel.
   # The unit files shipped in base/files count too, so a unit installed only through a loop over
   # those files (base/50-firewall.sh) cannot be missed. A unit of another name counts by the path the
   # code writes it to (pm2-node.service).
@@ -245,7 +257,7 @@ recipe_copy_ok() {
     for f in base/files/vps-apps-*.service; do basename "$f"; done
   } |
     sed -e 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' \
-      -e 's/^vps-apps-\$user-keys\.service$/vps-apps-node-keys.service\nvps-apps-python-keys.service/' |
+      -e 's/^vps-apps-\$user-keys\.service$/vps-apps-node-keys.service\nvps-apps-python-keys.service\nvps-apps-laravel-keys.service/' |
     sort -u)"
   [ "$found" = "$(printf '%s' "$known" | sort -u)" ]
 }

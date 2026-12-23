@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A host app: one that runs on the server itself, not in a container (nodejs, python), behind the same
+# A host app: one that runs on the server itself, not in a container (nodejs, python, laravel), behind the same
 # HTTPS proxy as every other app. Sourced by such an app's app.sh (after lib/common.sh,
 # base/50-firewall.sh and base/60-proxy.sh), and run as a program by its sync unit:
 #   bash lib/host-app.sh sync
@@ -70,7 +70,7 @@ host_app_applied() {
 # applied again. When the firewall refuses the new rules, or the site cannot be written, the earlier
 # record and its rules are put back (or none, on a first sync) and it fails. It runs in a subshell
 # of its own, so the firewall lock it takes is let go when it ends.
-# shellcheck disable=SC2119,SC2120 # the port is passed by the app (apps/nodejs/app.sh, apps/python/app.sh)
+# shellcheck disable=SC2119,SC2120 # the port is passed by the app (apps/nodejs/app.sh, apps/python/app.sh, apps/laravel/app.sh)
 host_app_sync() (
   port="${1:-}" backup="" mode="" same=no
   file="$(host_app_file)"
