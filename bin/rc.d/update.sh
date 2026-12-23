@@ -124,7 +124,7 @@ rc_update() {
       # Said once, at the end, where the customer reads it, whatever step ends rc update.
       kept="$(cat "$tmp")"
       [ -n "$kept" ] || kept="rc update: $VA_APP kept its previous release"
-      RC_UPDATE_KEPT="$kept"
+      RC_KEPT_REASON="$kept"
       trap rc_update_say_kept EXIT
     else
       cat "$tmp" >&2
@@ -160,10 +160,10 @@ rc_update() {
 }
 
 # rc_update_say_kept: the EXIT trap rc_update sets once a hook kept the app's previous release; says
-# the hook's reason (RC_UPDATE_KEPT) on stderr, once, as the last line, whichever step ended rc update.
+# the hook's reason (RC_KEPT_REASON) on stderr, once, as the last line, whichever step ended rc update.
 rc_update_say_kept() {
-  [ -z "${RC_UPDATE_KEPT:-}" ] || printf '%s\n' "$RC_UPDATE_KEPT" >&2
-  RC_UPDATE_KEPT=""
+  [ -z "${RC_KEPT_REASON:-}" ] || printf '%s\n' "$RC_KEPT_REASON" >&2
+  RC_KEPT_REASON=""
 }
 
 # rc_update_images <app-env> <app-images> <own-proxy> <proxy-env> <proxy-images>: the image lines of
