@@ -2289,10 +2289,10 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
     [[ "$output" == *"$line "* ]]
   done
   refute_grep -qi 'api.server' "$ROOT_DIR/bin/rc.d/hermes.sh"
-  # The watch's timer runs from boot: before the app serves, it does nothing and says nothing.
+  # The watch's timer runs from boot: before the app serves, it does nothing, and says so in one line.
   run "$ROOT_DIR/bin/rc" hermes watch
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
+  [ "$output" = "rc hermes watch: the app does not serve yet, so nothing was checked" ]
   printf 'app\n' >"$(p /var/lib/vps-apps/site-mode)"
   run "$ROOT_DIR/bin/rc" hermes setup </dev/null
   [ "$status" -eq 2 ]
@@ -3689,6 +3689,69 @@ nous_link() {
   [[ "$output" == *"Webapp: on at https://"* ]]
 }
 
+# watched <exit> <text>: hermes_watch ran (run), ended with <exit> and printed one line, which starts
+# "rc hermes watch: " and holds <text>.
+watched() {
+  [ "$status" -eq "$1" ]
+  [ "${#lines[@]}" -eq 1 ]
+  [[ "${lines[0]}" == "rc hermes watch: "*"$2"* ]]
+}
+
+@test "every turn of the watch says what it did in one line, the turns that change nothing too" {
+  prepared
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  # No agent running.
+  : >"$F/agent_down"
+  run hermes_watch
+  watched 0 "no container of the agent runs"
+  rm -f "$F/agent_down"
+  # The start guard still checking, then refused at the agent's start.
+  echo checking >"$F/watch_guard"
+  run hermes_watch
+  watched 0 "still checking"
+  echo refused >"$F/watch_guard"
+  run hermes_watch
+  watched 0 "refused"
+  rm -f "$F/watch_guard"
+  # A full check that passes, then the timer's routine turn on the same container.
+  run hermes_watch
+  watched 0 "pass"
+  VA_HERMES_WATCH_TIMER=yes run hermes_watch
+  watched 0 "nothing the check reads changed"
+  # A check that could not run: said once in the install log, and every turn in one line.
+  : >"$F/check_later"
+  run hermes_watch
+  watched 1 "could not check the running agent's settings"
+  logged="$(wc -l <"$(p /var/log/vps-apps-install.log)")"
+  run hermes_watch
+  watched 1 "still cannot run"
+  [ "$(wc -l <"$(p /var/log/vps-apps-install.log)")" -eq "$logged" ]
+  # Held after one restart that did not cure it (live test 7: such a turn said nothing): the first
+  # held turn and each one after it say so.
+  printf 'restarted\n' >"$(hermes_watch_later_restart_record)"
+  printf '2\n' >"$(hermes_watch_later_record)"
+  run hermes_watch
+  watched 1 "not restarted again"
+  logged="$(wc -l <"$(p /var/log/vps-apps-install.log)")"
+  run hermes_watch
+  watched 1 "still cannot run"
+  [ "$(wc -l <"$(p /var/log/vps-apps-install.log)")" -eq "$logged" ]
+  # A check that ends with no outcome (137) is taken as one that could not run, and says so once.
+  echo 137 >"$F/watch_exit"
+  run hermes_watch
+  watched 1 "still cannot run"
+  rm -f "$F/watch_exit" "$F/check_later"
+  # The check that passes again.
+  run hermes_watch
+  watched 0 "pass"
+  # The check refuses: the agent restarts, and the line says how that ended.
+  : >"$F/check_fail"
+  run hermes_watch
+  [ "${#lines[@]}" -eq 1 ] && [[ "${lines[0]}" == "rc hermes watch: the watch found settings Hermes Agent must not run with"* ]]
+  rm -f "$F/check_fail"
+}
+
 @test "the watch: a start guard that already refused, or is still checking, is left to the agent: no restart, nothing said again" {
   prepared
   : >"$DATA/exposed"
@@ -3886,11 +3949,12 @@ nous_link() {
   run env VA_HERMES_LOCK_WAIT=1 bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock true' _ "$ROOT_DIR"
   [ "$status" -ne 0 ]
   [[ "$output" == *"another change is being applied"* ]]
-  # The watch does not wait. The timer's run skips its turn quietly: it runs again in fifteen minutes.
+  # The watch does not wait. The timer's run skips its turn (0), and says so in one line: it runs again
+  # in fifteen minutes.
   : >"$F/watched"
   run env VA_HERMES_WATCH_TIMER=yes bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock_now rm -f "$2"' _ "$ROOT_DIR" "$F/watched"
   [ "$status" -eq 0 ]
-  [ -z "$output" ]
+  [ "$output" = "rc hermes watch: another change of Hermes Agent is being applied, so this turn was skipped; the next one runs in fifteen minutes" ]
   [ -e "$F/watched" ]
   # Run by hand, it says that nothing was checked, and fails.
   run bash -c '. "$1/lib/common.sh"; . "$1/apps/hermes/app.sh"; hermes_with_lock_now rm -f "$2"' _ "$ROOT_DIR" "$F/watched"

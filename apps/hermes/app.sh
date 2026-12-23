@@ -1793,15 +1793,18 @@ hermes_with_lock() {
 
 # hermes_with_lock_now <command...>: rc hermes watch's lock. The command with the lock, or nothing
 # when another change holds it. The timer's run (its unit sets VA_HERMES_WATCH_TIMER=yes) skips its
-# turn quietly (0): it runs again in fifteen minutes. Run by hand, nothing was checked, and it says so
-# and fails.
+# turn (0), saying so in one line: it runs again in fifteen minutes. Run by hand, nothing was checked,
+# and it says so and fails.
 hermes_with_lock_now() {
   local work
   work="$(hermes_run_dir)/work"
   mkdir -p "$work" && chmod 0700 "$work" || return 1
   {
     if ! flock -n 8; then
-      [ "${VA_HERMES_WATCH_TIMER:-}" != yes ] || return 0
+      if [ "${VA_HERMES_WATCH_TIMER:-}" = yes ]; then
+        echo "rc hermes watch: another change of Hermes Agent is being applied, so this turn was skipped; the next one runs in fifteen minutes"
+        return 0
+      fi
       echo "rc hermes watch: another change of Hermes Agent is being applied (the server page, rc hermes, rc update or rc restart), so nothing was checked; run it again when that is done" >&2
       return 1
     fi
@@ -1984,7 +1987,25 @@ hermes_from() {
 #   - A check that ends any other way (no JSON, any other exit: 137 when the kernel killed it, 1) is
 #     taken as one that could not run this time (75): nothing says the settings are fine.
 # It catches settings that drifted, not an agent that turned hostile: it runs in the agent's container.
+# Every turn ends with one line on stdout, "rc hermes watch: <what it did>" (the watch unit's journal
+# for the timer, the terminal by hand), the turns that change nothing too; the install log keeps one
+# line for each change of state, said once.
 hermes_watch() {
+  local HERMES_WATCH_SAID="" rc=0
+  hermes_watch_turn || rc=$?
+  printf 'rc hermes watch: %s\n' "${HERMES_WATCH_SAID:-the turn ended with exit $rc}"
+  return "$rc"
+}
+
+# hermes_watch_log <text>: a change of state the watch found: the install log's line (hermes: <text>),
+# and the turn's own line (hermes_watch).
+hermes_watch_log() {
+  log "hermes: $*"
+  HERMES_WATCH_SAID="$*"
+}
+
+# hermes_watch_turn: one turn of the watch (hermes_watch), which sets HERMES_WATCH_SAID.
+hermes_watch_turn() {
   local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted n=0 down=no pending=no
   # Every status it writes is the server's check, not a change (hermes_write_status).
   local HERMES_STATUS_SOURCE=watch
@@ -1997,6 +2018,7 @@ hermes_watch() {
       [[ "$(jq -r '.message // ""' "$(hermes_status_file)" 2>/dev/null)" != "$VA_HERMES_AGENT_GONE"* ]]; then
       hermes_status_agent_down "$VA_HERMES_AGENT_GONE"
     fi
+    HERMES_WATCH_SAID="no container of the agent runs, so nothing was checked; the Webapp is off the internet"
     return 0
   fi
   rec="$(hermes_watch_record)"
@@ -2007,8 +2029,12 @@ hermes_watch() {
     out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
       /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py fingerprint </dev/null 2>/dev/null)" || out=""
     if [ "$(jq -r '"\(.guard) \(.fingerprint)"' <<<"$out" 2>/dev/null)" = "passed $r_fp" ]; then
-      hermes_sync_route "$r_want"
-      return
+      HERMES_WATCH_SAID="nothing the check reads changed since its last full check, which passed; the Webapp stays where that check put it"
+      hermes_sync_route "$r_want" || {
+        HERMES_WATCH_SAID+=", though the route could not be put there this time"
+        return 1
+      }
+      return 0
     fi
   fi
   rm -f -- "$rec"
@@ -2041,7 +2067,7 @@ hermes_watch() {
       hermes_route_down || true
       hermes_proxy_join off || true
       mkdir -p "$(dirname "$(hermes_watch_unchecked_marker)")" && : >"$(hermes_watch_unchecked_marker)"
-      log "hermes: the watch could not check the running agent's settings $n times in a row, even after one restart of the agent; it is not restarted again, and the Webapp is off the internet until a check passes (${why:-$VA_HERMES_UNCHECKED this time})"
+      hermes_watch_log "the watch could not check the running agent's settings $n times in a row, even after one restart of the agent; it is not restarted again, and the Webapp is off the internet until a check passes (${why:-$VA_HERMES_UNCHECKED this time})"
       hermes_write_status failed "The watch could not check the agent's settings $n times in a row, even after it restarted the agent once, so it does not restart it again."
       return 1
     fi
@@ -2066,15 +2092,19 @@ hermes_watch() {
     passed) ;;
     refused)
       hermes_sync_route page || true
+      HERMES_WATCH_SAID="the agent's start guard refused its settings at its start, so it waits for its next try and the Webapp is off the internet; rc status says why"
       if [ "$pending" = yes ]; then
         # The page said the guard was still checking after a restart: it has refused since.
         why="$(hermes_guard_state | sed -n '2p' | tr -cd '[:print:]')"
-        log "hermes: the agent's start guard finished checking its settings and refuses them: ${why:-no reason given}"
+        hermes_watch_log "the agent's start guard finished checking its settings and refuses them: ${why:-no reason given}"
         hermes_status_agent_down "The agent's start guard finished checking its settings and refuses them: ${why:-rc status says why}. rc status lists every reason."
       fi
       return 0
       ;;
-    *) return 0 ;;
+    *)
+      HERMES_WATCH_SAID="the agent's start guard is still checking its settings; the next turn looks again"
+      return 0
+      ;;
   esac
   if [ "$rc" -eq 0 ]; then
     want=page
@@ -2083,6 +2113,12 @@ hermes_watch() {
     fi
     hermes_sync_route "$want"
     rc=$?
+    if [ "$want" = webapp ]; then
+      HERMES_WATCH_SAID="the agent's settings pass; the Webapp is on at https://$VA_HOST$VA_HERMES_WEBAPP_PATH/"
+    else
+      HERMES_WATCH_SAID="the agent's settings pass; the Webapp is not on the internet (its mode, or no sign-in set up)"
+    fi
+    [ "$rc" -eq 0 ] || HERMES_WATCH_SAID+=", though the route could not be put where it belongs this time"
     fp="$(jq -r '.fingerprint // "" | strings' <<<"$out" 2>/dev/null)"
     if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
       printf '%s %s %s %s\n' "$fp" "$id" "$(date +%s)" "$want" | write_atomic "$rec" 0600 || rm -f -- "$rec"
@@ -2137,33 +2173,33 @@ hermes_watch_restart() {
   hermes_restart_agent || r=$?
   case "$r:$1" in
     0:refused)
-      log "hermes: $2; the agent restarted, its lock-down put them right, and it runs again"
+      hermes_watch_log "$2; the agent restarted, its lock-down put them right, and it runs again"
       hermes_sync_route || true
       hermes_refresh_status "$3; it restarted, its lock-down put them right, and it runs again."
       return 0
       ;;
     0:later)
-      log "hermes: $2; the agent restarted, its start guard checked its settings, and it runs again"
+      hermes_watch_log "$2; the agent restarted, its start guard checked its settings, and it runs again"
       hermes_sync_route || true
       hermes_refresh_status "$3, so it restarted the agent; its start guard checked them, and it runs again."
       return 0
       ;;
     3:refused)
       msg="$(head -n 1 <<<"$HERMES_REFUSED" | tr -cd '[:print:]')"
-      log "hermes: $2; the Webapp is off the internet, and after its restart the start guard refuses them: $msg"
+      hermes_watch_log "$2; the Webapp is off the internet, and after its restart the start guard refuses them: $msg"
       hermes_status_agent_down "$3, so the Webapp is off the internet and the agent does not start: $msg. rc status lists every reason."
       ;;
     3:later)
       msg="$(head -n 1 <<<"$HERMES_REFUSED" | tr -cd '[:print:]')"
-      log "hermes: $2; the Webapp is off the internet, and after its restart the start guard refuses them: $msg"
+      hermes_watch_log "$2; the Webapp is off the internet, and after its restart the start guard refuses them: $msg"
       hermes_status_agent_down "$3, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: $msg. rc status lists every reason."
       ;;
     *)
       if [ "$HERMES_RESTART_WHY" = checking ]; then
-        log "hermes: $2; the Webapp is off the internet, the agent restarted, and the agent's start guard is still checking its settings"
+        hermes_watch_log "$2; the Webapp is off the internet, the agent restarted, and the agent's start guard is still checking its settings"
         hermes_status_agent_pending "$3, so the Webapp is off the internet and the agent was restarted. $VA_HERMES_STILL_CHECKING"
       else
-        log "hermes: $2; the Webapp is off the internet, and the agent did not keep running after its restart (restart result $r)"
+        hermes_watch_log "$2; the Webapp is off the internet, and the agent did not keep running after its restart (restart result $r)"
         hermes_status_agent_down "$3, so the Webapp is off the internet; the agent did not keep running after its restart: rc status and rc logs hermes say why."
       fi
       ;;
@@ -2257,13 +2293,16 @@ hermes_watch_unchecked_marker() {
 # bound, a full disk, no memory), after its start guard had passed: nothing is known of its
 # settings now, so the Webapp leaves the internet (its route and the proxy's network); the agent is
 # not restarted, since nothing says its settings are wrong. Said in the log and on the page once,
-# until a check passes again.
+# until a check passes again; each turn after that says so in its own line only (hermes_watch).
 hermes_watch_unchecked() {
   hermes_route_down || true
   hermes_proxy_join off || true
-  [ ! -e "$(hermes_watch_unchecked_marker)" ] || return 0
+  if [ -e "$(hermes_watch_unchecked_marker)" ]; then
+    HERMES_WATCH_SAID="the check still cannot run (${1:-$VA_HERMES_UNCHECKED}), so the Webapp stays off the internet and the agent keeps running; the install log said so when it began"
+    return 0
+  fi
   mkdir -p "$(dirname "$(hermes_watch_unchecked_marker)")" && : >"$(hermes_watch_unchecked_marker)"
-  log "hermes: the watch could not check the running agent's settings: ${1:-$VA_HERMES_UNCHECKED}; the Webapp is off the internet until a check passes, and the agent keeps running"
+  hermes_watch_log "the watch could not check the running agent's settings: ${1:-$VA_HERMES_UNCHECKED}; the Webapp is off the internet until a check passes, and the agent keeps running"
   hermes_write_status failed "$VA_HERMES_WATCH_UNCHECKED_NOTE $(p /var/log/vps-apps-install.log) says more."
 }
 

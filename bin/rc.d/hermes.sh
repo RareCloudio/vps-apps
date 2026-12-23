@@ -50,6 +50,7 @@ rc_hermes() {
   esac
   status="$(status_read)"
   if [ "$1" = watch ] && { [ "$status" = installing ] || [ "$(cat "$(p /var/lib/vps-apps/site-mode)" 2>/dev/null)" != app ]; }; then
+    echo "rc hermes watch: the app does not serve yet, so nothing was checked"
     exit 0
   fi
   if [ "$status" = installing ]; then
