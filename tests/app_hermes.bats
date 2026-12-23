@@ -1443,7 +1443,10 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -ne 0 ]
   [ "$(wc -l <"$F/guarded")" -eq "$VA_HERMES_START_TRIES" ]
-  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). $VA_HERMES_STILL_CHECKING" ]
+  [ "$VA_HERMES_STILL_CHECKING" = "The agent restarted, and its start guard is still checking its settings; the page says what came of it after the server's next check, within 15 minutes." ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  [ -e "$(hermes_agent_pending_marker)" ]
 }
 
 @test "a request that fails without a word from hermesctl.py says the settings may be partly applied" {
@@ -2384,7 +2387,7 @@ sign-in: password" ]
   rc=0
   hermes_set_mode off || rc=$?
   [ "$rc" -ne 0 ]
-  [ "$HERMES_MESSAGE" = "The Webapp is off, but Hermes Agent refuses to start: the Webapp is public with a password sign-in only. rc status lists every reason." ]
+  [ "$HERMES_MESSAGE" = "The Webapp is off. Hermes Agent refuses to start with these settings: the Webapp is public with a password sign-in only. rc status lists every reason." ]
   grep -qxF HERMES_WEBAPP=off "$env"
 }
 
@@ -3210,7 +3213,11 @@ nous_link() {
   [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so it restarted the agent; its start guard checked them, and it runs again." ]
   [ -e "$F/route_up" ]
   [ ! -e "$(hermes_watch_unchecked_marker)" ]
-  # Three more, and the guard refuses after the restart: said as the agent being down.
+  # A check that passes, then three more that cannot run (one restart for each such fault), and the
+  # guard refuses after the restart: said as the agent being down.
+  rm -f "$F/check_later"
+  run hermes_watch
+  : >"$F/check_later"
   for i in 1 2; do run hermes_watch; done
   printf 'checking\nrefused\n' >"$F/guard"
   printf 'the settings could not be checked within 300 seconds\n' >"$F/guard_reasons"
@@ -3245,6 +3252,156 @@ nous_link() {
   printf 'passed\n' >"$F/guard"
   run hermes_watch
   [[ "$(status_field message)" != *"$VA_HERMES_AGENT_DOWN_NOTE"* ]]
+}
+
+@test "a Webapp mode change whose restart leaves the agent down says so as every agent-down status does, from the page and over SSH; the marker stays" {
+  prepared
+  # shellcheck source=../bin/rc.d/hermes.sh
+  . "$ROOT_DIR/bin/rc.d/hermes.sh"
+  printf 'refused\n' >"$F/guard"
+  printf 'the Webapp is public with a password sign-in only\nGATEWAY_ALLOW_ALL_USERS is true\n' >"$F/guard_reasons"
+  queue_request '{"section":"webapp","mode":"off"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The Webapp is off. Hermes Agent refuses to start with these settings: the Webapp is public with a password sign-in only. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  # Made again, the agent does not start at all: the marker is written again, never left deleted.
+  rm -f "$F/guard"
+  : >"$F/restart_fail"
+  queue_request '{"section":"webapp","mode":"private"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field message)" = "The Webapp is private. The agent did not restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  # Over SSH, the same.
+  run rc_hermes_webapp off
+  [ "$status" -ne 0 ]
+  [ "$output" = "The Webapp is off. The agent did not restart: rc status and rc logs hermes say why." ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "Changed over SSH (rc hermes webapp off). The agent did not restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  rm -f "$F/restart_fail"
+  # rc hermes setup, its start guard refusing after the restart.
+  printf 'refused\n' >"$F/guard"
+  run hermes_setup
+  [ "$status" -ne 0 ]
+  [ "$(status_field message)" = "Changed over SSH (rc hermes setup). Hermes Agent refuses to start with these settings: the Webapp is public with a password sign-in only. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  # A change whose restart passes says so, and the marker goes.
+  rm -f "$F/guard" "$F/guarded"
+  queue_request '{"section":"webapp","mode":"off"}'
+  run hermes_handle_request
+  [ "$status" -eq 0 ]
+  [ "$(status_field message)" = "The Webapp is off." ]
+  [ ! -e "$(hermes_agent_down_marker)" ]
+}
+
+@test "a Nous Portal sign-in whose restart leaves the agent down says so as every agent-down status does" {
+  stub_nous
+  app_prepare
+  nous_link "https://portal.nousresearch.com/device?user_code=ABCD-EFGH" ABCD-EFGH
+  # The agent runs while the sign-in waits; its start guard refuses after the restart.
+  printf 'passed\nrefused\n' >"$F/guard"
+  printf 'strangers get an answer\n' >"$F/guard_reasons"
+  queue_request '{"section":"nous"}'
+  run hermes_handle_request
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The sign-in through Nous Portal is registered. Hermes Agent refuses to start with these settings: strangers get an answer. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+}
+
+@test "a restart whose start guard is still checking at the end of the wait is said truthfully; the watch says what came of it" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  # The watch's refusal restarts the agent, and its start guard is still checking when the wait ends.
+  : >"$F/check_fail"
+  printf 'checking\n' >"$F/guard"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent was restarted. $VA_HERMES_STILL_CHECKING" ]
+  [[ "$(status_field message)" != *"keep running"* ]]
+  grep -qF "the agent's start guard is still checking its settings" "$(p /var/log/vps-apps-install.log)"
+  [ -e "$(hermes_agent_pending_marker)" ]
+  # The next watch finds it refused: said as the agent being down, with its reason.
+  rm -f "$F/check_fail" "$F/guarded"
+  printf 'refused\n' >"$F/watch_guard"
+  printf 'refused\n' >"$F/guard"
+  printf 'strangers get an answer\n' >"$F/guard_reasons"
+  run hermes_watch
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The agent's start guard finished checking its settings and refuses them: strangers get an answer. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  [ ! -e "$(hermes_agent_pending_marker)" ]
+  # A guard that refused on its own, with nothing pending, is left as it was (nothing said again).
+  before="$(cat "$(hermes_status_file)")"
+  run hermes_watch
+  [ "$(cat "$(hermes_status_file)")" = "$before" ]
+  # Or it passes: the agent runs again.
+  hermes_status_agent_pending "x."
+  rm -f "$F/watch_guard" "$F/guard" "$F/guarded"
+  run hermes_watch
+  [ "$(status_field state)" = done ]
+  [ "$(status_field message)" = "The agent's start guard finished checking its settings, and the agent runs again." ]
+  [ ! -e "$(hermes_agent_pending_marker)" ]
+}
+
+@test "the watch restarts the agent once for a check that cannot run; when that did not cure it, the Webapp stays off, no more restarts, and rc status and the page say so" {
+  prepared
+  : >"$DATA/exposed"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  echo 172.30.255.3 >"$F/proxy_ip"
+  : >"$F/route_up"
+  : >"$F/check_later"
+  : >"$STUB_TMP/docker.log"
+  for i in 1 2 3; do run hermes_watch; done
+  [ "$(grep -c ' restart hermes$' "$STUB_TMP/docker.log")" -eq 1 ]
+  [ "$(stat -c '%u %a' "$(hermes_watch_later_restart_record)")" = "$(id -u) 600" ]
+  # The restart did not cure it: three more turns, no second restart.
+  : >"$STUB_TMP/docker.log"
+  for i in 1 2 3; do run hermes_watch; done
+  refute_grep -q ' restart hermes$' "$STUB_TMP/docker.log"
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, even after it restarted the agent once, so it does not restart it again. $VA_HERMES_WATCH_UNCHECKED_NOTE" ]
+  [ ! -e "$F/route_up" ]
+  [ -z "$(cat "$F/proxy_ip" 2>/dev/null)" ]
+  grep -qF "hermes: the watch could not check the running agent's settings 3 times in a row, even after one restart of the agent; it is not restarted again" "$(p /var/log/vps-apps-install.log)"
+  run app_status
+  [[ "$output" == *"  Watch: the check could not run 3 times in a row, even after one restart of the agent; it is not restarted again, and the Webapp stays off the internet until a check passes ($(p /var/log/vps-apps-install.log) says why)"* ]]
+  # More turns: no restart, nothing said again.
+  before="$(cat "$(hermes_status_file)")"
+  for i in 1 2 3; do run hermes_watch; done
+  refute_grep -q ' restart hermes$' "$STUB_TMP/docker.log"
+  [ "$(cat "$(hermes_status_file)")" = "$before" ]
+  # A check that passes ends it: the Webapp back, rc status quiet, and the next fault gets its one restart.
+  rm -f "$F/check_later"
+  run hermes_watch
+  [ ! -e "$(hermes_watch_later_restart_record)" ]
+  [ -e "$F/route_up" ]
+  run app_status
+  [[ "$output" != *"  Watch:"* ]]
+  : >"$F/check_later"
+  for i in 1 2 3; do run hermes_watch; done
+  [ "$(grep -c ' restart hermes$' "$STUB_TMP/docker.log")" -eq 1 ]
+}
+
+@test "the watch's statuses carry their source, so the page heads them as the server's check, not as a change that failed" {
+  prepared
+  : >"$DATA/exposed"
+  : >"$F/check_unchecked"
+  run hermes_watch
+  [ "$(status_field state)" = failed ]
+  [ "$(jq -r '.source // ""' "$(hermes_status_file)")" = watch ]
+  # A change from the page or over SSH has none.
+  rm -f "$F/check_unchecked"
+  queue_request '{"section":"webapp","mode":"off"}'
+  run hermes_handle_request
+  [ "$(jq -r '.source // ""' "$(hermes_status_file)")" = "" ]
+  hermes_refresh_status "Changed over SSH (rc hermes setup)."
+  [ "$(jq -r '.source // ""' "$(hermes_status_file)")" = "" ]
 }
 
 @test "the watch never says the agent runs again over a status written after the one that said it was down" {
@@ -3584,6 +3741,10 @@ py_class() {
 
 @test "hermesctl.py: the settings as Hermes's own loader resolves them, every platform and profile" {
   py_class test_hermes.Resolved
+}
+
+@test "hermesctl.py: a launch-only key (HERMES_HOME) in the agent's .env never reaches Hermes's loaders in the check" {
+  py_class test_hermes.LaunchOnly
 }
 
 @test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {

@@ -153,7 +153,7 @@ def read_status():
     """The status the root unit wrote, with only values of the expected types; a placeholder when it
     cannot be read."""
     unknown = {"state": "unknown", "message": "The status cannot be read right now.", "updated": "",
-               "settings": empty_settings(), "nous": None}
+               "settings": empty_settings(), "nous": None, "source": ""}
     try:
         with open(STATUS, "rb") as f:
             raw = f.read(MAX_STATUS + 1)
@@ -165,6 +165,8 @@ def read_status():
     except (OSError, ValueError):
         return unknown
     out = {k: status[k] if isinstance(status.get(k), str) else "" for k in ("state", "message", "updated")}
+    # Who wrote it when no change did: "watch", the server's own check every fifteen minutes.
+    out["source"] = status.get("source") if status.get("source") in ("watch",) else ""
     settings = empty_settings()
     got = status.get("settings") if isinstance(status.get("settings"), dict) else {}
     prov = got.get("provider") if isinstance(got.get("provider"), dict) else {}
@@ -281,6 +283,9 @@ def render(session, error=None, section=None, form=None):
         message = "Your change is waiting to be applied. This page reloads by itself."
     elif state == "working":
         message = "Applying your change and restarting the agent. This page reloads by itself."
+    elif status["source"] == "watch" and state in ("failed", "done"):
+        # The server's own check wrote it, not a change of the customer's.
+        message = "The server's check: " + status["message"]
     elif state == "failed":
         message = "The last change failed: " + status["message"]
     elif state in ("none", "done"):

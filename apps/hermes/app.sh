@@ -300,13 +300,14 @@ hermes_mem_limit() {
 # replaced atomically, mode 0644 (the page reads it). state is none, working, done or failed. settings
 # is hermesctl.py's describe output, which holds no secret; without it the last settings are kept.
 # extra is an object whose keys go at the top of the status (nous: the link and code of a Nous
-# Portal sign-in the root unit waits for); the next status drops them.
+# Portal sign-in the root unit waits for); the next status drops them. Drops both markers of a
+# status that said the agent does not run.
 hermes_write_status() {
   local f settings="${3:-}" extra="${4:-}" state="$1" message="$2"
   f="$(hermes_status_file)"
   # Any newer status replaces the one that said the agent was down (hermes_status_agent_down writes
   # the marker again after it), so the watch never says it runs again over a newer one.
-  rm -f -- "$(hermes_agent_down_marker)"
+  rm -f -- "$(hermes_agent_down_marker)" "$(hermes_agent_pending_marker)"
   # While the watch cannot check the running agent, every outcome says so: a later change does not
   # hide that the Webapp is off (hermes_watch_unchecked).
   case "$state" in
@@ -323,8 +324,12 @@ hermes_write_status() {
     [ -n "$settings" ] || settings='{}'
   fi
   jq -e 'type == "object"' >/dev/null 2>&1 <<<"$extra" || extra='{}'
+  # source: who wrote it when no change did (watch: the timer's check, HERMES_STATUS_SOURCE), so the
+  # page heads it as the server's check, not as a change that failed.
   jq -n --arg s "$state" --arg m "$message" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson st "$settings" \
-    --argjson x "$extra" '$x + {state: $s, message: $m, updated: $t, settings: $st}' | write_atomic "$f" 0644
+    --argjson x "$extra" --arg src "${HERMES_STATUS_SOURCE:-}" \
+    '$x + {state: $s, message: $m, updated: $t, settings: $st} + (if $src == "" then {} else {source: $src} end)' |
+    write_atomic "$f" 0644
 }
 
 # hermes_prepare_host <page-uid> <page-gid>: what the host keeps for the page and the root unit.
@@ -1168,6 +1173,10 @@ app_status() {
       "$(hermes_env_get "$u" HERMES_IMAGE_REF | tr -cd '[:print:]')" "$(hermes_env_get "$u" HERMES_LATER | tr -cd '0-9')" \
       "$(hermes_env_get "$u" HERMES_SINCE | tr -cd '[:print:]')"
   fi
+  if [ "$(cat "$(hermes_watch_later_restart_record)" 2>/dev/null)" = held ]; then
+    printf '  Watch: the check could not run %s times in a row, even after one restart of the agent; it is not restarted again, and the Webapp stays off the internet until a check passes (%s says why)\n' \
+      "$VA_HERMES_LATER_MAX" "$(p /var/log/vps-apps-install.log)"
+  fi
   case "$(hermes_stale_code | paste -sd ' ' -)" in
     "the agent the server page") echo "  Code: the agent and the server page run other code than this server's (/opt/vps-apps/current); run rc update" ;;
     "the agent") echo "  Code: the agent runs other code than this server's (/opt/vps-apps/current); run rc update" ;;
@@ -1185,6 +1194,7 @@ app_status() {
 # the check's lines say what to change, and the page shows the failure.
 hermes_setup() {
   local rc=0
+  HERMES_RESTART_WHY=""
   app_compose run --rm --no-deps --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run setup || rc=$?
   hermes_ctl harden </dev/null || return 1
@@ -1198,12 +1208,15 @@ hermes_setup() {
   if [ "$rc" -eq 3 ]; then
     echo "rc hermes setup: $(hermes_refusal "refused"$'\n'"$HERMES_REFUSED")" >&2
     rc=1
+  elif [ "$HERMES_RESTART_WHY" = checking ]; then
+    echo "rc hermes setup: Hermes Agent restarted, and its start guard is still checking its settings: rc status says what came of it" >&2
+    rc=1
   elif [ "$rc" -ne 0 ]; then
     echo "rc hermes setup: Hermes Agent did not keep running after its restart: rc logs hermes says why" >&2
     rc=1
   fi
   hermes_sync_route || true
-  hermes_refresh_status "Changed over SSH (rc hermes setup)."
+  hermes_status_changed "Changed over SSH (rc hermes setup)."
   return "$rc"
 }
 
@@ -1221,10 +1234,25 @@ hermes_agent_state() {
 # once, and Docker starts it again and again). The gateway inside is supervised by the image's s6,
 # which restarts it in place when it crashes, so that shows in rc logs hermes, not here; a chat
 # platform it cannot connect to is parked (hermes_wait_connection). 2 when the restart itself failed;
-# 3 when the guard refused, its reasons in HERMES_REFUSED; 1 otherwise. With "recreate", the container
+# 3 when the guard refused, its reasons in HERMES_REFUSED; 1 otherwise. HERMES_RESTART_WHY says which
+# for the page (hermes_restart_words): empty when it passed, else failed, refused, checking (the
+# guard had not finished at the end of the wait) or stopped. With "recreate", the container
 # is made again from the .env (compose up -d), for a change of its image (an update); with "remake",
 # made again on the image it runs (hermes_from), for a change of the Webapp's mode.
 hermes_restart_agent() {
+  local r=0
+  HERMES_RESTART_WHY=""
+  hermes_restart_agent_run "$@" || r=$?
+  case "$r" in
+    0) ;;
+    2) HERMES_RESTART_WHY=failed ;;
+    3) HERMES_RESTART_WHY=refused ;;
+    *) [ "$HERMES_RESTART_WHY" = checking ] || HERMES_RESTART_WHY=stopped ;;
+  esac
+  return "$r"
+}
+
+hermes_restart_agent_run() {
   local i g="" first state running restarting count
   HERMES_REFUSED=""
   if [ "${1:-}" = recreate ]; then
@@ -1246,7 +1274,10 @@ hermes_restart_agent() {
         ;;
     esac
   done
-  [ "$(head -n 1 <<<"$g")" = passed ] || return 1
+  if [ "$(head -n 1 <<<"$g")" != passed ]; then
+    [ "$(head -n 1 <<<"$g")" != checking ] || HERMES_RESTART_WHY=checking
+    return 1
+  fi
   first="$(hermes_agent_state)" || return 1
   sleep "${VA_HERMES_SETTLE:-10}"
   state="$(hermes_agent_state)" || return 1
@@ -1423,9 +1454,10 @@ hermes_webapp_note() {
 # (the public address never takes one). Leaving public, the site's root goes back to the page and the
 # proxy leaves the Webapp's network before the agent restarts. The agent is made again with the new
 # mode (its start guard writes the settings for it) and waited for, then the route follows. Sets
-# HERMES_MESSAGE; 0, or 1 when something failed.
+# HERMES_MESSAGE; 0, or 1 when something failed (HERMES_RESTART_WHY set when the agent does not run).
 hermes_set_mode() {
   local env mode="$1" settings rc=0
+  HERMES_RESTART_WHY=""
   env="$(app_data_dir)/.env"
   case "$mode" in public | private | off) ;; *) return 1 ;; esac
   if [ "$mode" = public ]; then
@@ -1443,12 +1475,12 @@ hermes_set_mode() {
   hermes_sync_route || true
   hermes_restart_agent remake || rc=$?
   hermes_sync_route || true
-  case "$rc" in
-    0) HERMES_MESSAGE="The Webapp is $mode.$(hermes_webapp_note)" ;;
-    3) HERMES_MESSAGE="The Webapp is $mode, but Hermes Agent refuses to start: $(head -n 1 <<<"$HERMES_REFUSED"). rc status lists every reason." ;;
-    *) HERMES_MESSAGE="The Webapp is $mode, but the agent did not keep running after its restart: rc status and rc logs hermes say why." ;;
-  esac
-  [ "$rc" -eq 0 ]
+  if [ "$rc" -eq 0 ]; then
+    HERMES_MESSAGE="The Webapp is $mode.$(hermes_webapp_note)"
+    return 0
+  fi
+  HERMES_MESSAGE="The Webapp is $mode. $(hermes_restart_words)"
+  return 1
 }
 
 # hermes_signout: every browser signed out of the Webapp (hermes webapp --sign-out, which also
@@ -1551,6 +1583,7 @@ hermes_nous_wait() {
 # page or rc hermes webapp cancel. Run with the lock held on fd 8.
 hermes_nous_signin() {
   local env url out pid i alive link="" code="" rc=0 said why
+  HERMES_RESTART_WHY=""
   env="$(app_data_dir)/.env"
   url="$(hermes_env_get "$env" HERMES_WEBAPP_URL)"
   if [ "$(hermes_env_get "$env" HERMES_WEBAPP)" != public ]; then
@@ -1643,7 +1676,7 @@ hermes_nous_signin() {
   hermes_restart_agent || rc=$?
   hermes_sync_route || true
   if [ "$rc" -ne 0 ]; then
-    HERMES_MESSAGE="The sign-in through Nous Portal is registered, but the agent did not keep running after its restart: rc status says why."
+    HERMES_MESSAGE="The sign-in through Nous Portal is registered. $(hermes_restart_words)"
     return 1
   fi
   HERMES_MESSAGE="Sign-in through Nous Portal is set up: open $url/ and sign in.$(hermes_webapp_note)"
@@ -1679,7 +1712,7 @@ hermes_host_request() {
     esac
   fi
   rm -f -- "$HERMES_REQUEST_FILE"
-  HERMES_MESSAGE=""
+  HERMES_MESSAGE="" HERMES_RESTART_WHY=""
   case "$1" in
     webapp) hermes_set_mode "$mode" || rc=$? ;;
     nous) hermes_nous_signin || rc=$? ;;
@@ -1694,7 +1727,12 @@ hermes_host_request() {
   hermes_say "the $1 request: ${HERMES_MESSAGE:-done}"
   local state=failed
   [ "$rc" -ne 0 ] || state="done"
-  hermes_write_status "$state" "$HERMES_MESSAGE" "$(hermes_ctl describe </dev/null 2>/dev/null)"
+  if [ "$rc" -ne 0 ] && [ -n "$HERMES_RESTART_WHY" ]; then
+    # Its restart left the agent down: said as every such status (the note, the watch's marker).
+    hermes_status_restart_failed "$HERMES_MESSAGE" "$(hermes_ctl describe </dev/null 2>/dev/null)"
+  else
+    hermes_write_status "$state" "$HERMES_MESSAGE" "$(hermes_ctl describe </dev/null 2>/dev/null)"
+  fi
   [ "$rc" -eq 0 ]
 }
 
@@ -1838,7 +1876,9 @@ hermes_from() {
 # so does a record from the future (the clock set back) and rc hermes watch run by hand (only the
 # timer's run, VA_HERMES_WATCH_TIMER=yes, takes the routine path).
 #   - No agent running: nothing to check; the route goes and the page keeps the root.
-#   - The guard still checking: nothing is done; the next turn looks again.
+#   - The guard still checking: nothing is done; the next turn looks again. A restart whose guard was
+#     still checking left the page saying so (hermes_agent_pending_marker): the turn that finds it
+#     refused says so, and the one that finds it passed says the agent runs again.
 #   - The guard refused at the agent's start: it said why (rc status, the page), and the agent waits
 #     for its next try; the route is taken away, and nothing is restarted or said again.
 #   - The guard passed, but the check cannot run against the agent's code (70: a module or name it
@@ -1850,7 +1890,10 @@ hermes_from() {
 #     (hermes_write_status) and so does rc status; the check that passes brings the route back and
 #     says so. A 75 that repeats, VA_HERMES_LATER_MAX turns in a row (hermes_watch_later_record), is
 #     a fault that does not go away: the agent restarts as for a refusal (below), and its start
-#     guard, whose check refuses what it cannot check in time, decides.
+#     guard, whose check refuses what it cannot check in time, decides. Once: when checks still
+#     cannot run VA_HERMES_LATER_MAX turns in a row after that restart
+#     (hermes_watch_later_restart_record), the agent is not restarted again and the Webapp stays off
+#     until a check passes, said on the page and in rc status.
 #   - The check refuses (78): settings changed while the agent ran that it must not run with. The
 #     Webapp's route goes and the proxy leaves its network at once, then the agent restarts; its
 #     lock-down may put them right (then it runs again and the route comes back at once), or its
@@ -1861,7 +1904,9 @@ hermes_from() {
 #   - A check that could not run for another reason (no JSON, any other exit) changes nothing.
 # It catches settings that drifted, not an agent that turned hostile: it runs in the agent's container.
 hermes_watch() {
-  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later n=0 down=no
+  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted n=0 down=no pending=no
+  # Every status it writes is the server's check, not a change (hermes_write_status).
+  local HERMES_STATUS_SOURCE=watch
   id="$(hermes_agent_id)"
   if [ -z "$id" ]; then
     hermes_sync_route page || true
@@ -1888,19 +1933,36 @@ hermes_watch() {
     return 1
   fi
   later="$(hermes_watch_later_record)"
+  restarted="$(hermes_watch_later_restart_record)"
   if [ "$rc" -eq 75 ]; then
     n="$(cat "$later" 2>/dev/null)" || n=0
     [[ "$n" =~ ^[0-9]{1,6}$ ]] || n=0
     n=$((n + 1))
     printf '%s\n' "$n" | write_atomic "$later" 0600 || true
   else
-    rm -f -- "$later"
+    rm -f -- "$later" "$restarted"
   fi
   why="$(jq -r '.unchecked // "" | strings' <<<"$out" 2>/dev/null | tr -cd '[:print:]' | head -c 300)"
+  if [ "$rc" -eq 75 ] && [ "$n" -ge "$VA_HERMES_LATER_MAX" ] && [ -e "$restarted" ]; then
+    # One restart for it did not cure it (a fault only this check meets, a fresh start's passes):
+    # no restart again; the Webapp stays off as for a check that cannot run, said once.
+    if [ "$(cat "$restarted" 2>/dev/null)" != held ]; then
+      printf 'held\n' | write_atomic "$restarted" 0600 || true
+      hermes_route_down || true
+      hermes_proxy_join off || true
+      mkdir -p "$(dirname "$(hermes_watch_unchecked_marker)")" && : >"$(hermes_watch_unchecked_marker)"
+      log "hermes: the watch could not check the running agent's settings $n times in a row, even after one restart of the agent; it is not restarted again, and the Webapp is off the internet until a check passes (${why:-$VA_HERMES_UNCHECKED this time})"
+      hermes_write_status failed "The watch could not check the agent's settings $n times in a row, even after it restarted the agent once, so it does not restart it again."
+      return 1
+    fi
+    hermes_watch_unchecked "$why"
+    return 1
+  fi
   if [ "$rc" -eq 75 ] && [ "$n" -ge "$VA_HERMES_LATER_MAX" ]; then
     # A fault that repeats (a file that never answers, a disk that stays full): the agent restarts,
-    # and its start guard, whose check refuses what it cannot check in time, decides.
+    # once, and its start guard, whose check refuses what it cannot check in time, decides.
     rm -f -- "$later" "$(hermes_watch_unchecked_marker)"
+    printf 'restarted\n' | write_atomic "$restarted" 0600 || true
     hermes_watch_restart later "the watch could not check the running agent's settings $n times in a row (${why:-$VA_HERMES_UNCHECKED this time})" \
       "The watch could not check the agent's settings $n times in a row"
     return
@@ -1909,10 +1971,17 @@ hermes_watch() {
     hermes_watch_unchecked "$why"
     return 1
   fi
+  [ ! -e "$(hermes_agent_pending_marker)" ] || pending=yes
   case "$guard" in
     passed) ;;
     refused)
       hermes_sync_route page || true
+      if [ "$pending" = yes ]; then
+        # The page said the guard was still checking after a restart: it has refused since.
+        why="$(hermes_guard_state | sed -n '2p' | tr -cd '[:print:]')"
+        log "hermes: the agent's start guard finished checking its settings and refuses them: ${why:-no reason given}"
+        hermes_status_agent_down "The agent's start guard finished checking its settings and refuses them: ${why:-rc status says why}. rc status lists every reason."
+      fi
       return 0
       ;;
     *) return 0 ;;
@@ -1935,7 +2004,11 @@ hermes_watch() {
       log "hermes: the watch can check the running agent's settings again, and they pass"
       hermes_refresh_status "The agent's settings can be checked again and pass."
     fi
-    if [ "$down" = yes ]; then
+    if [ "$down" = yes ] && [ "$pending" = yes ]; then
+      # The page said the guard was still checking after a restart: it has passed since.
+      log "hermes: the agent's start guard finished checking its settings, and the agent runs again"
+      hermes_refresh_status "The agent's start guard finished checking its settings, and the agent runs again."
+    elif [ "$down" = yes ]; then
       # The page still says the agent does not start; its own next try passed (a setting fixed over
       # SSH, a FIFO removed) with nobody running rc restart.
       log "hermes: the agent's start guard passed on its own next try, and the agent runs again"
@@ -1952,6 +2025,14 @@ hermes_watch() {
 # (hermesctl.py watch exit 75). Root's, on /run.
 hermes_watch_later_record() {
   printf '%s/work/watch-later\n' "$(hermes_run_dir)"
+}
+
+# hermes_watch_later_restart_record: the watch restarted the agent for checks that could not run
+# (restarted), and, once checks still could not run after it, stopped restarting it (held). Root's
+# (0600, in root's 0700 directory on /run, so a reboot clears it); dropped by the next check that
+# runs to a verdict, or cannot run against the code (any exit but 75).
+hermes_watch_later_restart_record() {
+  printf '%s/work/watch-later-restart\n' "$(hermes_run_dir)"
 }
 
 # hermes_watch_restart <refused|later> <what the log says> <what the page says first>: the Webapp off
@@ -1988,8 +2069,13 @@ hermes_watch_restart() {
       hermes_status_agent_down "$3, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: $msg. rc status lists every reason."
       ;;
     *)
-      log "hermes: $2; the Webapp is off the internet, and the agent did not keep running after its restart (restart result $r)"
-      hermes_status_agent_down "$3, so the Webapp is off the internet; the agent did not keep running after its restart: rc status and rc logs hermes say why."
+      if [ "$HERMES_RESTART_WHY" = checking ]; then
+        log "hermes: $2; the Webapp is off the internet, the agent restarted, and the agent's start guard is still checking its settings"
+        hermes_status_agent_pending "$3, so the Webapp is off the internet and the agent was restarted. $VA_HERMES_STILL_CHECKING"
+      else
+        log "hermes: $2; the Webapp is off the internet, and the agent did not keep running after its restart (restart result $r)"
+        hermes_status_agent_down "$3, so the Webapp is off the internet; the agent did not keep running after its restart: rc status and rc logs hermes say why."
+      fi
       ;;
   esac
   return 1
@@ -2020,6 +2106,53 @@ hermes_status_agent_down() {
   shift
   hermes_write_status failed "$msg $VA_HERMES_AGENT_DOWN_NOTE" "$@"
   mkdir -p "$(dirname "$(hermes_agent_down_marker)")" && : >"$(hermes_agent_down_marker)"
+}
+
+# hermes_agent_pending_marker: the page says the agent restarted and its start guard was still
+# checking (hermes_status_agent_pending); the watch says what came of it, a refusal included.
+hermes_agent_pending_marker() {
+  printf '%s/status/agent-pending\n' "$(app_data_dir)"
+}
+
+# hermes_status_agent_pending <message> [<settings>]: the page's status, failed (nothing says the
+# agent runs yet), after a restart whose start guard had not finished at the end of the wait. Both
+# markers: the watch says it runs again once its guard passed, or that it refuses once it refused.
+VA_HERMES_STILL_CHECKING="The agent restarted, and its start guard is still checking its settings; the page says what came of it after the server's next check, within 15 minutes."
+hermes_status_agent_pending() {
+  hermes_write_status failed "$@"
+  mkdir -p "$(dirname "$(hermes_agent_down_marker)")" &&
+    : >"$(hermes_agent_down_marker)" && : >"$(hermes_agent_pending_marker)"
+}
+
+# hermes_restart_words: what the page says of a restart that did not pass (HERMES_RESTART_WHY).
+hermes_restart_words() {
+  case "${HERMES_RESTART_WHY:-}" in
+    failed) echo "The agent did not restart: rc status and rc logs hermes say why." ;;
+    refused) echo "Hermes Agent refuses to start with these settings: $(head -n 1 <<<"$HERMES_REFUSED" | tr -cd '[:print:]'). rc status lists every reason." ;;
+    checking) echo "$VA_HERMES_STILL_CHECKING" ;;
+    *) echo "The agent did not keep running after its restart: rc status and rc logs hermes say why." ;;
+  esac
+}
+
+# hermes_status_restart_failed <message> [<settings>]: the page's status after a change whose restart
+# did not pass: pending while its start guard still checks, else the agent down.
+hermes_status_restart_failed() {
+  if [ "${HERMES_RESTART_WHY:-}" = checking ]; then
+    hermes_status_agent_pending "$@"
+  else
+    hermes_status_agent_down "$@"
+  fi
+}
+
+# hermes_status_changed <message>: the page's status after a change over SSH: what its restart left
+# when the agent does not run (hermes_status_restart_failed, the message followed by
+# hermes_restart_words), else the status read again (hermes_refresh_status).
+hermes_status_changed() {
+  if [ -n "${HERMES_RESTART_WHY:-}" ]; then
+    hermes_status_restart_failed "$1 $(hermes_restart_words)" "$(hermes_ctl describe </dev/null 2>/dev/null)"
+  else
+    hermes_refresh_status "$1"
+  fi
 }
 
 # hermes_watch_unchecked_marker: the watch said once that it could not check the running agent.
@@ -2274,17 +2407,14 @@ hermes_handle_locked() {
   fi
   since="$(date -u +%Y-%m-%dT%H:%M:%S)"
   hermes_restart_agent || rc=$?
-  if [ "$rc" -eq 2 ]; then
-    hermes_say "the $section settings were saved, the agent did not restart"
-    hermes_status_agent_down "${msg:-Saved.} The agent did not restart: rc status and rc logs hermes say why." "$settings"
-    return 1
-  elif [ "$rc" -eq 3 ]; then
-    hermes_say "the $section settings were saved, the agent's start guard refused them"
-    hermes_status_agent_down "${msg:-Saved.} Hermes Agent refuses to start with these settings: $(head -n 1 <<<"$HERMES_REFUSED"). rc status lists every reason." "$settings"
-    return 1
-  elif [ "$rc" -ne 0 ]; then
-    hermes_say "the $section settings were saved, the agent did not keep running after its restart"
-    hermes_status_agent_down "${msg:-Saved.} The agent did not keep running after its restart: rc status and rc logs hermes say why." "$settings"
+  if [ "$rc" -ne 0 ]; then
+    case "$HERMES_RESTART_WHY" in
+      failed) hermes_say "the $section settings were saved, the agent did not restart" ;;
+      refused) hermes_say "the $section settings were saved, the agent's start guard refused them" ;;
+      checking) hermes_say "the $section settings were saved, the agent's start guard was still checking them" ;;
+      *) hermes_say "the $section settings were saved, the agent did not keep running after its restart" ;;
+    esac
+    hermes_status_restart_failed "${msg:-Saved.} $(hermes_restart_words)" "$settings"
     return 1
   fi
   case "$section" in

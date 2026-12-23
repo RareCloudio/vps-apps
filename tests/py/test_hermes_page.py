@@ -239,6 +239,23 @@ class WhatItShows(HermesPageTest):
             f.write(json.dumps({"state": "done", "message": "x" * (hpage.MAX_STATUS + 10)}))
         self.assertIn("The status cannot be read right now.", self.page())
 
+    def test_a_status_the_servers_check_wrote_is_headed_as_such_never_as_a_failed_change(self):
+        self.write_status({"state": "failed", "source": "watch",
+                           "message": "The Webapp is off the internet: the running agent's settings could not be checked."})
+        self.login()
+        page = self.page()
+        self.assertIn("The server&#x27;s check: The Webapp is off the internet", page)
+        self.assertNotIn("The last change failed", page)
+        self.write_status({"state": "done", "source": "watch", "message": "The agent runs again."})
+        self.assertIn("The server&#x27;s check: The agent runs again.", self.page())
+        # A change's own status, or a source the page does not know, keeps the change's heading.
+        for source in (None, "page", 5):
+            st = {"state": "failed", "message": "x"}
+            if source is not None:
+                st["source"] = source
+            self.write_status(st)
+            self.assertIn("The last change failed: x", self.page())
+
     def test_a_waiting_or_working_change_reloads_the_page(self):
         self.write_status({"state": "working", "message": ""})
         self.login()

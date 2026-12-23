@@ -35,6 +35,9 @@ rc_hermes_usage() {
 # runs or before the app serves: there is nothing to watch yet.
 rc_hermes() {
   local status=""
+  # What a change's restart left (app.sh, hermes_restart_agent): nothing yet.
+  # shellcheck disable=SC2034 # read by app.sh (hermes_status_changed)
+  HERMES_RESTART_WHY=""
   rc_load_env
   if [ "$VA_APP" != hermes ]; then
     echo "rc hermes: this is Hermes Agent's command, and this server runs $VA_APP" >&2
@@ -116,7 +119,7 @@ rc_hermes_webapp() {
     *)
       hermes_with_lock hermes_set_mode "$1" || rc=$?
       echo "$HERMES_MESSAGE"
-      hermes_refresh_status "Changed over SSH (rc hermes webapp $1)."
+      hermes_status_changed "Changed over SSH (rc hermes webapp $1)."
       ;;
   esac
   [ "$rc" -eq 0 ] || exit 1
@@ -129,8 +132,8 @@ rc_hermes_password() {
   app_compose exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data hermes \
     /opt/hermes/bin/hermes webapp password || return 1
   hermes_restart_agent || rc=$?
-  hermes_refresh_status "Changed over SSH (rc hermes webapp password)."
-  [ "$rc" -eq 0 ] || { echo "rc hermes webapp password: the agent did not keep running after its restart (rc status says why)" >&2; return 1; }
+  hermes_status_changed "Changed over SSH (rc hermes webapp password)."
+  [ "$rc" -eq 0 ] || { echo "rc hermes webapp password: $(hermes_restart_words)" >&2; return 1; }
   echo "The password sign-in is set. Open the Webapp through the SSH tunnel: ssh -N -L 9120:$VA_HERMES_WEB_ADDRESS:9120 root@$VA_HOST, then http://localhost:9120"
 }
 
@@ -140,7 +143,7 @@ rc_hermes_nous() {
   echo "Starting the Nous Portal sign-in; the link and the code also show on the server page."
   hermes_nous_signin_tty || rc=$?
   echo "$HERMES_MESSAGE"
-  hermes_refresh_status "Changed over SSH (rc hermes webapp nous)."
+  hermes_status_changed "Changed over SSH (rc hermes webapp nous)."
   return "$rc"
 }
 
