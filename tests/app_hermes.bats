@@ -4063,6 +4063,10 @@ py_class() {
   py_class test_hermes.IgnoredConfig
 }
 
+@test "hermesctl.py: a profile that is a link is refused with the way out that works while Hermes's gateway runs" {
+  py_class test_hermes.ProfileLinkAdvice
+}
+
 @test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {
   py_class test_hermes.Webapp
 }
