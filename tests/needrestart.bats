@@ -77,8 +77,6 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # the apps saved with pm2 save, as a reboot does, and it is how Node.js picks up a patched C library.
 # app.service, the python app's own app run as the user python, is restarted as usual too: it comes
 # back in about a second, and it is how the app picks up a patched Python or C library.
-# vps-apps-hermes-guard.service, which follows the starts of Hermes Agent's container, is restarted as
-# usual too: it only listens to Docker, and a start it misses while it restarts is the watch's next.
 CONF
 }
 
@@ -104,9 +102,6 @@ UNITS=(
   "vps-apps-valkey-recover.service 0"
   "vps-apps-docker-prune.service 0"
   "vps-apps-ghrunner.service 1"
-  # Follows the agent's container starts (docker events): a restart misses nothing the watch does not
-  # catch.
-  "vps-apps-hermes-guard.service 1"
   # The server page's password check: a restart forgets its locks and waits on nothing.
   "vps-apps-auth.service 1"
   # Oneshots that finish in well under a second and leave no process behind. needrestart finds a

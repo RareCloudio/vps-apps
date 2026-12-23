@@ -876,32 +876,6 @@ HERMES_IMAGE_REF=new:v1.0.9" ]
   grep -qxF 'enable --now vps-apps-hermes-watch.timer' "$STUB_TMP/systemctl.log"
 }
 
-@test "a service runs rc hermes guard at each start of the agent's container (docker events), as root" {
-  prepared
-  svc="$(p /etc/systemd/system/vps-apps-hermes-guard.service)"
-  grep -qxF 'ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/guard-events.sh' "$svc"
-  grep -qxF 'After=docker.service' "$svc"
-  grep -qxF 'Restart=always' "$svc"
-  # Quiet when another change holds the lock, as the watch timer's run (hermes_with_lock_now).
-  grep -qxF 'Environment=VA_HERMES_WATCH_TIMER=yes' "$svc"
-  grep -qxF 'WantedBy=multi-user.target' "$svc"
-  refute_grep -q '^User=' "$svc"
-  grep -qxF 'enable --now vps-apps-hermes-guard.service' "$STUB_TMP/systemctl.log"
-  # The script: docker events for the agent's container starts, rc hermes guard for each.
-  mkdir -p "$F/bin"
-  cat >"$F/bin/docker" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$F/events.log"
-printf 'aaa\nbbb\n'
-STUB
-  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"$F/rc.log"\n' >"$F/bin/rc"
-  chmod +x "$F/bin/docker" "$F/bin/rc"
-  F="$F" PATH="$F/bin:$PATH" VA_HERMES_RC="$F/bin/rc" run bash "$APP_DIR/guard-events.sh"
-  [ "$status" -eq 0 ]
-  [ "$(cat "$F/events.log")" = "events --filter type=container --filter event=start --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes --format {{.ID}}" ]
-  [ "$(cat "$F/rc.log")" = "$(printf 'hermes guard\nhermes guard')" ]
-}
-
 @test "app_prepare sets up the page's password check: its socket listening, its service, the socket's directory" {
   prepared
   [ -f "$(p /etc/systemd/system/vps-apps-auth.socket)" ]
@@ -1418,7 +1392,7 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -ne 0 ]
   [ "$(status_field state)" = failed ]
-  [[ "$(status_field message)" == *"The agent did not restart: rc status and rc logs hermes say why." ]]
+  [[ "$(status_field message)" == *"The agent did not restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]]
 }
 
 @test "settings the agent would not start with are saved, the agent is not restarted, and the page says so" {
@@ -1441,7 +1415,7 @@ ready_curl() {
     run hermes_handle_request
     [ "$status" -ne 0 ]
     [ "$(status_field state)" = failed ]
-    [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why." ]
+    [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
   done
 }
 
@@ -1461,7 +1435,7 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -ne 0 ]
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). Hermes Agent refuses to start with these settings: strangers get an answer. rc status lists every reason." ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). Hermes Agent refuses to start with these settings: strangers get an answer. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
   # A check that never ends within the wait.
   rm -f "$F/guarded" "$F/order"
   printf 'checking\n' >"$F/guard"
@@ -1469,7 +1443,7 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -ne 0 ]
   [ "$(wc -l <"$F/guarded")" -eq "$VA_HERMES_START_TRIES" ]
-  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why." ]
+  [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). The agent did not keep running after its restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
 }
 
 @test "a request that fails without a word from hermesctl.py says the settings may be partly applied" {
@@ -3111,7 +3085,7 @@ nous_link() {
   [ "$route" -lt "$restart" ] && [ "$disconnect" -lt "$restart" ]
   grep -qF 'hermes: the watch found settings Hermes Agent must not run with: strangers get an answer (unauthorized_dm_behavior is not ignore); the Webapp is off the internet, and after its restart the start guard refuses them: strangers get an answer' "$(p /var/log/vps-apps-install.log)"
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason." ]
+  [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: strangers get an answer (unauthorized_dm_behavior is not ignore). rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
   # The setting fixed over SSH (or the FIFO removed): the agent's own next try passes its guard. The
   # next watch says so on the page, which said the agent does not start (live test on 433a0a9), once.
   rm -f "$F/check_fail" "$F/guarded"
@@ -3244,41 +3218,33 @@ nous_link() {
   run hermes_watch
   [ "$status" -ne 0 ]
   [ "$(status_field state)" = failed ]
-  [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: the settings could not be checked within 300 seconds. rc status lists every reason." ]
+  [ "$(status_field message)" = "The watch could not check the agent's settings 3 times in a row, so the Webapp is off the internet and the agent was restarted; its start guard refuses them: the settings could not be checked within 300 seconds. rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]
   [ -e "$(hermes_agent_down_marker)" ]
 }
 
-@test "the agent's own start that passes its guard puts the page and the route right at once (rc hermes guard), only while the page says it is down" {
+@test "while the page says the agent does not start, it says what to do: fix the cause, then rc restart, or wait for the next check" {
   prepared
-  : >"$DATA/exposed"
-  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
-  # Not down: nothing is asked.
-  : >"$STUB_TMP/docker.log"
-  hermes_write_status done "Saved."
-  run hermes_guard_event
-  [ "$status" -eq 0 ]
-  [ ! -s "$STUB_TMP/docker.log" ]
-  [ "$(status_field message)" = "Saved." ]
-  # Down, and the start refuses again: nothing changes.
-  hermes_status_agent_down "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent does not start: x. rc status lists every reason."
-  printf 'checking\nrefused\n' >"$F/guard"
-  rm -f "$F/guarded"
-  VA_HERMES_POLL=0 run hermes_guard_event
-  [ "$status" -eq 0 ]
+  hermes_status_agent_down "The agent did not restart: rc status and rc logs hermes say why."
   [ "$(status_field state)" = failed ]
-  [ -e "$(hermes_agent_down_marker)" ]
-  [ ! -e "$F/route_up" ]
-  # The next start passes: the page says so and the route is back, without the watch.
-  printf 'checking\nchecking\npassed\n' >"$F/guard"
+  [ "$(status_field message)" = "The agent did not restart: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ "$VA_HERMES_AGENT_DOWN_NOTE" = "Fix the cause, then run rc restart over SSH, or wait: the server checks again within 15 minutes." ]
+  # Every path that says the agent is down says it: the page's restart and the watch's.
+  : >"$F/restart_fail"
+  queue_request "{\"section\":\"remove\",\"platform\":\"slack\"}"
+  run hermes_handle_request
+  [[ "$(status_field message)" == *" $VA_HERMES_AGENT_DOWN_NOTE" ]]
+  rm -f "$F/restart_fail"
+  : >"$F/check_fail"
+  printf 'checking\nrefused\n' >"$F/guard"
+  printf 'strangers get an answer (unauthorized_dm_behavior is not ignore)\n' >"$F/guard_reasons"
   rm -f "$F/guarded"
-  VA_HERMES_POLL=0 run hermes_guard_event
-  [ "$status" -eq 0 ]
-  [ "$(status_field state)" = done ]
-  [ "$(status_field message)" = "The agent's start guard passed on its own next try, and the agent runs again." ]
-  [ ! -e "$(hermes_agent_down_marker)" ]
-  [ -e "$F/route_up" ]
-  grep -qF "hermes: the agent's start guard passed on its own next try, and the agent runs again" "$(p /var/log/vps-apps-install.log)"
-  refute_grep -q 'hermesctl.py watch' "$STUB_TMP/docker.log"
+  run hermes_watch
+  [[ "$(status_field message)" == *"rc status lists every reason. $VA_HERMES_AGENT_DOWN_NOTE" ]]
+  # A status that says the agent runs again does not carry it.
+  rm -f "$F/check_fail" "$F/guarded"
+  printf 'passed\n' >"$F/guard"
+  run hermes_watch
+  [[ "$(status_field message)" != *"$VA_HERMES_AGENT_DOWN_NOTE"* ]]
 }
 
 @test "the watch never says the agent runs again over a status written after the one that said it was down" {

@@ -333,8 +333,7 @@ hermes_write_status() {
 #     Docker starts the page);
 #   - the status directory (root, 0755, mounted read-only into the page) with "nothing set up yet";
 #   - the path unit and the root service that applies a request, the daily update's timer, the
-#     watch's (every fifteen minutes) and the service that follows the agent's starts
-#     (guard-events.sh), enabled.
+#     watch's (every fifteen minutes), enabled.
 # Rewritten whole on every run; an existing status is kept. Every step checks its result, since the
 # callers run it inside a condition, where errexit is off.
 hermes_prepare_host() {
@@ -441,25 +440,7 @@ OnUnitActiveSec=15min
 [Install]
 WantedBy=timers.target
 UNIT
-  # Each start of the agent's container (Docker's restart after its start guard refused, a reboot):
-  # rc hermes guard puts the page right once the guard passed (hermes_guard_event), without waiting
-  # for the watch's next turn. Root on purpose (no User=): it runs docker.
-  write_atomic "$unit_dir/vps-apps-hermes-guard.service" 0644 <<UNIT || return 1
-[Unit]
-Description=vps-apps: the server page told when Hermes Agent's own start passes its guard (rc hermes guard)
-After=docker.service
-
-[Service]
-Environment=VA_HERMES_WATCH_TIMER=yes
-ExecStart=/bin/bash /opt/vps-apps/current/apps/hermes/guard-events.sh
-Restart=always
-RestartSec=30
-
-[Install]
-WantedBy=multi-user.target
-UNIT
   systemctl daemon-reload || return 1
-  systemctl enable --now vps-apps-hermes-guard.service || return 1
   systemctl enable --now vps-apps-hermes-apply.path || return 1
   systemctl enable --now vps-apps-hermes-update.timer || return 1
   systemctl enable --now vps-apps-hermes-watch.timer
@@ -1967,26 +1948,6 @@ hermes_watch() {
     "The watch found settings the agent must not run with"
 }
 
-# hermes_guard_event: rc hermes guard, run by vps-apps-hermes-guard.service (guard-events.sh) at each
-# start of the agent's container. Only while the page says the agent does not start
-# (hermes_agent_down_marker): the start guard is waited for as hermes_restart_agent does, and once it
-# passed (its own next try, after a setting was fixed over SSH), the route is put where it belongs
-# and the page says the agent runs again, at once rather than at the watch's next turn. The guard's
-# state is read in the container (hermes_guard_state); the event only says when to look.
-hermes_guard_event() {
-  local i g=""
-  [ -e "$(hermes_agent_down_marker)" ] || return 0
-  for ((i = 0; i < ${VA_HERMES_START_TRIES:-60}; i++)); do
-    [ "$i" -eq 0 ] || sleep "${VA_HERMES_POLL:-3}"
-    g="$(hermes_guard_state | head -n 1)" || g=""
-    case "$g" in passed | refused) break ;; esac
-  done
-  [ "$g" = passed ] && [ -e "$(hermes_agent_down_marker)" ] || return 0
-  log "hermes: the agent's start guard passed on its own next try, and the agent runs again"
-  hermes_sync_route || true
-  hermes_refresh_status "The agent's start guard passed on its own next try, and the agent runs again."
-}
-
 # hermes_watch_later_record: how many of the watch's checks in a row could not run this time
 # (hermesctl.py watch exit 75). Root's, on /run.
 hermes_watch_later_record() {
@@ -2049,9 +2010,15 @@ hermes_agent_down_marker() {
 }
 
 # hermes_status_agent_down <message> [<settings>]: the page's status, failed, saying the agent does
-# not start or did not keep running, and the marker for the watch.
+# not start or did not keep running and what to do about it (VA_HERMES_AGENT_DOWN_NOTE), and the
+# marker for the watch. The agent's start guard tries again on its own, and rc restart over SSH
+# answers at once whether the start passes; the page says the agent runs again at the watch's next
+# turn, within fifteen minutes.
+VA_HERMES_AGENT_DOWN_NOTE="Fix the cause, then run rc restart over SSH, or wait: the server checks again within 15 minutes."
 hermes_status_agent_down() {
-  hermes_write_status failed "$@"
+  local msg="$1"
+  shift
+  hermes_write_status failed "$msg $VA_HERMES_AGENT_DOWN_NOTE" "$@"
   mkdir -p "$(dirname "$(hermes_agent_down_marker)")" && : >"$(hermes_agent_down_marker)"
 }
 
