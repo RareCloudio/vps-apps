@@ -1,0 +1,12 @@
+// Managed by vps-apps: the user laravel may start, stop, restart, reload and try-restart its queue
+// worker, the unit laravel-queue.service, without sudo (systemctl restart laravel-queue), and nothing
+// else. Every other unit, verb (enable, kill, set-property...), action and user is left to polkit's
+// defaults, which ask for an administrator. polkitd runs rules in its ES5 engine: no let, const or
+// arrow functions.
+polkit.addRule(function (action, subject) {
+  var verbs = ["start", "stop", "restart", "reload", "try-restart"];
+  if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "laravel" &&
+      action.lookup("unit") === "laravel-queue.service" && verbs.indexOf(action.lookup("verb")) >= 0) {
+    return polkit.Result.YES;
+  }
+});
