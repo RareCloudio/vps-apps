@@ -1871,11 +1871,28 @@ HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   refute_grep -q ' up -d' "$STUB_TMP/docker.log"
   [ ! -e "$F/order" ]
   grep -qF "hermes: the agent was not made again for this server's code: it runs nousresearch/hermes-agent@sha256:aaaa" "$(p /var/log/vps-apps-install.log)"
-  # The agent is not running: nothing to compare, the stack comes up as before.
-  rm "$F/agent_image"
+  # A stopped agent (its start guard refused, Docker gave up) that ran another image: the same, its
+  # image is read from the stopped container, and nothing is made again (the code moved again).
   : >"$F/agent_down"
+  : >"$STUB_TMP/docker.log"
+  sed -i 's/^HERMES_CODE=.*/HERMES_CODE=old/' "$DATA/.env"
+  run app_update_code "$DATA/.env"
+  [ "$status" -eq 1 ]
+  refute_grep -q ' up -d' "$STUB_TMP/docker.log"
+  # A stopped agent that ran the image the .env names comes up as before.
+  rm "$F/agent_image"
+  sed -i 's/^HERMES_CODE=.*/HERMES_CODE=old/' "$DATA/.env"
   run app_update_code "$DATA/.env"
   [ "$status" -eq 0 ]
+  grep -qE -- "--env-file $DATA/.env up -d$" "$STUB_TMP/docker.log"
+  # No container of the agent at all: nothing to compare, the stack comes up as before.
+  printf 'nousresearch/hermes-agent@sha256:%s\n' "$(printf 'a%.0s' $(seq 64))" >"$F/agent_image"
+  : >"$F/agent_gone"
+  : >"$STUB_TMP/docker.log"
+  sed -i 's/^HERMES_CODE=.*/HERMES_CODE=old/' "$DATA/.env"
+  run app_update_code "$DATA/.env"
+  [ "$status" -eq 0 ]
+  grep -qE -- "--env-file $DATA/.env up -d$" "$STUB_TMP/docker.log"
 }
 
 @test "rc update never moves Hermes to v2 on its own; a tag set by hand resolves as it is" {
@@ -2007,6 +2024,31 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   cmp <(grep HERMES "$DATA/.env") <(grep HERMES "$F/out")
   [ ! -e "$F/order" ]
   [ ! -e "$DATA/update-previous" ]
+  # The agent runs another image than the .env names (set by hand): the out file names the one it
+  # runs, and that is said once rc update applied it, after its pull, never before (the pull may fail).
+  running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
+  named="$DATA/.env named nousresearch/hermes-agent:v1.0.8, an image the agent does not run; it now names nousresearch/hermes-agent:v1.0.7, the one it runs"
+  run app_update_env "$DATA/.env" "$F/out"
+  [ "$status" -eq 0 ]
+  grep -qxF "HERMES_IMAGE=$running" "$F/out"
+  [[ "$output" != *"an image the agent does not run"* ]]
+  refute_grep -qF "an image the agent does not run" "$(p /var/log/vps-apps-install.log)"
+  cp "$F/out" "$DATA/.env"
+  run app_update_config
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"rc update: $named"* ]]
+  grep -qF "hermes: $named" "$(p /var/log/vps-apps-install.log)"
+  run app_update_config
+  [[ "$output" != *"an image the agent does not run"* ]]
+  # A pull that failed: the next app_update_env drops what the one before had to say.
+  run app_update_env "$F/before" "$F/out"
+  rm -f "$F/agent_image" "$F/agent_ref"
+  cp "$F/before" "$DATA/.env"
+  run app_update_env "$DATA/.env" "$F/out"
+  run app_update_config
+  [[ "$output" != *"an image the agent does not run"* ]]
   # A newer release is tried, and once one passes, the refused one is forgotten.
   updated v1.0.8 v1.0.9 v1.0.10
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.10' "$DATA/.env"

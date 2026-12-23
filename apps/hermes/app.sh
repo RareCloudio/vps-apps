@@ -896,8 +896,10 @@ app_apply_env() {
 # puts the image lines back when its pull fails, so this is an update that stopped some other way, or
 # a hand edit, and that image's check (app_update_config's precheck) never ran here. compose up would
 # start it anyway, and a release whose settings check refuses it would take the agent down, which the
-# precheck exists to prevent. So nothing is made again, and the hook fails saying why. An agent that
-# does not run has no image to keep: the stack comes up as before (its start guard checks it).
+# precheck exists to prevent. So nothing is made again, and the hook fails saying why. The image is
+# read from the agent's container, a stopped one too (hermes_agent_image): a stopped agent that ran
+# another image is not started on the .env's either. Only with no container of the agent at all is
+# there nothing to keep: the stack comes up as before (its start guard checks it).
 app_update_code() {
   local before running want
   before="$(hermes_env_get "$1" HERMES_CODE) $(hermes_env_get "$1" PAGE_CODE)"
@@ -928,10 +930,10 @@ app_update_code() {
 # app_update_config checks whatever it brings. The image it moves from, and its tag, are the ones the
 # agent runs (hermes_from) when the .env names another, one whose check never ran here.
 app_update_env() {
-  local ref found cur cur_ref new record rejected
+  local ref found cur cur_ref new record rejected named
   record="$(hermes_update_record)"
   rejected="$(hermes_rejected_record)"
-  rm -f -- "$record"
+  rm -f -- "$record" "$(hermes_env_named_note)"
   resolve_env_images "$1" "$2" || return 1
   ref="$(hermes_env_get "$2" HERMES_IMAGE_REF)"
   if [[ "$ref" =~ ^.+:v1\.[0-9]+\.[0-9]+$ ]]; then
@@ -954,7 +956,12 @@ app_update_env() {
   if [ -f "$rejected" ] && [ "$new" = "$(hermes_env_get "$rejected" HERMES_IMAGE)" ]; then
     echo "rc update: Hermes Agent's release $(hermes_env_get "$2" HERMES_IMAGE_REF) did not pass its check on this server before, so it stays on $cur_ref until a newer release is out"
     hermes_env_set "$2" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || return 1
-    hermes_env_named "rc update" "$1" "$(hermes_env_get "$1" HERMES_IMAGE)" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$cur" "$cur_ref"
+    # Said once rc update applied the out file, after its pull (app_update_config), never before.
+    named="$(hermes_env_named_words "$1" "$(hermes_env_get "$1" HERMES_IMAGE)" "$(hermes_env_get "$1" HERMES_IMAGE_REF)" "$cur" "$cur_ref")"
+    if [ -n "$named" ]; then
+      mkdir -p "$(dirname "$(hermes_env_named_note)")"
+      printf '%s\n' "$named" | write_atomic "$(hermes_env_named_note)" 0600 || true
+    fi
     return 0
   fi
   if hermes_retried_unchecked "$new"; then
@@ -1001,10 +1008,17 @@ app_update_env() {
 # happened VA_HERMES_LATER_MAX times in a row for the same release; any other outcome drops the count.
 # A record that names another image (an update that stopped before the .env changed) is dropped.
 app_update_config() {
-  local record env new new_ref old old_ref said="" ok=no check_rc=0 step=backup
+  local record env new new_ref old old_ref said="" ok=no check_rc=0 step=backup named
   HERMES_PREFLIGHT_RC=0
   record="$(hermes_update_record)"
   env="$(app_data_dir)/.env"
+  # What app_update_env changed in the .env's image lines, now that rc update applied it.
+  if [ -f "$(hermes_env_named_note)" ]; then
+    named="$(head -n 1 "$(hermes_env_named_note)" | tr -cd '[:print:]')"
+    rm -f -- "$(hermes_env_named_note)"
+    log "hermes: $named"
+    echo "rc update: $named" >&2
+  fi
   [ -f "$record" ] || return 0
   new="$(hermes_env_get "$env" HERMES_IMAGE)"
   if [ "$(hermes_env_get "$record" HERMES_IMAGE_NEW)" != "$new" ]; then
@@ -1866,17 +1880,30 @@ hermes_agent_ref() {
 # hermes_env_named <prefix> <env-file> <had-image> <had-tag> <image> <tag>: when an update or its
 # rollback wrote another image or tag into <env-file> than it named before the update (one set by
 # hand, or a move that stopped half-way), the line that says so, printed with <prefix> and logged.
+# Called once the write is applied. hermes_env_named_words gives the words alone.
 hermes_env_named() {
   local msg
-  [ "$3" != "$5" ] || [ "$4" != "$6" ] || return 0
-  [ -n "$3$4" ] || return 0
-  if [ "$4" != "$6" ]; then
-    msg="$2 named $4, an image the agent does not run; it now names $6, the one it runs"
-  else
-    msg="$2 named another image by $6 than the one the agent runs; it now names the one it runs"
-  fi
+  msg="$(hermes_env_named_words "${@:2}")"
+  [ -n "$msg" ] || return 0
   log "hermes: $msg"
   printf '%s: %s\n' "$1" "$msg"
+}
+
+hermes_env_named_words() {
+  [ "$2" != "$4" ] || [ "$3" != "$5" ] || return 0
+  [ -n "$2$3" ] || return 0
+  if [ "$3" != "$5" ]; then
+    echo "$1 named $3, an image the agent does not run; it now names $5, the one it runs"
+  else
+    echo "$1 named another image by $5 than the one the agent runs; it now names the one it runs"
+  fi
+}
+
+# hermes_env_named_note: what app_update_env's out file changed in the .env's image lines (a tag set by
+# hand), to be said once rc update applied it: app_update_config, after the pull, says it and drops
+# it; the next app_update_env drops one a failed pull left. Root's, 0600.
+hermes_env_named_note() {
+  printf '%s/work/env-named\n' "$(hermes_run_dir)"
 }
 
 # hermes_from <env-file>: the image Hermes runs, and its tag, in HERMES_FROM and HERMES_FROM_REF: the
@@ -2240,6 +2267,8 @@ hermes_update_image() {
     echo "rc hermes update: could not check for a new release; $(p /var/log/vps-apps-install.log) says why" >&2
     return 1
   fi
+  # This run writes the .env itself and says what it changed in it (hermes_env_named) once written.
+  rm -f -- "$(hermes_env_named_note)"
   # From the image the agent runs, by its own tag, when the .env names another (hermes_from): that
   # one is a move like any new release, and a rollback goes back to what ran.
   hermes_from "$env"
@@ -2264,8 +2293,8 @@ hermes_update_image() {
   fi
   hermes_env_set "$env" HERMES_IMAGE "$new" HERMES_IMAGE_REF "$new_ref" || return 1
   if ! app_compose pull hermes >/dev/null 2>&1; then
-    hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || true
-    hermes_env_named "rc hermes update" "$env" "$had" "$had_ref" "$cur" "$cur_ref" >&2
+    ! hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" ||
+      hermes_env_named "rc hermes update" "$env" "$had" "$had_ref" "$cur" "$cur_ref" >&2
     rm -f -- "$(hermes_update_record)"
     log "hermes: the daily update could not pull $new_ref; it stays on $cur_ref"
     echo "rc hermes update: could not pull $new_ref; Hermes Agent stays on $cur_ref" >&2
@@ -2289,8 +2318,8 @@ hermes_update_image() {
     if [ "$rc" -eq 3 ] && hermes_unchecked "$HERMES_REFUSED"; then
       rc=4
     fi
-    hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" || true
-    hermes_env_named "rc hermes update" "$env" "$had" "$had_ref" "$cur" "$cur_ref" >&2
+    ! hermes_env_set "$env" HERMES_IMAGE "$cur" HERMES_IMAGE_REF "$cur_ref" ||
+      hermes_env_named "rc hermes update" "$env" "$had" "$had_ref" "$cur" "$cur_ref" >&2
     if [ "$rc" -eq 4 ]; then
       hermes_mark_unchecked "$new" "$new_ref" "$since" || true
     else
