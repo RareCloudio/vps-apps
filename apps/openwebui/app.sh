@@ -549,7 +549,10 @@ app_update_env() {
       return 0
     fi
     owui_db_copy "$old" || return 1
-    echo "rc update: the Open WebUI database was copied first, to vps-apps-backups/webui-$old.db in the $VA_OWUI_VOLUME volume (/var/lib/docker/volumes/$VA_OWUI_VOLUME/_data/vps-apps-backups/webui-$old.db). The way back to $old: stop Open WebUI, put that copy back as webui.db (and remove webui.db-wal and webui.db-shm), set OPENWEBUI_IMAGE_REF=$ref and OPENWEBUI_IMAGE=$old_image in $1, and start it"
+    # Done already, whatever comes of the move (a pull that fails): on stderr, which rc update prints
+    # in every case. The way back, only once the move happened: on stdout.
+    echo "rc update: the Open WebUI database was copied first, to vps-apps-backups/webui-$old.db in the $VA_OWUI_VOLUME volume (/var/lib/docker/volumes/$VA_OWUI_VOLUME/_data/vps-apps-backups/webui-$old.db)" >&2
+    echo "rc update: the way back to $old: stop Open WebUI, put the copy vps-apps-backups/webui-$old.db back as webui.db (and remove webui.db-wal and webui.db-shm), set OPENWEBUI_IMAGE_REF=$ref and OPENWEBUI_IMAGE=$old_image in $1, and start it"
     owui_env_set "$2" OPENWEBUI_IMAGE_REF "$new" || return 1
     owui_env_set "$2" OPENWEBUI_IMAGE "${found#* }" || return 1
     line="${new##*:}"

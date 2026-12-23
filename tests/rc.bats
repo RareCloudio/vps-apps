@@ -629,8 +629,9 @@ APP
   [ "$(cat "$STUB_TMP/order.log")" = check ]
   [[ "$output" != *"could not write the new config files"* ]]
   [[ "$output" != *updated ]]
-  # The app's own reason comes last, where the customer reads it.
+  # The app's own reason comes last, where the customer reads it, and once.
   [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
 }
 
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
@@ -675,7 +676,12 @@ APP
   printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
   printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
   cat >>"$APPDIR/app.sh" <<'APP'
-app_update_env() { echo "the app moves to 9.9.9"; resolve_env_images "$1" "$2"; }
+app_update_env() {
+  echo "the app moves to 9.9.9"
+  # Something the hook already did, whatever comes of the move: said on stderr.
+  echo "rc update: the app's data was copied first, to /copy" >&2
+  resolve_env_images "$1" "$2"
+}
 app_update_config() {
   [ ! -e "$STUB_TMP/kept" ] && return 0
   echo "rc update: the app stays on 9.9.8" >&2
@@ -686,6 +692,7 @@ APP
   run "$RC" update
   [ "$status" -eq 1 ]
   [[ "$output" != *"moves to"* ]]
+  [ "$(grep -cxF "rc update: the app's data was copied first, to /copy" <<<"$output")" -eq 1 ]
   rm -f "$STUB_TMP/compose_pull_fail"
   : >"$STUB_TMP/kept"
   run "$RC" update

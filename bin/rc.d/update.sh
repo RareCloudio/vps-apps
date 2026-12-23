@@ -80,7 +80,9 @@ rc_update() {
   # What the hook says (on stdout) is held back until the images are pulled and the app is up again,
   # so it never announces a change that did not happen. What it says on stderr (why it
   # refused, for the apps that refuse a move) is held back too, so on a failure it comes last,
-  # after the line that says nothing changed, where the customer reads it.
+  # after the line that says nothing changed, where the customer reads it; it is printed in every
+  # case, a failed pull included, so a hook says there what it has already done (Open WebUI's
+  # database copy).
   if ! { "$resolve_app" "$app_env" "$tmp/app" >"$tmp/said" 2>"$tmp/why" &&
     { [ "$own_proxy" = yes ] || resolve_env_images "$proxy/.env" "$tmp/proxy"; }; }; then
     echo "rc update: could not resolve every image digest, or the app refused the update; no image changed" >&2
@@ -117,10 +119,12 @@ rc_update() {
   if declare -F app_update_config >/dev/null; then
     tmp="$(mktemp)"
     app_update_config 2>"$tmp" || config_rc=$?
-    cat "$tmp" >&2
     if [ "$config_rc" -eq "$VA_UPDATE_KEPT" ]; then
+      # Said once, at the end, where the customer reads it.
       kept="$(cat "$tmp")"
       [ -n "$kept" ] || kept="rc update: $VA_APP kept its previous release"
+    else
+      cat "$tmp" >&2
     fi
     rm -f "$tmp"
     if [ "$config_rc" -ne 0 ] && [ "$config_rc" -ne "$VA_UPDATE_KEPT" ]; then
