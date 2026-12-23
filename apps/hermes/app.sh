@@ -2221,7 +2221,7 @@ hermes_watch_unchecked() {
 # agent runs, with its own tag (hermes_from). Says what it did on stdout and in the install log.
 # Every other image stays as it is (rc update moves them).
 hermes_update_image() {
-  local env tmp cur cur_ref new new_ref rc=0 said retry=no since="" had had_ref
+  local env tmp cur cur_ref new new_ref rc=0 said why retry=no since="" had had_ref
   env="$(app_data_dir)/.env"
   had="$(hermes_env_get "$env" HERMES_IMAGE)" had_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
   tmp="$(mktemp)"
@@ -2276,7 +2276,7 @@ hermes_update_image() {
   fi
   hermes_restart_agent recreate || rc=$?
   if [ "$rc" -ne 0 ]; then
-    said="$(head -n 1 <<<"$HERMES_REFUSED")"
+    said="$(head -n 1 <<<"$HERMES_REFUSED")" why="$HERMES_RESTART_WHY"
     # 3 with reasons that say the guard could not check at all: unchecked, not refused.
     if [ "$rc" -eq 3 ] && hermes_unchecked "$HERMES_REFUSED"; then
       rc=4
@@ -2303,6 +2303,11 @@ hermes_update_image() {
     elif [ "$rc" -eq 3 ]; then
       log "hermes: the daily update: $new_ref did not start (guard: $said); back on $cur_ref"
       echo "rc hermes update: $new_ref did not start with this server's settings, so Hermes Agent is back on $cur_ref" >&2
+    elif [ "$why" = checking ]; then
+      # Its start guard had not finished at the end of the wait: no verdict on the release. Tried
+      # again at the next run.
+      log "hermes: the daily update: the start guard of $new_ref was still checking this server's settings at the end of the wait; back on $cur_ref, and tried again tomorrow"
+      echo "rc hermes update: the start guard of $new_ref was still checking this server's settings at the end of the wait, so Hermes Agent is back on $cur_ref; the next run tries it again" >&2
     else
       # Not started by Docker, or stopped after its start: maybe the server, not the release. Tried
       # again at the next run.

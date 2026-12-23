@@ -2938,6 +2938,15 @@ nous_link() {
   grep -qF 'hermes: the daily update: nousresearch/hermes-agent:v1.0.9 did not keep running (restart result 2); back on nousresearch/hermes-agent:v1.0.8, and tried again tomorrow' "$(p /var/log/vps-apps-install.log)"
   # The next day it is tried again, and starts.
   rm -f "$F/restart_fail" "$F/order"
+  # Its start guard still checking at the end of the wait: said as such, never as a release that
+  # stopped; back on the old one, and tried again the next day.
+  printf 'checking\n' >"$F/guard"
+  run hermes_update_image
+  [ "$status" -ne 0 ]
+  [ "${lines[-1]}" = "rc hermes update: the start guard of nousresearch/hermes-agent:v1.0.9 was still checking this server's settings at the end of the wait, so Hermes Agent is back on nousresearch/hermes-agent:v1.0.8; the next run tries it again" ]
+  grep -qxF "$old" "$DATA/.env"
+  [ ! -e "$(hermes_rejected_record)" ]
+  rm -f "$F/guard" "$F/guarded" "$F/order"
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
