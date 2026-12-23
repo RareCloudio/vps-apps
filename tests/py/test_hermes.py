@@ -3229,18 +3229,18 @@ class ManagedPins(EnvRestoring):
         self.assertNotIn(TG_TOKEN, ctl.render_pins(pins))
 
     def test_keep_keeps_the_files_values_and_a_section_takes_over_only_its_own_list(self):
-        current = {"TELEGRAM_ALLOWED_USERS": "111", "DISCORD_ALLOWED_USERS": "222333444555666777",
+        current = {"TELEGRAM_ALLOWED_USERS": "111", "DISCORD_ALLOWED_USERS": "222333",
                    "GATEWAY_ALLOW_ALL_USERS": "true", "SIGNAL_ALLOWED_USERS": "*"}
         env = {"TELEGRAM_ALLOWED_USERS": "999", "DISCORD_ALLOWED_USERS": "888"}
         kept, _ = ctl.compose_pins({}, current, env, "keep")
         self.assertEqual(kept["TELEGRAM_ALLOWED_USERS"], "111")
-        self.assertEqual(kept["DISCORD_ALLOWED_USERS"], "222333444555666777")
+        self.assertEqual(kept["DISCORD_ALLOWED_USERS"], "222333")
         # A value the file must not hold is not kept.
         self.assertEqual(kept["GATEWAY_ALLOW_ALL_USERS"], "false")
         self.assertEqual(kept["SIGNAL_ALLOWED_USERS"], "")
         one, _ = ctl.compose_pins({}, current, env, frozenset({"TELEGRAM_ALLOWED_USERS"}))
         self.assertEqual(one["TELEGRAM_ALLOWED_USERS"], "999")
-        self.assertEqual(one["DISCORD_ALLOWED_USERS"], "222333444555666777")
+        self.assertEqual(one["DISCORD_ALLOWED_USERS"], "222333")
         # A platform turned off on the page: its list is gone from the .env, so it is pinned empty.
         gone, _ = ctl.compose_pins({}, current, {}, frozenset({"TELEGRAM_ALLOWED_USERS"}))
         self.assertEqual(gone["TELEGRAM_ALLOWED_USERS"], "")
@@ -3435,11 +3435,11 @@ class ManagedPins(EnvRestoring):
         self.assertNotIn("__pycache__", asked)
 
     def test_the_pin_command_reads_what_to_take_over_from_stdin(self):
-        f = hardened(TELEGRAM_ALLOWED_USERS="12345", DISCORD_ALLOWED_USERS="222333444555666777")
+        f = hardened(TELEGRAM_ALLOWED_USERS="12345", DISCORD_ALLOWED_USERS="222333")
         saved = ctl.backend
         ctl.backend = lambda: f
         try:
-            for mode, tg, dc in (("telegram\n", "12345", ""), ("all", "12345", "222333444555666777"), ("", "", "")):
+            for mode, tg, dc in (("telegram\n", "12345", ""), ("all", "12345", "222333"), ("", "", "")):
                 out, err = io.StringIO(), io.StringIO()
                 with unittest.mock.patch.object(sys, "stdin", io.StringIO(mode)), \
                         unittest.mock.patch.object(ctl, "read_managed", lambda environ, **kw: (None, ["missing"])), \
