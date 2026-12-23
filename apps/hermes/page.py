@@ -369,8 +369,10 @@ def render(session, error=None, section=None, form=None):
 
     lines += webapp_section(settings["webapp"], status["nous"], csrf, value)
     lines += [f"<section><h2>Who can use the agent</h2><p>{esc(WARNING)}</p></section>",
-              "<section><h2>More settings</h2><p>Other providers, more chat platforms and every other setting: "
-              "log in over SSH as root and run <code>rc hermes setup</code>, Hermes Agent's own setup.</p></section>",
+              "<section><h2>More settings</h2><p>Who may talk to the agent on another chat platform: log in over "
+              "SSH as root and run <code>rc hermes allow &lt;platform&gt; &lt;ids&gt;</code>. Other providers, more chat "
+              "platforms and every other setting: <code>rc hermes setup</code>, Hermes Agent's own setup. Allow-lists "
+              "are set here or with rc hermes allow; Hermes Agent's own setup does not set them.</p></section>",
               ssh_section()]
     return "\n".join(lines), state in ("queued", "working")
 
@@ -449,7 +451,8 @@ def webapp_section(web, nous, csrf, value):
                   '<button type="submit">Save</button></form>']
     if mode == "private":
         lines += ["<h3>Password</h3>",
-                  "<p>A password sign-in for the tunnel only: the public address never takes one.</p>",
+                  "<p>A password sign-in for the tunnel only: the public address never takes one. Set it here, "
+                  "or over SSH with <code>rc hermes webapp password</code>.</p>",
                   f'<form method="post" action="{PREFIX}/password">', csrf,
                   '<label for="pw-user">User name</label>',
                   f'<input id="pw-user" name="username" required maxlength="32" value="{esc(value("password", "username", "admin"))}">',

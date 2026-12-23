@@ -109,8 +109,10 @@ FIELDS = {
     "password": ("username", "password"),
     "signin_remove": ("provider",),
 }
-# The sections the root unit runs itself (app.sh); hermesctl.py applies every other one.
-HOST_SECTIONS = ("webapp", "nous", "nous_cancel", "signout")
+# The sections the root unit runs itself (app.sh); hermesctl.py applies every other one. The password
+# is root's: it pins the user name and the password's hash in the managed .env (app.sh,
+# hermes_managed_write), which Hermes's own writers may not change.
+HOST_SECTIONS = ("webapp", "nous", "nous_cancel", "signout", "password")
 
 MESSAGES = {
     "provider": "Choose an AI provider.",
@@ -126,7 +128,7 @@ MESSAGES = {
     "telegram_users": "Enter your Telegram user id: the number @userinfobot shows. Separate more than one with commas.",
     "discord_users": "Enter your Discord user id: a number of 17 to 20 digits. Separate more than one with commas.",
     "slack_users": "Enter your Slack member id, like U012AB3CD4E. Separate more than one with commas.",
-    "too_many_users": f"The page takes at most {MAX_USERS} users. Add more over SSH with rc hermes setup.",
+    "too_many_users": f"Enter at most {MAX_USERS} users.",
     "platform": "Choose a chat platform.",
     "mode": "Choose public, private or off.",
     "issuer": "Enter your provider's issuer, an https:// address like https://auth.example.com/realms/home.",

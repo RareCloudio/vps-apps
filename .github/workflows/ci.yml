@@ -34,6 +34,9 @@ jobs:
       - name: Route Hermes Agent's site through the pinned proxy
         run: scripts/check-hermes-proxy.sh
 
+      - name: Check Hermes Agent's pinned settings against its own writers and readers
+        run: scripts/check-hermes-managed.sh
+
       - name: gitleaks
         env:
           GITLEAKS_VERSION: 8.30.1

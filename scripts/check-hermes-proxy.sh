@@ -12,6 +12,8 @@
 #   - the Webapp never sees the page's cookies (and keeps the others), Forwarded or X-Real-IP, gets
 #     X-Forwarded-Prefix: /app whatever the client sent, and cannot set the page's cookies,
 #     Service-Worker-Allowed or Cross-Origin-Opener-Policy;
+#   - the Webapp never sees a static session token: X-Hermes-Session-Token and the token query
+#     parameter are taken off, in any spelling the proxy decodes, while Authorization passes;
 #   - while the Webapp cannot answer (it does not listen yet, or it answers 502 or 503 as it starts),
 #     a navigation to /app/* gets a small page that says Hermes Agent is starting and reloads itself,
 #     with none of what the Webapp sent; a request of the Webapp's own pages (an API call) gets the
@@ -158,6 +160,19 @@ done
 # shellcheck disable=SC2016 # the literal text $1, not a variable
 ! grep -qF '$1' <<<"$out" || fail "a rewrite put its replacement text in a header: $(grep -F '$1' <<<"$out" | tr '\n' ' ')"
 grep -qi '^Set-Cookie: hermes_session=ok' <<<"$out" || fail "the Webapp's own cookie did not come back"
+echo "a static session token never reaches the Webapp: X-Hermes-Session-Token and the token query parameter are taken off, Authorization passes"
+# A signed-in browser uses the Webapp's cookies and one-use socket tickets alone; a static token
+# (HERMES_DASHBOARD_SESSION_TOKEN) is a spawn credential a secrets: source can set past the pins.
+# Authorization stays: Hermes Desktop and the mobile apps send their own sign-in's bearer there.
+out="$(get app.example.com '/app/chat?token=T1&a=1&%74oken=T2&TOKEN=T3&token=T4' 'X-Hermes-Session-Token: S1' \
+  'x-hermes-session-token: S2' 'Authorization: Bearer KEEP')"
+line="$(body_line "$out")"
+[[ "$line" == "WEBAPP /chat?"* && "$line" == *"a=1"* ]] || fail "/app/chat with a query did not reach the Webapp as /chat?...a=1: $line"
+query="${line#WEBAPP /chat?}"
+[[ "$query" != *[Tt][Oo][Kk][Ee][Nn]=T1* && "$query" != *"%74oken"* && "$query" != *"token=T"* ]] ||
+  fail "a token query parameter reached the Webapp: $line"
+! grep -qi '^X-Hermes-Session-Token:' <<<"$out" || fail "X-Hermes-Session-Token reached the Webapp"
+grep -qi '^Authorization: Bearer KEEP$' <<<"$out" || fail "Authorization did not reach the Webapp"
 
 echo "Hermes's notification worker is served under /app/; no other root-level path reaches the Webapp"
 out="$(get app.example.com /app/notification-worker.js 'Service-Worker: script')"

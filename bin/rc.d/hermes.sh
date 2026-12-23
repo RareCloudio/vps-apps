@@ -4,13 +4,14 @@
 rc_hermes_usage() {
   {
     echo "usage: rc hermes setup                Hermes Agent's own setup, for what the server page does not offer"
+    echo "       rc hermes allow <platform> [<id>...]  who may talk to the agent on a chat platform (no id: nobody)"
     echo "       rc hermes page                 a single-use link that opens the server page (10 minutes)"
     echo "       rc hermes webapp public        the Webapp at https://<server>/app/, once a sign-in through Nous Portal or OIDC is set up"
     echo "       rc hermes webapp private       the Webapp through an SSH tunnel only"
     echo "       rc hermes webapp off           no Webapp"
     echo "       rc hermes webapp nous          sign in to the Webapp with Nous Portal (public mode)"
     echo "       rc hermes webapp cancel        stop a Nous Portal sign-in that waits for you"
-    echo "       rc hermes webapp password      a password sign-in (private mode only)"
+    echo "       rc hermes webapp password      a password sign-in to the Webapp (private mode only)"
     echo "       rc hermes webapp sign-out      sign every browser out of the Webapp"
     echo "       rc hermes webapp status        the Webapp's mode and sign-in"
     echo "       rc hermes update               Hermes Agent's image to the newest v1 release (daily, by a timer)"
@@ -46,6 +47,7 @@ rc_hermes() {
   case "${1:-} ${2:-} $#" in
     "setup  1" | "update  1" | "page  1" | "watch  1" | "webapp public 2" | "webapp private 2" | "webapp off 2" | \
       "webapp nous 2" | "webapp cancel 2" | "webapp password 2" | "webapp sign-out 2" | "webapp status 2") ;;
+    "allow "*) [ "$#" -ge 2 ] || rc_hermes_usage ;;
     *) rc_hermes_usage ;;
   esac
   status="$(status_read)"
@@ -74,7 +76,39 @@ rc_hermes() {
       ;;
     watch) hermes_with_lock_now hermes_watch || exit 1 ;;
     webapp) rc_hermes_webapp "$2" ;;
+    allow)
+      shift
+      rc_hermes_allow "$@"
+      ;;
   esac
+}
+
+# rc_hermes_allow <platform> [<id>...]: a chat platform's allow-list, the ids given one by one, pinned by
+# root in the server's settings (app.sh, hermes_allow), one change at a time with the page's
+# (hermes_with_lock); the agent's own .env and config.yaml hold none (rc hermes setup cannot set one).
+# No id empties it. The agent is checked and restarted with it, and the page shows it.
+rc_hermes_allow() {
+  local platform="$1" id list="" rc=0
+  shift
+  for id in "$@"; do
+    if [ -z "$id" ] || [[ "$id" == *[,[:space:]]* ]]; then
+      echo "rc hermes allow: give the ids one by one, separated by spaces" >&2
+      exit 2
+    fi
+    list+="${list:+,}$id"
+  done
+  hermes_with_lock hermes_allow "$platform" "$list" || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    echo "rc hermes allow: $HERMES_MESSAGE" >&2
+    exit 2
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "rc hermes allow: $HERMES_MESSAGE" >&2
+  else
+    echo "$HERMES_MESSAGE"
+  fi
+  hermes_status_changed "Changed over SSH (rc hermes allow $platform)."
+  [ "$rc" -eq 0 ] || exit 1
 }
 
 rc_hermes_webapp() {
@@ -126,16 +160,35 @@ rc_hermes_webapp() {
   [ "$rc" -eq 0 ] || exit 1
 }
 
-# rc_hermes_password: Hermes's own password command in the agent's container, in the terminal (it asks
-# for the password twice, and stores a hash), then the agent restarted to serve it.
+# rc_hermes_password: the Webapp's password sign-in, asked here (a user name, the password twice,
+# without echo), pinned by root as the page's form does (app.sh, hermes_password_set: its hash made in
+# the page's container), then the agent checked and restarted. The password goes into a root-only file
+# of the work directory for the hash, and is removed after; never on a command line.
 rc_hermes_password() {
-  local rc=0
-  app_compose exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data hermes \
-    /opt/hermes/bin/hermes webapp password || return 1
-  hermes_restart_agent || rc=$?
+  local user pw="" again="" file rc=0
+  read -r -p "User name for the Webapp (letters, digits, dots, dashes, underscores): " user || return 1
+  read -r -s -p "Password (12 to 128 characters): " pw || return 1
+  echo >&2
+  read -r -s -p "The same password again: " again || return 1
+  echo >&2
+  if [ "$pw" != "$again" ]; then
+    echo "rc hermes webapp password: the two passwords differ, so nothing changed" >&2
+    return 1
+  fi
+  file="$(hermes_run_dir)/work/password"
+  if ! (umask 077 && printf '%s' "$pw" >"$file"); then
+    rm -f -- "$file"
+    return 1
+  fi
+  hermes_password_set "$user" "$file" || rc=$?
+  rm -f -- "$file"
   hermes_status_changed "Changed over SSH (rc hermes webapp password)."
-  [ "$rc" -eq 0 ] || { echo "rc hermes webapp password: $(hermes_restart_words)" >&2; return 1; }
-  echo "The password sign-in is set. Open the Webapp through the SSH tunnel: ssh -N -L 9120:$VA_HERMES_WEB_ADDRESS:9120 root@$VA_HOST, then http://localhost:9120"
+  if [ "$rc" -ne 0 ]; then
+    echo "rc hermes webapp password: $HERMES_MESSAGE" >&2
+    return 1
+  fi
+  echo "$HERMES_MESSAGE"
+  echo "The SSH tunnel: ssh -N -L 9120:$VA_HERMES_WEB_ADDRESS:9120 root@$VA_HOST, then http://localhost:9120"
 }
 
 # rc_hermes_nous: the Nous Portal sign-in (app.sh, hermes_nous_signin), its link and code shown here.

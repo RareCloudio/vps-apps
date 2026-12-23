@@ -91,11 +91,18 @@ services:
       caddy.respond: "@hermes_favicon 204"
       caddy.handle: "@hermes_webapp"
       caddy.handle.uri: strip_prefix /app
+      # A static session token (HERMES_DASHBOARD_SESSION_TOKEN, which a secrets: source can set past the
+      # server's pins) never reaches the Webapp from here: a signed-in browser uses the Webapp's cookies
+      # and one-use socket tickets alone. The managed config.yaml turns that sign-in off as well
+      # (dashboard.session_token_auth.enabled: false). Authorization passes: Hermes Desktop and the
+      # mobile apps send their own sign-in's bearer there.
+      caddy.handle.uri_1: query -token
       caddy.handle.reverse_proxy: 172.30.255.2:9120
       caddy.handle.reverse_proxy.header_up_0: 'Cookie "__Host-vps_[a-z]+=[^;]*(?:; )?()" "$$1"'
       caddy.handle.reverse_proxy.header_up_1: X-Forwarded-Prefix /app
       caddy.handle.reverse_proxy.header_up_2: -Forwarded
       caddy.handle.reverse_proxy.header_up_3: -X-Real-IP
+      caddy.handle.reverse_proxy.header_up_4: -X-Hermes-Session-Token
       caddy.handle.reverse_proxy.header_down_0: -Service-Worker-Allowed
       caddy.handle.reverse_proxy.header_down_1: 'Set-Cookie "^__Host-vps_.*$$()" "$$1"'
       caddy.handle.reverse_proxy.header_down_2: -Cross-Origin-Opener-Policy

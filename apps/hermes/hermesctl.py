@@ -18,10 +18,11 @@ Commands:
                    that starts empty with every start of the container and that only root can write,
                    says "checking", "passed" or "refused" and the reasons: rc restart, rc status and
                    the root unit read it (app.sh, hermes_guard_state).
-  harden           The lock-down keys (LOCKDOWN) written into config.yaml where they differ, the
-                   API server's off switch while nothing is set, and the Webapp's settings for the
-                   server's mode (webapp_target); then the lock-down keys alone in each profile
-                   (harden_profiles).
+  harden           The API server's off switch while nothing is set and the Webapp's settings for the
+                   server's mode (webapp_target), written into config.yaml where they differ; every
+                   file of the pairing store removed (clear_pairing), in the home and in each profile
+                   (harden_profiles). The lock-down keys (LOCKDOWN) are the managed config.yaml's,
+                   which root writes (app.sh), so harden writes none of them.
   check            Exits 0 when the settings are safe to run, else 78 (EX_CONFIG) with the reasons on
                    stderr, so a caller tells a refusal from a check that could not run. Two
                    layers: config.yaml and the .env as written, under every spelling Hermes reads
@@ -50,6 +51,9 @@ Commands:
   apply            One request from the server page (rules.py), as JSON on stdin, applied. Never
                    from argv: a secret on a command line shows in every process list. Prints one
                    line, "hermesctl: <message>", which the page shows.
+  names            The access names Hermes's own registry declares (Hermes.access_names), one a line,
+                   then each platform it knows as "platform:<name>" (Hermes.platform_names): root
+                   pins the ones it takes (app.sh, hermes_managed_write). Never a value.
   describe         The settings, without any secret, as JSON on stdout, for the page and rc status,
                    with whether the running gateway connected each chat platform set up
                    (connections; never Hermes's own message, which can quote part of a token).
@@ -179,7 +183,8 @@ STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")
 # the value (hermes_cli.config, v1.0.8).
 CUSTOM_KEY_ENV = "HERMES_MODEL_API_KEY"
 
-# The settings that keep the agent stable and its doors closed, with the value each must have.
+# The settings that keep the agent stable and its doors closed, with the value each must have: the
+# managed config.yaml pins them (MANAGED_CONFIG), and the check reads them as Hermes merges them.
 #   updates.check             Hermes looking for updates: rc update updates the image instead
 #   plugins.auto_update_check_hours, plugins.auto_apply
 #                             plugins updating themselves from the internet
@@ -229,22 +234,26 @@ WEB_DOORS = ("webhook", "msgraph_webhook")
 API_KEY_MIN = 32
 LOOPBACK = re.compile(r"127(?:\.[0-9]{1,3}){3}|localhost|::1|\[::1\]")
 
-# The server's pinned settings (option M, review round 14): a managed .env that root writes on the host
-# (/opt/vps-apps-data/hermes/managed/.env, app.sh hermes_managed_write) and compose.yml mounts
-# read-only at MANAGED_DIR, named by HERMES_MANAGED_DIR in the container's environment. Hermes reads it
-# last (hermes_cli/managed_scope.py, env_loader._apply_managed_env), over the agent's .env, its
-# .op.env, config.yaml's top-level scalars and every secrets: source, and for each profile's own scope
-# too (hermes_cli/secret_snapshot.py). HERMES_MANAGED_DIR is a launch-only key: Hermes takes it from
-# no .env, .op.env, config.yaml line or secrets source (hermes_constants.LAUNCH_ONLY_ENV_KEYS), checked
-# on the real v1.0.8 image. So an access key holds the value pinned here whatever a source adds, and
-# customers keep secrets: sources for everything else.
+# The server's pinned settings (the managed layer, review rounds 14 and 15): a managed .env and a
+# managed config.yaml that root writes on the host (/opt/vps-apps-data/hermes/managed, app.sh
+# hermes_managed_write) from values it decides itself, never from this file's output, and compose.yml
+# mounts read-only at MANAGED_DIR, named by HERMES_MANAGED_DIR in the container's environment. Hermes
+# reads the .env last (hermes_cli/managed_scope.py, env_loader._apply_managed_env), over the agent's
+# .env, its .op.env, config.yaml's top-level scalars and every secrets: source, and deep-merges the
+# config.yaml over the agent's at every load (lists replaced), for each profile's own scope too.
+# HERMES_MANAGED_DIR is a launch-only key: Hermes takes it from no .env, .op.env, config.yaml line or
+# secrets source (hermes_constants.LAUNCH_ONLY_ENV_KEYS). Hermes's writers refuse a managed name or key
+# ("it is managed by your administrator"), so nothing here writes one. Checked on the real v1.0.8 image.
 MANAGED_DIR = "/opt/vps-apps-managed"
 MANAGED_ENV = "HERMES_MANAGED_DIR"
-# The keys this app owns, pinned to one value. The Webapp's sign-in and address keys are pinned empty:
-# Hermes reads each from the environment when it is not empty, else from config.yaml, where the page
-# writes them (an empty one counts as unset), so config.yaml decides and the check reads it. The OIDC
-# client secret is not among them: the page keeps it in the .env, and another value only breaks that
-# sign-in.
+# The first line of the managed .env root writes; a file without it is one an earlier version wrote.
+MANAGED_MARKER = "# vps-apps managed v2"
+# The keys this app owns, pinned to one value (app.sh, VA_HERMES_PINNED, the same list). Not among
+# them: the Nous Portal client id and the portal and public addresses, which Hermes's own "dashboard
+# register" writes into the .env (a pin would make that writer fail), and the session token, a spawn
+# credential that a secrets: source sets past any pin (hermes_cli/env_loader.py); the managed
+# config.yaml turns its sign-in off instead (MANAGED_CONFIG). The OIDC client secret is not among them
+# either: the page keeps it in the .env, and another value only breaks that sign-in.
 MANAGED_FIXED = {
     "GATEWAY_ALLOW_ALL_USERS": "false",
     "GATEWAY_RELAY_URL": "",
@@ -256,20 +265,38 @@ MANAGED_FIXED = {
     "WEBHOOK_ENABLED": "false",
     "MSGRAPH_WEBHOOK_ENABLED": "false",
     "HERMES_DASHBOARD": "",
-    "HERMES_DASHBOARD_OAUTH_CLIENT_ID": "",
-    "HERMES_DASHBOARD_PORTAL_URL": "",
-    "HERMES_DASHBOARD_PUBLIC_URL": "",
     "HERMES_DASHBOARD_WS_HOST": "",
     "HERMES_DASHBOARD_FILES_ROOT": "",
     "HERMES_DASHBOARD_OIDC_ISSUER": "",
     "HERMES_DASHBOARD_OIDC_CLIENT_ID": "",
-    "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "",
-    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": "",
-    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH": "",
-    "HERMES_DASHBOARD_BASIC_AUTH_SECRET": "",
-    "HERMES_DASHBOARD_SESSION_TOKEN": "",
     "HERMES_DASHBOARD_DRAIN_SECRET": "",
 }
+# The Webapp's password sign-in, pinned by root (rc hermes webapp password, the page's form): all four
+# empty, or in private mode a user name (rules.USERNAME), the scrypt hash of the password as Hermes's
+# basic provider checks it (plugins/dashboard_auth/basic, hash_password), no plain password, and a
+# session secret of 64 hex characters.
+MANAGED_PASSWORD = ("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD",
+                    "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH", "HERMES_DASHBOARD_BASIC_AUTH_SECRET")
+PASSWORD_HASH = re.compile(r"scrypt\$16384\$8\$1\$[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=")
+PASSWORD_SECRET = re.compile(r"[0-9a-f]{64}")
+# The names root pins as access names (app.sh, VA_HERMES_ACCESS_NAME, the same pattern): a name the
+# agent reports (names) is kept only when it matches, and its value is decided by its kind alone
+# (managed_kind).
+ACCESS_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}_(ALLOWED_USERS|ALLOWED_CHATS|ALLOWED_ROLES|ALLOW_ALL_USERS|ALLOW_BOTS"
+                         r"|ALLOW_FROM|DM_POLICY|GROUP_POLICY)")
+# A pinned allow-list (app.sh, VA_HERMES_LIST_VALUE): 1 to 100 entries of PIN_ITEM, comma-separated.
+LIST_VALUE = re.compile(r"[A-Za-z0-9@:.+_=/-]{1,256}(,[A-Za-z0-9@:.+_=/-]{1,256}){0,99}")
+# The platforms the managed config.yaml pins under platforms.<p>.extra (app.sh,
+# VA_HERMES_PINNED_PLATFORMS): every platform Hermes v1.0.8 knows but whatsapp, which any managed block
+# turns on (it needs no token); checked on the real image. Hermes applies platforms.<p>.extra over the
+# user's top-level <p> block, platforms.<p>.extra and gateway.platforms.<p>.extra.
+MANAGED_PLATFORMS = ("a2a", "api_server", "bluebubbles", "buzz", "discord", "email", "google_chat", "irc", "line", "local",
+                     "matrix", "mattermost", "msgraph_webhook", "ntfy", "photon", "raft", "relay", "signal", "simplex",
+                     "slack", "sms", "teams", "telegram", "webhook", "whatsapp_cloud")
+# The managed config.yaml's fixed keys: every LOCKDOWN key, and the session-token sign-in turned off
+# (dashboard.session_token_auth.enabled), so a token set past the pins (a secrets: source can set
+# HERMES_DASHBOARD_SESSION_TOKEN, which no pin holds) opens nothing.
+MANAGED_CONFIG = LOCKDOWN + (("dashboard.session_token_auth.enabled", False),)
 # The access names Hermes v1.0.8 reads, found in its sources: who may use the agent on a platform (an
 # allow-list, an allow-all switch, other bots, a platform's own DM and group policy). The floor under
 # Hermes.access_names, which asks Hermes's own registry: a platform whose plugin is off or does not
@@ -294,20 +321,24 @@ MANAGED_FLOOR = tuple(sorted(
 # The authorization env fields of a platform (gateway/platform_registry.py, PlatformEntry, and each
 # bundled plugin's gateway_env.AUTHZ, read by gateway.platform_env.authz_field).
 AUTHZ_FIELDS = ("allowed_users_env", "allow_all_env", "allow_bots_env", "group_allowed_chats_env", "own_policy_env")
-ALLOW_FROM = re.compile(r"[A-Z0-9_]*_ALLOW_FROM")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
+# A platform name the agent reports (names) that the managed config.yaml may pin.
+PLATFORM_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # One entry of a pinned allow-list (a Telegram or Discord id, a Slack member, a phone number, a Matrix
-# or email address, a WhatsApp JID), and one line of the file: nothing Hermes's dotenv parser would
-# expand or unquote, no space, no quote, no $, no #.
+# or email address, a WhatsApp JID), and one line of the managed .env: nothing Hermes's dotenv parser
+# would expand or unquote, no space, no quote, no $, no #. The password hash alone holds a $, never
+# followed by a brace (python-dotenv expands ${NAME} only), and is read by its own pattern.
 PIN_ITEM = re.compile(r"[A-Za-z0-9@:.+_=/-]{1,256}")
 PIN_LINE = re.compile(r"([A-Z][A-Z0-9_]{0,127})=([A-Za-z0-9@:.+_,=/-]{0,8192})")
-# The policies of a platform that gates chats itself that let no stranger in (gateway/platforms/
-# access_policy_mixin.py: allowlist, disabled; open and pairing let strangers reach the agent).
-SAFE_POLICIES = ("allowlist", "disabled")
+HASH_LINE = re.compile(r"(HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH)=(" + PASSWORD_HASH.pattern + ")")
+# The keys of a platform block that list who may use the agent (gateway/authz_mixin.py, each adapter):
+# the managed config.yaml pins them for MANAGED_PLATFORMS, and the check refuses them for any other.
+YAML_LISTS = ("allow_from", "group_allow_from", "group_allowed_chats", "allowed_chats", "allowed_users")
 FROM_MANAGED = " in the server's pinned settings"
-PIN_DIFFERS = ("{name} in .env is not what the server pins, so it has no effect: Hermes Agent uses the server's "
-               "value for every profile. Set allow-lists on the server page, or run rc hermes setup to take "
-               "the .env's over")
+# What the check says of an allow-list the agent's own settings hold: it has no effect.
+LIST_HOME = "allow-lists are set on the server page or with rc hermes allow"
+LIST_NOTE = "{name} in .env has no effect: " + LIST_HOME + " <platform> <ids>"
+NOTE = "vps-apps: note: "
 # The Webapp (gateway/webapp_listener.py, v1.0.8): served by the gateway on webapp.host:webapp.port
 # from config.yaml. This server serves it one of three ways, which compose.yml gives the container
 # (app.sh, HERMES_WEBAPP):
@@ -341,8 +372,7 @@ PASSWORD_SETTINGS = (("HERMES_DASHBOARD_BASIC_AUTH_USERNAME", "dashboard.basic_a
                      ("HERMES_DASHBOARD_BASIC_AUTH_PASSWORD", "dashboard.basic_auth.password"),
                      ("HERMES_DASHBOARD_BASIC_AUTH_SECRET", "dashboard.basic_auth.secret"),
                      ("HERMES_DASHBOARD_BASIC_AUTH_TTL_SECONDS", "dashboard.basic_auth.session_ttl_seconds"))
-TOKEN_ENV = ("HERMES_DASHBOARD_SESSION_TOKEN", "HERMES_DASHBOARD_DRAIN_SECRET")
-# Hermes's own command line, which sets the password sign-in (hermes webapp password).
+# Hermes's own command line (hermes backup).
 HERMES_BIN = "/opt/hermes/bin/hermes"
 # The platforms whose users are authorized upstream, so Hermes checks no allow-list for them
 # (authorization_is_upstream: the relay, gateway/relay/adapter.py, and A2A, plugins/platforms/a2a).
@@ -517,7 +547,7 @@ class Hermes:
         self.n("hermes_cli.env_loader.load_hermes_dotenv")(hermes_home=home, project_env=project,
                                                            load_external_secrets=False)
         loaded = dict(os.environ)
-        managed = set(read_managed(before)[0] or ())
+        managed = set(read_managed(before, load_yaml=self.n("yaml.safe_load"))[0] or ())
         whence = {k: FROM_MANAGED if k in managed else FROM_OP_ENV
                   for k, v in loaded.items() if before.get(k) != v and (k not in dotenv or k in managed)}
         config = home / "config.yaml"
@@ -574,16 +604,12 @@ class Hermes:
     def profile_reasons(self):
         return profiles_reasons()
 
-    def access_names(self):
-        """{env name: authz field} for every access name Hermes's own registry declares: each platform
-        of the Platform enum, of the registry (bundled and user plugins, discovered first, as
-        gateway/authz_mixin.py's _registry_entry does) and of the bundled plugins' folder, asked through
-        gateway.platform_env.authz_field (the entry's field, else the bundled plugin's AUTHZ), plus the
-        Telegram group allow-list (_GROUP_USER_ENV). A platform whose plugin does not load gives what
-        its bundled declaration says; MANAGED_FLOOR covers the rest."""
+    def platforms(self):
+        """({platform name}, {name: registry entry}): each platform of the Platform enum, of the registry
+        (bundled and user plugins, discovered first, as gateway/authz_mixin.py's _registry_entry does)
+        and of the bundled plugins' folder."""
         self.n("hermes_cli.plugins.discover_plugins")()
         registry = self.n("gateway.platform_registry.platform_registry")
-        field_of = self.n("gateway.platform_env.authz_field")
         entries = {}
         for entry in registry.all_entries():
             entries.setdefault(str(getattr(entry, "name", "")), entry)
@@ -591,8 +617,21 @@ class Hermes:
         bundled = pathlib.Path(str(self.n("hermes_cli.plugins.get_bundled_plugins_dir")())) / "platforms"
         if bundled.is_dir():
             names |= {d.name for d in bundled.iterdir() if d.is_dir() and not d.name.startswith(("_", "."))}
+        return {n for n in names if n}, entries
+
+    def platform_names(self):
+        """Every platform Hermes knows (platforms), sorted: root pins the ones of MANAGED_PLATFORMS."""
+        return sorted(self.platforms()[0])
+
+    def access_names(self):
+        """{env name: authz field} for every access name Hermes's own registry declares: each platform
+        (platforms) asked through gateway.platform_env.authz_field (the entry's field, else the bundled
+        plugin's AUTHZ), plus the Telegram group allow-list (_GROUP_USER_ENV). A platform whose plugin
+        does not load gives what its bundled declaration says; MANAGED_FLOOR covers the rest."""
+        names, entries = self.platforms()
+        field_of = self.n("gateway.platform_env.authz_field")
         out = {}
-        for name in sorted(n for n in names if n):
+        for name in sorted(names):
             for field in AUTHZ_FIELDS:
                 value = field_of(name, field, entries.get(name))
                 for env in (value if isinstance(value, (tuple, list)) else (value,)):
@@ -604,8 +643,11 @@ class Hermes:
         return out
 
     def managed_file(self, environ=None):
-        """The server's pinned settings as the check reads them: (pins, faults) (read_managed)."""
-        return read_managed(start_env() if environ is None else environ)
+        """The server's pinned settings as the check reads them: (pins, faults, config) (read_managed)."""
+        return read_managed(start_env() if environ is None else environ, load_yaml=self.n("yaml.safe_load"))
+
+    def pairing_reasons(self):
+        return pairing_reasons()
 
     def gateway_state(self):
         """gateway_state.json as the gateway wrote it, None when it cannot be read."""
@@ -656,12 +698,6 @@ class Hermes:
                 changed.append("the active provider")
         return changed
 
-    def set_password(self, username, password):
-        """The password sign-in set through Hermes's own command (it stores a hash), the password on
-        its stdin, never on a command line. Raises when the command fails."""
-        subprocess.run([HERMES_BIN, "webapp", "password", "--username", username, "--password-stdin"],
-                       input=password + "\n", text=True, capture_output=True, check=True)
-
 
 def backend():
     return Hermes()
@@ -694,9 +730,12 @@ def same(current, value):
 
 
 def harden(b, environ=None):
-    """Each LOCKDOWN key written into config.yaml unless config.yaml already has that value; the API
-    server's off switch while config.yaml has none; then the Webapp's settings for the server's mode
-    (webapp_target): turned off before it moves, turned on only after every other key is written."""
+    """The API server's off switch while config.yaml has none, then the Webapp's settings for the
+    server's mode (webapp_target): turned off before it moves, turned on only after every other key is
+    written. Main home only: a profile has neither. No LOCKDOWN key: the managed config.yaml pins them
+    all (MANAGED_CONFIG), and Hermes's writer refuses a managed key, so writing one would fail; harden
+    keeps only what the managed config.yaml cannot hold, the Webapp's mode being the server's and the
+    API server's switch the customer's to turn on."""
     environ = environ or {}
     if file_reasons():
         # A home the check refuses before it reads it (a link, a FIFO): nothing is written there,
@@ -726,13 +765,10 @@ def put(b, key, value):
 
 
 def _harden(b, environ):
-    raw = b.raw()
-    for key, value in LOCKDOWN:
-        if not same(get(raw, key), value):
-            put(b, key, text(value))
     if flag("VPS_APPS_PROFILE"):
-        # A profile gets the lock-down keys alone: the Webapp and the API server are the main home's.
+        # The Webapp and the API server are the main home's.
         return
+    raw = b.raw()
     if get(raw, "platforms.api_server.enabled") is None:
         put(b, "platforms.api_server.enabled", "false")
     target = webapp_target(environ, signins(b, merged_env(b, environ)))
@@ -747,6 +783,121 @@ def _harden(b, environ):
         put(b, key, json.dumps(value) if isinstance(value, list) else text(value))
     if enabled and not on:
         put(b, "webapp.enabled", "true")
+
+
+# The pairing store (gateway/pairing.py, v1.0.8): an approval in <home>/platforms/pairing or the legacy
+# <home>/pairing lets its user in past every allow-list, and no setting turns pairing off. The server's
+# lock is a read-only folder of root's mounted at <home>/pairing in the main home (compose.yml), which
+# Hermes then takes as its store: every write there fails. Harden empties the stores the lock does not
+# cover (clear_pairing) and the check refuses any approval left (pairing_reasons). Checked on the real
+# image (review round 15).
+PAIRING_STORES = (("platforms", "pairing"), ("pairing",))
+PAIRING_LOCK = "the server's pairing lock is not in place; run rc update"
+
+
+def open_store(sub):
+    """A file descriptor of the folder <home>/<sub>, every part of it opened without following a link.
+    Raises FileNotFoundError when it is not there, another OSError when a part is a link or not a
+    folder."""
+    fd = os.open(HERMES_HOME, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in sub:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def clear_pairing():
+    """Every file of <home>/platforms/pairing removed (pending codes, rate limits, approvals: none can
+    grant on this server, and a store with files would not open over the lock), and in a profile those
+    of its legacy <home>/pairing too; the main home's <home>/pairing is the server's lock, never
+    touched. Never through a link: a link there is left for the check to refuse, a link inside is
+    removed itself, a folder inside is left. Says each file it removed on stderr."""
+    if flag("VPS_APPS_PROFILE") and os.path.islink(HERMES_HOME):
+        return
+    for sub in PAIRING_STORES if flag("VPS_APPS_PROFILE") else PAIRING_STORES[:1]:
+        rel = "/".join(sub)
+        try:
+            fd = open_store(sub)
+        except OSError:
+            continue
+        try:
+            for entry in sorted(os.listdir(fd)):
+                try:
+                    if stat.S_ISDIR(os.lstat(entry, dir_fd=fd).st_mode):
+                        continue
+                    os.unlink(entry, dir_fd=fd)
+                except FileNotFoundError:
+                    continue
+                print(f"vps-apps: removed {entry} from {rel}: pairing is off on this server", file=sys.stderr)
+        finally:
+            os.close(fd)
+
+
+def pairing_reasons(lock_owner=0, read_only=None):
+    """The reasons a pairing store of this home lets someone in: an approval (<platform>-approved.json,
+    not one starting with _) that is not exactly {}, unreadable or malformed included, in
+    <home>/platforms/pairing or <home>/pairing; a store that is a link or not a folder; in the main home,
+    the server's lock not in place (<home>/pairing a folder of root's, lock_owner, on a read-only mount).
+    The precheck (BEFORE_HARDEN) leaves out what the next start's harden removes."""
+    reasons = []
+    profile = bool(flag("VPS_APPS_PROFILE"))
+    if profile and os.path.islink(HERMES_HOME):
+        return reasons
+    for sub in PAIRING_STORES:
+        if flag(BEFORE_HARDEN) and (sub == PAIRING_STORES[0] or profile):
+            continue
+        rel = "/".join(sub)
+        try:
+            fd = open_store(sub)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reasons.append(f"{rel} is a link or not a folder, so its pairing approvals cannot be judged; pairing is off "
+                           f"on this server: remove it, and set allow-lists on the server page or with rc hermes allow")
+            continue
+        try:
+            for entry in sorted(os.listdir(fd)):
+                if not entry.endswith("-approved.json") or entry.startswith("_"):
+                    continue
+                try:
+                    data = os.open(entry, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        st = os.fstat(data)
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > FINGERPRINT_MAX:
+                            raise Unstable(entry)
+                        with os.fdopen(data, "rb", closefd=False) as f:
+                            empty = json.loads(f.read(FINGERPRINT_MAX + 1)) == {}
+                    finally:
+                        os.close(data)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError, Unstable) as e:
+                    later_if_transient(e)
+                    empty = False
+                if not empty:
+                    reasons.append(f"a pairing approval lets someone in past the allow-lists ({rel}/{entry}); pairing is "
+                                   "off on this server: remove it, and set allow-lists on the server page or with rc "
+                                   "hermes allow")
+        finally:
+            os.close(fd)
+    if not profile:
+        lock = os.path.join(HERMES_HOME, "pairing")
+        if read_only is None:
+            def read_only(p):
+                return bool(os.statvfs(p).f_flag & os.ST_RDONLY)
+        try:
+            st = os.lstat(lock)
+            placed = stat.S_ISDIR(st.st_mode) and st.st_uid == lock_owner and read_only(lock)
+        except OSError:
+            placed = False
+        if not placed:
+            reasons.append(PAIRING_LOCK)
+    return reasons
 
 
 def profile_env(path, name):
@@ -810,6 +961,10 @@ def profiles_reasons():
             else:
                 env.pop(key, None)
         r = profile_run(cmd, name, env)
+        # The profile's notes (an allow-list in its .env that has no effect) said here, with its name.
+        for line in (r.stderr or "").splitlines():
+            if line.startswith(NOTE):
+                print(f"{NOTE}in the profile {name}: {line[len(NOTE):]}", file=sys.stderr)
         if r.returncode == EX_SOFTWARE:
             raise Unchecked(f"the profile {name}")
         if r.returncode == EX_TEMPFAIL:
@@ -822,11 +977,10 @@ def profiles_reasons():
 
 def harden_profiles():
     """harden in each profile under <home>/profiles, in a process of its own with that profile as its
-    home: a profile the gateway serves follows its own security keys (v1.0.8: agent/redact.py,
-    _redact_enabled and _CONFIG_POLICY_BY_HOME; hermes_cli/default_plugins.py, fetch_policy), so the
-    one LOCKDOWN list holds in every home. 0, EX_SOFTWARE when Hermes's code is not what the lock-down
-    knows in one of them, 1 when another one failed (or took longer than its bound). Nothing is
-    written through a profiles folder that is a link: the check refuses it (file_reasons)."""
+    home: a profile has pairing stores of its own (clear_pairing), consulted for the chats of the
+    profile the gateway serves. 0, EX_SOFTWARE when Hermes's code is not what harden knows in one of
+    them, 1 when another one failed (or took longer than its bound). Nothing is written through a
+    profiles folder that is a link: the check refuses it (file_reasons)."""
     root = os.path.join(HERMES_HOME, "profiles")
     if os.path.islink(root):
         return 0
@@ -872,7 +1026,8 @@ def setting(env, name, cfg):
 def signins(b, env):
     """The ways to sign in to the Webapp the settings register: nous (the registration "hermes webapp
     register" wrote, or a Nous client id), oidc (an issuer and a client id), password (any part of
-    the password sign-in) and token (a bearer token for scripts)."""
+    the password sign-in) and token (a bearer token for scripts: the drain secret, or a session token
+    while Hermes's session-token sign-in is on, which the managed config.yaml turns off)."""
     merged = b.merged()
     found = set()
     reg = b.registration()
@@ -885,7 +1040,9 @@ def signins(b, env):
         found.add("oidc")
     if any(setting(env, name, get(merged, key)) for name, key in PASSWORD_SETTINGS[:4]):
         found.add("password")
-    if any(str(env.get(name, "")).strip() for name in TOKEN_ENV):
+    if str(env.get("HERMES_DASHBOARD_DRAIN_SECRET", "")).strip() or \
+            str(env.get("HERMES_DASHBOARD_SESSION_TOKEN", "")).strip() and \
+            get(merged, "dashboard.session_token_auth.enabled") is not False:
         found.add("token")
     return found
 
@@ -1041,15 +1198,33 @@ def raw_reasons(raw, merged):
         if name in UPSTREAM_AUTHZ and truthy(conf.get("enabled")):
             reasons.append(f"{name} is turned on ({where}.enabled): its users are let in without an allow-list")
         reasons += block_reasons(where, conf)
+        if name not in MANAGED_PLATFORMS:
+            reasons += yaml_list_reasons(where, conf)
+    return reasons
+
+
+def yaml_list_reasons(where, conf):
+    """An allow-list in a block of a platform the managed config.yaml does not pin (whatsapp, which a
+    managed block would turn on, and any platform this file does not know): refused, since only the
+    server's lists hold on this server. Empty lists say nothing."""
+    reasons = []
+    found = [(key, conf.get(key)) for key in YAML_LISTS]
+    groups = conf.get("groups")
+    for gid, group in sorted((groups if isinstance(groups, dict) else {}).items(), key=lambda kv: str(kv[0])):
+        if isinstance(group, dict):
+            shown = str(gid) if PIN_ITEM.fullmatch(str(gid)) and len(str(gid)) <= 64 else "<a group>"
+            found.append((f"groups.{shown}.allow_from", group.get("allow_from")))
+    for key, value in found:
+        if allow_set(value) - {""}:
+            reasons.append(f"an allow-list is set in config.yaml ({where}.{key}); {LIST_HOME}, so remove it")
     return reasons
 
 
 def lockdown_reasons(merged):
-    """Every LOCKDOWN key (the one list harden writes, in the home and every profile) holding its
-    value, so a change while the agent runs (rc hermes setup, SSH, the agent itself) is caught by the
-    watch, not only undone at the next start. Left out by "precheck" (BEFORE_HARDEN): the update's
-    pre-flight and the page's check before a restart ask whether the next start passes, and that
-    start runs harden first, which writes these keys back."""
+    """Every LOCKDOWN key holding its value as Hermes merges the settings, the managed config.yaml's
+    over the agent's: it holds whatever the agent writes, so a key off here says the managed file is
+    not what root writes (managed_reasons names it). Nothing writes them back at the next start, so
+    the precheck judges them too."""
     reasons = []
     for key, value in LOCKDOWN:
         current = get(merged, key)
@@ -1104,234 +1279,203 @@ def env_reasons(env, where="", whence=None):
     return reasons
 
 
-def pin_kind(name, field=None):
-    """How a pinned name is pinned: "fixed" (MANAGED_FIXED), "allow_all" (false), "bots" (an allow_bots
-    switch), "policy" (a platform's own DM or group policy) or "list" (an allow-list, the default). The
-    name's pattern decides, else the registry's field it came from."""
-    if name in MANAGED_FIXED:
-        return "fixed"
-    if ALLOW_ALL.fullmatch(name) or field == "allow_all_env":
+def managed_kind(name):
+    """How root pins an access name (ACCESS_NAME), decided by the name alone: "allow_all" (false), "bots"
+    (none), "policy" (empty) or "list" (the customer's ids, or empty)."""
+    if name.endswith("_ALLOW_ALL_USERS"):
         return "allow_all"
-    if ALLOW_BOTS.fullmatch(name) or field == "allow_bots_env":
+    if name.endswith("_ALLOW_BOTS"):
         return "bots"
-    if DM_POLICY.fullmatch(name) or GROUP_POLICY.fullmatch(name) or field == "own_policy_env":
+    if name.endswith(("_DM_POLICY", "_GROUP_POLICY")):
         return "policy"
     return "list"
 
 
-def pin_fixed(name, kind):
-    """The one value of a fixed or allow-all name, None for the customer's kinds."""
-    if kind == "fixed":
-        return MANAGED_FIXED[name]
-    return "false" if kind == "allow_all" else None
+def pinned_ids(pins, name):
+    """The ids of a pinned allow-list, in order, [] when it is empty or not pinned."""
+    return [i for i in str((pins or {}).get(name) or "").split(",") if i]
 
 
-def adoptable(kind, value):
-    """(value as pinned, "") when value may be pinned for a customer's kind, else (None, why): an
-    allow-list of entries PIN_ITEM takes, never *; an allow_bots that lets no other bot in; a policy
-    that lets no stranger in."""
-    text = str(value).strip()
-    if kind == "list":
-        items = [i.strip() for i in text.split(",") if i.strip()]
-        if "*" in items or any("*" in i for i in items):
-            return None, "it lets everyone in (*)"
-        if any(not PIN_ITEM.fullmatch(i) for i in items):
-            return None, "it holds characters an allow-list entry does not take"
-        return ",".join(items), ""
-    if kind == "bots":
-        return (word(text), "") if word(text) in NO_BOTS else (None, "it lets other bots in")
-    if kind == "policy":
-        return (word(text), "") if word(text) in ("",) + SAFE_POLICIES else (None, "it lets strangers in")
-    return None, "the server pins it"
+def managed_extra(platform, pins):
+    """platforms.<platform>.extra as root writes it in the managed config.yaml (app.sh,
+    hermes_managed_config): its allow-lists from the managed .env's (<P> the platform upper-cased), no
+    other bot, no answer to a stranger. Never dm_policy or group_policy: an adapter may drop the DMs of
+    allowed users with them."""
+    up = platform.upper()
+    return {"allow_from": pinned_ids(pins, f"{up}_ALLOWED_USERS"),
+            "group_allow_from": pinned_ids(pins, f"{up}_GROUP_ALLOWED_USERS"),
+            "group_allowed_chats": pinned_ids(pins, f"{up}_GROUP_ALLOWED_CHATS"),
+            "allowed_chats": pinned_ids(pins, f"{up}_ALLOWED_CHATS"),
+            "allowed_users": pinned_ids(pins, f"{up}_ALLOWED_USERS"),
+            "allow_bots": "none",
+            "unauthorized_dm_behavior": "ignore"}
 
 
-def managed_names(derived):
-    """{name: kind} the file pins: MANAGED_FIXED, MANAGED_FLOOR and every name Hermes's registry
-    declares (derived: {name: field}, Hermes.access_names)."""
-    out = {name: "fixed" for name in MANAGED_FIXED}
-    for name in MANAGED_FLOOR:
-        out.setdefault(name, pin_kind(name))
-    for name, field in (derived or {}).items():
-        out.setdefault(name, pin_kind(name, field))
-    return out
-
-
-def compose_pins(derived, current, env, adopt):
-    """(pins, notes): the managed .env's values. A fixed or allow-all name gets its one value; a
-    customer's name (an allow-list, allow_bots, a policy) gets the .env's value when adopt takes it
-    ("all", or a set of names: the page's section) and it may be pinned (adoptable), else the
-    current file's value when that one may, else empty. notes say each .env value not taken over."""
-    pins, notes = {}, []
-    for name, kind in sorted(managed_names(derived).items()):
-        fixed = pin_fixed(name, kind)
-        if fixed is not None:
-            pins[name] = fixed
-            continue
-        if adopt == "all" or (isinstance(adopt, (set, frozenset)) and name in adopt):
-            raw = str((env or {}).get(name) or "")
-            value, why = adoptable(kind, raw) if raw.strip() else ("", "")
-            if value is None:
-                notes.append(f"{name} in .env is not taken over: {why}; it is pinned empty")
-                value = ""
-        else:
-            raw = str((current or {}).get(name) or "")
-            value = (adoptable(kind, raw)[0] if raw.strip() else "") or ""
-        pins[name] = value
-    return pins, notes
-
-
-def render_pins(pins):
-    """The managed .env's text: a comment saying what it is, then NAME=value lines, sorted."""
-    head = ("# Hermes Agent's pinned settings, written by the server (vps-apps) as root. Hermes reads this file\n"
-            "# last (HERMES_MANAGED_DIR), over its own .env and every secrets: source, for every profile.\n"
-            "# Allow-lists are set on the server page, or taken over from the .env by rc hermes setup.\n")
-    return head + "".join(f"{name}={pins[name]}\n" for name in sorted(pins))
+def managed_config(pins):
+    """The managed config.yaml as root writes it, as Hermes reads it."""
+    cfg = {}
+    for key, value in MANAGED_CONFIG:
+        node = cfg
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = value
+    cfg["platforms"] = {p: {"extra": managed_extra(p, pins)} for p in MANAGED_PLATFORMS}
+    return cfg
 
 
 def parse_pins(text):
-    """{name: value} of a managed .env as render_pins writes it; ValueError on any other line."""
+    """{name: value} of a managed .env as root writes it (app.sh, hermes_managed_compose): MANAGED_MARKER
+    first, then NAME=value lines. ValueError on any other line; Stale when the marker is missing."""
+    lines = text.splitlines()
+    if not lines or lines[0] != MANAGED_MARKER:
+        raise Stale()
     out = {}
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(lines[1:], 2):
         if not line.strip() or line.startswith("#"):
             continue
-        m = PIN_LINE.fullmatch(line)
+        m = PIN_LINE.fullmatch(line) or HASH_LINE.fullmatch(line)
         if not m:
             raise ValueError(f"line {number}")
         out[m.group(1)] = m.group(2)
     return out
 
 
-def read_managed(environ, base=None, owner=0, read_only=None):
-    """(pins, faults) of the server's pinned settings: HERMES_MANAGED_DIR in the container's environment
-    names MANAGED_DIR, a folder and a regular file (no link) of root's (owner) that no one else may
-    write, on a read-only mount, in render_pins's format. pins is None when the file could not be
-    read; faults say each fault, with what to do."""
+class Stale(ValueError):
+    """A managed .env without MANAGED_MARKER: one an earlier version wrote."""
+
+
+def read_managed(environ, base=None, owner=0, read_only=None, load_yaml=None):
+    """(pins, faults, config) of the server's pinned settings: HERMES_MANAGED_DIR in the container's
+    environment names MANAGED_DIR, a folder holding a .env and a config.yaml, each a regular file (no
+    link) of root's (owner) that no one else may write, on a read-only mount; the .env in parse_pins's
+    format, the config.yaml a mapping (load_yaml, YAML's safe_load). pins or config is None when that
+    file could not be read; faults say each fault, with what to do."""
     base = MANAGED_DIR if base is None else base
     where = str(environ.get(MANAGED_ENV) or "")
     if where != base:
         said = "not set" if not where else f"not {base}"
         return None, [f"the server's pinned settings are not in place (HERMES_MANAGED_DIR is {said} in the agent's "
-                      "container); run rc update"]
-    path = os.path.join(base, ".env")
-    try:
-        folder, file = os.lstat(base), os.lstat(path)
-    except FileNotFoundError:
-        return None, [f"the server's pinned settings ({path} in the agent's container) are missing; run rc update"]
+                      "container); run rc update"], None
+    if load_yaml is None:
+        load_yaml = importlib.import_module("yaml").safe_load
     faults = []
-    for label, st, kind in (("folder", folder, stat.S_ISDIR), ("file", file, stat.S_ISREG)):
-        if not kind(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
-            faults.append(f"the server's pinned settings {label} is not root's alone; run rc update")
+    try:
+        folder = os.lstat(base)
+    except FileNotFoundError:
+        return None, [f"the server's pinned settings ({base} in the agent's container) are missing; run rc update"], None
+    if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != owner or folder.st_mode & 0o022:
+        faults.append("the server's pinned settings folder is not root's alone; run rc update")
+    out = {}
+    for name in (".env", "config.yaml"):
+        path = os.path.join(base, name)
+        out[name] = None
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            faults.append(f"the server's pinned settings ({path} in the agent's container) are missing; run rc update")
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022:
+            faults.append(f"the server's pinned settings file {name} is not root's alone; run rc update")
+            continue
+        try:
+            data = read_regular(path).decode("utf-8")
+            if name == ".env":
+                out[name] = parse_pins(data)
+            else:
+                cfg = load_yaml(data)
+                if not isinstance(cfg, dict):
+                    raise ValueError("not a mapping")
+                out[name] = cfg
+        except Stale:
+            faults.append(f"the server's pinned settings ({name}) were written by an earlier version; run rc update")
+        except (OSError, ValueError, Unstable) as e:
+            later_if_transient(e)
+            faults.append(f"the server's pinned settings ({name}) cannot be read ({type(e).__name__}); run rc update")
+        except Exception as e:  # noqa: BLE001 - a YAML error: a file root did not write
+            faults.append(f"the server's pinned settings ({name}) cannot be read ({type(e).__name__}); run rc update")
     if read_only is None:
         def read_only(p):
             return bool(os.statvfs(p).f_flag & os.ST_RDONLY)
     if not faults and not read_only(base):
         faults.append("the server's pinned settings are not read-only in the agent's container; run rc update")
-    try:
-        pins = parse_pins(read_regular(path).decode("utf-8"))
-    except (OSError, ValueError, Unstable) as e:
-        later_if_transient(e)
-        return None, faults + [f"the server's pinned settings cannot be read ({type(e).__name__}); run rc update"]
-    return pins, faults
+    return out[".env"], faults, out["config.yaml"]
 
 
-def pin_equal(name, kind, value, pinned):
-    """Whether an .env value means what the pinned one does (an allow-list in another spelling, a false
-    allow-all spelled 0, loopback spelled localhost)."""
-    if kind == "list":
-        return allow_set(value) - {""} == allow_set(pinned) - {""}
+def pinned_value_ok(name, value, pins):
+    """Whether value is one root writes for name in the managed .env."""
+    if name in MANAGED_FIXED:
+        return value == MANAGED_FIXED[name]
+    if name in MANAGED_PASSWORD:
+        password = [pins.get(n, "") for n in MANAGED_PASSWORD]
+        if not any(password):
+            return True
+        user, plain, hashed, secret = password
+        return bool(rules.USERNAME.fullmatch(user) and not plain and PASSWORD_HASH.fullmatch(hashed)
+                    and PASSWORD_SECRET.fullmatch(secret))
+    if not ACCESS_NAME.fullmatch(name):
+        return False
+    kind = managed_kind(name)
     if kind == "allow_all":
-        return not truthy(value)
-    if name == "API_SERVER_HOST":
-        return bool(LOOPBACK.fullmatch(value.strip()))
-    if name == "HERMES_REDACT_SECRETS":
-        return redact_on(value)
-    if name == "HERMES_DISABLE_LAZY_INSTALLS":
-        return truthy(value)
-    if name == "HERMES_CONFIG_BACKEND":
-        return word(value) in ("", "file")
-    if name in ("WEBHOOK_ENABLED", "MSGRAPH_WEBHOOK_ENABLED"):
-        return not truthy(value)
-    return word(value) == word(pinned)
+        return value == "false"
+    if kind == "bots":
+        return value == "none"
+    if kind == "policy":
+        return value == ""
+    return value == "" or bool(LIST_VALUE.fullmatch(value))
 
 
 def managed_reasons(b, environ):
-    """The reasons the server's pinned settings are not what they must be, and the .env values they
-    make ineffective. The main home's check judges the file (read_managed's faults, a name Hermes's
-    registry declares and the file misses, a value root would not write); every home's check, its
-    profiles' too, judges its own .env against the file: an allow-list (or an allow_bots or a policy)
-    other than the pinned one is refused with how to set it (PIN_DIFFERS), a fixed key keeps the reason
-    env_reasons gives it, a fixed key that is safe and only ineffective (a sign-in moved to config.yaml,
-    a session token) is not refused: the pin can take a way in away, never add one."""
-    pins, faults = b.managed_file(environ)
+    """The reasons the server's pinned settings are not what root writes, judged by the main home's
+    check: read_managed's faults, a name of MANAGED_FIXED, MANAGED_PASSWORD, MANAGED_FLOOR or Hermes's
+    registry (ACCESS_NAME) the .env misses, a value root does not write, and a managed config.yaml other
+    than managed_config's for the .env's lists. Then every home's check, its profiles' too, reads its own
+    .env against the pins: an access name there has no effect (the pin wins) and gets a note on stderr,
+    never a refusal, unless env_reasons says it opens a door (an allow-all, other bots, a policy that
+    lets strangers in), which is refused as before; a fixed key keeps the reason env_reasons gives it."""
+    pins, faults, cfg = b.managed_file(environ)
     profile = bool(flag("VPS_APPS_PROFILE"))
     reasons = [] if profile else list(faults)
     if pins is None:
         return reasons
     if not profile:
-        names = managed_names(b.access_names())
-        missing = sorted(n for n in names if n not in pins)
+        names = set(MANAGED_FIXED) | set(MANAGED_PASSWORD) | set(MANAGED_FLOOR)
+        names |= {n for n in b.access_names() if ACCESS_NAME.fullmatch(n)}
+        missing = sorted(names - set(pins))
         if missing:
             more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
             reasons.append(f"the server's pinned settings miss {', '.join(missing[:5])}{more}, which Hermes Agent reads; "
                            "run rc update")
-        for name, kind in sorted(names.items()):
-            if name not in pins:
-                continue
-            fixed = pin_fixed(name, kind)
-            if (fixed is not None and pins[name] != fixed) or (fixed is None and pins[name]
-                                                                and adoptable(kind, pins[name])[0] != pins[name]):
+        for name in sorted(pins):
+            if not pinned_value_ok(name, pins[name], pins):
                 reasons.append(f"the server's pinned settings set {name} to a value the server does not write; run rc update")
+        if cfg is not None:
+            want = managed_config(pins)
+            said = len(reasons)
+            for key, value in MANAGED_CONFIG:
+                if not same(get(cfg, key), value):
+                    reasons.append(f"the server's pinned settings do not pin {key} to {text(value)}; run rc update")
+            for platform in MANAGED_PLATFORMS:
+                if get(cfg, f"platforms.{platform}") != want["platforms"][platform]:
+                    reasons.append(f"the server's pinned settings do not pin platforms.{platform} as the server writes it; "
+                                   "run rc update")
+            if len(reasons) == said and cfg != want:
+                reasons.append("the server's pinned settings hold a config.yaml the server does not write; run rc update")
     env = b.env()
     for name in sorted(pins):
         raw = env.get(name)
         if not isinstance(raw, str) or not raw.strip():
             continue
-        kind = pin_kind(name) if name not in MANAGED_FIXED else "fixed"
-        if pin_equal(name, kind, raw, pins[name]):
+        if ACCESS_NAME.fullmatch(name):
+            said = [] if managed_kind(name) == "list" else env_reasons({name: raw})
+            if said:
+                reasons += said
+            elif allow_set(raw) - {""} != allow_set(pins[name]) - {""}:
+                print(NOTE + LIST_NOTE.format(name=name), file=sys.stderr)
             continue
-        said = env_reasons({name: raw})
-        if said:
-            reasons += said
-        elif pin_fixed(name, kind) is None:
-            reasons.append(PIN_DIFFERS.format(name=name))
+        if word(raw) != word(pins[name]):
+            reasons += env_reasons({name: raw})
     return reasons
-
-
-# The sign-ins pin "all" (rc hermes setup, the upgrade) moves from the .env into config.yaml before
-# the pins take the .env's away: each has a config.yaml key upstream reads when the environment's is
-# empty (plugins/dashboard_auth). The session token, the drain secret and the portal, public and WS
-# addresses have none: a value of them in the .env has no effect from then on (said in a note).
-def moved_signins():
-    return NOUS_SETTINGS + OIDC_SETTINGS[:2] + PASSWORD_SETTINGS[:4]
-
-
-def pin(b, adopt, environ):
-    """(text, notes): the managed .env root writes (app.sh, hermes_managed_write). b is None when
-    Hermes's settings could not be loaded (another config backend): the fixed keys and the floor are
-    pinned, the current file's lists kept, nothing taken over. With "all", the .env's sign-ins first
-    move into config.yaml (moved_signins), through Hermes's own writer."""
-    current = read_managed(environ)[0] or {}
-    notes = []
-    if b is None:
-        if adopt != "keep":
-            notes.append("Hermes's settings could not be read, so nothing was taken over from its .env")
-        pins, _ = compose_pins({}, current, {}, "keep")
-        return render_pins(pins), notes
-    env = b.env()
-    if adopt == "all":
-        for name, key in moved_signins():
-            value = env.get(name)
-            if isinstance(value, str) and value.strip():
-                quiet(b.set, key, value.strip())
-                quiet(b.unset, name)
-                notes.append(f"{name} moved from .env into config.yaml ({key})")
-        env = b.env()
-        for name in sorted(MANAGED_FIXED):
-            value = env.get(name)
-            if name.startswith("HERMES_DASHBOARD_") and isinstance(value, str) and value.strip():
-                notes.append(f"{name} in .env has no effect from now on: the server pins it empty")
-    pins, more = compose_pins(b.access_names(), current, env, adopt)
-    return render_pins(pins), notes + more
 
 
 def adapter_policies(name, conf, env):
@@ -1525,9 +1669,11 @@ def check(b, environ):
                 "not be checked"]
     try:
         pinned = b.managed_file(environ)[0] or {}
+        # The pinned allow-lists as Hermes applies them, last: one in the agent's own settings has no
+        # effect, and managed_reasons notes it.
+        env = dict(env, **{k: v for k, v in pinned.items() if ACCESS_NAME.fullmatch(k) and managed_kind(k) == "list"})
         reasons = raw_reasons(b.raw(), b.merged())
-        if not flag(BEFORE_HARDEN):
-            reasons += lockdown_reasons(b.merged())
+        reasons += lockdown_reasons(b.merged())
         reasons += webapp_reasons(b.merged(), env, environ, signins(b, {**env, **pinned}))
     except Unchecked:
         raise
@@ -1542,6 +1688,13 @@ def check(b, environ):
     except (Exception, SystemExit) as e:  # noqa: BLE001 - pins that cannot be judged are no pins
         later_if_transient(e)
         reasons.append(f"the server's pinned settings could not be checked ({type(e).__name__})")
+    try:
+        reasons += b.pairing_reasons()
+    except Unchecked:
+        raise
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a store that cannot be judged may let someone in
+        later_if_transient(e)
+        reasons.append(f"the pairing stores could not be checked ({type(e).__name__})")
     try:
         reasons += resolved_reasons(b.resolved())
     except Unchecked:
@@ -1563,8 +1716,8 @@ def check(b, environ):
 # Portal sign-in), relative to the home. The watch's routine run (fingerprint) compares these with
 # those of its last full check that passed, so a file the check reads belongs here. Not covered
 # between two full checks (one a day, and at every start and apply): what the check reads outside
-# these files, such as plugins/ and its code, a managed (administrator) config overlay, or the
-# image's own files. The watch catches settings that drifted, not an agent that turned hostile: the
+# these files and the managed layer and pairing stores it adds (_fingerprint), such as plugins/ and its
+# code, or the image's own files. The watch catches settings that drifted, not an agent that turned hostile: the
 # agent can change anything in its container, this file's reading of it included.
 CHECKED_FILES = ("config.yaml", ".env", ".op.env", "auth.json", "gateway.json", REGISTRATION, ".vps-apps-model.json")
 # The largest file the fingerprint reads; a larger one, or one that is not a regular file (a FIFO, a
@@ -1691,8 +1844,23 @@ def _fingerprint():
     for prefix, home in homes:
         for rel in CHECKED_FILES:
             add(prefix + rel, content(os.path.join(home, rel)))
+        # The pairing stores (pairing_reasons): an approval written while the agent runs.
+        for sub in PAIRING_STORES:
+            store = os.path.join(home, *sub)
+            try:
+                entries = sorted(os.listdir(store)) if not os.path.islink(store) else ["link"]
+            except FileNotFoundError:
+                entries = ["missing"]
+            except OSError as e:
+                entries = [f"unreadable {type(e).__name__}"]
+            rel = prefix + "/".join(sub)
+            add(rel, "\0".join(entries).encode("utf-8", "surrogateescape"))
+            for entry in entries:
+                if entry.endswith("-approved.json") and not os.path.islink(os.path.join(store, entry)):
+                    add(f"{rel}/{entry}", content(os.path.join(store, entry)))
     # The server's pinned settings: root rewrites them when the page or rc changes an allow-list.
     add("managed", content(os.path.join(MANAGED_DIR, ".env")))
+    add("managed config", content(os.path.join(MANAGED_DIR, "config.yaml")))
     return h.hexdigest()
 
 
@@ -1756,11 +1924,14 @@ def apply(b, req, environ=None):
         return False, rules.MESSAGES["partial"]
 
 
-def unset_present(b, env, pairs):
-    """Each (.env name, config.yaml key) of pairs taken away where it is set."""
+def unset_present(b, env, pairs, environ=None):
+    """Each (.env name, config.yaml key) of pairs taken away where it is set. A name the server pins is
+    left: Hermes's writer refuses it, and the pin already overrides it (root empties a pinned sign-in
+    itself, app.sh)."""
     raw = b.raw()
+    pinned = b.managed_file(environ)[0] or {}
     for name, key in pairs:
-        if name in env:
+        if name in env and name not in pinned:
             quiet(b.unset, name)
         if get(raw, key) is not None:
             quiet(b.unset, key)
@@ -1786,18 +1957,13 @@ def apply_signin(b, req, env, environ):
         secret = env.get("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "") or str(get(b.raw(), OIDC_SETTINGS[2][1]) or "")
         # The .env's own spelling wins over config.yaml upstream, so it goes first; the secret is kept
         # in the .env only.
-        unset_present(b, env, OIDC_SETTINGS)
+        unset_present(b, env, OIDC_SETTINGS, environ)
         quiet(b.set, OIDC_SETTINGS[0][1], req["issuer"])
         quiet(b.set, OIDC_SETTINGS[1][1], req["client_id"])
         secret = req["client_secret"] or (secret if keep_secret else "")
         if secret:
             quiet(b.set, "HERMES_DASHBOARD_OIDC_CLIENT_SECRET", secret)
         return True, "Sign-in through your OIDC provider is set up."
-    if section == "password":
-        if environ.get("VPS_APPS_WEBAPP") != "private":
-            return False, "A password sign-in works only in private mode, through an SSH tunnel: switch the Webapp to private first."
-        b.set_password(req["username"], req["password"])
-        return True, f"The password sign-in for {req['username']} is set."
     provider = req["provider"]
     if provider in PUBLIC_SIGNINS and webapp_mode(environ)[0] == "public" and \
             signins(b, merged_env(b, environ)) & set(PUBLIC_SIGNINS) == {provider}:
@@ -1806,19 +1972,21 @@ def apply_signin(b, req, env, environ):
         return False, PUBLIC_SIGNINS[provider]
     if provider == "nous":
         b.remove_registration()
-        unset_present(b, env, NOUS_SETTINGS)
+        unset_present(b, env, NOUS_SETTINGS, environ)
         return True, "Sign-in through Nous Portal is taken away."
     if provider == "oidc":
-        unset_present(b, env, OIDC_SETTINGS)
+        unset_present(b, env, OIDC_SETTINGS, environ)
         return True, "Sign-in through your OIDC provider is taken away."
-    unset_present(b, env, PASSWORD_SETTINGS)
+    # The pinned password (the managed .env) is root's to empty (app.sh, hermes_handle_locked); this
+    # takes away one config.yaml or the .env still holds from before.
+    unset_present(b, env, PASSWORD_SETTINGS, environ)
     return True, "The password sign-in is taken away."
 
 
 def apply_checked(b, req, environ=None):
     env = b.env()
     section = req["section"]
-    if section in ("oidc", "password", "signin_remove"):
+    if section in ("oidc", "signin_remove"):
         return apply_signin(b, req, env, environ or {})
     if section == "provider":
         name = req["provider"]
@@ -1855,15 +2023,17 @@ def apply_checked(b, req, environ=None):
         for field, var in zip(fields, names["secrets"]):
             if not req[field] and not env.get(var, "").strip():
                 return False, f"Paste the {rules.PLATFORM_LABELS[section]} token: none is saved yet."
+        # The token(s) alone: the allow-list is the managed .env's, which root wrote before this ran
+        # (app.sh, hermes_handle_locked), and Hermes's writer refuses a managed name.
         for field, var in zip(fields, names["secrets"]):
             if req[field]:
                 quiet(b.set, var, req[field])
-        quiet(b.set, names["users"], ",".join(req["allowed_users"]))
         return True, f"{rules.PLATFORM_LABELS[section]} is set up for {len(req['allowed_users'])} allowed user(s)."
     # remove
     platform = req["platform"]
     names = rules.PLATFORM_ENV[platform]
-    for var in (*names["secrets"], names["users"]):
+    # The token(s) alone: root emptied the allow-list in the managed .env.
+    for var in names["secrets"]:
         if var in env:
             quiet(b.unset, var)
     return True, f"{rules.PLATFORM_LABELS[platform]} is turned off."
@@ -2260,10 +2430,10 @@ def run_check(cmd):
         b.resolve_all()
         unwritten = []
         if cmd == "precheck":
-            # As the start does: the lock-down keys written back first, here (a profile's
-            # precheck writes its own). A harden that fails is a fault of the settings (Hermes's
-            # writer refused a value, or config.yaml does not parse), refused with its reason
-            # beside the check's: the start would refuse it too.
+            # As the start does: harden first, here (a profile's precheck runs its own). A harden
+            # that fails is a fault of the settings (Hermes's writer refused a value, or config.yaml
+            # does not parse), refused with its reason beside the check's: the start would refuse it
+            # too.
             try:
                 quiet(harden, b, start_env())
             except (Unchecked, ImportError):
@@ -2302,33 +2472,24 @@ def run_check(cmd):
     return EX_CONFIG if reasons else 0
 
 
-def run_pin():
-    """pin: the managed .env root writes, on stdout (app.sh validates it and writes it: the agent's
-    container only reads it). stdin says what to take over from the agent's .env: "all" (rc hermes
-    setup, the upgrade), a platform of the page (its allow-list alone: the page's change), or nothing
-    ("keep": the file's own lists, with the names this Hermes reads). Notes on stderr."""
-    what = sys.stdin.read(64).strip()
-    if what in ("", "keep"):
-        adopt = "keep"
-    elif what == "all":
-        adopt = "all"
-    elif what in rules.PLATFORM_ENV:
-        adopt = frozenset({rules.PLATFORM_ENV[what]["users"]})
-    else:
-        print("usage: echo all|keep|telegram|discord|slack | hermesctl.py pin", file=sys.stderr)
-        return 2
+def run_names():
+    """names: each access name Hermes's registry declares (Hermes.access_names), sorted, then each
+    platform it knows as "platform:<name>", on stdout, nothing else: root keeps the ones of its own
+    patterns and decides every value itself (app.sh, hermes_managed_write)."""
     try:
         b = backend()
         b.resolve_all()
+        names = sorted(quiet(b.access_names))
+        platforms = sorted(quiet(b.platform_names))
     except ForeignBackend:
-        b = None
+        # No settings of Hermes's loaded (another config backend, which the check refuses): nothing
+        # reported, so root pins its floor and the names already in its file.
+        print("vps-apps: Hermes's settings use another config backend, so no names were read", file=sys.stderr)
+        return 0
     except (Unchecked, ImportError) as e:
-        print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what the pins know ({e})", file=sys.stderr)
+        print(f"vps-apps: {UNCHECKED}: Hermes Agent's code is not what this file knows ({e})", file=sys.stderr)
         return EX_SOFTWARE
-    text, notes = quiet(pin, b, adopt, start_env())
-    for note in notes:
-        print(f"vps-apps: {note}", file=sys.stderr)
-    sys.stdout.write(text)
+    sys.stdout.write("".join(f"{n}\n" for n in names) + "".join(f"platform:{p}\n" for p in platforms))
     return 0
 
 
@@ -2338,6 +2499,10 @@ def run_other(cmd):
             # Nothing written in this home (the check refuses it, by name), and no code of Hermes
             # loaded; the profiles are still hardened, each in its own process.
             return 0 if flag("VPS_APPS_PROFILE") else harden_profiles()
+        # Before the gateway starts (the start's harden, rc hermes setup): no approval, pending code or
+        # rate limit is left in a store, without any code of Hermes's. The precheck does not remove
+        # them (it runs beside the running agent); its check leaves out what this removes.
+        clear_pairing()
         try:
             b = backend()
             b.resolve_all()
@@ -2354,8 +2519,8 @@ def run_other(cmd):
         return harden_profiles()
     if cmd == "webapp-ready":
         return 0 if webapp_ready(start_env()) else 1
-    if cmd == "pin":
-        return run_pin()
+    if cmd == "names":
+        return run_names()
     if cmd == "fingerprint":
         # The watch's routine run: the guard's state and what the check reads, without Hermes's code.
         print(json.dumps({"guard": guard_state(), "fingerprint": fingerprint()}, sort_keys=True))
@@ -2402,7 +2567,7 @@ def run_other(cmd):
             print(f"hermesctl: restored {' and '.join(changed)}")
         return 0
     print("usage: hermesctl.py start <args...> | backup | harden | check | precheck | watch | fingerprint | webapp-ready | apply | describe | "
-          "model-save | model-restore | pin", file=sys.stderr)
+          "model-save | model-restore | names", file=sys.stderr)
     return 2
 
 

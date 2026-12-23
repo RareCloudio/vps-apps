@@ -187,6 +187,9 @@ class WhatItShows(HermesPageTest):
         self.assertIn('<option value="openrouter" selected>OpenRouter</option>', page)
         self.assertIn("Allow only yourself and people you trust", page)
         self.assertIn("rc hermes setup", page)
+        # Allow-lists are the server's: set here or with rc hermes allow, never in Hermes's own setup.
+        self.assertIn("<code>rc hermes allow &lt;platform&gt; &lt;ids&gt;</code>", page)
+        self.assertIn("Allow-lists are set here or with rc hermes allow; Hermes Agent's own setup does not set them.", page)
         # The API address takes https, and http only on a private network.
         self.assertIn("https://, or http:// on a private address (10.x, 172.16 to 172.31, 192.168.x)", page)
         # Nothing set up: no "turn off" button.
@@ -411,6 +414,7 @@ class TheWebapp(HermesPageTest):
         self.assertIn("http://localhost:9120", page)
         self.assertIn(f'action="{P}/password"', page)
         self.assertIn('<input type="hidden" name="provider" value="password">', page)
+        self.assertIn("or over SSH with <code>rc hermes webapp password</code>", page)
 
     def test_a_nous_sign_in_waiting_shows_its_link_and_code_only_when_they_are_nous_portals(self):
         link = "https://portal.nousresearch.com/device?user_code=ABCD-1234"

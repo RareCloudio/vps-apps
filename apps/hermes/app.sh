@@ -117,7 +117,7 @@ VA_HERMES_MAX_REQUEST=4096
 # The sections a page request may have (rules.py, FIELDS), and those the root unit runs itself
 # (rules.py, HOST_SECTIONS).
 VA_HERMES_SECTIONS="provider telegram discord slack remove webapp nous nous_cancel signout oidc password signin_remove"
-VA_HERMES_HOST_SECTIONS="webapp nous nous_cancel signout"
+VA_HERMES_HOST_SECTIONS="webapp nous nous_cancel signout password"
 # The Webapp's network (compose.yml, networks.webapp): made here, sealed by the host firewall. Its
 # subnet holds the bridge (.1), the agent (.2) and the proxy (.3).
 VA_HERMES_WEB_NETWORK=vps-apps-hermes-web
@@ -159,9 +159,18 @@ app_data_dir() {
   p /opt/vps-apps-data/hermes
 }
 
-# The values the server pins whatever hermesctl.py pin composes (hermesctl.py, MANAGED_FIXED, which
-# tests/py/test_hermes.py keeps equal to this): root writes no managed .env without each of them, as
-# here, and with every *_ALLOW_ALL_USERS false (hermes_managed_valid).
+# The server's pinned settings (the managed layer, review rounds 14 and 15): a managed .env and a
+# managed config.yaml in /opt/vps-apps-data/hermes/managed, which compose.yml mounts read-only at
+# /opt/vps-apps-managed (HERMES_MANAGED_DIR). Hermes applies the .env over the agent's own .env, its
+# .op.env, config.yaml's scalars and every secrets: source, and merges the config.yaml over the
+# agent's at every load, in the main home and every profile; its writers refuse a managed name or key.
+# Root writes both here, from values this code decides; the agent only reports which access names its
+# registry declares (hermesctl.py names), and root keeps those of VA_HERMES_ACCESS_NAME.
+#
+# The values root pins whatever else is set (hermesctl.py, MANAGED_FIXED, which tests/py/test_hermes.py
+# keeps equal to this). Not among them: the Nous Portal client id and the portal and public addresses,
+# which Hermes's own "dashboard register" writes into the agent's .env, and the session token, which
+# a secrets: source sets past any pin (the managed config.yaml turns its sign-in off instead).
 declare -gA VA_HERMES_PINNED=(
   [GATEWAY_ALLOW_ALL_USERS]="false"
   [GATEWAY_RELAY_URL]=""
@@ -173,37 +182,207 @@ declare -gA VA_HERMES_PINNED=(
   [WEBHOOK_ENABLED]="false"
   [MSGRAPH_WEBHOOK_ENABLED]="false"
   [HERMES_DASHBOARD]=""
-  [HERMES_DASHBOARD_OAUTH_CLIENT_ID]=""
-  [HERMES_DASHBOARD_PORTAL_URL]=""
-  [HERMES_DASHBOARD_PUBLIC_URL]=""
   [HERMES_DASHBOARD_WS_HOST]=""
   [HERMES_DASHBOARD_FILES_ROOT]=""
   [HERMES_DASHBOARD_OIDC_ISSUER]=""
   [HERMES_DASHBOARD_OIDC_CLIENT_ID]=""
-  [HERMES_DASHBOARD_BASIC_AUTH_USERNAME]=""
-  [HERMES_DASHBOARD_BASIC_AUTH_PASSWORD]=""
-  [HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]=""
-  [HERMES_DASHBOARD_BASIC_AUTH_SECRET]=""
-  [HERMES_DASHBOARD_SESSION_TOKEN]=""
   [HERMES_DASHBOARD_DRAIN_SECRET]=""
 )
+# The Webapp's password sign-in (hermesctl.py, MANAGED_PASSWORD): all four empty, or in private mode
+# the user name, the scrypt hash of the password (VA_HERMES_PASSWORD_HASH, as Hermes's basic provider
+# checks it), no plain password and a session secret of 64 hex characters kept across writes.
+VA_HERMES_PASSWORD_KEYS=(HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+  HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH HERMES_DASHBOARD_BASIC_AUTH_SECRET)
+# shellcheck disable=SC2016 # a pattern: each \$ is a literal dollar sign
+VA_HERMES_PASSWORD_HASH='^scrypt\$16384\$8\$1\$[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=$'
+# A user name of the password sign-in (rules.py, USERNAME).
+VA_HERMES_USERNAME='^[A-Za-z0-9._-]{1,32}$'
+# The access names root pins on every server (hermesctl.py, MANAGED_FLOOR), whatever the agent reports.
+VA_HERMES_ACCESS_FLOOR=(
+  A2A_ALLOWED_USERS A2A_ALLOW_ALL_USERS BLUEBUBBLES_ALLOWED_USERS
+  BLUEBUBBLES_ALLOW_ALL_USERS BUZZ_ALLOWED_USERS BUZZ_ALLOW_ALL_USERS DINGTALK_ALLOWED_USERS
+  DISCORD_ALLOWED_ROLES DISCORD_ALLOWED_USERS DISCORD_ALLOW_ALL_USERS DISCORD_ALLOW_BOTS
+  EMAIL_ALLOWED_USERS EMAIL_ALLOW_ALL_USERS FEISHU_ALLOWED_USERS FEISHU_ALLOW_ALL_USERS
+  GATEWAY_ALLOWED_USERS GOOGLE_CHAT_ALLOWED_USERS GOOGLE_CHAT_ALLOW_ALL_USERS
+  IRC_ALLOWED_USERS IRC_ALLOW_ALL_USERS LINE_ALLOWED_USERS LINE_ALLOW_ALL_USERS
+  MATRIX_ALLOWED_USERS MATRIX_ALLOW_ALL_USERS MATTERMOST_ALLOWED_USERS
+  MATTERMOST_ALLOW_ALL_USERS MATTERMOST_ALLOW_BOTS NTFY_ALLOWED_USERS NTFY_ALLOW_ALL_USERS
+  PHOTON_ALLOWED_USERS PHOTON_ALLOW_ALL_USERS QQ_ALLOWED_USERS QQ_ALLOW_ALL_USERS
+  QQ_GROUP_ALLOWED_USERS SIGNAL_ALLOWED_USERS SIGNAL_ALLOW_ALL_USERS
+  SIGNAL_GROUP_ALLOWED_USERS SIMPLEX_ALLOWED_USERS SIMPLEX_ALLOW_ALL_USERS
+  SLACK_ALLOWED_USERS SLACK_ALLOW_ALL_USERS SLACK_ALLOW_BOTS SMS_ALLOWED_USERS
+  SMS_ALLOW_ALL_USERS TEAMS_ALLOWED_USERS TEAMS_ALLOW_ALL_USERS TELEGRAM_ALLOWED_CHATS
+  TELEGRAM_ALLOWED_USERS TELEGRAM_ALLOW_ALL_USERS TELEGRAM_ALLOW_BOTS
+  TELEGRAM_GROUP_ALLOWED_CHATS TELEGRAM_GROUP_ALLOWED_USERS WECOM_ALLOWED_USERS
+  WEIXIN_ALLOWED_USERS WEIXIN_ALLOW_ALL_USERS WEIXIN_DM_POLICY WEIXIN_GROUP_ALLOWED_USERS
+  WEIXIN_GROUP_POLICY WHATSAPP_ALLOWED_USERS WHATSAPP_ALLOW_ALL_USERS WHATSAPP_ALLOW_FROM
+  WHATSAPP_CLOUD_ALLOWED_USERS WHATSAPP_CLOUD_ALLOW_ALL_USERS WHATSAPP_CLOUD_ALLOW_FROM
+  WHATSAPP_CLOUD_DM_POLICY WHATSAPP_CLOUD_GROUP_ALLOW_FROM WHATSAPP_CLOUD_GROUP_POLICY
+  WHATSAPP_DM_POLICY WHATSAPP_GROUP_ALLOWED_USERS WHATSAPP_GROUP_ALLOW_FROM
+  WHATSAPP_GROUP_POLICY YUANBAO_ALLOWED_USERS YUANBAO_ALLOW_ALL_USERS YUANBAO_DM_ALLOW_FROM
+  YUANBAO_DM_POLICY YUANBAO_GROUP_ALLOW_FROM YUANBAO_GROUP_POLICY
+)
+# The platforms the managed config.yaml pins under platforms.<p>.extra (hermesctl.py, MANAGED_PLATFORMS):
+# every platform Hermes v1.0.8 knows but whatsapp, which any managed block turns on.
+VA_HERMES_PINNED_PLATFORMS=(
+  a2a api_server bluebubbles buzz discord email google_chat irc line local matrix mattermost msgraph_webhook
+  ntfy photon raft relay signal simplex slack sms teams telegram webhook whatsapp_cloud
+)
+# A name root pins as an access name (hermesctl.py, ACCESS_NAME); its value comes from its kind alone
+# (hermes_access_kind), an allow-list's from the page or rc hermes allow.
+VA_HERMES_ACCESS_NAME='^[A-Z][A-Z0-9_]{0,63}_(ALLOWED_USERS|ALLOWED_CHATS|ALLOWED_ROLES|ALLOW_ALL_USERS|ALLOW_BOTS|ALLOW_FROM|DM_POLICY|GROUP_POLICY)$'
+# A pinned allow-list (hermesctl.py, LIST_VALUE): 1 to VA_HERMES_LIST_MAX entries of
+# VA_HERMES_LIST_ITEM, each of at most VA_HERMES_LIST_ITEM_MAX characters, comma-separated; checked by
+# parts (hermes_list_ok): bash compiles the whole pattern's nested bounded repeats in a fifth of a
+# second each time.
+VA_HERMES_LIST_ITEM='^[A-Za-z0-9@:.+_=/-]+$'
+VA_HERMES_LIST_ITEM_MAX=256
+VA_HERMES_LIST_MAX=100
+# The ids the page and rc hermes allow take for its three platforms (rules.py, USER_RULES), and how many.
+declare -gA VA_HERMES_USER_RULES=(
+  [telegram]='^[1-9][0-9]{4,14}$'
+  [discord]='^[1-9][0-9]{16,19}$'
+  [slack]='^[UW][A-Z0-9]{8,12}$'
+)
+VA_HERMES_MAX_USERS=20
+# The first line of the managed .env this code writes (hermesctl.py, MANAGED_MARKER): a file without it
+# is round 14's, whose lists rc update takes over once (hermes_managed_migrate).
+VA_HERMES_MANAGED_MARKER='# vps-apps managed v2'
+# The agent's data volume (compose.yml, volumes.data), where rc update reads the agent's .env once.
+VA_HERMES_VOLUME=vps-apps-hermes_data
+# The largest agent .env rc update reads (hermes_managed_migrate).
+VA_HERMES_ENV_MAX=65536
+# The one line in the server's pairing lock (hermes_pairing_lock).
+VA_HERMES_PAIRING_README="Pairing is off on this server: allow-lists are set on the server page or with rc hermes allow."
 
 # hermes_managed_dir: the folder of the server's pinned settings (compose.yml mounts it read-only at
-# /opt/vps-apps-managed, HERMES_MANAGED_DIR): root's, 0755, its .env 0644.
+# /opt/vps-apps-managed, HERMES_MANAGED_DIR): root's, 0755, its files 0644.
 hermes_managed_dir() {
   printf '%s/managed\n' "$(app_data_dir)"
 }
 
-# hermes_managed_valid: whether stdin is a managed .env the server writes: NAME=value lines (and
-# comments), a value of letters, digits and @:.+_,=/- only (nothing Hermes's dotenv parser would
-# expand or unquote), no name twice, every *_ALLOW_ALL_USERS false and every VA_HERMES_PINNED key
-# with its value. Says the first fault on stdout.
+# hermes_pairing_lock: the server's pairing lock, /opt/vps-apps-data/hermes/pairing (root's, 0755,
+# holding one README, 0644), which compose.yml mounts read-only at the agent's /opt/data/pairing: Hermes
+# takes that folder as its pairing store, so no approval can be written there, and hermesctl.py's check
+# refuses the agent without it. Made before the agent is (install, rc update).
+hermes_pairing_lock() {
+  local dir
+  dir="$(app_data_dir)/pairing"
+  if [ -L "$dir" ] || ! { mkdir -p "$dir" && chown 0:0 "$dir" && chmod 0755 "$dir"; }; then
+    log "hermes: cannot make the pairing lock $dir"
+    return 1
+  fi
+  if [ "$(cat "$dir/README" 2>/dev/null)" != "$VA_HERMES_PAIRING_README" ] &&
+    ! printf '%s\n' "$VA_HERMES_PAIRING_README" | write_atomic "$dir/README" 0644; then
+    log "hermes: cannot write $dir/README"
+    return 1
+  fi
+}
+
+# hermes_access_kind <name>: how root pins an access name: allow_all, bots, policy or list.
+hermes_access_kind() {
+  case "$1" in
+    *_ALLOW_ALL_USERS) echo allow_all ;;
+    *_ALLOW_BOTS) echo bots ;;
+    *_DM_POLICY | *_GROUP_POLICY) echo policy ;;
+    *) echo list ;;
+  esac
+}
+
+# hermes_list_ok <value>: whether value is an allow-list root pins (hermesctl.py, LIST_VALUE), or empty.
+hermes_list_ok() {
+  local item
+  local -a items=()
+  [ -n "$1" ] || return 0
+  [[ "$1" =~ ^[A-Za-z0-9@:.+_=/,-]+$ ]] && [[ "$1" != ,* && "$1" != *, && "$1" != *,,* ]] || return 1
+  IFS=, read -ra items <<<"$1"
+  [ "${#items[@]}" -le "$VA_HERMES_LIST_MAX" ] || return 1
+  for item in "${items[@]}"; do
+    [[ "$item" =~ $VA_HERMES_LIST_ITEM ]] && [ "${#item}" -le "$VA_HERMES_LIST_ITEM_MAX" ] || return 1
+  done
+}
+
+# hermes_ids_valid <platform> <ids>: whether ids (comma-separated) are an allow-list root takes for
+# platform from the page or rc hermes allow: for telegram, discord and slack the page's own rules
+# (VA_HERMES_USER_RULES, 1 to VA_HERMES_MAX_USERS ids), for another platform entries of
+# VA_HERMES_LIST_ITEM (1 to VA_HERMES_LIST_MAX); no id twice. Says why not on stdout.
+hermes_ids_valid() {
+  local platform="$1" id max="$VA_HERMES_LIST_MAX" rule="${VA_HERMES_USER_RULES[$1]:-}"
+  local -a ids=()
+  local -A seen=()
+  [ -z "$rule" ] || max="$VA_HERMES_MAX_USERS"
+  if [ -z "$2" ] || [[ "$2" == *$'\n'* ]]; then
+    echo "no id"
+    return 1
+  fi
+  IFS=, read -ra ids <<<"$2"
+  if [ "${#ids[@]}" -gt "$max" ]; then
+    echo "more than $max ids"
+    return 1
+  fi
+  for id in "${ids[@]}"; do
+    if [ -n "$rule" ] && ! [[ "$id" =~ $rule ]]; then
+      echo "$(printf '%s' "$id" | tr -cd '[:print:]' | head -c 80) is not a $platform user id"
+      return 1
+    fi
+    if [ -z "$rule" ] && ! { [[ "$id" =~ $VA_HERMES_LIST_ITEM ]] && [ "${#id}" -le "$VA_HERMES_LIST_ITEM_MAX" ]; }; then
+      echo "$(printf '%s' "$id" | tr -cd '[:print:]' | head -c 80) is not an id the server takes"
+      return 1
+    fi
+    if [ -n "${seen[$id]+x}" ]; then
+      echo "$id twice"
+      return 1
+    fi
+    seen[$id]=1
+  done
+}
+
+# hermes_managed_load <file>: the managed .env's NAME=value lines into HERMES_PINS, read as data with
+# the shapes root writes (a line of any other shape is skipped); HERMES_PINS_V2 says whether its first
+# line is VA_HERMES_MANAGED_MARKER (a file this code wrote). Empty when the file is missing or a link.
+hermes_managed_load() {
+  local line first=yes
+  declare -gA HERMES_PINS=()
+  HERMES_PINS_V2=no
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$first" = yes ]; then
+      first=no
+      if [ "$line" = "$VA_HERMES_MANAGED_MARKER" ]; then
+        HERMES_PINS_V2=yes
+        continue
+      fi
+    fi
+    case "$line" in '' | '#'*) continue ;; esac
+    if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=([A-Za-z0-9@:.+_,=/-]*)$ ]] ||
+      [[ "$line" =~ ^(HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH)=(scrypt[A-Za-z0-9+/=$]*)$ ]]; then
+      HERMES_PINS[${BASH_REMATCH[1]}]="${BASH_REMATCH[2]}"
+    fi
+  done <"$1"
+}
+
+# hermes_managed_valid: whether stdin is a managed .env root writes: VA_HERMES_MANAGED_MARKER first,
+# then NAME=value lines (and comments) of nothing Hermes's dotenv parser would expand or unquote, no
+# name twice; every VA_HERMES_PINNED key with its value; every VA_HERMES_ACCESS_FLOOR name; each other
+# name an access name (VA_HERMES_ACCESS_NAME) with its kind's value (allow-all false, other bots none,
+# a policy empty, an allow-list hermes_list_ok); the four password keys, empty or a password sign-in
+# (VA_HERMES_USERNAME, VA_HERMES_PASSWORD_HASH, no plain password, a 64-hex secret). Says the first
+# fault on stdout.
 hermes_managed_valid() {
-  local line name value
+  local line name value first=yes
   local -A seen=()
   while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$first" = yes ]; then
+      first=no
+      if [ "$line" != "$VA_HERMES_MANAGED_MARKER" ]; then
+        echo "its first line is not $VA_HERMES_MANAGED_MARKER"
+        return 1
+      fi
+      continue
+    fi
     case "$line" in '' | '#'*) continue ;; esac
-    if [ "${#line}" -gt 8400 ] || [[ ! "$line" =~ ^([A-Z][A-Z0-9_]*)=([A-Za-z0-9@:.+_,=/-]*)$ ]]; then
+    if [ "${#line}" -gt 26000 ] || ! { [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=([A-Za-z0-9@:.+_,=/-]*)$ ]] ||
+      [[ "$line" =~ ^(HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH)=(scrypt[A-Za-z0-9+/=$]*)$ ]]; }; then
       echo "a line that is not NAME=value"
       return 1
     fi
@@ -213,71 +392,470 @@ hermes_managed_valid() {
       return 1
     fi
     seen[$name]="$value"
-    if [[ "$name" == *ALLOW_ALL_USERS ]] && [ "$value" != false ]; then
-      echo "$name is not false"
+    if [ -n "${VA_HERMES_PINNED[$name]+x}" ]; then
+      [ "$value" = "${VA_HERMES_PINNED[$name]}" ] || {
+        echo "$name is not ${VA_HERMES_PINNED[$name]:-empty}"
+        return 1
+      }
+    elif [[ " ${VA_HERMES_PASSWORD_KEYS[*]} " == *" $name "* ]]; then
+      continue
+    elif [[ "$name" =~ $VA_HERMES_ACCESS_NAME ]]; then
+      case "$(hermes_access_kind "$name")" in
+        allow_all) [ "$value" = false ] || { echo "$name is not false"; return 1; } ;;
+        bots) [ "$value" = none ] || { echo "$name is not none"; return 1; } ;;
+        policy) [ -z "$value" ] || { echo "$name is not empty"; return 1; } ;;
+        list) hermes_list_ok "$value" || { echo "$name is not an allow-list the server writes"; return 1; } ;;
+      esac
+    else
+      echo "$name is not a name the server pins"
       return 1
     fi
   done
-  for name in "${!VA_HERMES_PINNED[@]}"; do
-    if [ -z "${seen[$name]+x}" ] || [ "${seen[$name]}" != "${VA_HERMES_PINNED[$name]}" ]; then
-      echo "$name is not ${VA_HERMES_PINNED[$name]:-empty}"
+  for name in "${!VA_HERMES_PINNED[@]}" "${VA_HERMES_ACCESS_FLOOR[@]}" "${VA_HERMES_PASSWORD_KEYS[@]}"; do
+    if [ -z "${seen[$name]+x}" ]; then
+      echo "$name is missing"
       return 1
     fi
+  done
+  if [ -n "${seen[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]}${seen[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD]}${seen[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]}${seen[HERMES_DASHBOARD_BASIC_AUTH_SECRET]}" ] &&
+    ! { [[ "${seen[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]}" =~ $VA_HERMES_USERNAME ]] &&
+      [ -z "${seen[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD]}" ] &&
+      [[ "${seen[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]}" =~ $VA_HERMES_PASSWORD_HASH ]] &&
+      [[ "${seen[HERMES_DASHBOARD_BASIC_AUTH_SECRET]}" =~ ^[0-9a-f]{64}$ ]]; }; then
+    echo "the password sign-in is not a user name, a hash and a secret"
+    return 1
+  fi
+}
+
+# hermes_yaml_ids <ids>: a YAML flow list of the comma-separated ids, each single-quoted (an id of
+# VA_HERMES_LIST_ITEM holds no quote): ['1', '2'], or [].
+hermes_yaml_ids() {
+  local id out="" sep=""
+  local -a ids=()
+  [ -n "$1" ] && IFS=, read -ra ids <<<"$1"
+  for id in "${ids[@]}"; do
+    out+="$sep'$id'"
+    sep=", "
+  done
+  printf '[%s]' "$out"
+}
+
+# hermes_managed_config: the managed config.yaml for the pins in HERMES_OUT, on stdout: every value a
+# literal of this code's but the allow-lists, which are the managed .env's (hermesctl.py, managed_config
+# and managed_extra, which the check holds it to).
+hermes_managed_config() {
+  local platform up
+  cat <<'EOF'
+# Hermes Agent's pinned settings, written by the server (vps-apps) as root, with the .env beside it.
+# Hermes merges this file over its own config.yaml at every load, in every profile, and its writers
+# refuse the keys it holds. Allow-lists are set on the server page or with rc hermes allow.
+updates:
+  check: false
+plugins:
+  auto_update_check_hours: 0
+  auto_apply: false
+security:
+  allow_lazy_installs: false
+  redact_secrets: true
+gateway:
+  allow_all_users: false
+allow_all_users: false
+unauthorized_dm_behavior: 'ignore'
+dashboard:
+  session_token_auth:
+    # Off: HERMES_DASHBOARD_SESSION_TOKEN is a spawn credential, which a secrets: source sets past
+    # any pin of the .env, so the Webapp takes no session token at all; nobody signs in with one.
+    enabled: false
+platforms:
+EOF
+  for platform in "${VA_HERMES_PINNED_PLATFORMS[@]}"; do
+    up="${platform^^}"
+    printf '  %s:\n    extra:\n' "$platform"
+    printf '      allow_from: %s\n' "$(hermes_yaml_ids "${HERMES_OUT[${up}_ALLOWED_USERS]:-}")"
+    printf '      group_allow_from: %s\n' "$(hermes_yaml_ids "${HERMES_OUT[${up}_GROUP_ALLOWED_USERS]:-}")"
+    printf '      group_allowed_chats: %s\n' "$(hermes_yaml_ids "${HERMES_OUT[${up}_GROUP_ALLOWED_CHATS]:-}")"
+    printf '      allowed_chats: %s\n' "$(hermes_yaml_ids "${HERMES_OUT[${up}_ALLOWED_CHATS]:-}")"
+    printf '      allowed_users: %s\n' "$(hermes_yaml_ids "${HERMES_OUT[${up}_ALLOWED_USERS]:-}")"
+    printf "      allow_bots: 'none'\n      unauthorized_dm_behavior: 'ignore'\n"
   done
 }
 
-# hermes_managed_write <what> [image]: the server's pinned settings written, as root, from what
-# hermesctl.py pin composes (in the agent's container, or with "image" in one of its own from the
-# image the .env names: rc update's): <what> says what it takes over from the agent's .env ("all",
-# "keep", or a platform of the page: its allow-list). Checked (hermes_managed_valid) and written
-# whole (write_atomic), 0644 in a 0755 folder; the agent's container mounts the folder read-only.
-# Its notes (names, never a value) go to the install log. Fails, writing nothing, with pin's exit
-# (70: Hermes's code is not what it knows) or 1.
+# hermes_managed_names <agent|image>: the access names hermesctl.py names reports (in the agent's
+# container, or with "image" in one of its own from the image the .env names) into HERMES_REPORTED, the
+# ones of VA_HERMES_ACCESS_NAME only: any other line is dropped and logged, and a platform it reports
+# that the managed config.yaml does not pin is logged (the check judges that platform's YAML). Fails
+# with names' exit.
+hermes_managed_names() {
+  local out rc=0 line shown
+  declare -gA HERMES_REPORTED=()
+  out="$(mktemp)" || return 1
+  if [ "$1" = image ]; then
+    hermes_ctl_image names </dev/null >"$out" 2>/dev/null || rc=$?
+  else
+    hermes_ctl names </dev/null >"$out" 2>/dev/null || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$out"
+    log "hermes: hermesctl.py names failed (exit $rc), so the server's pinned settings stay as they were"
+    return "$rc"
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    shown="$(printf '%s' "$line" | tr -cd '[:print:]' | head -c 80)"
+    case "$line" in
+      platform:*)
+        line="${line#platform:}"
+        if [[ "$line" =~ ^[a-z][a-z0-9_]{0,31}$ ]] && [[ " ${VA_HERMES_PINNED_PLATFORMS[*]} " != *" $line "* ]]; then
+          log "hermes: Hermes Agent knows the platform $line, which the server's pinned config.yaml does not pin; the check refuses an allow-list in its YAML"
+        fi
+        ;;
+      *)
+        if [[ "$line" =~ $VA_HERMES_ACCESS_NAME ]]; then
+          HERMES_REPORTED[$line]=1
+        else
+          log "hermes: hermesctl.py names reported $shown, which is not an access name: dropped"
+        fi
+        ;;
+    esac
+  done < <(head -c 262144 "$out")
+  rm -f -- "$out"
+}
+
+# hermes_managed_write [floor|agent|image] [NAME=value...]: the server's pinned settings (the managed
+# .env and config.yaml) written as root, from values this code decides, never from an agent's output:
+# the fixed values (VA_HERMES_PINNED); the password keys, kept, or as given (a user name and a hash,
+# its secret kept or made; an empty user name empties all four); every access name with its kind's
+# value: VA_HERMES_ACCESS_FLOOR, the access names the current file has, those given, and with "agent"
+# or "image" those hermesctl.py names reports (hermes_managed_names); an allow-list keeps the current
+# file's ids unless NAME=value gives new ones (the caller checked them; hermes_managed_valid checks the
+# whole again). Each file written whole (write_atomic), 0644 in a 0755 folder. Fails, writing nothing,
+# with names' exit (70: Hermes's code is not what it knows) or 1.
 hermes_managed_write() {
-  local dir tmp said rc=0 fault
+  local what="${1:-floor}" dir tmp cfg name kv user hash secret rc=0
+  local -A names=() change=()
+  [ "$#" -eq 0 ] || shift
   dir="$(hermes_managed_dir)"
-  if ! { mkdir -p "$dir" && chmod 0755 "$dir"; }; then
+  if [ -L "$dir" ] || ! { mkdir -p "$dir" && chmod 0755 "$dir"; }; then
     log "hermes: cannot make $dir"
     return 1
   fi
-  tmp="$(mktemp)" || return 1
-  if [ "${2:-}" = image ]; then
-    said="$(printf '%s\n' "$1" | hermes_ctl_image pin 2>&1 >"$tmp")" || rc=$?
+  for kv in "$@"; do
+    name="${kv%%=*}"
+    if [[ "$name" =~ $VA_HERMES_ACCESS_NAME ]] && [ "$(hermes_access_kind "$name")" = list ] && ! hermes_list_ok "${kv#*=}"; then
+      log "hermes: the server's pinned settings were not written: $name is not an allow-list the server writes"
+      return 1
+    fi
+    change[$name]="${kv#*=}"
+  done
+  if [ "$what" = agent ] || [ "$what" = image ]; then
+    hermes_managed_names "$what" || return
   else
-    said="$(printf '%s\n' "$1" | hermes_ctl pin 2>&1 >"$tmp")" || rc=$?
+    declare -gA HERMES_REPORTED=()
   fi
-  while IFS= read -r fault; do
-    log "hermes: hermesctl.py pin: $fault"
-  done < <(printf '%s\n' "$said" | sed -n 's/^vps-apps: //p' | tr -cd '[:print:]\n' | tail -n 40)
-  if [ "$rc" -ne 0 ]; then
-    rm -f -- "$tmp"
-    log "hermes: the server's pinned settings could not be composed (hermesctl.py pin exit $rc); they stay as they were"
-    return "$rc"
+  hermes_managed_load "$dir/.env"
+  for name in "${VA_HERMES_ACCESS_FLOOR[@]}" "${!HERMES_PINS[@]}" "${!change[@]}" "${!HERMES_REPORTED[@]}"; do
+    [[ "$name" =~ $VA_HERMES_ACCESS_NAME ]] && names[$name]=1
+  done
+  declare -gA HERMES_OUT=()
+  for name in "${!VA_HERMES_PINNED[@]}"; do
+    HERMES_OUT[$name]="${VA_HERMES_PINNED[$name]}"
+  done
+  for name in "${!names[@]}"; do
+    case "$(hermes_access_kind "$name")" in
+      allow_all) HERMES_OUT[$name]=false ;;
+      bots) HERMES_OUT[$name]=none ;;
+      policy) HERMES_OUT[$name]="" ;;
+      list)
+        if [ -n "${change[$name]+x}" ]; then
+          HERMES_OUT[$name]="${change[$name]}"
+        elif hermes_list_ok "${HERMES_PINS[$name]:-}"; then
+          HERMES_OUT[$name]="${HERMES_PINS[$name]:-}"
+        else
+          HERMES_OUT[$name]=""
+        fi
+        ;;
+    esac
+  done
+  user="${HERMES_PINS[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]:-}"
+  hash="${HERMES_PINS[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]:-}"
+  secret="${HERMES_PINS[HERMES_DASHBOARD_BASIC_AUTH_SECRET]:-}"
+  if [ -n "${change[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]+x}" ]; then
+    user="${change[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]}"
+    hash="${change[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]:-}"
   fi
-  if ! fault="$(hermes_managed_valid <"$tmp")"; then
-    rm -f -- "$tmp"
-    log "hermes: hermesctl.py pin printed settings the server does not write ($fault); the pinned settings stay as they were"
-    return 1
+  if [ -z "$user" ] || [ -z "$hash" ]; then
+    user="" hash="" secret=""
+  elif ! [[ "$secret" =~ ^[0-9a-f]{64}$ ]]; then
+    secret="$(openssl rand -hex 32)" || return 1
   fi
-  if ! write_atomic "$dir/.env" 0644 <"$tmp"; then
-    rm -f -- "$tmp"
-    log "hermes: cannot write $dir/.env"
-    return 1
+  HERMES_OUT[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]="$user"
+  HERMES_OUT[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD]=""
+  HERMES_OUT[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]="$hash"
+  HERMES_OUT[HERMES_DASHBOARD_BASIC_AUTH_SECRET]="$secret"
+  tmp="$(mktemp)" || return 1
+  {
+    printf '%s\n' "$VA_HERMES_MANAGED_MARKER"
+    printf '%s\n' "# Hermes Agent's pinned settings, written by the server (vps-apps) as root. Hermes reads this file" \
+      "# last (HERMES_MANAGED_DIR), over its own .env and every secrets: source, for every profile." \
+      "# Allow-lists are set on the server page or with rc hermes allow."
+    while IFS= read -r name; do
+      printf '%s=%s\n' "$name" "${HERMES_OUT[$name]}"
+    done < <(printf '%s\n' "${!HERMES_OUT[@]}" | LC_ALL=C sort)
+  } >"$tmp" || rc=1
+  if [ "$rc" -eq 0 ] && ! kv="$(hermes_managed_valid <"$tmp")"; then
+    log "hermes: the server's pinned settings were not written: $kv"
+    rc=1
   fi
-  rm -f -- "$tmp"
-  log "hermes: the server's pinned settings for Hermes Agent were written ($dir/.env, $1)"
+  cfg="$(mktemp)" || { rm -f -- "$tmp"; return 1; }
+  if [ "$rc" -eq 0 ] && ! hermes_managed_config >"$cfg"; then
+    rc=1
+  fi
+  if [ "$rc" -eq 0 ] && ! { write_atomic "$dir/.env" 0644 <"$tmp" && write_atomic "$dir/config.yaml" 0644 <"$cfg"; }; then
+    log "hermes: cannot write the server's pinned settings in $dir"
+    rc=1
+  fi
+  rm -f -- "$tmp" "$cfg"
+  [ "$rc" -eq 0 ] || return 1
+  log "hermes: the server's pinned settings for Hermes Agent were written ($dir, ${#names[@]} access names)"
 }
 
-# hermes_managed_refresh [image]: the pins written again with the names this code and Hermes know,
-# their values kept ("keep"); the first time (a server installed before the pins, or a new one),
-# taken over from the agent's .env whole ("all"), so nothing changes for a working setup.
-hermes_managed_refresh() {
-  if [ -f "$(hermes_managed_dir)/.env" ]; then
-    hermes_managed_write keep "$@"
+# hermes_env_list <file> <name>: the value of name in an .env Hermes wrote, as python-dotenv reads it
+# for the shapes Hermes writes: NAME=value (or export NAME=value), one pair of matching quotes around
+# it stripped; the last line of it wins.
+hermes_env_list() {
+  local line value="" found=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] &&
+      [ "${BASH_REMATCH[2]}" = "$2" ]; then
+      value="${BASH_REMATCH[3]}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ "$value" =~ ^\'(.*)\'$ ]] || [[ "$value" =~ ^\"(.*)\"$ ]]; then
+        value="${BASH_REMATCH[1]}"
+      fi
+      found=0
+    fi
+  done <"$1"
+  printf '%s' "$value"
+  return "$found"
+}
+
+# hermes_env_names <file>: the access names (VA_HERMES_ACCESS_NAME) an .env Hermes wrote sets, one a
+# line, each once.
+hermes_env_names() {
+  local line name
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Z][A-Z0-9_]*)[[:space:]]*= ]] || continue
+    name="${BASH_REMATCH[2]}"
+    [[ "$name" =~ $VA_HERMES_ACCESS_NAME ]] && printf '%s\n' "$name"
+  done <"$1" | LC_ALL=C sort -u
+}
+
+# hermes_agent_env_file: the agent's .env on the host, in its data volume, when it is one rc update
+# reads: a regular file (no link) of the user hermes (VA_HERMES_UID) of at most VA_HERMES_ENV_MAX
+# bytes. Nothing (0) when there is none; 1, saying why on stdout, when it is not one.
+hermes_agent_env_file() {
+  local mount file info
+  mount="$(docker volume inspect -f '{{.Mountpoint}}' "$VA_HERMES_VOLUME" 2>/dev/null)" || return 0
+  [ -n "$mount" ] || return 0
+  file="$mount/.env"
+  [ -e "$file" ] || [ -L "$file" ] || return 0
+  info="$(stat -c '%F|%u|%s' -- "$file" 2>/dev/null)" || info=""
+  case "$info" in
+    "regular file|$VA_HERMES_UID|"*) ;;
+    "symbolic link|"*) echo "the agent's .env is a link"; return 1 ;;
+    "regular file|"*) echo "the agent's .env is not the user hermes's"; return 1 ;;
+    *) echo "the agent's .env is not a regular file"; return 1 ;;
+  esac
+  if [ "${info##*|}" -gt "$VA_HERMES_ENV_MAX" ]; then
+    echo "the agent's .env is larger than $VA_HERMES_ENV_MAX bytes"
+    return 1
+  fi
+  printf '%s\n' "$file"
+}
+
+# hermes_env_drop <file> <names...>: the lines of an .env that set one of names taken out, every other
+# line kept byte for byte: a new file made beside it (mktemp, O_EXCL), the user hermes's, 0600, moved
+# over it (a rename, which never follows a link).
+hermes_env_drop() {
+  local file="$1" dir tmp alt
+  shift
+  dir="$(dirname -- "$file")"
+  alt="$(printf '%s|' "$@")"
+  alt="${alt%|}"
+  tmp="$(mktemp "$dir/.env.vps-apps.XXXXXX")" || return 1
+  if ! { sed -E "/^[[:space:]]*(export[[:space:]]+)?($alt)[[:space:]]*=/d" -- "$file" >"$tmp" &&
+    chown "$VA_HERMES_UID:$VA_HERMES_UID" "$tmp" && chmod 0600 "$tmp" && mv -fT -- "$tmp" "$file"; }; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# hermes_managed_migrate: rc update's first write of the managed layer this code writes (app_update_host).
+# A managed .env with VA_HERMES_MANAGED_MARKER is written again with its own lists. Without it (a server
+# before the pins, or one round 14 pinned), the allow-lists are taken over once: from round 14's
+# managed .env where it pinned one, else from the agent's .env in its data volume
+# (hermes_agent_env_file), where each entry must be an id the server takes: a * or another entry is not
+# dropped, it stops the take-over, named in the log and on the screen. With a managed .env from before,
+# rc update then stops and that file stays (the agent keeps the lists it had); with none, those lists are
+# pinned empty and the rest written. Then the access names are taken out of the agent's .env
+# (hermes_env_drop): they have no effect there, and the check notes each.
+hermes_managed_migrate() {
+  local dir env file why="" name value had=no refused="" item
+  local -a changes=() names=() items=()
+  dir="$(hermes_managed_dir)"
+  hermes_managed_load "$dir/.env"
+  if [ "$HERMES_PINS_V2" = yes ]; then
+    hermes_managed_write floor
     return
   fi
-  log "hermes: the server pins Hermes Agent's access settings from now on; the allow-lists are taken over from its .env"
-  hermes_managed_write all "$@"
+  [ -f "$dir/.env" ] && had=yes
+  declare -A old=()
+  for name in "${!HERMES_PINS[@]}"; do
+    old[$name]="${HERMES_PINS[$name]}"
+  done
+  file="$(hermes_agent_env_file)" || { why="$file"; file=""; }
+  if [ -n "$why" ]; then
+    refused="$why, so its allow-lists were not read"
+  elif [ -n "$file" ]; then
+    mapfile -t names < <(hermes_env_names "$file")
+    for name in "${names[@]}"; do
+      [ "$(hermes_access_kind "$name")" = list ] || continue
+      [ -z "${old[$name]:-}" ] || continue
+      value="$(hermes_env_list "$file" "$name")" || continue
+      items=()
+      IFS=, read -ra items <<<"$value"
+      value=""
+      for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        item="${item%"${item##*[![:space:]]}"}"
+        [ -n "$item" ] || continue
+        if [ "$item" = '*' ] || ! [[ "$item" =~ $VA_HERMES_LIST_ITEM ]] || [ "${#item}" -gt "$VA_HERMES_LIST_ITEM_MAX" ]; then
+          refused+="${refused:+; }$name in the agent's .env holds $(printf '%s' "$item" | tr -cd '[:print:]' | head -c 80), which is not an id the server takes"
+          value=""
+          continue 2
+        fi
+        value+="${value:+,}$item"
+      done
+      [ -n "$value" ] && hermes_list_ok "$value" && changes+=("$name=$value")
+    done
+  fi
+  for name in "${!old[@]}"; do
+    if [[ "$name" =~ $VA_HERMES_ACCESS_NAME ]] && [ "$(hermes_access_kind "$name")" = list ] && [ -n "${old[$name]}" ] &&
+      hermes_list_ok "${old[$name]}"; then
+      changes+=("$name=${old[$name]}")
+    fi
+  done
+  if [ -n "$refused" ]; then
+    log "hermes: the allow-lists were not taken over: $refused"
+    if [ "$had" = yes ]; then
+      echo "rc update: Hermes Agent's allow-lists were not taken over ($refused), so nothing changed; set each list on the server page or with rc hermes allow <platform> <ids>, or fix the agent's .env (rc hermes setup), then run rc update again" >&2
+      return 1
+    fi
+    echo "rc update: these allow-lists of Hermes Agent were not taken over and are empty now ($refused); set them on the server page or with rc hermes allow <platform> <ids>" >&2
+  fi
+  hermes_managed_write floor "${changes[@]}" || return 1
+  log "hermes: the server pins Hermes Agent's access settings from now on; ${#changes[@]} allow-list(s) taken over"
+  [ -n "$file" ] || return 0
+  mapfile -t names < <(hermes_env_names "$file")
+  [ "${#names[@]}" -gt 0 ] || return 0
+  if ! hermes_env_drop "$file" "${names[@]}"; then
+    log "hermes: the access names could not be taken out of the agent's .env; they have no effect there"
+    return 0
+  fi
+  log "hermes: taken out of the agent's .env, where they have no effect: ${names[*]}"
+}
+
+# hermes_password_hash <password-file>: the scrypt hash of the password in the file (its one line), as
+# Hermes's basic provider checks it, made by this code in the page's container (python -I, hashlib,
+# the password on stdin), never in the agent's; checked against rules.py's PASSWORD there and against
+# VA_HERMES_PASSWORD_HASH here. On stdout.
+hermes_password_hash() {
+  local hash
+  # shellcheck disable=SC2016 # Python, not shell
+  hash="$(hermes_page_exec python3 -I -c '
+import base64, hashlib, os, sys
+sys.path.insert(0, "/app/hermes")
+import rules
+pw = sys.stdin.buffer.read(1024).decode("utf-8", "strict").rstrip("\n")
+if not rules.PASSWORD.fullmatch(pw):
+    sys.exit(3)
+salt = os.urandom(16)
+dk = hashlib.scrypt(pw.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32, maxmem=0)
+print("scrypt$16384$8$1$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(dk).decode())
+' <"$1" 2>/dev/null)" || return 1
+  [[ "$hash" =~ $VA_HERMES_PASSWORD_HASH ]] || return 1
+  printf '%s\n' "$hash"
+}
+
+# hermes_password_pin <user> <password-file>: the password sign-in pinned (private mode only): its hash
+# made (hermes_password_hash), then the managed .env written with the user name and the hash. Sets
+# HERMES_MESSAGE when it fails.
+hermes_password_pin() {
+  local hash
+  if [ "$(hermes_env_get "$(app_data_dir)/.env" HERMES_WEBAPP)" != private ]; then
+    HERMES_MESSAGE="A password sign-in works only in private mode, through an SSH tunnel: switch the Webapp to private first."
+    return 1
+  fi
+  if ! [[ "$1" =~ $VA_HERMES_USERNAME ]]; then
+    HERMES_MESSAGE="Enter a user name of letters, digits, dots, dashes and underscores."
+    return 1
+  fi
+  if ! hash="$(hermes_password_hash "$2")"; then
+    HERMES_MESSAGE="The password could not be set (12 to 128 characters, no line breaks)."
+    return 1
+  fi
+  if ! hermes_managed_write floor "HERMES_DASHBOARD_BASIC_AUTH_USERNAME=$1" "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH=$hash"; then
+    HERMES_MESSAGE="The server could not pin the password sign-in; /var/log/vps-apps-install.log says why."
+    return 1
+  fi
+}
+
+# hermes_password_set <user> <password-file>: the page's password form and rc hermes webapp password,
+# under the root unit's lock: the password sign-in pinned (hermes_password_pin), then the check as the
+# next start runs it and the agent restarted with it (hermes_apply_restart). Sets HERMES_MESSAGE (and
+# HERMES_RESTART_WHY when the agent does not run).
+hermes_password_set() {
+  hermes_password_pin "$1" "$2" || return 1
+  hermes_apply_restart "The password sign-in is set: open the Webapp through an SSH tunnel and sign in with $1."
+}
+
+# hermes_password_clear: the pinned password sign-in emptied (public and off modes take none). 0 when
+# there was none.
+hermes_password_clear() {
+  hermes_managed_load "$(hermes_managed_dir)/.env"
+  [ -n "${HERMES_PINS[HERMES_DASHBOARD_BASIC_AUTH_USERNAME]:-}${HERMES_PINS[HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH]:-}" ] || return 0
+  hermes_managed_write floor "HERMES_DASHBOARD_BASIC_AUTH_USERNAME="
+}
+
+# hermes_allow <platform> <ids>: rc hermes allow. The platform's allow-list (<PLATFORM>_ALLOWED_USERS,
+# comma-separated ids, empty to empty it) pinned by root: telegram, discord and slack by the page's own
+# rules, another platform only when its list is among the pinned names, by the generic id rule
+# (hermes_ids_valid); then the check and the restart (hermes_apply_restart). Sets HERMES_MESSAGE; 2
+# when the input is refused (nothing changed), 1 when something failed.
+hermes_allow() {
+  local platform="$1" list="$2" name why msg
+  local -a ids=()
+  name="${platform^^}_ALLOWED_USERS"
+  hermes_managed_load "$(hermes_managed_dir)/.env"
+  if ! [[ "$platform" =~ ^[a-z][a-z0-9_]{0,31}$ ]] ||
+    { [ -z "${VA_HERMES_USER_RULES[$platform]:-}" ] && [ -z "${HERMES_PINS[$name]+x}" ]; }; then
+    HERMES_MESSAGE="The server pins no allow-list for $(printf '%s' "$platform" | tr -cd '[:print:]' | head -c 40); the platforms are named as Hermes names them (telegram, discord, slack, matrix...)."
+    return 2
+  fi
+  if [ -n "$list" ] && ! why="$(hermes_ids_valid "$platform" "$list")"; then
+    HERMES_MESSAGE="The allow-list is not one the server takes: $why. Nothing changed."
+    return 2
+  fi
+  if ! hermes_managed_write floor "$name=$list"; then
+    HERMES_MESSAGE="The server could not pin the allow-list, so nothing changed; /var/log/vps-apps-install.log says why."
+    return 1
+  fi
+  if [ -n "$list" ]; then
+    IFS=, read -ra ids <<<"$list"
+    msg="The allow-list of $platform is set (${#ids[@]} id(s))."
+  else
+    msg="The allow-list of $platform is empty: nobody can talk to the agent there."
+  fi
+  hermes_apply_restart "$msg"
 }
 
 hermes_run_dir() {
@@ -637,11 +1215,13 @@ app_prepare() {
   printf '%s' "$out" | write_atomic "$data/.env" 0600
 }
 
-# app_up_setup: the agent and the page, the page without exposure, the server's pinned settings
-# written first (hermes_managed_refresh: the agent's start guard refuses without them). The agent
-# starts with nothing to talk to until the page sets a provider and a chat platform.
+# app_up_setup: the agent and the page, the page without exposure, the server's pairing lock and pinned
+# settings made first (hermes_pairing_lock, hermes_managed_write: the agent's start guard refuses
+# without them; no agent runs yet, so the floor's names alone). The agent starts with nothing to talk
+# to until the page sets a provider and a chat platform.
 app_up_setup() {
-  hermes_managed_refresh || return 1
+  hermes_pairing_lock || return 1
+  hermes_managed_write floor || return 1
   app_compose up -d
 }
 
@@ -1158,13 +1738,14 @@ app_update_config() {
   new_ref="$(hermes_env_get "$env" HERMES_IMAGE_REF)"
   if [ "$(hermes_env_get "$record" HERMES_BACKUP_PENDING)" != yes ] || hermes_move_backup "$new" "$old"; then
     step=check
-    # The pins with the names the new release reads (its registry), the values kept, before its
-    # check, which refuses a name they miss. Pins that cannot be composed are a check that could not
-    # run: 70 when Hermes's code is not what they know, else 75 (tried again).
-    hermes_managed_refresh image || check_rc=$?
+    # The pins with the names the new release reports (its registry: hermesctl.py names in a
+    # container of the new image), the values root's own, before its check, which refuses a name they
+    # miss. Names that cannot be read are a check that could not run: 70 when Hermes's code is not what
+    # hermesctl.py knows, else 75 (tried again).
+    hermes_managed_write image || check_rc=$?
     if [ "$check_rc" -ne 0 ]; then
       [ "$check_rc" -eq 70 ] || check_rc=75
-      said="vps-apps: the server's pinned settings could not be composed with the new release"
+      said="vps-apps: the server's pinned settings could not be written with the names the new release reports"
     else
       said="$(hermes_ctl_image precheck </dev/null 2>&1)" || check_rc=$?
     fi
@@ -1247,12 +1828,14 @@ app_fill_env() {
 }
 
 # app_update_host: rc update's first hook, under its lock: the page's host side and the apply unit,
-# as this code writes them, then the server's pinned settings (hermes_managed_refresh, in a container
-# of the image the agent runs, with this code): before anything makes the agent again, so a server
-# installed before the pins gets them, its allow-lists taken over from the agent's .env.
+# as this code writes them, then the server's pairing lock and pinned settings (hermes_pairing_lock,
+# hermes_managed_migrate), before anything makes the agent again: a server pinned before this code
+# gets its allow-lists taken over once. A take-over that refuses an entry stops rc update here, before
+# anything changed (hermes_managed_migrate says why).
 app_update_host() {
   hermes_prepare_page || return 1
-  hermes_managed_refresh image
+  hermes_pairing_lock || return 1
+  hermes_managed_migrate
 }
 
 # app_update_check: rc update's last hook: the proxy back on the Webapp's network and the site's root
@@ -1375,10 +1958,12 @@ app_status() {
 }
 
 # hermes_setup: rc hermes setup. Hermes's own interactive setup in a container of its own as the user
-# hermes, then the lock-down settings again, the server's pins taken over from the agent's .env
-# (hermes_managed_write all: the way to set an allow-list over SSH) and the check (the setup may turn
-# on what this app keeps off, as WhatsApp's pairing default), then the agent restarted and the page's
-# status read again.
+# hermes, then harden again, the server's pins written with the names the agent reports now
+# (hermes_managed_write agent: a platform the setup turned on gets its access names pinned; an
+# allow-list the setup wrote into the agent's .env is not taken, it has no effect and the check notes
+# it: allow-lists are set on the page or with rc hermes allow) and the check (the setup may turn on what
+# this app keeps off, as WhatsApp's pairing default), then the agent restarted and the page's status
+# read again.
 # Settings the check refuses are not restarted into: the agent keeps running with the ones it had,
 # the check's lines say what to change, and the page shows the failure.
 hermes_setup() {
@@ -1387,9 +1972,7 @@ hermes_setup() {
   app_compose run --rm --no-deps --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data \
     --entrypoint /opt/hermes/.venv/bin/hermes hermes-run setup || rc=$?
   hermes_ctl harden </dev/null || return 1
-  # What the setup (or the customer, over SSH) wrote in the agent's .env becomes the server's pins:
-  # the allow-lists, and a sign-in moved into config.yaml.
-  if ! hermes_managed_write all; then
+  if ! hermes_managed_write agent; then
     echo "rc hermes setup: the server could not pin the settings for Hermes Agent, so it was not restarted and keeps running with the ones it had; $(p /var/log/vps-apps-install.log) says why" >&2
     hermes_write_status failed "Changed over SSH (rc hermes setup), but the server could not pin the settings, so the agent keeps running with the ones before." \
       "$(hermes_ctl describe </dev/null 2>/dev/null)"
@@ -1647,8 +2230,9 @@ hermes_webapp_note() {
   done
 }
 
-# hermes_set_mode <public|private|off>: the Webapp's mode. Public takes a password sign-in away first
-# (the public address never takes one). Leaving public, the site's root goes back to the page and the
+# hermes_set_mode <public|private|off>: the Webapp's mode. Public and off take a password sign-in away
+# first: the pinned one (hermes_password_clear: a password is private mode's alone), and with public one
+# config.yaml or the agent's .env still holds from before (the public address never takes one). Leaving public, the site's root goes back to the page and the
 # proxy leaves the Webapp's network before the agent restarts. The agent is made again with the new
 # mode (its start guard writes the settings for it) and waited for, then the route follows. Sets
 # HERMES_MESSAGE; 0, or 1 when something failed (HERMES_RESTART_WHY set when the agent does not run).
@@ -1657,6 +2241,10 @@ hermes_set_mode() {
   HERMES_RESTART_WHY=""
   env="$(app_data_dir)/.env"
   case "$mode" in public | private | off) ;; *) return 1 ;; esac
+  if [ "$mode" != private ] && ! hermes_password_clear; then
+    HERMES_MESSAGE="The password sign-in could not be taken away, so the Webapp stays as it was."
+    return 1
+  fi
   if [ "$mode" = public ]; then
     settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
     if jq -e '.webapp.signin | index("password")' >/dev/null 2>&1 <<<"$settings" &&
@@ -1896,7 +2484,20 @@ hermes_restore_model() {
 # (VA_HERMES_HOST_SECTIONS): the Webapp's mode, the Nous Portal sign-in and stopping it, signing
 # everyone out. Writes the outcome to the page's status.
 hermes_host_request() {
-  local mode="" rc=0
+  local mode="" rc=0 user="" pwfile=""
+  if [ "$1" = password ]; then
+    # The user name and the password (rules.py checked both on the page; root checks them again):
+    # the password into a root-only file of the work directory, never on a command line or in the log.
+    pwfile="$(hermes_run_dir)/work/password"
+    # shellcheck disable=SC2016 # jq programs, not shell
+    if ! user="$(jq -er '.username | strings' "$HERMES_REQUEST_FILE" 2>/dev/null)" ||
+      ! (umask 077 && jq -j '.password | strings' "$HERMES_REQUEST_FILE" >"$pwfile" 2>/dev/null); then
+      rm -f -- "$HERMES_REQUEST_FILE" "$pwfile"
+      hermes_say "a request that is not one of the page's was dropped"
+      hermes_write_status failed "The request is not valid. Send the form again."
+      return 1
+    fi
+  fi
   if [ "$1" = webapp ]; then
     mode="$(jq -r '.mode | strings' "$HERMES_REQUEST_FILE" 2>/dev/null)" || mode=""
     case "$mode" in public | private | off) ;; *)
@@ -1920,6 +2521,10 @@ hermes_host_request() {
       HERMES_MESSAGE="The Nous Portal sign-in is stopped."
       ;;
     signout) hermes_signout || rc=$? ;;
+    password)
+      hermes_password_set "$user" "$pwfile" || rc=$?
+      rm -f -- "$pwfile"
+      ;;
   esac
   hermes_say "the $1 request: ${HERMES_MESSAGE:-done}"
   local state=failed
@@ -2025,12 +2630,20 @@ hermes_agent_id() {
     --filter label=com.docker.compose.service=hermes 2>/dev/null | head -n 1
 }
 
-# hermes_agent_still_runs <id>: <id> is still the agent's running container, neither stopped nor
-# restarting nor replaced (the watch: a docker exec that failed with it is not a check that ran).
+# hermes_agent_start_mark <id>: when the container <id> last started and how often Docker restarted
+# it ("<State.StartedAt> <RestartCount>"), read before the watch's check.
+hermes_agent_start_mark() {
+  docker inspect --format '{{.State.StartedAt}} {{.RestartCount}}' "$1" 2>/dev/null
+}
+
+# hermes_agent_still_runs <id> <start mark>: <id> is still the agent's running container, neither
+# stopped nor restarting nor replaced, and not started again since the mark (hermes_agent_start_mark:
+# a restart between two looks shows in its start time and restart count, not in its state). The watch:
+# a docker exec that failed with it is not a check that ran.
 hermes_agent_still_runs() {
-  [ -n "$1" ] && [ "$(hermes_agent_id)" = "$1" ] || return 1
-  case "$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.RestartCount}}' "$1" 2>/dev/null)" in
-    "true false "*) return 0 ;;
+  [ -n "$1" ] && [ -n "${2:-}" ] && [ "$(hermes_agent_id)" = "$1" ] || return 1
+  case "$(docker inspect --format '{{.State.Running}} {{.State.Restarting}} {{.State.StartedAt}} {{.RestartCount}}' "$1" 2>/dev/null)" in
+    "true false $2") return 0 ;;
   esac
   return 1
 }
@@ -2177,7 +2790,7 @@ hermes_watch_log() {
 
 # hermes_watch_turn: one turn of the watch (hermes_watch), which sets HERMES_WATCH_SAID.
 hermes_watch_turn() {
-  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted forced n=0 down=no pending=no
+  local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted forced n=0 down=no pending=no started
   # Every status it writes is the server's check, not a change (hermes_write_status).
   local HERMES_STATUS_SOURCE=watch
   id="$(hermes_agent_id)"
@@ -2211,6 +2824,7 @@ hermes_watch_turn() {
     fi
   fi
   rm -f -- "$rec"
+  started="$(hermes_agent_start_mark "$id")" || started=""
   out="$(docker exec --user "$VA_HERMES_UID:$VA_HERMES_UID" -e HOME=/opt/data "$id" \
     /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py watch </dev/null 2>/dev/null)" || rc=$?
   # Only the last line is the JSON: a line Hermes's code printed before it is not parsed.
@@ -2218,7 +2832,7 @@ hermes_watch_turn() {
   forced="$(hermes_watch_forced_record)"
   if { [ "$rc" -ne 0 ] && [ "$rc" -ne 78 ] && [ "$rc" -ne 70 ] && [ "$rc" -ne 75 ]; } ||
     ! guard="$(jq -er '.guard | strings' <<<"$out" 2>/dev/null)"; then
-    if ! hermes_agent_still_runs "$id"; then
+    if ! hermes_agent_still_runs "$id" "$started"; then
       # The container stopped, restarted or was replaced while the check ran (docker exec could not
       # start the check, or lost it): nothing of the settings is known, and it is no check that
       # could not run, so nothing is counted; the route follows the agent as when none runs, and
@@ -2479,6 +3093,37 @@ hermes_status_restart_failed() {
   fi
 }
 
+# hermes_apply_restart <message>: after root changed a pin (an allow-list, the password sign-in), the
+# check as the next start runs it (hermesctl.py precheck), then the agent restarted with it. Sets
+# HERMES_MESSAGE: the message and that the agent restarted, or what held the restart back, or what the
+# restart left (HERMES_RESTART_WHY set then). 0, or 1.
+hermes_apply_restart() {
+  local said rc=0
+  HERMES_RESTART_WHY=""
+  said="$(hermes_ctl precheck </dev/null 2>&1 >/dev/null)" || rc=$?
+  case "$rc" in
+    0) ;;
+    70)
+      HERMES_MESSAGE="$1 The settings could not be checked (Hermes Agent's code is not what the check knows), so the agent was not restarted and runs with the ones before. rc status and rc logs hermes say more."
+      return 1
+      ;;
+    75)
+      HERMES_MESSAGE="$1 The settings could not be checked this time, so the agent was not restarted and runs with the ones before. Try again; if it happens again, rc logs hermes says why."
+      return 1
+      ;;
+    *)
+      said="$(printf '%s\n' "$said" | sed -n 's/^vps-apps: refusing to start Hermes Agent: //p' | head -n 1 | tr -cd '[:print:]')"
+      HERMES_MESSAGE="$1 Hermes Agent would not start with these settings${said:+ ($said)}, so it was not restarted and runs with the ones before."
+      return 1
+      ;;
+  esac
+  if ! hermes_restart_agent; then
+    HERMES_MESSAGE="$1 $(hermes_restart_words)"
+    return 1
+  fi
+  HERMES_MESSAGE="$1 The agent restarted with it."
+}
+
 # hermes_status_changed <message>: the page's status after a change over SSH: what its restart left
 # when the agent does not run (hermes_status_restart_failed, the message followed by
 # hermes_restart_words), else the status read again (hermes_refresh_status).
@@ -2695,7 +3340,7 @@ hermes_handle_request() {
 }
 
 hermes_handle_locked() {
-  local rc=0 section out msg settings since conn label inbox note="" said="" pinned=""
+  local rc=0 section out msg settings since conn label inbox note="" said="" pinned="" list="" old="" why=""
   flock -w "$VA_HERMES_LOCK_WAIT" 8 || return 1
   # Working before the request leaves the inbox: the page shows a request waiting while it is there,
   # and would otherwise show the last outcome as this one's for a moment.
@@ -2725,21 +3370,54 @@ hermes_handle_locked() {
     return
   fi
   out="$(hermes_run_dir)/work/out"
-  # The platform whose allow-list the change pins (hermes_managed_write): a chat platform's section,
-  # or the one a removal names.
-  pinned=""
+  # A chat platform's allow-list is root's (the managed .env and config.yaml): its ids checked here by
+  # the page's own rules (hermes_ids_valid) and pinned FIRST; hermesctl.py apply then writes the
+  # token(s) alone. A removal empties the platform's list first, then apply takes its token(s) away.
+  # When apply fails, the list before is pinned again.
   case "$section" in
     telegram | discord | slack) pinned="$section" ;;
-    remove) pinned="$(jq -r '.platform // empty' "$HERMES_REQUEST_FILE" 2>/dev/null)" ;;
+    remove) pinned="$(jq -r '.platform | strings' "$HERMES_REQUEST_FILE" 2>/dev/null)" ;;
   esac
   case "$pinned" in telegram | discord | slack) ;; *) pinned="" ;; esac
+  if [ -n "$pinned" ] && [ "$section" != remove ]; then
+    # shellcheck disable=SC2016 # a jq program, not shell
+    list="$(jq -r --argjson max "$VA_HERMES_MAX_USERS" '.allowed_users |
+      if type == "array" and length >= 1 and length <= $max and all(.[]; type == "string" and test("^[A-Za-z0-9]{1,32}$"))
+      then join(",") else error("bad") end' "$HERMES_REQUEST_FILE" 2>/dev/null)" || list=""
+    if ! why="$(hermes_ids_valid "$section" "$list")"; then
+      rm -f -- "$HERMES_REQUEST_FILE"
+      hermes_say "a $section request with an allow-list the server does not take was dropped"
+      hermes_write_status failed "The allow-list is not one the server takes ($why). Send the form again."
+      return 1
+    fi
+  fi
+  if [ -n "$pinned" ]; then
+    hermes_managed_load "$(hermes_managed_dir)/.env"
+    old="${HERMES_PINS[${pinned^^}_ALLOWED_USERS]:-}"
+    if ! hermes_managed_write floor "${pinned^^}_ALLOWED_USERS=$list"; then
+      rm -f -- "$HERMES_REQUEST_FILE"
+      hermes_say "the $section settings were not applied: the server could not pin the allow-list"
+      hermes_write_status failed "The server could not pin the allow-list for the agent, so nothing was saved and the agent runs with the settings before. Send the form again; if it happens again, /var/log/vps-apps-install.log says why." \
+        "$(hermes_ctl describe </dev/null 2>/dev/null)"
+      return 1
+    fi
+  fi
+  # The pinned password sign-in is root's to take away (hermes_password_clear); apply then takes away
+  # one config.yaml or the agent's .env still holds from before.
+  if [ "$section" = signin_remove ] && [ "$(jq -r '.provider | strings' "$HERMES_REQUEST_FILE" 2>/dev/null)" = password ] &&
+    ! hermes_password_clear; then
+    rm -f -- "$HERMES_REQUEST_FILE"
+    hermes_say "the $section settings were not applied: the server could not take the password sign-in away"
+    hermes_write_status failed "The server could not take the password sign-in away, so nothing was saved. Send the form again; if it happens again, /var/log/vps-apps-install.log says why." \
+      "$(hermes_ctl describe </dev/null 2>/dev/null)"
+    return 1
+  fi
   hermes_ctl apply <"$HERMES_REQUEST_FILE" >"$out" 2>&1 || rc=$?
   rm -f -- "$HERMES_REQUEST_FILE"
   msg="$(hermes_message "$out")"
   rm -f -- "$out"
-  # The allow-list just saved becomes the server's pin before anything reads the settings again.
-  if [ "$rc" -eq 0 ] && [ -n "$pinned" ] && ! hermes_managed_write "$pinned"; then
-    pinned=failed
+  if [ "$rc" -ne 0 ] && [ -n "$pinned" ] && ! hermes_managed_write floor "${pinned^^}_ALLOWED_USERS=$old"; then
+    log "hermes: the allow-list of $pinned from before could not be pinned again after apply failed"
   fi
   settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
   if [ "$rc" -ne 0 ]; then
@@ -2747,13 +3425,8 @@ hermes_handle_locked() {
     hermes_write_status failed "${msg:-The settings could not all be saved, so they may be partly applied. Send the form again.}" "$settings"
     return 1
   fi
-  if [ "$pinned" = failed ]; then
-    hermes_say "the $section settings were saved, the server could not pin the allow-list, so the agent was not restarted"
-    hermes_write_status failed "${msg:-Saved.} The server could not pin the allow-list for the agent, so it was not restarted and runs with the ones before. Send the form again; if it happens again, /var/log/vps-apps-install.log says why." "$settings"
-    return 1
-  fi
-  # The check as the next start runs it (precheck: the lock-down keys written back first), so a
-  # lock-down key changed over SSH alone does not hold the restart back.
+  # The check as the next start runs it (precheck: harden first, so what harden writes and deletes
+  # does not hold the restart back).
   # Its first reason goes on the page: the reasons name settings, never a value.
   said="$(hermes_ctl precheck </dev/null 2>&1 >/dev/null)" || rc=$?
   if [ "$rc" -eq 70 ]; then
@@ -2784,7 +3457,7 @@ hermes_handle_locked() {
   fi
   case "$section" in
     telegram | discord | slack) ;;
-    oidc | signin_remove | password)
+    oidc | signin_remove)
       hermes_sync_route || true
       note="$(hermes_webapp_note)"
       settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""

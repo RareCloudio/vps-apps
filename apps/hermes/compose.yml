@@ -99,6 +99,15 @@ x-hermes: &hermes
       read_only: true
       bind:
         create_host_path: false
+    # The server's pairing lock (app.sh, hermes_pairing_lock): a folder of root's, read-only here, in
+    # the place of Hermes's legacy pairing store, which Hermes then takes as its store, so no approval
+    # can be written; hermesctl.py's harden empties the other store (clear_pairing).
+    - type: bind
+      source: /opt/vps-apps-data/hermes/pairing
+      target: /opt/data/pairing
+      read_only: true
+      bind:
+        create_host_path: false
 
 services:
   hermes:
