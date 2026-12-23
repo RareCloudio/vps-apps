@@ -2130,7 +2130,41 @@ HERMES_CHECK_CODE=$(cat "$APP_DIR/hermesctl.py" "$APP_DIR/rules.py" | sha256sum 
   run app_status
   [ "${lines[0]}" = "Hermes Agent: model anthropic/claude-sonnet-4 (openrouter)" ]
   [ "${lines[1]}" = "  telegram: 2 allowed user(s)" ]
-  [ "${#lines[@]}" -eq 2 ]
+  [ "${lines[2]}" = "  Webapp: public, as configured (the agent's settings cannot be read right now)" ]
+  [ "${#lines[@]}" -eq 3 ]
+}
+
+@test "rc status takes the Webapp's mode from the .env, as configured, when the agent's settings cannot be read" {
+  prepared
+  # The page last read public; the .env, which rc and the page write, now says private; the agent is down.
+  : >"$F/agent_down"
+  hermes_write_status "done" "Saved." '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}'
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP private
+  run app_status
+  [[ "$output" == *"  Webapp: private, through an SSH tunnel to $VA_HERMES_WEB_ADDRESS:9120, as configured (the agent's settings cannot be read right now)"* ]]
+  [[ "$output" != *"Webapp: on at"* ]] && [[ "$output" != *"Webapp: public"* ]]
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP off
+  run app_status
+  [[ "$output" == *"  Webapp: off, as configured (the agent's settings cannot be read right now)"* ]]
+  # A guard that did not pass is the same: the settings of the running agent are not read.
+  rm -f "$F/agent_down"
+  printf 'refused\nstrangers get an answer\n' >"$F/guard"
+  run app_status
+  [[ "$output" == *"  Webapp: off, as configured (the agent's settings cannot be read right now)"* ]]
+  # A mode the .env does not name falls back to what the page last read, never a made-up one.
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP bogus
+  run app_status
+  [[ "$output" != *"as configured"* ]]
+  # While the watch cannot check the running agent, a public Webapp is still said to be off the internet.
+  hermes_env_set "$DATA/.env" HERMES_WEBAPP public
+  : >"$(hermes_watch_unchecked_marker)"
+  run app_status
+  [[ "$output" == *"  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"* ]]
+  # The running agent's own settings, once readable, win over the .env.
+  rm -f "$F/guard" "$(hermes_watch_unchecked_marker)"
+  echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
+  run app_status
+  [[ "$output" == *"Webapp: on at https://"* ]] && [[ "$output" != *"as configured"* ]]
 }
 
 @test "rc status asks the running agent whether each chat platform is connected, and says why it does not start" {

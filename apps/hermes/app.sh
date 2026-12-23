@@ -1147,9 +1147,11 @@ app_restart_check() {
 # app_status: rc status's last lines: the agent's settings and whether the gateway connected each chat
 # platform, asked of the running agent once its start guard passed, else what the page last read
 # (without connections); a running container whose code is not this server's (hermes_stale_code);
-# and why the agent does not start, when its guard refused.
+# and why the agent does not start, when its guard refused. When the running agent's settings cannot
+# be read, the Webapp's mode is the one the .env names (HERMES_WEBAPP, which rc and the page write),
+# said as configured: what the page last read may be older than the last change.
 app_status() {
-  local f g settings="" held="" u
+  local f g settings="" held="" u configured=""
   f="$(hermes_status_file)"
   [ ! -e "$(hermes_watch_unchecked_marker)" ] || held=yes
   g="$(hermes_guard_state)" || g=""
@@ -1157,8 +1159,13 @@ app_status() {
     settings="$(hermes_ctl describe </dev/null 2>/dev/null)" || settings=""
     jq -e 'type == "object"' >/dev/null 2>&1 <<<"$settings" || settings=""
   fi
-  if [ -z "$settings" ] && [ -r "$f" ]; then
-    settings="$(jq -c '.settings // {} | del(.connections)' "$f" 2>/dev/null)" || settings=""
+  if [ -z "$settings" ]; then
+    configured="$(hermes_env_get "$(app_data_dir)/.env" HERMES_WEBAPP)"
+    case "$configured" in public | private | off) ;; *) configured="" ;; esac
+    if [ -r "$f" ]; then
+      settings="$(jq -c '.settings // {} | del(.connections)' "$f" 2>/dev/null)" || settings=""
+    fi
+    if [ -z "$settings" ] && [ -n "$configured" ]; then settings='{}'; fi
   fi
   if [ -n "$settings" ]; then
     # shellcheck disable=SC2016 # a jq program, not shell
@@ -1177,13 +1184,17 @@ app_status() {
                  elif $k.state == "failed" then ", could not connect (rc logs hermes says why)"
                  else "" end)),
         ((.webapp // {}) as $w
-          | if $held == "yes" and ($w.mode // "") != "private" and ($w.mode // "") != "off"
+          | if $held == "yes" and ($w.mode // "") != "private" and ($w.mode // "") != "off" and $configured != "private" and $configured != "off"
               then "  Webapp: off the internet, because the settings of the running agent could not be checked; the agent keeps running"
+            elif $configured == "public" then "  Webapp: public, as configured " + $unread
+            elif $configured == "private" then "  Webapp: private, through an SSH tunnel to " + $addr + ":9120, as configured " + $unread
+            elif $configured == "off" then "  Webapp: off, as configured " + $unread
             elif ($w.mode // "") == "" then empty
             elif $w.mode == "public" and $w.enabled then "  Webapp: on at " + $url + "/app/ (sign-in: " + (($w.signin // []) | map(select(. == "nous" or . == "oidc")) | join(", ")) + ")"
             elif $w.mode == "public" then "  Webapp: public, and off until a sign-in through Nous Portal or OIDC is set up (the server page, " + $url + "/_server/)"
             elif $w.mode == "private" then "  Webapp: private, through an SSH tunnel to " + $addr + ":9120" + (if $w.enabled then "" else ", off until a sign-in is set up" end)
             else "  Webapp: off" end)' --arg url "https://$VA_HOST" --arg addr "$VA_HERMES_WEB_ADDRESS" --arg held "$held" \
+      --arg configured "$configured" --arg unread "(the agent's settings cannot be read right now)" \
       <<<"$settings" 2>/dev/null || true
   fi
   u="$(hermes_unchecked_record)"
