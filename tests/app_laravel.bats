@@ -570,7 +570,12 @@ PY
   [ "$(grep -c 'fastcgi_pass' <<<"$body")" = 1 ]
   [ "$(grep -B1 'fastcgi_pass' <<<"$body" | head -n 1)" = '    location = /index.php {' ]
   grep -qxF '        fastcgi_pass unix:/run/php/php8.5-fpm-laravel.sock;' <<<"$body"
-  grep -qxF '        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;' <<<"$body"
+  # $document_root, not $realpath_root: nginx resolves nothing under ~/app to hand a request to PHP,
+  # so PHP is served even before nginx has its grants on a new ~/app.
+  grep -qxF '        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;' <<<"$body"
+  refute_grep -qF 'realpath_root' <<<"$body"
+  # Settings of the customer's own, in a directory of root's that rc update never writes.
+  grep -qxF '    include /etc/nginx/vps-apps-laravel.d/*.conf;' <<<"$body"
   grep -qxF '    location ~ /\.(?!well-known/) {' <<<"$body"
   # The only peer on 8000 is the proxy (the firewall), so nginx logs the visitor's address from it.
   grep -qxF '    set_real_ip_from 0.0.0.0/0;' <<<"$body"
@@ -582,6 +587,29 @@ PY
   grep -qxF '    location ~ \.php$ {' <<<"$body"
   [ "$(grep -c 'return 404;' <<<"$body")" = 2 ]
   refute_grep -qE 'autoindex on|listen .*:(80|443)\b|alias ' <<<"$body"
+}
+
+@test "the customer's own nginx settings go in a directory of root's that rc update never writes" {
+  app_prepare
+  local own
+  own="$(p /etc/nginx/vps-apps-laravel.d)"
+  [ -d "$own" ] && [ "$(stat -c %a "$own")" = 755 ]
+  [ -z "$(ls -A "$own")" ]
+  printf 'client_max_body_size 512m;\n' >"$own/uploads.conf"
+  app_update_host >/dev/null
+  [ "$(cat "$own/uploads.conf")" = 'client_max_body_size 512m;' ]
+  [ "$(ls -A "$own")" = uploads.conf ]
+}
+
+@test "PHP-FPM's service is hardened by a drop-in: no new privileges, the kernel and cgroups read-only, no SUID files" {
+  app_prepare
+  local f d
+  f="$(p /etc/systemd/system/php8.5-fpm.service.d/vps-apps.conf)"
+  [ "$(stat -c %a "$f")" = 644 ]
+  [ "$(grep -v '^#' "$f")" = "$(printf '%s\n' '[Service]' 'NoNewPrivileges=yes' 'ProtectKernelTunables=yes' \
+    'ProtectKernelModules=yes' 'ProtectControlGroups=yes' 'RestrictSUIDSGID=yes' 'LockPersonality=yes' 'RestrictRealtime=yes')" ]
+  # Its /tmp is the system's, shared with the queue worker and the scheduler.
+  refute_grep -q 'PrivateTmp' "$f"
 }
 
 @test "PHP-FPM runs one pool, as laravel, on a socket only nginx may use, and Ubuntu's www pool is gone" {
@@ -613,7 +641,10 @@ PY
   app_prepare
   local d="$BATS_TEST_TMPDIR/nginx"
   mkdir -p "$d"
-  sed "s#/home/laravel/app/public#$d#; s#include fastcgi_params;#include /etc/nginx/fastcgi_params;#" "$SITE" >"$d/site.conf"
+  mkdir -p "$d/own"
+  printf 'location = /own { return 204; }\n' >"$d/own/extra.conf"
+  sed "s#/home/laravel/app/public#$d#; s#include fastcgi_params;#include /etc/nginx/fastcgi_params;#; s#/etc/nginx/vps-apps-laravel.d/#$d/own/#" \
+    "$SITE" >"$d/site.conf"
   printf 'error_log stderr;\npid %s/nginx.pid;\nevents {}\nhttp {\n include %s/site.conf;\n}\n' "$d" "$d" >"$d/nginx.conf"
   run "$nginx" -t -c "$d/nginx.conf" -p "$d"
   [[ "$output" == *"syntax is ok"* ]] || { echo "$output"; return 1; }
@@ -733,6 +764,21 @@ PY
   [ ! -s "$STUB_TMP/setfacl.log" ]
 }
 
+@test "nginx's access is set by a helper of root's that laravel runs itself, and that refuses root" {
+  installed
+  local helper
+  helper="$(p /usr/local/bin/laravel-nginx-access)"
+  cmp "$helper" "$APP_DIR/laravel-nginx-access"
+  [ "$(stat -c %a "$helper")" = 755 ]
+  grep -qE "^setsid -w runuser -u laravel -- env -i .* /bin/sh $helper $HOME_DIR/app\$" "$CALLS"
+  # laravel's own PATH finds it, so the guide can name it.
+  [[ ":$HOST_USER_PATH:" == *:/usr/local/bin:* ]]
+  # Root never runs it: the grants are laravel's to set, on laravel's files.
+  run env -i PATH=/usr/bin:/bin sh -c 'id() { echo 0; }; . "$1"' sh "$helper" "$HOME_DIR/app"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"run it as laravel"* ]]
+}
+
 @test "the real setfacl leaves www-data out of .env and in public, when this machine has ACLs and www-data" {
   local sf gf
   sf="$(real_tool setfacl)" || skip "setfacl is not installed"
@@ -745,6 +791,7 @@ PY
   : >"$h/app/.env"
   : >"$h/app/public/index.php"
   rm -f "$BIN/setfacl"
+  laravel_write_helper
   host_user_as() { shift; "$@"; }
   p() { [ "$1" = /home/laravel/app ] && echo "$h/app" || echo "$VPS_APPS_ROOT$1"; }
   laravel_acl_web
@@ -1022,7 +1069,7 @@ guide_has() {
   text="$(sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g' "$1")"
   for s in "$FIRST" "$UPDATE" "$BUILD" '/home/laravel/app' 'su - laravel' 'trustProxies' \
     'ssh-keygen -t ed25519' '~/.ssh/id_ed25519.pub' 'read-only deploy key' 'rc domain add' \
-    'journalctl -u laravel-queue' 'rc logs' 'storage/logs/laravel.log'; do
+    'journalctl -u laravel-queue' 'rc logs' 'storage/logs/laravel.log' 'laravel-nginx-access'; do
     grep -qF -- "$s" <<<"$text" || { echo "missing in $1: $s"; return 1; }
   done
   for s in 'sudo systemctl' 'zero downtime' 'zero-downtime' 'rm -rf ~/app' 'chmod -R 777' 'APP_DEBUG=true'; do
@@ -1208,7 +1255,7 @@ loaded_rules() {
   : >"$STUB_TMP/www_denied"
   run app_status
   [ "$status" -eq 0 ]
-  [[ "$output" == *"nginx cannot read /home/laravel/app/public: run rc update"* ]]
+  [[ "$output" == *"nginx cannot read /home/laravel/app/public: run laravel-nginx-access as laravel"* ]]
 }
 
 @test "every command laravel runs for root is in a session of its own (setsid -w), but the log follow that Ctrl-C must stop" {
@@ -1301,6 +1348,19 @@ loaded_rules() {
   grep -qxF 'systemctl try-restart laravel-queue.service' "$CALLS"
   [ ! -L "$(p /etc/nginx/sites-enabled/default)" ]
   [ "$(line_of 'daemon-reload')" -lt "$(line_of 'try-restart laravel-queue.service')" ]
+}
+
+@test "a changed drop-in for PHP-FPM restarts it in rc update, after systemd has read it again" {
+  installed
+  app_expose
+  sed -i '/^LockPersonality=yes$/d' "$(p /etc/systemd/system/php8.5-fpm.service.d/vps-apps.conf)"
+  : >"$CALLS"
+  run app_update_host
+  [ "$status" -eq 0 ]
+  grep -qxF 'LockPersonality=yes' "$(p /etc/systemd/system/php8.5-fpm.service.d/vps-apps.conf)"
+  grep -qxF 'systemctl try-restart php8.5-fpm.service' "$CALLS"
+  [ "$(line_of 'daemon-reload')" -lt "$(line_of 'try-restart php8.5-fpm.service')" ]
+  refute_grep -qF 'try-reload-or-restart nginx.service' "$CALLS"
 }
 
 @test "a key sync or an ACL grant that fails in rc update is reported and does not stop the update" {

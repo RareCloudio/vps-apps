@@ -25,16 +25,20 @@
 #
 # nginx: Ubuntu's, its default site removed, one site of ours on 0.0.0.0:8000 whose root is
 # /home/laravel/app/public: it serves the files there, never a dotfile, and hands every other request
-# to public/index.php, the only PHP file that runs. PHP-FPM runs one pool, as laravel, on a socket only
-# nginx (www-data) may use. Both configs are root's: laravel cannot change them.
+# to public/index.php, the only PHP file that runs (by $document_root: nginx needs no access to ~/app
+# for PHP). Settings of the customer's own go in /etc/nginx/vps-apps-laravel.d/*.conf, which the site
+# includes and rc update never writes. PHP-FPM runs one pool, as laravel, on a socket only nginx
+# (www-data) may use; its service is hardened by a drop-in. All of it is root's: laravel cannot change
+# it.
 #
 # What nginx may read: laravel's home carries POSIX ACLs that laravel sets itself (laravel_acl_home,
-# laravel_acl_web): www-data may pass through /home/laravel and /home/laravel/app, read
-# /home/laravel/app/public and /home/laravel/app/storage/app/public (the target of php artisan
-# storage:link), and nothing else: a default ACL on the home denies www-data every file and directory
-# made under it, .env, the database and the code included, whatever their mode. A directory made in
-# public later inherits the grant. rc update sets the grants again, and rc status says when nginx
-# cannot read public.
+# and /usr/local/bin/laravel-nginx-access, a helper of root's that laravel runs): www-data may pass
+# through /home/laravel and /home/laravel/app, read /home/laravel/app/public and
+# /home/laravel/app/storage/app/public (the target of php artisan storage:link), and nothing else: a
+# default ACL on the home denies www-data every file and directory made under it, .env, the database
+# and the code included, whatever their mode. A directory made in public later inherits the grant. A
+# new ~/app has none of it, so nginx serves none of its public files (PHP still runs) until laravel
+# runs laravel-nginx-access; rc update runs it too, and rc status says when it is needed.
 #
 # Composer: /usr/local/bin/composer (root's, 0755), the composer.phar of VA_LARAVEL_COMPOSER_VERSION,
 # refused unless its sha256 is the pinned one and it says that version. rc update moves it to the
@@ -241,7 +245,7 @@ laravel_install_composer() {
 laravel_write_php() {
   local fpm
   fpm="$(p "/etc/php/$1/fpm")"
-  mkdir -p "$fpm/pool.d" "$fpm/conf.d" || return 1
+  mkdir -p "$fpm/pool.d" "$fpm/conf.d" "$(p "/etc/systemd/system/php$1-fpm.service.d")" || return 1
   rm -f "$fpm/pool.d/www.conf" || return 1
   write_atomic "$fpm/pool.d/laravel.conf" 0644 <<EOF || return 1
 ; Managed by vps-apps (rc update writes it again): PHP-FPM's pool for your Laravel app, run as the
@@ -272,19 +276,34 @@ opcache.revalidate_freq = 2
 upload_max_filesize = 64M
 post_max_size = 64M
 EOF
+  # The python app's unit hardening that PHP-FPM's master (root, which starts the pool as laravel)
+  # works with. Its /tmp stays the system's: the queue worker and the scheduler share it.
+  write_atomic "$(p "/etc/systemd/system/php$1-fpm.service.d/vps-apps.conf")" 0644 <<'EOF'
+# Managed by vps-apps (rc update writes it again): PHP-FPM's service, hardened.
+[Service]
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+EOF
 }
 
-# laravel_write_nginx <line>: the one site, on 0.0.0.0:8000 (see the top of this file), and Ubuntu's
-# default site out of sites-enabled.
+# laravel_write_nginx <line>: the one site, on 0.0.0.0:8000 (see the top of this file), the directory
+# for the customer's own settings (made once, never written), and Ubuntu's default site out of
+# sites-enabled.
 laravel_write_nginx() {
   local d
   d="$(p /etc/nginx)"
-  mkdir -p "$d/conf.d" || return 1
+  mkdir -p "$d/conf.d" "$d/vps-apps-laravel.d" || return 1
   rm -f "$d/sites-enabled/default" || return 1
   write_atomic "$d/conf.d/vps-apps-laravel.conf" 0644 <<EOF
 # Managed by vps-apps (rc update writes it again): your Laravel app, /home/laravel/app/public, for the
 # HTTPS proxy on port 8000. Files in public are served as they are; a dotfile never is; every other
-# request goes to public/index.php, the only PHP file that runs.
+# request goes to public/index.php, the only PHP file that runs. Settings of your own go in
+# /etc/nginx/vps-apps-laravel.d/*.conf, which rc update never writes.
 server {
     listen 0.0.0.0:$VA_LARAVEL_PORT default_server;
     server_name _;
@@ -302,6 +321,8 @@ server {
     set_real_ip_from 0.0.0.0/0;
     real_ip_header X-Forwarded-For;
 
+    include /etc/nginx/vps-apps-laravel.d/*.conf;
+
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
@@ -313,7 +334,7 @@ server {
 
     location = /index.php {
         fastcgi_pass unix:/run/php/php$1-fpm-laravel.sock;
-        fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
         include fastcgi_params;
         # The proxy sets X-Forwarded-For, -Proto and -Host itself, but passes a client's own
         # X-Forwarded-Port and X-Forwarded-Prefix on, and the app trusts the proxy's headers: dropped.
@@ -423,21 +444,17 @@ laravel_acl_home() {
   host_user_as laravel setfacl -m u:www-data:x,d:u:www-data:- "$(p /home/laravel)"
 }
 
-# laravel_acl_web: laravel lets nginx pass through ~/app, read ~/app/public and
-# ~/app/storage/app/public (a directory made there later inherits it), and pass through the two
-# directories above the latter. Nothing when ~/app is not there. Run by laravel, which refuses links.
+# laravel_write_helper: /usr/local/bin/laravel-nginx-access, root's, 0755 (shipped beside this file).
+laravel_write_helper() {
+  mkdir -p "$(p /usr/local/bin)" || return 1
+  write_atomic "$(p /usr/local/bin/laravel-nginx-access)" 0755 <"$VA_APP_DIR/laravel-nginx-access"
+}
+
+# laravel_acl_web: laravel runs laravel-nginx-access, which lets nginx pass through ~/app, read
+# ~/app/public and ~/app/storage/app/public (a directory made there later inherits it), and pass
+# through the two directories above the latter, refusing links. Nothing when ~/app is not there.
 laravel_acl_web() {
-  # shellcheck disable=SC2016 # expanded by laravel's shell
-  host_user_as laravel /bin/sh -c 'cd "$1" 2>/dev/null || exit 0
-    for d in . public storage storage/app storage/app/public; do
-      if [ -L "$d" ]; then echo "~/app/$d is a link: nginx gets no access to it" >&2; exit 1; fi
-    done
-    setfacl -m u:www-data:x . || exit 1
-    for d in public storage/app/public; do
-      [ -d "$d" ] || continue
-      setfacl -R -P -m u:www-data:rX "$d" && find "$d" -type d -exec setfacl -m d:u:www-data:rX {} + || exit 1
-    done
-    [ ! -d storage/app/public ] || setfacl -m u:www-data:x storage storage/app' sh "$(p /home/laravel/app)"
+  host_user_as laravel /bin/sh "$(p /usr/local/bin/laravel-nginx-access)" "$(p /home/laravel/app)"
 }
 
 # laravel_web_reads_public: nginx (www-data) may read ~/app/public/index.php.
@@ -517,6 +534,7 @@ app_prepare() {
   laravel_install_composer || return 1
   laravel_write_php "$php" || return 1
   laravel_write_nginx "$php" || return 1
+  laravel_write_helper || return 1
   host_user_journal_persistent || return 1
   host_user_make laravel Laravel-apps || return 1
   host_user_safe laravel || return 1
@@ -661,7 +679,7 @@ app_status() {
   fw="$(laravel_framework_version)"
   echo "PHP $(laravel_php_version "$php"), Laravel ${fw:-not installed in /home/laravel/app}, Composer $(laravel_composer_version), Node.js $(node --version 2>/dev/null)"
   if [ -d "$(p /home/laravel/app/public)" ] && ! laravel_web_reads_public; then
-    echo "nginx cannot read /home/laravel/app/public: run rc update, which gives it access again"
+    echo "nginx cannot read /home/laravel/app/public: run laravel-nginx-access as laravel (or rc update), which gives it access again"
   fi
   systemctl --no-pager --lines=0 status "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.timer || true
 }
@@ -673,7 +691,7 @@ laravel_sum() {
 }
 
 # app_update_host: what this code keeps on the host, written again: the apt sources and pins, PHP-FPM's
-# pool and settings, nginx's site, the units and the polkit rule, the sync unit and its timer, the
+# pool, settings and drop-in, nginx's site, laravel-nginx-access, the units and the polkit rule, the sync unit and its timer, the
 # units that keep root's SSH keys in laravel's authorized_keys (that block synced, and nginx's grants
 # in ~/app set again, both by laravel: a failure there is reported and the update goes on); then the
 # host app synced with the web network. PHP-FPM, nginx or a running queue worker is reloaded or
@@ -685,17 +703,18 @@ app_update_host() {
   fpm="$(p "/etc/php/$php/fpm")"
   nginx="$(p /etc/nginx)"
   units="$(p /etc/systemd/system)"
-  fpm_before="$(laravel_sum "$fpm/pool.d/www.conf" "$fpm/pool.d/laravel.conf" "$fpm/conf.d/90-vps-apps.ini")"
+  fpm_before="$(laravel_sum "$fpm/pool.d/www.conf" "$fpm/pool.d/laravel.conf" "$fpm/conf.d/90-vps-apps.ini" "$units/php$php-fpm.service.d/vps-apps.conf")"
   nginx_before="$(laravel_sum "$nginx/sites-enabled/default" "$nginx/conf.d/vps-apps-laravel.conf")"
   units_before="$(laravel_sum "$units/laravel-queue.service")"
   laravel_write_apt "$php" || return 1
   nodesource_write_apt "$major" || return 1
   laravel_write_php "$php" || return 1
   laravel_write_nginx "$php" || return 1
+  laravel_write_helper || return 1
   laravel_write_units "$php" || return 1
   laravel_write_polkit || return 1
   systemctl daemon-reload || return 1
-  if [ "$fpm_before" != "$(laravel_sum "$fpm/pool.d/www.conf" "$fpm/pool.d/laravel.conf" "$fpm/conf.d/90-vps-apps.ini")" ]; then
+  if [ "$fpm_before" != "$(laravel_sum "$fpm/pool.d/www.conf" "$fpm/pool.d/laravel.conf" "$fpm/conf.d/90-vps-apps.ini" "$units/php$php-fpm.service.d/vps-apps.conf")" ]; then
     echo "PHP-FPM has new settings: restarting it on them"
     systemctl try-restart "php$php-fpm.service" || return 1
   fi

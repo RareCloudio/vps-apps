@@ -679,13 +679,13 @@ Put your app's own settings in `~/app/.env` before the second line. Through the 
 cd ~/app && git pull && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart
 ```
 
-Copy over `~/app` as above rather than deleting it: nginx's access is set on `~/app` and `~/app/public`, so a new `~/app` serves no files from `public` until `rc update`, as root, sets it again. `rc status` says when that is needed.
+Copy over `~/app` as above rather than deleting it: nginx's access is set on `~/app`, `~/app/public` and `~/app/storage/app/public`, and a new `~/app` has none of it. Your PHP pages still answer, but nginx serves none of the files in `public`, so they come without their CSS, JavaScript and images, until you run `laravel-nginx-access` as `laravel` (`rc update` runs it too). `rc status` says when that is needed.
 
 OPcache sees a changed PHP file within two seconds, so an update needs no restart; `php artisan queue:restart` makes the queue worker start again on the new code. Your app's log is `~/app/storage/logs/laravel.log`, which `rc logs` shows root. The queue worker and the scheduler log to the journal: `journalctl -u laravel-queue -u laravel-schedule -f` as `laravel`, `rc logs queue` as root. `laravel` may start, stop and restart its queue worker, and no other service, without sudo (a polkit rule in `/etc/polkit-1/rules.d/50-vps-apps-laravel.rules`). For a private repository, run `ssh-keygen -t ed25519` as `laravel` and add `~/.ssh/id_ed25519.pub` to the repository as a read-only deploy key.
 
 The queue worker is the service `laravel-queue` (`php artisan queue:work --sleep=3 --tries=3 --max-time=3600`), started again whenever it stops, and the scheduler is `php artisan schedule:run`, run every minute by `laravel-schedule.timer`. Both run as `laravel`, locked down as the Python server's service is: no way to gain privileges, the whole file system read-only except `/home/laravel`, the other homes and `/root` hidden. Settings of your own for them go in a drop-in (`systemctl edit laravel-queue` as root), which `rc update` leaves alone.
 
-Port 8000, where nginx listens, is never open to the internet: the firewall lets in only the proxy's Docker network. `rc domain add <domain>` serves your app on one more name, with a certificate of its own.
+Port 8000, where nginx listens, is never open to the internet: the firewall lets in only the proxy's Docker network. nginx settings of your own (a larger upload limit, a redirect) go in a file in `/etc/nginx/vps-apps-laravel.d/` ending in `.conf`, as root; the site includes them inside its `server` block, and `rc update` never writes there. `rc domain add <domain>` serves your app on one more name, with a certificate of its own.
 
 To use a database or Valkey made with this project (the [postgresql](#postgresql), [mariadb](#mariadb) and [valkey](#valkey) apps) over TLS, with the certificate checked against the system's CA certificates, put these lines in `~/app/.env`, with the host and the password from that server's page. MariaDB:
 

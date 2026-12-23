@@ -137,6 +137,7 @@ elif [ "$app" = laravel ]; then
   echo "    Update:"
   echo "      cd ~/app && git pull && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart"
   echo "    A private repository: ssh-keygen -t ed25519 as laravel, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
+  echo "    A new ~/app (not copied over the old one) needs laravel-nginx-access, run as laravel, before nginx serves its public files."
   echo "    Logs: ~/app/storage/logs/laravel.log, journalctl -u laravel-queue -u laravel-schedule (as laravel), rc logs and rc logs queue (as root)"
   echo "  Your own domain, as root: rc domain add <domain>"
 # The runner apps' page takes the server's root password, whatever the credentials file holds.
