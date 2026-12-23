@@ -7,6 +7,15 @@ p() {
   printf '%s%s\n' "${VPS_APPS_ROOT:-}" "$1"
 }
 
+# The results an app's hook returns on purpose, where an ordinary failure (1, 2, or a command's own
+# code passed on, such as curl's 3) means something else. Rare codes, so no command passed on means
+# them by chance. VA_UPDATE_KEPT: app_update_config kept the app's previous release (rc update).
+# VA_RESTART_REFUSED: app_restart_check says the app will not start as it is (rc restart).
+# shellcheck disable=SC2034 # read by bin/rc.d and the apps
+VA_UPDATE_KEPT=75
+# shellcheck disable=SC2034
+VA_RESTART_REFUSED=76
+
 # log <msg>: append "<ISO-8601 UTC> <msg>" to the install log.
 log() {
   local file
@@ -81,6 +90,82 @@ valid_ipv4() {
 # its site block.
 host_app_file() {
   p /etc/vps-apps/host-app
+}
+
+# fenced_bridges_file: the path of the record of fenced container networks, one Linux bridge name per
+# line: networks whose containers may reach the internet and nothing of the server (hermes: its agent's
+# network, where an AI agent with a shell runs). base/50-firewall.sh renders, for each, a drop of
+# everything the bridge sends to the host itself (the input chain: SSH, the proxy, any opened port),
+# and in DOCKER-USER a drop of link-local addresses (a cloud's metadata service, 169.254.169.254) but
+# DNS, of any published port reached through one of the host's addresses (a DNAT'd connection), and of
+# everything over IPv6.
+fenced_bridges_file() {
+  p /etc/vps-apps/fenced-bridges
+}
+
+# sealed_bridges_file: the path of the record of sealed container networks, one Linux bridge name per
+# line: internal networks that join two containers and nothing else (hermes: its web app's network,
+# where only the proxy reaches the agent's web app). base/50-firewall.sh renders, for each, a drop of
+# everything the bridge sends to the host itself (the input chain), and in the forward chain and in
+# DOCKER-USER a drop of everything that would leave the bridge for another interface or come in from
+# one, so its members reach each other and nothing else; over IPv6 nothing.
+sealed_bridges_file() {
+  p /etc/vps-apps/sealed-bridges
+}
+
+# fenced_bridges: each bridge name of the record, once, in order; nothing when there is no record.
+# Fails with a message when a line is not a bridge name (1 to 15 of a-z, 0-9, ".", "_" and "-",
+# starting with a letter or a digit), so a bad record never reaches a rule.
+fenced_bridges() {
+  bridge_record "$(fenced_bridges_file)"
+}
+
+# sealed_bridges: as fenced_bridges, for the record of sealed bridges.
+sealed_bridges() {
+  bridge_record "$(sealed_bridges_file)"
+}
+
+# bridge_record <file>: each bridge name of the record, once, in order (fenced_bridges).
+bridge_record() {
+  local f="$1" line seen=" "
+  [ -e "$f" ] || return 0
+  if [ ! -r "$f" ]; then
+    echo "firewall: cannot read $f" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if ! [[ "$line" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
+      echo "firewall: $f has a line that is not a bridge name: '$line'" >&2
+      return 1
+    fi
+    [[ "$seen" != *" $line "* ]] || continue
+    seen+="$line "
+    printf '%s\n' "$line"
+  done <"$f"
+}
+
+# fence_bridge <name>: the bridge added to the record (0644) unless it is there; the other lines kept.
+fence_bridge() {
+  bridge_record_add "$(fenced_bridges_file)" "$1"
+}
+
+# seal_bridge <name>: as fence_bridge, for the record of sealed bridges.
+seal_bridge() {
+  bridge_record_add "$(sealed_bridges_file)" "$1"
+}
+
+# bridge_record_add <file> <name>: the bridge added to the record (0644) unless it is there.
+bridge_record_add() {
+  local f="$1" names
+  if ! [[ "$2" =~ ^[a-z0-9][a-z0-9._-]{0,14}$ ]]; then
+    echo "firewall: not a bridge name: '$2'" >&2
+    return 1
+  fi
+  names="$(bridge_record "$f")" || return 1
+  ! grep -qxF -- "$2" <<<"$names" || return 0
+  mkdir -p "$(dirname "$f")" || return 1
+  printf '%s\n' ${names:+"$names"} "$2" | write_atomic "$f" 0644
 }
 
 # host_app_valid <port> <bridge> <subnet> <gateway>: each has its shape: a port from 1 to 65535, an

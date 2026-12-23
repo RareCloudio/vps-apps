@@ -14,6 +14,44 @@
 # the tarball holds that file as lib/after-finish.sh. When $STUB_TMP/tar_src is a directory, the
 # tarball holds a copy of it instead of the fake install.sh (a real code tree, for contract tests).
 set -eu
+# A container registry (lib/images.sh, registry_head_digest): a manifest URL (https://<host>/v2/...
+# /manifests/<tag>) or the token URL its challenge names (https://auth.example/token) is logged in
+# $STUB_TMP/registry.log, not curl.log. Without $STUB_TMP/registry the registry cannot be reached
+# (exit 6). With it, a manifest asked without the stub's token answers 401 and a Bearer challenge
+# (realm $STUB_TMP/registry_realm, else https://auth.example/token), and with the token 200 and a
+# Docker-Content-Digest derived from "<host>/<path>:<tag>" ($STUB_TMP/registry_digest instead, when
+# that file exists). It fails like the buildx stub: on $STUB_TMP/inspect_fail, or for a URL that
+# contains a line of a $STUB_TMP/inspect_fail_match* file.
+case "${!#}" in
+  https://*/v2/*/manifests/* | https://auth.example/token*)
+    url="${!#}"
+    printf '%s\n' "$*" >>"$STUB_TMP/registry.log"
+    [ -f "$STUB_TMP/registry" ] || exit 6
+    if [[ "$url" == https://auth.example/token* ]]; then
+      echo '{"token":"stubtoken"}'
+      exit 0
+    fi
+    [ ! -e "$STUB_TMP/inspect_fail" ] || exit 22
+    for f in "$STUB_TMP"/inspect_fail_match*; do
+      [ -f "$f" ] || continue
+      while IFS= read -r m || [ -n "$m" ]; do
+        [ -z "$m" ] || case "$url" in *"$m"*) exit 22 ;; esac
+      done <"$f"
+    done
+    rest="${url#https://}" host="${rest%%/*}" path="${rest#*/v2/}"
+    path="${path%/manifests/*}" tag="${url##*/manifests/}"
+    if [[ " $* " != *" Authorization: Bearer stubtoken "* ]]; then
+      realm="$(cat "$STUB_TMP/registry_realm" 2>/dev/null || echo https://auth.example/token)"
+      printf 'HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer realm="%s",service="registry.example",scope="repository:%s:pull"\r\n\r\n' \
+        "$realm" "$path"
+      exit 0
+    fi
+    digest="sha256:$(printf '%s' "$host/$path:$tag" | sha256sum | cut -d' ' -f1)"
+    [ ! -f "$STUB_TMP/registry_digest" ] || digest="$(cat "$STUB_TMP/registry_digest")"
+    printf 'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.index.v1+json\r\nDocker-Content-Digest: %s\r\n\r\n' "$digest"
+    exit 0
+    ;;
+esac
 printf '%s\n' "$*" >>"$STUB_TMP/curl.log"
 if [ -f "$STUB_TMP/curl_rc" ]; then
   exit "$(cat "$STUB_TMP/curl_rc")"

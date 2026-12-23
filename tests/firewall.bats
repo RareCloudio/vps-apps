@@ -115,6 +115,8 @@ COMMIT'
   grep -qx 'Conflicts=shutdown.target' "$u"
   grep -qx 'After=local-fs.target' "$u"
   grep -qx 'Wants=network-pre.target' "$u"
+  # Said outright too: the fence of a container network is in place before Docker starts one.
+  grep -qx 'Before=docker.service' "$u"
   grep -qx 'WantedBy=sysinit.target' "$u"
   grep -qx 'ExecStart=/usr/sbin/nft -f /etc/vps-apps/vps-apps.nft' "$u"
   grep -qx 'RemainAfterExit=yes' "$u"
@@ -594,4 +596,269 @@ host_app_at() {
   rm "$DIR/host-app"
   run "$RC" port open 3000
   [ "$status" -eq 0 ]
+}
+
+# --- fenced container networks (/etc/vps-apps/fenced-bridges) --------------------------------------
+
+@test "a fenced bridge reaches no port of the host: the input chain drops it before any port is accepted" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  printf '5432/tcp\n' >"$PORTS"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft"
+  grep -qxF '    iifname "vps-hermes0" drop' "$f"
+  # After the established and invalid lines, before icmp, 22, 80, 443 and the opened ports.
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -gt "$(line_of "$f" '    ct state invalid drop')" ]
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -lt "$(line_of "$f" '    ip protocol icmp accept')" ]
+  [ "$(line_of "$f" '    iifname "vps-hermes0" drop')" -lt "$(line_of "$f" '    tcp dport { 22, 80, 443 } accept')" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  refute_grep -q '@' "$f"
+  # Without the record there is no such rule.
+  rm "$DIR/fenced-bridges"
+  render_nft "$PORTS" >"$f"
+  refute_grep -q 'iifname' "$f"
+}
+
+@test "a fenced bridge is fenced in our own nft table too, before Docker's chains: a restart of Docker opens nothing" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft" expected
+  # Docker rewrites FORWARD and DOCKER-USER when it starts, for a few seconds in the wrong order;
+  # it never touches this table, and a drop here holds whatever its chains (priority 0) say.
+  expected='  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "vps-hermes0" meta nfproto ipv6 drop
+    iifname "vps-hermes0" oifname != "eth0" drop
+    iifname "vps-hermes0" ct status dnat drop
+    iifname "vps-hermes0" ip daddr 169.254.0.0/16 meta l4proto != { tcp, udp } drop
+    iifname "vps-hermes0" ip daddr 169.254.0.0/16 th dport != 53 drop
+  }'
+  [ "$(sed -n '/^  chain forward {$/,/^  }$/p' "$f")" = "$expected" ]
+  # After the input chain, inside the table, and the file still ends with the template's last line.
+  [ "$(line_of "$f" '  chain forward {')" -gt "$(line_of "$f" '  chain input {')" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  refute_grep -q '@' "$f"
+  # Two bridges, two sets of rules.
+  printf 'vps-hermes0\nother0\n' >"$DIR/fenced-bridges"
+  render_nft "$PORTS" eth0 >"$f"
+  grep -qxF '    iifname "other0" oifname != "eth0" drop' "$f"
+  grep -qxF '    iifname "vps-hermes0" oifname != "eth0" drop' "$f"
+  # A fenced bridge needs the external interface, and is never it.
+  run render_nft "$PORTS"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: no external interface"* ]]
+  run render_nft "$PORTS" other0
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: the fenced bridge other0 is the external interface"* ]]
+}
+
+@test "without a fenced bridge the nft file has no forward chain and stays as it was" {
+  printf '5432/tcp\n' >"$PORTS"
+  render_nft "$PORTS" >"$BATS_TEST_TMPDIR/a.nft"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/b.nft"
+  cmp "$BATS_TEST_TMPDIR/a.nft" "$BATS_TEST_TMPDIR/b.nft"
+  refute_grep -q 'chain forward' "$BATS_TEST_TMPDIR/a.nft"
+  refute_grep -q '@' "$BATS_TEST_TMPDIR/a.nft"
+}
+
+@test "a fenced bridge reaches no link-local address but DNS, no published port, no interface but the external one, and nothing over IPv6" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  render_docker_user eth0 "$PORTS" >"$BATS_TEST_TMPDIR/d4"
+  render_docker_user eth0 "$PORTS" 6 >"$BATS_TEST_TMPDIR/d6"
+  local expected
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -p udp --dport 53 -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -p tcp --dport 53 -j RETURN
+-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP
+-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP
+-A DOCKER-USER -i vps-hermes0 ! -o eth0 -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d4")" = "$expected" ]
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes0 -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d6")" = "$expected" ]
+}
+
+@test "firewall_apply loads the fence into nft and both DOCKER-USER families, and rc port keeps it" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  run firewall_apply
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "vps-hermes0" drop' "$DIR/vps-apps.nft"
+  grep -qxF '    iifname "vps-hermes0" oifname != "eth0" drop' "$DIR/vps-apps.nft"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -d 169.254.0.0/16 -j DROP' "$DIR/docker-user.v4"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -j DROP' "$DIR/docker-user.v6"
+  run "$RC" port open 5432
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "vps-hermes0" drop' "$DIR/vps-apps.nft"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP' "$DIR/docker-user.v4"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes0 -m conntrack --ctstate DNAT -j DROP' "$BATS_TEST_TMPDIR/iptables-restore.in"
+}
+
+@test "a malformed fenced-bridges record refuses the apply and keeps the old rules" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  local bad
+  for bad in 'vps-hermes0 accept' '*' 'eth0; drop' 'a-name-longer-than-15' '-x'; do
+    : >"$FWLOG"
+    printf '%s\n' "$bad" >"$DIR/fenced-bridges"
+    run firewall_apply
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"fenced-bridges"* ]]
+    run grep -c '^nft ' "$FWLOG"
+    [ "$output" = 0 ]
+    cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  done
+}
+
+@test "a fenced bridge named as the external interface refuses the apply: it would cut the server off" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  : >"$FWLOG"
+  printf 'eth0\n' >"$DIR/fenced-bridges"
+  run firewall_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: the fenced bridge eth0 is the external interface"* ]]
+  run grep -c '^nft ' "$FWLOG"
+  [ "$output" = 0 ]
+  cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  run render_docker_user eth1 "$PORTS" 6
+  [ "$status" -eq 0 ]
+  printf 'eth1\n' >"$DIR/fenced-bridges"
+  run render_docker_user eth1 "$PORTS" 6
+  [ "$status" -ne 0 ]
+}
+
+@test "fence_bridge adds a bridge to the record once, keeping the others" {
+  printf 'other0\n' >"$DIR/fenced-bridges"
+  fence_bridge vps-hermes0
+  fence_bridge vps-hermes0
+  [ "$(cat "$DIR/fenced-bridges")" = $'other0\nvps-hermes0' ]
+  [ "$(stat -c %a "$DIR/fenced-bridges")" = 644 ]
+  run fence_bridge 'bad name'
+  [ "$status" -ne 0 ]
+}
+
+# --- sealed container networks (/etc/vps-apps/sealed-bridges) --------------------------------------
+
+@test "a sealed bridge reaches no port of the host, and nothing crosses it to or from another interface" {
+  printf 'vps-hermes1\n' >"$DIR/sealed-bridges"
+  printf '5432/tcp\n' >"$PORTS"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft" expected
+  # The host's own ports: dropped before any accept, as a fenced bridge's.
+  grep -qxF '    iifname "vps-hermes1" drop' "$f"
+  [ "$(line_of "$f" '    iifname "vps-hermes1" drop')" -gt "$(line_of "$f" '    ct state invalid drop')" ]
+  [ "$(line_of "$f" '    iifname "vps-hermes1" drop')" -lt "$(line_of "$f" '    tcp dport { 22, 80, 443 } accept')" ]
+  # Traffic between two of its own members (the proxy and the agent) stays on it; nothing leaves it
+  # for another interface and nothing comes in from one, whatever Docker's chains say.
+  expected='  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname "vps-hermes1" meta nfproto ipv6 drop
+    iifname "vps-hermes1" oifname != "vps-hermes1" drop
+    oifname "vps-hermes1" iifname != "vps-hermes1" drop
+  }'
+  [ "$(sed -n '/^  chain forward {$/,/^  }$/p' "$f")" = "$expected" ]
+  [ "$(tail -n 1 "$f")" = "$VA_NFT_LAST_LINE" ]
+  refute_grep -q '@' "$f"
+  # It needs no external interface: it never forwards to one.
+  render_nft "$PORTS" >"$f"
+  grep -qxF '    oifname "vps-hermes1" iifname != "vps-hermes1" drop' "$f"
+}
+
+@test "a fenced and a sealed bridge each get their own rules in the one forward chain" {
+  printf 'vps-hermes0\n' >"$DIR/fenced-bridges"
+  printf 'vps-hermes1\n' >"$DIR/sealed-bridges"
+  render_nft "$PORTS" eth0 >"$BATS_TEST_TMPDIR/f.nft"
+  local f="$BATS_TEST_TMPDIR/f.nft"
+  [ "$(grep -c '^  chain forward {$' "$f")" = 1 ]
+  grep -qxF '    iifname "vps-hermes0" drop' "$f"
+  grep -qxF '    iifname "vps-hermes1" drop' "$f"
+  grep -qxF '    iifname "vps-hermes0" oifname != "eth0" drop' "$f"
+  grep -qxF '    iifname "vps-hermes1" oifname != "vps-hermes1" drop' "$f"
+  # The fenced bridge's rule to the external interface never applies to the sealed one.
+  refute_grep -q 'iifname "vps-hermes1" oifname != "eth0"' "$f"
+}
+
+@test "in DOCKER-USER a sealed bridge keeps its traffic to itself, and has nothing over IPv6" {
+  printf 'vps-hermes1\n' >"$DIR/sealed-bridges"
+  render_docker_user eth0 "$PORTS" >"$BATS_TEST_TMPDIR/d4"
+  render_docker_user eth0 "$PORTS" 6 >"$BATS_TEST_TMPDIR/d6"
+  local expected
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes1 ! -o vps-hermes1 -j DROP
+-A DOCKER-USER -o vps-hermes1 ! -i vps-hermes1 -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d4")" = "$expected" ]
+  expected='*filter
+:DOCKER-USER - [0:0]
+-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A DOCKER-USER -i vps-hermes1 -j DROP
+-A DOCKER-USER -o vps-hermes1 -j DROP
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 80 -j RETURN
+-A DOCKER-USER -i eth0 -p tcp -m conntrack --ctorigdstport 443 -j RETURN
+-A DOCKER-USER -i eth0 -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT'
+  [ "$(cat "$BATS_TEST_TMPDIR/d6")" = "$expected" ]
+}
+
+@test "a sealed bridge that is the external interface, or fenced too, or malformed, refuses the apply" {
+  firewall_apply
+  cp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  local bad
+  for bad in eth0 'vps-hermes1 accept' '*'; do
+    : >"$FWLOG"
+    printf '%s\n' "$bad" >"$DIR/sealed-bridges"
+    run firewall_apply
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"sealed"* ]]
+    run grep -c '^nft ' "$FWLOG"
+    [ "$output" = 0 ]
+    cmp "$DIR/vps-apps.nft" "$BATS_TEST_TMPDIR/nft.before"
+  done
+  printf 'vps-hermes1\n' >"$DIR/sealed-bridges"
+  printf 'vps-hermes1\n' >"$DIR/fenced-bridges"
+  run firewall_apply
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"firewall: the bridge vps-hermes1 is both fenced and sealed"* ]]
+  run render_docker_user eth0 "$PORTS"
+  [ "$status" -ne 0 ]
+}
+
+@test "firewall_apply loads a sealed bridge's rules into nft and both DOCKER-USER families" {
+  printf 'vps-hermes1\n' >"$DIR/sealed-bridges"
+  run firewall_apply
+  [ "$status" -eq 0 ]
+  grep -qxF '    iifname "vps-hermes1" drop' "$DIR/vps-apps.nft"
+  grep -qxF '    oifname "vps-hermes1" iifname != "vps-hermes1" drop' "$DIR/vps-apps.nft"
+  grep -qxF -- '-A DOCKER-USER -i vps-hermes1 ! -o vps-hermes1 -j DROP' "$DIR/docker-user.v4"
+  grep -qxF -- '-A DOCKER-USER -o vps-hermes1 -j DROP' "$DIR/docker-user.v6"
+}
+
+@test "seal_bridge adds a bridge to the record once, keeping the others" {
+  printf 'other1\n' >"$DIR/sealed-bridges"
+  seal_bridge vps-hermes1
+  seal_bridge vps-hermes1
+  [ "$(cat "$DIR/sealed-bridges")" = $'other1\nvps-hermes1' ]
+  [ "$(stat -c %a "$DIR/sealed-bridges")" = 644 ]
+  run seal_bridge 'bad name'
+  [ "$status" -ne 0 ]
 }

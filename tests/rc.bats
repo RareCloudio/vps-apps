@@ -524,6 +524,42 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+@test "rc update takes the app's app_update_lock before anything, and stops when it cannot be had" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_lock() { echo lock >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/lock_fail" ]; }
+app_update_host() { echo host >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/lock_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/order.log")" = lock ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  refute_grep -q 'imagetools\| pull$\| up -d$' "$STUB_TMP/docker.log"
+  rm -f "$STUB_TMP/lock_fail" "$STUB_TMP/order.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "$(cat "$STUB_TMP/order.log")" = "$(printf 'lock\nhost')" ]
+}
+
+@test "rc update lets an app with app_apply_env write the resolved images to its .env itself" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_apply_env() { printf '%s|%s\n' "$1" "$(cat "$2" | grep -c '^N8N_IMAGE=app/a@sha256:')" >>"$STUB_TMP/hook.log"; }
+APP
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  # The hook had the .env and the resolved file; the .env itself is the hook's to write.
+  [ "$(cat "$STUB_TMP/hook.log")" = "$DATA/.env|1" ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  # The proxy's .env is written as before.
+  refute_grep -qF "$ZEROS" "$PROXY/.env"
+}
+
 @test "rc update runs app_update_check once the app and the proxy are up, and fails when it fails" {
   printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
   printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
@@ -543,12 +579,19 @@ APP
   cat >>"$APPDIR/app.sh" <<'APP'
 app_update_config() { echo "config after: $(tail -n 1 "$STUB_TMP/docker.log")" >>"$STUB_TMP/order.log"; [ ! -e "$STUB_TMP/config_fail" ]; }
 APP
-  # A pull that fails (a Docker Hub limit) stops rc update before the hook and before any start.
+  # A pull that fails (a Docker Hub limit) stops rc update before the hook and before any start,
+  # and both .env files name the images they named before: nothing later (a reboot, rc restart, the
+  # next rc update) can start an image whose config was never written.
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
   : >"$STUB_TMP/compose_pull_fail"
   run "$RC" update
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again"* ]]
   [ ! -e "$STUB_TMP/order.log" ]
   refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
   rm -f "$STUB_TMP/compose_pull_fail"
   # A hook that fails stops rc update before any start, and says what is left.
   : >"$STUB_TMP/config_fail"
@@ -562,11 +605,48 @@ APP
   : >"$STUB_TMP/docker.log"
   run "$RC" update
   [ "$status" -eq 0 ]
-  # The app's pull was the last docker call when the hook ran; its start came next.
+  # The pulls (the app's, then the proxy's) were the last docker calls when the hook ran; the app's
+  # start came next.
   [ "$(wc -l <"$STUB_TMP/order.log")" -eq 1 ]
-  grep -qE '^config after: compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/order.log"
-  [ "$(grep -A1 -E '^compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE ' up -d$')" -eq 1 ]
+  grep -qE '^config after: compose -f .*/proxy/compose\.yml .* pull$' "$STUB_TMP/order.log"
+  [ "$(grep -A1 -E '^compose -f .*/n8n/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE '/proxy/compose\.yml .* pull$')" -eq 1 ]
+  [ "$(grep -A1 -E '^compose -f .*/proxy/compose\.yml .* pull$' "$STUB_TMP/docker.log" | tail -n 1 | grep -cE '/n8n/compose\.yml .* up -d$')" -eq 1 ]
   [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
+@test "an app_update_config that keeps the app's previous release (VA_UPDATE_KEPT) lets rc update finish the rest, then fails with the app's reason" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_config() { echo "rc update: n8n's new release does not pass, it stays on 1" >&2; return "$VA_UPDATE_KEPT"; }
+app_update_check() { echo check >>"$STUB_TMP/order.log"; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  # Everything else went on: the app's stack and the proxy up, the app's check run.
+  grep -qE '^compose -f .*/n8n/compose\.yml .* up -d$' "$STUB_TMP/docker.log"
+  grep -qE '^compose -f .*/proxy/compose\.yml --env-file .*/proxy/\.env up -d$' "$STUB_TMP/docker.log"
+  [ "$(cat "$STUB_TMP/order.log")" = check ]
+  [[ "$output" != *"could not write the new config files"* ]]
+  [[ "$output" != *updated ]]
+  # The app's own reason comes last, where the customer reads it, and once.
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
+  # A later step that stops rc update still leaves the reason last, once: a check that fails...
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_check() { echo "the check failed" >&2; return 1; }
+APP
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"did not pass its check after the update"* ]]
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
+  # ...and a start that fails under set -e, with no message of its own.
+  : >"$STUB_TMP/compose_up_fail"
+  run "$RC" update
+  [ "$status" -ne 0 ]
+  [ "${lines[${#lines[@]} - 1]}" = "rc update: n8n's new release does not pass, it stays on 1" ]
+  [ "$(grep -cxF "rc update: n8n's new release does not pass, it stays on 1" <<<"$output")" -eq 1 ]
 }
 
 @test "a pro n8n server from the previous release keeps the Valkey password rc update added, even when an image cannot be resolved" {
@@ -607,6 +687,41 @@ APP
   [ "${lines[${#lines[@]} - 1]}" = updated ]
 }
 
+@test "rc update says what the app's app_update_env said only once the move happened: never after a failed pull or a kept release" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_env() {
+  echo "the app moves to 9.9.9"
+  # Something the hook already did, whatever comes of the move: said on stderr.
+  echo "rc update: the app's data was copied first, to /copy" >&2
+  resolve_env_images "$1" "$2"
+}
+app_update_config() {
+  [ ! -e "$STUB_TMP/kept" ] && return 0
+  echo "rc update: the app stays on 9.9.8" >&2
+  return "$VA_UPDATE_KEPT"
+}
+APP
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"moves to"* ]]
+  [ "$(grep -cxF "rc update: the app's data was copied first, to /copy" <<<"$output")" -eq 1 ]
+  rm -f "$STUB_TMP/compose_pull_fail"
+  : >"$STUB_TMP/kept"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"moves to"* ]]
+  [[ "$output" == *"rc update: the app stays on 9.9.8"* ]]
+  rm -f "$STUB_TMP/kept"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ "${lines[${#lines[@]} - 2]}" = "the app moves to 9.9.9" ]
+  [ "${lines[${#lines[@]} - 1]}" = updated ]
+}
+
 @test "rc update on n8n says nothing about a move when the proxy image cannot be resolved" {
   real_n8n_app
   repo=docker.n8n.io/n8nio/n8n
@@ -632,6 +747,189 @@ APP
   refresh_image_digests "$BATS_TEST_TMPDIR/e.env"
   grep -qxF 'A=1' "$BATS_TEST_TMPDIR/e.env"
   grep -qE '^B_IMAGE=repo/b@sha256:[0-9a-f]{64}$' "$BATS_TEST_TMPDIR/e.env"
+}
+
+@test "resolve_image_digest reads the digest a tag points to from a HEAD with an anonymous token, and GETs no manifest" {
+  local hex
+  : >"$STUB_TMP/registry"
+  hex() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -eq 0 ]
+  [ "$output" = "python@sha256:$(hex registry-1.docker.io/library/python:3.14-alpine)" ]
+  run resolve_image_digest nousresearch/hermes-agent:v1.0.8
+  [ "$output" = "nousresearch/hermes-agent@sha256:$(hex registry-1.docker.io/nousresearch/hermes-agent:v1.0.8)" ]
+  run resolve_image_digest ghcr.io/owner/image:1
+  [ "$output" = "ghcr.io/owner/image@sha256:$(hex ghcr.io/owner/image:1)" ]
+  run resolve_image_digest docker.io/library/caddy:2
+  [ "$output" = "docker.io/library/caddy@sha256:$(hex registry-1.docker.io/library/caddy:2)" ]
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+  # Every manifest request is a HEAD (Docker Hub counts GETs of a manifest as pulls, not HEADs), it
+  # accepts an index and a single manifest, and the token is asked for the scope the challenge named.
+  [ "$(grep -c '/manifests/' "$STUB_TMP/registry.log")" -eq 8 ]
+  [ "$(grep -c -- '-I .*/manifests/' "$STUB_TMP/registry.log")" -eq 8 ]
+  grep -qF 'application/vnd.oci.image.index.v1+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.docker.distribution.manifest.list.v2+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.docker.distribution.manifest.v2+json' "$STUB_TMP/registry.log"
+  grep -qF 'application/vnd.oci.image.manifest.v1+json' "$STUB_TMP/registry.log"
+  grep -qF 'https://registry-1.docker.io/v2/library/python/manifests/3.14-alpine' "$STUB_TMP/registry.log"
+  grep -qF 'scope=repository:library/python:pull https://auth.example/token' "$STUB_TMP/registry.log"
+  [ ! -e "$STUB_TMP/curl.log" ]
+}
+
+@test "resolve_image_digest sends a name whose first part has a port to that registry, never to Docker Hub" {
+  local hex
+  : >"$STUB_TMP/registry"
+  hex() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+  run resolve_image_digest myreg:5000/team/img:1
+  [ "$status" -eq 0 ]
+  [ "$output" = "myreg:5000/team/img@sha256:$(hex myreg:5000/team/img:1)" ]
+  run resolve_image_digest localhost:5000/img:2
+  [ "$output" = "localhost:5000/img@sha256:$(hex localhost:5000/img:2)" ]
+  grep -qF 'https://myreg:5000/v2/team/img/manifests/1' "$STUB_TMP/registry.log"
+  grep -qF 'https://localhost:5000/v2/img/manifests/2' "$STUB_TMP/registry.log"
+  refute_grep -q 'docker\.io' "$STUB_TMP/registry.log"
+}
+
+@test "resolve_image_digest asks nothing of the registry for a ref pinned by digest already" {
+  local pinned="ghcr.io/owner/image@sha256:$(printf 'a%.0s' $(seq 64))"
+  : >"$STUB_TMP/registry"
+  run resolve_image_digest "$pinned"
+  [ "$status" -eq 0 ]
+  [ "$output" = "$pinned" ]
+  [ ! -e "$STUB_TMP/registry.log" ]
+  refute_grep -q imagetools "$STUB_TMP/docker.log"
+  run resolve_image_digest "python@sha256:short"
+  [ "$status" -ne 0 ]
+}
+
+@test "resolve_image_digest falls back to buildx when the registry gives no usable digest" {
+  local want
+  want="python@sha256:$(printf '%s' python:3.14-alpine | sha256sum | cut -d' ' -f1)"
+  # The registry cannot be reached.
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -eq 0 ]
+  [ "$output" = "$want" ]
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 1 ]
+  # It answers a digest that is not one.
+  : >"$STUB_TMP/registry"
+  printf 'sha256:nothex' >"$STUB_TMP/registry_digest"
+  run resolve_image_digest python:3.14-alpine
+  [ "$output" = "$want" ]
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 2 ]
+  # Its challenge names a token service that is not https: no token is asked for.
+  rm "$STUB_TMP/registry_digest"
+  printf 'http://auth.example/token' >"$STUB_TMP/registry_realm"
+  : >"$STUB_TMP/registry.log"
+  run resolve_image_digest python:3.14-alpine
+  [ "$output" = "$want" ]
+  refute_grep -q 'auth.example/token$' "$STUB_TMP/registry.log"
+  [ "$(grep -c 'imagetools inspect python:3.14-alpine' "$STUB_TMP/docker.log")" -eq 3 ]
+  # Both fail: so does the resolution.
+  : >"$STUB_TMP/inspect_fail"
+  run resolve_image_digest python:3.14-alpine
+  [ "$status" -ne 0 ]
+}
+
+@test "rc update brings the app to this server's code even when no image could be resolved (app_update_code)" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=a@%s\nCADDY_IMAGE_REF=a:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_code() { printf '%s\n' "$1" >>"$STUB_TMP/code.log"; [ ! -e "$STUB_TMP/code_fail" ]; }
+APP
+  : >"$STUB_TMP/inspect_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no image changed"* ]]
+  [ "$(cat "$STUB_TMP/code.log")" = "$DATA/.env" ]
+  refute_grep -qF 'could not move' <<<"$output"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+  : >"$STUB_TMP/code_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: n8n could not move to this server's code either; run rc update again"* ]]
+  # It runs only when the update cannot go on: an update that resolves leaves it to the app's own
+  # hooks.
+  rm "$STUB_TMP/inspect_fail" "$STUB_TMP/code.log"
+  run "$RC" update
+  [ "$status" -eq 0 ]
+  [ ! -e "$STUB_TMP/code.log" ]
+}
+
+@test "a failed pull puts the image lines back with app_apply_env, so the next rc update that resolves nothing starts no image it never pulled" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\nKEEP=1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_apply_env() {
+  printf 'apply %s\n' "$(grep '^N8N_IMAGE=' "$2")" >>"$STUB_TMP/hook.log"
+  sed -i "s#^N8N_IMAGE=.*#$(grep '^N8N_IMAGE=' "$2")#" "$1"
+}
+app_update_code() { printf 'code %s\n' "$(grep '^N8N_IMAGE=' "$1")" >>"$STUB_TMP/hook.log"; }
+APP
+  # Run 1: the digests resolve, the pull fails.
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  # The hook wrote the new image, then the one before.
+  [ "$(sed -n 1p "$STUB_TMP/hook.log")" != "apply N8N_IMAGE=a@$ZEROS" ]
+  [ "$(sed -n 2p "$STUB_TMP/hook.log")" = "apply N8N_IMAGE=a@$ZEROS" ]
+  # Run 2: nothing resolves (Docker Hub's limit): app_update_code sees the image the app runs.
+  rm -f "$STUB_TMP/compose_pull_fail"
+  : >"$STUB_TMP/inspect_fail"
+  : >"$STUB_TMP/hook.log"
+  : >"$STUB_TMP/docker.log"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/hook.log")" = "code N8N_IMAGE=a@$ZEROS" ]
+  refute_grep -q ' pull$' "$STUB_TMP/docker.log"
+}
+
+@test "a failed pull puts back only the image lines of an app without app_apply_env: a line written meanwhile is kept" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\nKEEP=1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  # Another change writes both files while the images are pulled; the pull then fails.
+  printf '%s WRITTEN=1\n%s WRITTEN=2\n' "$DATA/.env" "$PROXY/.env" >"$STUB_TMP/pull_appends"
+  : >"$STUB_TMP/compose_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"the .env files name the images they named before"* ]]
+  [ "$(cat "$DATA/.env")" = "$(cat "$BATS_TEST_TMPDIR/app.env")"$'\n'"WRITTEN=1" ]
+  [ "$(cat "$PROXY/.env")" = "$(cat "$BATS_TEST_TMPDIR/proxy.env")"$'\n'"WRITTEN=2" ]
+}
+
+@test "a proxy image that cannot be pulled puts both .env files' image lines back before anything restarts" {
+  printf 'N8N_IMAGE=a@%s\nN8N_IMAGE_REF=app/a:1\n' "$ZEROS" >"$DATA/.env"
+  printf 'CADDY_IMAGE=c@%s\nCADDY_IMAGE_REF=c/c:1\n' "$ZEROS" >"$PROXY/.env"
+  cp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_update_config() { echo config >>"$STUB_TMP/order.log"; }
+APP
+  : >"$STUB_TMP/proxy_pull_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rc update: the new images could not all be pulled; the .env files name the images they named before and nothing was restarted, run rc update again"* ]]
+  [ ! -e "$STUB_TMP/order.log" ]
+  refute_grep -q ' up -d$' "$STUB_TMP/docker.log"
+  cmp "$DATA/.env" "$BATS_TEST_TMPDIR/app.env"
+  cmp "$PROXY/.env" "$BATS_TEST_TMPDIR/proxy.env"
+}
+
+@test "rc update that can change no image still brings the base files to this code" {
+  older_server
+  : >"$STUB_TMP/inspect_fail"
+  run "$RC" update
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no image changed"* ]]
+  cmp "$MOTD_SRC" "$(p /etc/update-motd.d/99-vps-apps)"
+  grep -qF '@status path /.well-known/rarecloud-app-status /.well-known/app-status' "$ETC/caddy/Caddyfile"
+  refute_grep -q ' pull$\| up -d$' "$STUB_TMP/docker.log"
 }
 
 @test "the motd reads the status at login: link, status line and login hint" {
@@ -683,7 +981,7 @@ APP
 # Servers are sold under other names than the installer's: the login message names no brand.
 @test "the motd opens with a plain heading and names no brand, for every app" {
   local app
-  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs python ghrunner glrunner coolify; do
+  for app in docker n8n nextcloud forgejo wordpress uptimekuma grafana openwebui qdrant postgresql mariadb valkey nodejs python ghrunner glrunner coolify hermes; do
     motd_for "$app"
     [ "${lines[0]}" = "App server" ]
     refute_grep -qi 'rare' <<<"$output"
@@ -863,6 +1161,10 @@ loads_app() {
 
 @test "rc takes APP=coolify and loads its hooks" {
   loads_app coolify
+}
+
+@test "rc takes APP=hermes and loads its hooks" {
+  loads_app hermes
 }
 
 @test "rc takes APP=grafana and loads its hooks" {
@@ -1060,6 +1362,19 @@ motd_for() {
   [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
   [[ "$output" == *"  Register the runner: https://app.example.com/, with a runner authentication token (glrt-) from GitLab."* ]]
   refute_grep -q 'GitHub' <<<"$output"
+}
+
+@test "the motd names the Hermes setup page, its root password login, and rc hermes setup for the rest" {
+  motd_for hermes
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
+  [[ "$output" == *"  Set up your agent: https://app.example.com/, with an AI provider key and a Telegram, Discord or Slack bot."* ]]
+  [[ "$output" == *"  Anything else (other providers, more chat platforms): rc hermes setup"* ]]
+  refute_grep -qF 'owner@example.org' <<<"$output"
+  mkdir -p "$(p /root)"
+  printf 'Username: admin\nPassword: %s\n' "$(printf 'c%.0s' $(seq 35))" >"$(p /root/vps-apps-credentials.txt)"
+  motd_for hermes
+  [[ "$output" == *"  Login: the server's root password, the one root uses over SSH."* ]]
+  refute_grep -q 'does not meet' <<<"$output"
 }
 
 @test "on a runner server the motd names the root password even when an earlier release left a generated login" {
@@ -1301,6 +1616,31 @@ APP
   run "$RC" restart
   [ "$status" -eq 0 ]
   [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+}
+
+@test "rc restart stops waiting at once when the app's check says it will not start (VA_RESTART_REFUSED), with the app's reason" {
+  ready_hook
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() {
+  echo restart-check >>"$STUB_TMP/ready.log"
+  echo "rc restart: the app does not start: its settings are refused" >&2
+  return "$VA_RESTART_REFUSED"
+}
+APP
+  : >"$DATA/.env"
+  run env RC_RESTART_WAIT=300 RC_RESTART_INTERVAL=5 "$RC" restart
+  [ "$status" -eq 1 ]
+  [ "$(cat "$STUB_TMP/ready.log")" = restart-check ]
+  [ "${lines[-1]}" = "rc restart: the app does not start: its settings are refused" ]
+  [[ "$output" != *"does not answer on"* ]]
+  # A check that fails otherwise prints nothing while rc restart waits.
+  cat >>"$APPDIR/app.sh" <<'APP'
+app_restart_check() { echo "a line no one should see" >&2; return 1; }
+APP
+  run env RC_RESTART_WAIT=0 RC_RESTART_INTERVAL=0 "$RC" restart
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"a line no one should see"* ]]
+  [[ "$output" == *"does not answer on https://app.example.com"* ]]
 }
 
 @test "rc restart lets an app with an app_restart hook restart itself, then waits for its check" {

@@ -495,6 +495,19 @@ class TheSessionCheck(PageTest):
         self.clock.now += pagelib.SESSION_RECHECK + 1
         self.assertEqual(self.request("GET", "/")[0].status, 303)
 
+    def test_a_session_opened_without_the_password_is_never_rechecked_and_still_expires(self):
+        # A session a page opened without root's password (the Hermes page's link): the password
+        # check is never asked about it, and the idle limit still ends it.
+        token = self.server.sessions.create(None)
+        self.cookies["__Host-vps_session"] = token
+        self.auth_listener.close()
+        os.unlink(self.sock)
+        for _ in range(3):
+            self.clock.now += pagelib.SESSION_RECHECK + 1
+            self.assertEqual(self.request("GET", "/")[0].status, 200)
+        self.clock.now += pagelib.SESSION_IDLE
+        self.assertEqual(self.request("GET", "/")[0].status, 303)
+
 
 class TheAnswers(PageTest):
     def fake_answer(self, answer):

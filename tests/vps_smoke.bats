@@ -62,30 +62,38 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 28 and refuses 29" {
-  run_smoke --app python --checks 28
+@test "vps-smoke takes --app hermes and runs its own check 29 by default" {
+  run_smoke --app hermes
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,29,7,8,9,10,11,12,13"* ]]
+  [[ "$output" == *"codeload answers"* ]]
+}
+
+@test "vps-smoke takes check numbers up to 29 and refuses 30" {
+  run_smoke --app hermes --checks 29
   [ "$status" -eq 2 ]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app python --checks 29
+  run_smoke --app hermes --checks 30
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 28"* ]]
+  [[ "$output" == *"--checks takes numbers from 1 to 29"* ]]
 }
 
 @test "vps-smoke names postgresql, mariadb, valkey, nodejs and coolify in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner, coolify or hermes"* ]]
+  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
   [[ "$output" == *"24 coolify"* ]]
   [[ "$output" == *"25 mariadb"* ]]
   [[ "$output" == *"26 valkey"* ]]
   [[ "$output" == *"27 nodejs"* ]]
   [[ "$output" == *"28 python"* ]]
+  [[ "$output" == *"29 hermes"* ]]
 }
 
 @test "check 27 runs in the order after the other apps' checks, under its name and function" {
-  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 ' "$SMOKE"
+  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 ' "$SMOKE"
   grep -qE '27\) echo nodejs ;;' "$SMOKE"
   grep -qE '27\) echo check_27_nodejs ;;' "$SMOKE"
   grep -qE '^check_27_nodejs\(\) \{' "$SMOKE"
@@ -170,7 +178,7 @@ run_smoke() {
 }
 
 @test "check 28 runs after check 27, under its name and function" {
-  grep -qE '^ORDER=\(.* 27 28 7 ' "$SMOKE"
+  grep -qE '^ORDER=\(.* 27 28 29 7 ' "$SMOKE"
   grep -qE '28\) echo python ;;' "$SMOKE"
   grep -qE '28\) echo check_28_python ;;' "$SMOKE"
   grep -qE '^check_28_python\(\) \{' "$SMOKE"
@@ -420,8 +428,8 @@ logs_of vps-apps-qdrant page'
   [ "$(leak_scan "$BATS_TEST_TMPDIR/pat" true)" = 'unreadable: no answer over ssh' ]
 }
 
-@test "the smoke script's six leak checks (Coolify's, MariaDB's and Valkey's among them) go through leak_scan, and none pipes into grep on its own" {
-  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 6 ]
+@test "the smoke script's seven leak checks (Coolify's, MariaDB's, Valkey's and Hermes Agent's among them) go through leak_scan, and none pipes into grep on its own" {
+  [ "$(grep -c 'leak_scan "' "$SMOKE")" -eq 7 ]
   refute_grep -qE 'grep -qF -f /dev/fd/3 && echo leak' "$SMOKE"
 }
 
@@ -501,4 +509,158 @@ logs_of vps-apps-qdrant page'
   # Both places that open the dashboard after a login use it.
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^cl_login_works() {/,/^}/p' "$SMOKE")"
+}
+
+@test "check 29 runs after check 28, under its name and function, with the setup page as the app's health" {
+  grep -qE '^ORDER=\(.* 28 29 7 ' "$SMOKE"
+  grep -qE '29\) echo hermes ;;' "$SMOKE"
+  grep -qE '29\) echo check_29_hermes ;;' "$SMOKE"
+  grep -qE '^check_29_hermes\(\) \{' "$SMOKE"
+  grep -qE '^is_page_app\(\) \{.*"\$APP" = hermes' "$SMOKE"
+  grep -qF 'postgresql | mariadb | valkey | hermes) echo /_server/healthz ;;' "$SMOKE"
+  grep -qE '^case "\$APP" in qdrant \| postgresql \| mariadb \| valkey \| hermes\) PAGE_PREFIX=/_server ;; esac$' "$SMOKE"
+}
+
+@test "check 29 proves the page's threats: login, CSRF, a refused token and allow-list, the token in no log and no page" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  [ -n "$body" ]
+  grep -qF 'check_page_login' <<<"$body"
+  grep -qF 'https://evil.example.com' <<<"$body"
+  grep -qF 'allowed_users=")' <<<"$body"
+  grep -qF 'leak_scan "$tok"' <<<"$body"
+  grep -qF 'logs_of vps-apps-hermes hermes' <<<"$body"
+  grep -qF 'grep -qF -f "$tok" "$BODY"' <<<"$body"
+  # Nothing of the agent reachable: no published port, nothing beyond loopback, the web ports closed.
+  grep -qF 'docker port "$c"' <<<"$body"
+  grep -qF '8642|9119' <<<"$body"
+  grep -qF 'for port in 8642 9119 9120 8080' <<<"$body"
+  # From inside the agent's container: no cloud metadata, no port of the host by its bridge gateway or
+  # its public address, the internet open (so a refused probe is the firewall, not a broken probe).
+  grep -qF 'ip link show vps-hermes0' <<<"$body"
+  grep -qF 'probe 169.254.169.254 80 &&' <<<"$body"
+  grep -qF 'for h in "$gw" "$pub"; do' <<<"$body"
+  grep -qF 'probe "$target" 443 ||' <<<"$body"
+  refute_grep -qF 'probe 1.1.1.1 443' <<<"$body"
+  grep -qF '{{.HostConfig.PidsLimit}} {{.HostConfig.ShmSize}}' <<<"$body"
+  # The token goes by file, never on a command line.
+  grep -qF 'token@$(winpath "$tok")' <<<"$body"
+  refute_grep -qF 'token=$(cat' <<<"$body"
+}
+
+@test "check 29 waits for the outcome of its own request, and the made-up token is said to be refused" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # The page's "Last change" after the POST, so the outcome before it is never read as this one's.
+  [ "$(grep -c 'retry 300 5 hermes_settled_since "$since"' <<<"$body")" -eq 1 ]
+  grep -qF 'retry 300 5 hermes_telegram_off "$since"' <<<"$body"
+  [ "$(grep -c "since=\"\$(vcmd 'date -u +%Y-%m-%dT%H:%M:%SZ'" <<<"$body")" -eq 6 ]
+  grep -qF 'retry 300 5 hermes_webapp_done "$since"' <<<"$body"
+  sed -n '/^hermes_settled_since() {/,/^}/p' "$SMOKE" | grep -qF 'Last change: '
+  # The gateway's own word: a made-up token is refused by Telegram.
+  grep -qF 'Hermes could not connect to Telegram: the token was refused.' <<<"$body"
+}
+
+@test "check 29's server step: the real public address, room to run, a reason when it fails, and the fence through a Docker restart" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # The address the runner reaches the server on (a cloud VM's own route says its private one).
+  grep -qF 'vscript_t 420 hermes "$IP"' <<<"$body"
+  grep -qF 'pub="${2:-}"' <<<"$body"
+  refute_grep -qF 'ip -4 route get' <<<"$body"
+  grep -qF 'fail "on the server: ${r:-' <<<"$body"
+  # Docker rewrites FORWARD when it starts; the agent tries the metadata service all along.
+  grep -qF "nft list chain inet vps_apps forward" <<<"$body"
+  grep -qF 'systemctl restart docker' <<<"$body"
+  grep -qF '/tmp/vps-apps-fence-probe' <<<"$body"
+  grep -qF 'grep -c CONNECTED /tmp/vps-apps-fence-probe' <<<"$body"
+}
+
+@test "check 29 proves the page's login closes for good once the Webapp was served, and the way in is a single-use link" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # A second run on the same server logs in with a link, the first one with the root password.
+  grep -qF "test -e /opt/vps-apps-data/hermes/status/root-login-closed" <<<"$body"
+  # Once the Webapp is on: the page's session kept, the route's own container, the closed login, the
+  # root password refused, a link that works once, a script's request refused.
+  grep -qF "the page was made again" <<<"$body"
+  grep -qF 'hermes_route_up ||' <<<"$body"
+  grep -qF '[ "$code" = 403 ] || { fail "the root password POSTed to the closed login' <<<"$body"
+  grep -qF '[ "$code" = 403 ] || { fail "the same link a second time' <<<"$body"
+  grep -qF "Sec-Fetch-Mode: cors" <<<"$body"
+  # Google's issuer refused without the restricted box, accepted with it.
+  grep -qF 'restricted=yes' <<<"$body"
+  grep -qF 'without the restricted box answered HTTP $code, expected 400' <<<"$body"
+  # The agent's container gets no answer from the proxy, and the login stays closed at the end.
+  grep -qF '("172.30.255.3", 443)' <<<"$body"
+  grep -qF 'hermes_route_up && { fail' <<<"$body"
+  grep -qF 'it must stay closed' <<<"$body"
+  sed -n '/^hermes_link() {/,/^}/p' "$SMOKE" | grep -qF "rc hermes page"
+  sed -n '/^page_gate_closed() {/,/^}/p' "$SMOKE" | grep -qF 'id="root-login-closed"'
+}
+
+@test "check 29 never waits for the watch: the last public sign-in is refused, the Webapp switched off from the page, then the sign-in taken away" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  grep -qF 'hermes_status_says "$since" "only way in on its public address, so it stays"' <<<"$body"
+  grep -qF 'hermes_post webapp "$csrf" "https://$HOST" --data-urlencode "mode=off"' <<<"$body"
+  grep -qF 'hermes_status_says "$since" "The Webapp is off."' <<<"$body"
+  grep -qF 'retry 30 3 hermes_root page' <<<"$body"
+  grep -qF 'hermes_status_says "$since" "Sign-in through your OIDC provider is taken away."' <<<"$body"
+  # No wait long enough for the watch's turn (fifteen minutes) on the root's move back to the page.
+  refute_grep -qF 'retry 300 5 hermes_root page' <<<"$body"
+  # The texts it waits for are the ones the server writes.
+  grep -qF 'only way in on its public address, so it stays' "$BATS_TEST_DIRNAME/../apps/hermes/hermesctl.py"
+  grep -qF 'HERMES_MESSAGE="The Webapp is $mode.$(hermes_webapp_note)"' "$BATS_TEST_DIRNAME/../apps/hermes/app.sh"
+  grep -qF '"Sign-in through your OIDC provider is taken away."' "$BATS_TEST_DIRNAME/../apps/hermes/hermesctl.py"
+}
+
+@test "check 29's positive control is a public address routed by the default interface, never a fixed one" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  grep -qF 'ip route show default' <<<"$body"
+  grep -qF 'ip route get "$1"' <<<"$body"
+  grep -qF '[ "$(route_dev "$t")" = "$out_dev" ]' <<<"$body"
+  grep -qF 'probe "$target" 443 ||' <<<"$body"
+}
+
+@test "check 29 proves the Webapp: the root on the page until a sign-in, then Hermes's sign-in under /app/ through the proxy, a WebSocket, 9120 reachable through the proxy only" {
+  local body
+  body="$(sed -n '/^check_29_hermes() {/,/^}/p' "$SMOKE")"
+  # Without a sign-in the site's root leads to the page; with the OIDC one, to Hermes's own sign-in.
+  [ "$(grep -c 'hermes_root page' <<<"$body")" -eq 2 ]
+  sed -n '/^hermes_webapp_done() {/,/^}/p' "$SMOKE" | grep -qF 'hermes_root webapp'
+  grep -qF 'hermes_post oidc "$csrf"' <<<"$body"
+  grep -qF 'issuer=https://accounts.google.com' <<<"$body"
+  grep -qF 'provider=self-hosted' <<<"$body"
+  grep -qF '"auth_providers":["self-hosted"]' <<<"$body"
+  # A WebSocket handshake answered 101 through the proxy.
+  grep -qF -- "-H 'Upgrade: websocket'" <<<"$body"
+  grep -qF '"https://$HOST/app/api/display/ws"' <<<"$body"
+  # The Webapp under /app/: the root a 302 to /app/, its sign-in, its prefix and its callback there,
+  # its notification worker there and not at the root, and no COOP or Service-Worker-Allowed from it.
+  sed -n '/^hermes_root() {/,/^}/p' "$SMOKE" | grep -qF "'^location: /app/'"
+  sed -n '/^hermes_root() {/,/^}/p' "$SMOKE" | grep -qF '/app/(auth/)?login'
+  grep -qF '"https://$HOST/app/login"' <<<"$body"
+  grep -qF 'data-prefix="/app"' <<<"$body"
+  grep -qF 'redirect_uri=https%3A%2F%2F$HOST%2Fapp%2Fauth%2Fcallback' <<<"$body"
+  grep -qF '"https://$HOST/app/notification-worker.js"' <<<"$body"
+  grep -qF '"https://$HOST/notification-worker.js"' <<<"$body"
+  grep -qF 'for r in /app%2fnotification-worker.js /APP/notification-worker.js //app/notification-worker.js; do' <<<"$body"
+  grep -qF '(cross-origin-opener-policy|service-worker-allowed)' <<<"$body"
+  # Every issuer needs the restricted box, not only Google's.
+  grep -qF 'for r in https://accounts.google.com https://auth.example.org; do' <<<"$body"
+  grep -qF "Restrict this client to your own accounts" <<<"$body"
+  grep -qF 'for path in /_server/login / /app/ /app/login; do' <<<"$body"
+  grep -qF '[ "$code" = 101 ]' <<<"$body"
+  # On the server: the Webapp on its own internal network, the proxy at its trusted address, the
+  # bridge sealed, the page's container kept from 9120, nothing else of the agent listening.
+  grep -qF '"true 172.30.255.0/29 172.30.255.1 vps-hermes1"' <<<"$body"
+  grep -qF '= 172.30.255.3 ]' <<<"$body"
+  grep -qF 'grep -qx vps-hermes1 /etc/vps-apps/sealed-bridges' <<<"$body"
+  grep -qF 'iifname "vps-hermes1" oifname != "vps-hermes1" drop' <<<"$body"
+  grep -qF '("172.30.255.2", 9120)' <<<"$body"
+  grep -qF 'systemctl is-enabled --quiet vps-apps-hermes-update.timer' <<<"$body"
+  # The sign-in is taken away at the end, so the server is left as the check found it.
+  grep -qF 'hermes_post signin_remove "$csrf"' <<<"$body"
 }

@@ -675,6 +675,16 @@ fake_db_copy() {
   [[ "$output" == *"/var/lib/docker/volumes/vps-apps-openwebui_openwebui_data/_data/vps-apps-backups/webui-0.13.db"* ]]
   [[ "$output" == *"OPENWEBUI_IMAGE_REF=$OWUI_REPO:0.13"*"OPENWEBUI_IMAGE=$old_image"* ]]
   [[ "$output" == *"Open WebUI moves to the 0.14 release line"* ]]
+  # The copy is done whatever comes of the move (a pull that fails): said on stderr, which rc update
+  # prints in every case; the move and the way back, on stdout, only once the move happened.
+  rm -f "$O/events"
+  app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out2" >"$BATS_TEST_TMPDIR/said" 2>"$BATS_TEST_TMPDIR/why"
+  grep -qF "the Open WebUI database was copied first, to vps-apps-backups/webui-0.13.db" "$BATS_TEST_TMPDIR/why"
+  refute_grep -qF "copied first" "$BATS_TEST_TMPDIR/said"
+  grep -qF "Open WebUI moves to the 0.14 release line" "$BATS_TEST_TMPDIR/said"
+  grep -qF "the way back to 0.13" "$BATS_TEST_TMPDIR/said"
+  rm -f "$O/events"
+  run app_update_env "$DATA/.env" "$BATS_TEST_TMPDIR/out"
   # It first checked that the running container is the image of the .env, before the copy.
   [ "$(grep -vE '^(PS|INSPECT|EXEC )' "$O/events" | wc -l)" -eq 0 ]
   [ "$(tr '\n' ' ' <"$O/events")" = "PS INSPECT EXEC /app/backend/data 0.13 " ]

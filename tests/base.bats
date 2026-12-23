@@ -98,6 +98,123 @@ PAUSED=/var/lib/vps-apps/apt-paused
   grep -q 'apt: automatic upgrades resumed' "$(p /var/log/vps-apps-install.log)"
 }
 
+@test "an app that asks for it has the automatic upgrades started later after ready, by a transient timer; a failure or no timer starts them now" {
+  systemd-run() {
+    printf '%s\n' "$*" >>"$BATS_TEST_TMPDIR/systemd-run.log"
+    printf '%s\n' "${@: -1}" >"$BATS_TEST_TMPDIR/systemd-run.cmd"
+  }
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ "$(cat "$BATS_TEST_TMPDIR/systemd-run.log")" = "--unit=vps-apps-apt-resume --on-active=3600s -p Restart=on-failure -p RestartSec=300 -p StartLimitIntervalSec=2h -p StartLimitBurst=12 --description=vps-apps: the automatic upgrades started again after the app's first use /bin/sh -c $(cat "$BATS_TEST_TMPDIR/systemd-run.cmd")" ]
+  grep -q 'apt: automatic upgrades resume in 3600 seconds (vps-apps-apt-resume.timer)' "$(p /var/log/vps-apps-install.log)"
+  refute_grep -q '^disable\|^mask' "$BATS_TEST_TMPDIR/systemctl.log"
+  # The marker says so and stays until the timer's service started them: a service that failed
+  # (it starts again five minutes later), or a timer gone, never leaves them paused.
+  [ "$(cat "$(p "$PAUSED")")" = delayed ]
+  # While the timer is there, the install's way out and the after-finish step leave them to it.
+  printf 'active\n' >"$BATS_TEST_TMPDIR/systemctl_is-active"
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  apt_resume_auto_upgrades
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  refute_grep -q '^start' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'is-active vps-apps-apt-resume.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/systemd-run.log")" = 1 ]
+  [ "$(cat "$(p "$PAUSED")")" = delayed ]
+  # The timer's service: every unit started, then the marker goes.
+  sh -c "$(cat "$BATS_TEST_TMPDIR/systemd-run.cmd")"
+  [ "$(grep '^start' "$BATS_TEST_TMPDIR/systemctl.log")" = "start --no-block apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service apt-daily-upgrade.service" ]
+  [ ! -e "$(p "$PAUSED")" ]
+  # A start that failed keeps the marker (systemd starts the service again).
+  printf 'delayed\n' >"$(p "$PAUSED")"
+  mkdir -p "$BATS_TEST_TMPDIR/failing"
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/failing/systemctl"
+  chmod +x "$BATS_TEST_TMPDIR/failing/systemctl"
+  run env PATH="$BATS_TEST_TMPDIR/failing:$PATH" sh -c "$(cat "$BATS_TEST_TMPDIR/systemd-run.cmd")"
+  [ "$status" -ne 0 ]
+  [ -e "$(p "$PAUSED")" ]
+  # Said in the service's journal; systemd stops starting it again after twelve tries in two hours
+  # (StartLimitBurst above: review round 8), and the units stay enabled for the next boot.
+  [ "$output" = "vps-apps: the automatic upgrades could not all be started again; systemd tries again in five minutes, twelve times at most, then the next boot does" ]
+  # The timer gone (a reboot, or stopped), the marker still there: the next resume starts them now.
+  printf 'inactive\n' >"$BATS_TEST_TMPDIR/systemctl_is-active"
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  apt_resume_auto_upgrades
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -e "$(p "$PAUSED")" ]
+  rm -f "$BATS_TEST_TMPDIR/systemctl_is-active"
+  # After a failed install (no upgrade run), nothing waits.
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  : >"$BATS_TEST_TMPDIR/systemd-run.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades
+  grep -qxF 'start --no-block apt-daily.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  [ ! -s "$BATS_TEST_TMPDIR/systemd-run.log" ]
+  # A timer that cannot be made: they start now.
+  systemd-run() { return 1; }
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  [ "$(grep -c '^start --no-block ' "$BATS_TEST_TMPDIR/systemctl.log")" = 4 ]
+  [ ! -e "$(p "$PAUSED")" ]
+  grep -q 'apt: could not start the automatic upgrades later (systemd-run), so they start now' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a reboot before the delayed resume keeps its upgrade run: a boot timer, enabled and not started, runs it ten minutes after the next boot" {
+  local timer service cmd
+  systemd-run() { printf '%s\n' "${@: -1}" >"$BATS_TEST_TMPDIR/systemd-run.cmd"; }
+  timer="$(p /etc/systemd/system/vps-apps-apt-resume-boot.timer)"
+  service="$(p /etc/systemd/system/vps-apps-apt-resume-boot.service)"
+  apt_pause_auto_upgrades
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  cmd="$(cat "$BATS_TEST_TMPDIR/systemd-run.cmd")"
+  # The transient timer covers this boot; the boot timer only the next one: enabled for timers.target,
+  # never started now (its OnBootSec is long past, so a start would run it at once).
+  grep -qxF 'OnBootSec=10min' "$timer"
+  grep -qxF 'WantedBy=timers.target' "$timer"
+  grep -qxF "ConditionPathExists=$(p "$PAUSED")" "$service"
+  grep -qxF 'Restart=on-failure' "$service"
+  grep -qxF 'RestartSec=300' "$service"
+  # Bounded as the transient one: twelve tries, then it stops until the boot after (review round 8).
+  grep -qxF 'StartLimitIntervalSec=2h' "$service"
+  grep -qxF 'StartLimitBurst=12' "$service"
+  [ "$(grep -n 'StartLimitBurst=12' "$service" | cut -d: -f1)" -lt "$(grep -n '^\[Service\]' "$service" | cut -d: -f1)" ]
+  # The same command as the transient timer's, which systemd reads as one argument.
+  grep -qxF "ExecStart=/bin/sh -c \"$cmd\"" "$service"
+  [[ "$cmd" != *[\"%\\\$]* ]]
+  grep -qxF 'daemon-reload' "$BATS_TEST_TMPDIR/systemctl.log"
+  grep -qxF 'enable vps-apps-apt-resume-boot.timer' "$BATS_TEST_TMPDIR/systemctl.log"
+  refute_grep -q 'start.*vps-apps-apt-resume-boot\|--now' "$BATS_TEST_TMPDIR/systemctl.log"
+  # Either service, once every unit started: the marker goes, then the boot timer and its files.
+  : >"$BATS_TEST_TMPDIR/systemctl.log"
+  sh -c "$cmd"
+  [ ! -e "$(p "$PAUSED")" ]
+  [ "$(cat "$BATS_TEST_TMPDIR/systemctl.log")" = "$(printf '%s\n' \
+    'start --no-block apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service apt-daily-upgrade.service' \
+    'disable --quiet vps-apps-apt-resume-boot.timer' daemon-reload)" ]
+  [ ! -e "$timer" ]
+  [ ! -e "$service" ]
+  # A start that failed keeps the marker and the boot timer (systemd starts the service again).
+  apt_pause_auto_upgrades
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  mkdir -p "$BATS_TEST_TMPDIR/failing"
+  printf '#!/bin/sh\nexit 1\n' >"$BATS_TEST_TMPDIR/failing/systemctl"
+  chmod +x "$BATS_TEST_TMPDIR/failing/systemctl"
+  run env PATH="$BATS_TEST_TMPDIR/failing:$PATH" sh -c "$cmd"
+  [ "$status" -ne 0 ]
+  [ -e "$(p "$PAUSED")" ]
+  [ -f "$timer" ]
+  # Started now (no transient timer could be made): no boot timer is left behind.
+  systemd-run() { return 1; }
+  apt_pause_auto_upgrades
+  VA_APT_RESUME_DELAY=3600 apt_resume_auto_upgrades upgrade
+  [ ! -e "$(p "$PAUSED")" ]
+  [ ! -e "$timer" ]
+  [ ! -e "$service" ]
+}
+
 @test "resuming after a failure starts the timers again but kicks no upgrade run" {
   apt_pause_auto_upgrades
   : >"$BATS_TEST_TMPDIR/systemctl.log"

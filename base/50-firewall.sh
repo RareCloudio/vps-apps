@@ -79,15 +79,60 @@ fw_ssh_ports() {
   } | sort -un
 }
 
-# render_nft <open-ports-file>: print the nftables file. Fails when the template cannot be read, or
-# when a host app is recorded (/etc/vps-apps/host-app, see lib/host-app.sh) and its record is not of
-# its shape. A host app's port is accepted only on the web network's bridge and from that network's
-# subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed source).
+# render_nft <open-ports-file> [<ext_if>]: print the nftables file. Fails when the template cannot be
+# read, or when a host app is recorded (/etc/vps-apps/host-app, see lib/host-app.sh) and its record is
+# not of its shape. A host app's port is accepted only on the web network's bridge and from that
+# network's subnet: the proxy reaches it there, nothing from outside does (rp_filter drops a spoofed
+# source). A fenced bridge (fenced_bridges) needs <ext_if>, the IPv4 external interface, and is
+# never it; a sealed bridge (sealed_bridges) is never <ext_if> nor fenced too. Without either the
+# file has no forward chain.
 render_nft() {
-  local line entry port rules="" ssh_rules="" host_rule="" tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
+  local ext_if="${2:-}" line entry port name names sealed rules="" ssh_rules="" host_rule="" fenced="" forward=""
+  local tmpl="$VA_BASE_DIR/files/vps-apps.nft.tmpl"
   if [ ! -r "$tmpl" ]; then
     echo "firewall: cannot read $tmpl" >&2
     return 1
+  fi
+  # A fenced bridge (fenced_bridges, lib/common.sh) reaches no port of the host: its drop comes before
+  # every accept but the replies to the host's own connections. What it forwards is fenced here too,
+  # as in DOCKER-USER: Docker rewrites FORWARD and DOCKER-USER when it starts, and for a few seconds
+  # its own chain comes first, while it never touches this table, whose drop holds whatever Docker's
+  # chains (priority 0) say. Over IPv6 nothing (Docker gives the network no IPv6), out through
+  # <ext_if> only (no VPN, WireGuard or private network), no published port through a host address
+  # (a DNAT'd connection), no link-local address but DNS (port 53: some clouds answer DNS on one).
+  names="$(fenced_bridges)" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -z "$ext_if" ]; then
+      echo "firewall: no external interface to fence the bridge $name against" >&2
+      return 1
+    fi
+    if [ "$name" = "$ext_if" ]; then
+      echo "firewall: the fenced bridge $name is the external interface, see $(fenced_bridges_file)" >&2
+      return 1
+    fi
+    fenced+="    iifname \"$name\" drop"$'\n'
+    forward+="    iifname \"$name\" meta nfproto ipv6 drop"$'\n'
+    forward+="    iifname \"$name\" oifname != \"$ext_if\" drop"$'\n'
+    forward+="    iifname \"$name\" ct status dnat drop"$'\n'
+    forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 meta l4proto != { tcp, udp } drop"$'\n'
+    forward+="    iifname \"$name\" ip daddr 169.254.0.0/16 th dport != 53 drop"$'\n'
+  done <<<"$names"
+  # A sealed bridge (sealed_bridges) reaches no port of the host either, and its members reach each
+  # other only: nothing leaves it for another interface and nothing comes in from one (traffic
+  # between two of its members, bridged, is seen here with the bridge as both interfaces when the
+  # kernel passes bridged traffic to the firewall, and not at all otherwise).
+  sealed="$(sealed_bridges_checked "$ext_if" "$names")" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    fenced+="    iifname \"$name\" drop"$'\n'
+    forward+="    iifname \"$name\" meta nfproto ipv6 drop"$'\n'
+    forward+="    iifname \"$name\" oifname != \"$name\" drop"$'\n'
+    forward+="    oifname \"$name\" iifname != \"$name\" drop"$'\n'
+  done <<<"$sealed"
+  fenced="${fenced%$'\n'}"
+  if [ -n "$forward" ]; then
+    forward="  chain forward {"$'\n'"    type filter hook forward priority -10; policy accept;"$'\n'"$forward  }"
   fi
   if [ -e "$(host_app_file)" ]; then
     host_app_read || return 1
@@ -111,6 +156,14 @@ render_nft() {
       if [ -n "$rules" ]; then
         printf '%s\n' "$rules"
       fi
+    elif [ "$line" = "@FENCED_RULES@" ]; then
+      if [ -n "$fenced" ]; then
+        printf '%s\n' "$fenced"
+      fi
+    elif [ "$line" = "@FENCED_FORWARD_CHAIN@" ]; then
+      if [ -n "$forward" ]; then
+        printf '%s\n' "$forward"
+      fi
     elif [ "$line" = "@HOST_APP_RULES@" ]; then
       if [ -n "$host_rule" ]; then
         printf '%s\n' "$host_rule"
@@ -119,6 +172,26 @@ render_nft() {
       printf '%s\n' "$line"
     fi
   done <"$tmpl"
+}
+
+# sealed_bridges_checked <ext_if> <fenced names>: the sealed bridges (sealed_bridges), each checked to
+# be neither <ext_if> (sealing it would cut the server off) nor a fenced bridge too (the two sets of
+# rules contradict each other). Fails with a message otherwise.
+sealed_bridges_checked() {
+  local name names
+  names="$(sealed_bridges)" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ -n "$1" ] && [ "$name" = "$1" ]; then
+      echo "firewall: the sealed bridge $name is the external interface, see $(sealed_bridges_file)" >&2
+      return 1
+    fi
+    if grep -qxF -- "$name" <<<"$2"; then
+      echo "firewall: the bridge $name is both fenced and sealed, see $(fenced_bridges_file) and $(sealed_bridges_file)" >&2
+      return 1
+    fi
+  done <<<"$names"
+  printf '%s' "$names"
 }
 
 # fw_nft_whole <file>: the staged nft file holds our table and ends with the template's last line.
@@ -132,17 +205,51 @@ fw_docker_user_whole() {
   grep -qxF -- "-A DOCKER-USER -i $2 -j DROP" "$1" && [ "$(tail -n 1 "$1")" = COMMIT ]
 }
 
-# render_docker_user <ext_if> <open-ports-file>: print an iptables-restore -n input, valid
-# for iptables and ip6tables. Container ports reached from the outside interface are dropped
-# unless they are 80, 443 or listed; the chain declaration flushes DOCKER-USER atomically.
+# render_docker_user <ext_if> <open-ports-file> [4|6]: print an iptables-restore -n input, for
+# iptables (4, the default) or ip6tables (6). Container ports reached from the outside interface are
+# dropped unless they are 80, 443 or listed; the chain declaration flushes DOCKER-USER atomically.
+# A fenced bridge (fenced_bridges) comes first: over IPv4 it reaches no link-local address but DNS
+# (port 53: some clouds answer DNS on one), no published port through a host address (a DNAT'd
+# connection) and no interface but <ext_if> (no VPN, WireGuard or private network); over IPv6
+# nothing (Docker gives its network no IPv6). A fenced bridge named <ext_if> fails the render. A sealed
+# bridge (sealed_bridges) keeps its traffic to itself: nothing leaves it for another interface or
+# comes in from one; over IPv6 nothing.
 render_docker_user() {
-  local ext_if="$1" entry
+  local ext_if="$1" family="${3:-4}" entry name names sealed
   local -a entries=(80/tcp 443/tcp)
   while IFS= read -r entry; do
     entries+=("$entry")
   done < <(fw_open_ports "$2")
+  names="$(fenced_bridges)" || return 1
+  sealed="$(sealed_bridges_checked "$ext_if" "$names")" || return 1
   printf '*filter\n:DOCKER-USER - [0:0]\n'
   printf -- '-A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n'
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [ "$family" = 6 ]; then
+      printf -- '-A DOCKER-USER -i %s -j DROP\n-A DOCKER-USER -o %s -j DROP\n' "$name" "$name"
+    else
+      printf -- '-A DOCKER-USER -i %s ! -o %s -j DROP\n-A DOCKER-USER -o %s ! -i %s -j DROP\n' "$name" "$name" "$name" "$name"
+    fi
+  done <<<"$sealed"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    # Fencing the external interface itself would cut the server off from everything it forwards.
+    if [ "$name" = "$ext_if" ]; then
+      echo "firewall: the fenced bridge $name is the external interface, see $(fenced_bridges_file)" >&2
+      return 1
+    fi
+    if [ "$family" = 6 ]; then
+      printf -- '-A DOCKER-USER -i %s -j DROP\n' "$name"
+      continue
+    fi
+    printf -- '-A DOCKER-USER -i %s -d 169.254.0.0/16 -p udp --dport 53 -j RETURN\n' "$name"
+    printf -- '-A DOCKER-USER -i %s -d 169.254.0.0/16 -p tcp --dport 53 -j RETURN\n' "$name"
+    printf -- '-A DOCKER-USER -i %s -d 169.254.0.0/16 -j DROP\n' "$name"
+    printf -- '-A DOCKER-USER -i %s -m conntrack --ctstate DNAT -j DROP\n' "$name"
+    # Out through the external interface only: no VPN, WireGuard or private-network peer.
+    printf -- '-A DOCKER-USER -i %s ! -o %s -j DROP\n' "$name" "$ext_if"
+  done <<<"$names"
   for entry in "${entries[@]}"; do
     printf -- '-A DOCKER-USER -i %s -p %s -m conntrack --ctorigdstport %s -j RETURN\n' \
       "$ext_if" "${entry#*/}" "${entry%/*}"
@@ -207,11 +314,11 @@ fw_apply_staged() {
   if [ -z "$if6" ]; then
     if6="$if4"
   fi
-  render_nft "$ports" >"$stage/vps-apps.nft" || return 1
+  render_nft "$ports" "$if4" >"$stage/vps-apps.nft" || return 1
   render_docker_user "$if4" "$ports" >"$stage/docker-user.v4" || return 1
   if fw_v6; then
     v6=yes
-    render_docker_user "$if6" "$ports" >"$stage/docker-user.v6" || return 1
+    render_docker_user "$if6" "$ports" 6 >"$stage/docker-user.v6" || return 1
   fi
   if ! fw_nft_whole "$stage/vps-apps.nft" || ! fw_docker_user_whole "$stage/docker-user.v4" "$if4" ||
     { [ "$v6" = yes ] && ! fw_docker_user_whole "$stage/docker-user.v6" "$if6"; }; then

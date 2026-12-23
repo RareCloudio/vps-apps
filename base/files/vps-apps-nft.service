@@ -3,6 +3,7 @@ Description=vps-apps host firewall (nftables table vps_apps)
 DefaultDependencies=no
 Wants=network-pre.target
 Before=network-pre.target shutdown.target
+Before=docker.service
 After=local-fs.target
 Conflicts=shutdown.target
 

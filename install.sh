@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Turns a fresh Ubuntu 24.04 VPS into an app server: Docker, n8n, Nextcloud, Forgejo, WordPress,
-# Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, or a GitHub Actions or GitLab CI runner.
-# Usage: install.sh --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>
+# Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey, Node.js, Python, Coolify,
+# Hermes Agent, or a GitHub Actions or GitLab CI runner.
+# Usage: install.sh --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes>
 #          --host <fqdn> --ip <ipv4> --password-file <path> [--mode starter|pro] [--admin-email <email>]
 #        install.sh --site-failed   (the bootstrap, after its last attempt: see site_failed)
 # Exit codes: 0 done, 1 a failed step (retryable), 2 bad arguments, 3 the wrong OS.
@@ -19,7 +20,7 @@ VA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage_error() {
   echo "install.sh: $1" >&2
-  echo "usage: install.sh --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>" \
+  echo "usage: install.sh --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify|hermes>" \
     "--host <fqdn> --ip <ipv4> --password-file <path> [--mode starter|pro] [--admin-email <email>]" >&2
   exit 2
 }
@@ -72,9 +73,9 @@ parse_args() {
   done
 
   case "$VA_APP" in
-    docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify) ;;
+    docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify | hermes) ;;
     "") usage_error "--app is required" ;;
-    *) usage_error "--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify" ;;
+    *) usage_error "--app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner, coolify or hermes" ;;
   esac
 
   [ -n "$VA_HOST" ] || usage_error "--host is required"

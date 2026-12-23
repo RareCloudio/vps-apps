@@ -9,12 +9,25 @@
 # "pull [-q] <repo@sha256:hex>" puts an image the registry serves on the server and fails otherwise.
 # "buildx imagetools inspect <repo@sha256:hex> --format <...Labels...>" answers the labels of an image
 # the registry serves, as JSON, without putting it on the server; it fails for any other image, or
-# when STUB_TMP/labels_fail exists. "compose ... pull" fails when STUB_TMP/compose_pull_fail exists.
+# when STUB_TMP/labels_fail exists. "compose ... pull" fails when STUB_TMP/compose_pull_fail exists,
+# and the proxy's (its compose file under /proxy/) when STUB_TMP/proxy_pull_fail exists; before
+# either, each "<file> <line>" line of STUB_TMP/pull_appends is appended to its file (a change that
+# lands while the images are pulled). "compose ... up -d" fails when STUB_TMP/compose_up_fail exists.
 printf '%s\n' "$*" >>"${STUB_TMP:?}/docker.log"
 case "$1 $2 $3" in
   "compose "*)
-    if [ "${*: -1}" = pull ] && [ -e "$STUB_TMP/compose_pull_fail" ]; then
+    if [ "${*: -2}" = "up -d" ] && [ -e "$STUB_TMP/compose_up_fail" ]; then
       exit 1
+    fi
+    if [ "${*: -1}" = pull ]; then
+      if [ -f "$STUB_TMP/pull_appends" ]; then
+        while read -r f l; do printf '%s\n' "$l" >>"$f"; done <"$STUB_TMP/pull_appends"
+        rm -f "$STUB_TMP/pull_appends"
+      fi
+      [ ! -e "$STUB_TMP/compose_pull_fail" ] || exit 1
+      if [ -e "$STUB_TMP/proxy_pull_fail" ] && [[ "$*" == *"/proxy/compose.yml"* ]]; then
+        exit 1
+      fi
     fi
     ;;
   "buildx imagetools inspect")

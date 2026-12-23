@@ -9,6 +9,7 @@ table inet vps_apps {
     iif lo accept
     ct state established,related accept
     ct state invalid drop
+@FENCED_RULES@
     ip protocol icmp accept
     icmpv6 type { echo-request, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
     ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
@@ -17,5 +18,6 @@ table inet vps_apps {
 @OPEN_PORT_RULES@
 @HOST_APP_RULES@
   }
+@FENCED_FORWARD_CHAIN@
 }
 # End of the vps-apps rules.
