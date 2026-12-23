@@ -299,13 +299,13 @@ line_of() {
   [ "$(stat -c %a "$keyring")" = 644 ]
   [ "$(cat "$src")" = "$(printf '%s\n' 'Types: deb' 'URIs: https://packages.sury.org/php/' 'Suites: noble' \
     'Components: main' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/sury-php.asc')" ]
-  [ "$(cat "$pin")" = "$(printf '%s\n' 'Package: php8.5 php8.5-* php-common libpcre2-8-0' 'Pin: origin packages.sury.org' \
+  [ "$(cat "$pin")" = "$(printf '%s\n' 'Package: php8.5 php8.5-* php-common libpcre2-*' 'Pin: origin packages.sury.org' \
     'Pin-Priority: 600' '' 'Package: *' 'Pin: origin packages.sury.org' 'Pin-Priority: -1')" ]
   grep -qxF 'apt-get -o DPkg::Lock::Timeout=600 -y update' "$CALLS"
   grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install nginx $(laravel_php_packages 8.5) nodejs git unzip acl rsync polkitd" "$CALLS"
 }
 
-@test "with the pin apt takes PHP 8.5 and the two packages it needs from sury, and nothing else sury holds" {
+@test "with the pin apt takes PHP 8.5, php-common and the PCRE2 libraries from sury, and nothing else sury holds" {
   local aptc
   aptc="$(real_tool apt-cache)" || skip "apt-cache is not installed"
   app_prepare
@@ -346,11 +346,90 @@ line_of() {
   [ "$(cand php8.5-fpm)" = 8.5.14-1+ubuntu24.04.1+deb.sury.org+1 ]
   [ "$(cand php-common)" = 2:103+ubuntu24.04.1+deb.sury.org+1 ]
   [ "$(cand libpcre2-8-0)" = 10.49-1+ubuntu24.04.1+deb.sury.org+1 ]
-  # Another PHP line and sury's builds of Ubuntu's libraries are never taken from sury.
+  # Every PCRE2 library comes from sury, so no two of them are of different releases.
+  [ "$(cand libpcre2-16-0)" = 10.49-1+ubuntu24.04.1+deb.sury.org+1 ]
+  # Another PHP line and sury's builds of Ubuntu's other libraries are never taken from sury.
   [ "$(cand php8.6-fpm)" = '(none)' ]
   [ "$(cand php8.3-fpm)" = 8.3.6-0ubuntu0.24.04.5 ]
   [ "$(cand libgd3)" = 2.3.3-9ubuntu5 ]
-  [ "$(cand libpcre2-16-0)" = 10.42-4ubuntu2.1 ]
+}
+
+@test "the automatic security updates take sury's packages too, by the origin its Release file names" {
+  app_prepare
+  local f
+  f="$(p /etc/apt/apt.conf.d/52vps-apps-sury-php)"
+  [ "$(stat -c %a "$f")" = 644 ]
+  [ "$(grep -v '^//' "$f")" = "$(printf '%s\n' 'Unattended-Upgrade::Origins-Pattern {' \
+    '	"origin=deb.sury.org,codename=${distro_codename}";' '};')" ]
+  rm "$f"
+  app_update_host >/dev/null
+  [ -f "$f" ]
+}
+
+@test "unattended-upgrade itself, with the pin, upgrades PHP 8.5, php-common and PCRE2 from sury and nothing else sury holds" {
+  [ -f /usr/bin/unattended-upgrade ] || skip "unattended-upgrades is not installed"
+  command -v python3 >/dev/null 2>&1 && python3 -c 'import apt_pkg' 2>/dev/null || skip "python3-apt is not installed"
+  app_prepare
+  local d="$BATS_TEST_TMPDIR/uu" l
+  l="$d/var/lib/apt/lists"
+  mkdir -p "$d/etc/apt/apt.conf.d" "$d/etc/apt/preferences.d" "$d/etc/apt/sources.list.d" "$l/partial" \
+    "$d/var/cache/apt/archives/partial" "$d/var/lib/dpkg"
+  cp "$(p /etc/apt/preferences.d/sury-php)" "$d/etc/apt/preferences.d/"
+  cp "$(p /etc/apt/apt.conf.d/52vps-apps-sury-php)" "$d/etc/apt/apt.conf.d/"
+  # Ubuntu's own allowed origins, as its 50unattended-upgrades has them.
+  printf 'Unattended-Upgrade::Allowed-Origins { "Ubuntu:noble"; "Ubuntu:noble-security"; };\n' >"$d/etc/apt/apt.conf.d/50unattended-upgrades"
+  printf 'Dir "%s/";\nDir::State::status "%s/var/lib/dpkg/status";\nDir::Etc::sourcelist "/dev/null";\nDebug::NoLocking "1";\nAPT::Architecture "amd64";\n' \
+    "$d" "$d" >"$d/apt.conf"
+  printf 'Types: deb\nURIs: https://packages.sury.org/php/\nSuites: noble\nComponents: main\nTrusted: yes\n\nTypes: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble\nComponents: main\nTrusted: yes\n' \
+    >"$d/etc/apt/sources.list.d/all.sources"
+  pk() { printf 'Package: %s\nVersion: %s\nArchitecture: amd64\nMaintainer: x <x@x>\nFilename: pool/%s.deb\nSize: 1\nDescription: x\n\n' "$1" "$2" "$1"; }
+  st() { printf 'Package: %s\nStatus: install ok installed\nVersion: %s\nArchitecture: amd64\nMaintainer: x <x@x>\nDescription: x\n\n' "$1" "$2"; }
+  {
+    st php8.5-fpm 8.5.13-1+ubuntu24.04.1+deb.sury.org+1
+    st php-common 2:102+ubuntu24.04.1+deb.sury.org+1
+    st libpcre2-8-0 10.49-0+ubuntu24.04.1+deb.sury.org+1
+    st libpcre2-16-0 10.42-4ubuntu2.1
+    st libgd3 2.3.3-9ubuntu5
+    st php8.3-cli 8.3.6-0ubuntu0.24.04.5
+  } >"$d/var/lib/dpkg/status"
+  {
+    pk php8.5-fpm 8.5.14-1+ubuntu24.04.1+deb.sury.org+1
+    pk php-common 2:103+ubuntu24.04.1+deb.sury.org+1
+    pk libpcre2-8-0 10.49-1+ubuntu24.04.1+deb.sury.org+1
+    pk libpcre2-16-0 10.49-1+ubuntu24.04.1+deb.sury.org+1
+    pk libgd3 2.3.3-13+ubuntu24.04.1+deb.sury.org+1
+    pk php8.3-cli 8.3.30-1+ubuntu24.04.1+deb.sury.org+1
+    pk php8.6-fpm 8.6.0-1+ubuntu24.04.1+deb.sury.org+1
+  } >"$l/packages.sury.org_php_dists_noble_main_binary-amd64_Packages"
+  # sury's Release file names its origin deb.sury.org (checked against packages.sury.org's own).
+  printf 'Origin: deb.sury.org\nSuite: noble\nCodename: noble\nArchitectures: amd64\nComponents: main\n' \
+    >"$l/packages.sury.org_php_dists_noble_Release"
+  {
+    pk libpcre2-8-0 10.42-4ubuntu2.1
+    pk libpcre2-16-0 10.42-4ubuntu2.1
+    pk libgd3 2.3.3-9ubuntu5
+    pk php8.3-cli 8.3.6-0ubuntu0.24.04.5
+  } >"$l/archive.ubuntu.com_ubuntu_dists_noble_main_binary-amd64_Packages"
+  printf 'Origin: Ubuntu\nLabel: Ubuntu\nSuite: noble\nCodename: noble\nArchitectures: amd64\nComponents: main\n' \
+    >"$l/archive.ubuntu.com_ubuntu_dists_noble_Release"
+  run env -i PATH=/usr/bin:/bin APT_CONFIG="$d/apt.conf" python3 -I - "$d" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("uu", "/usr/bin/unattended-upgrade")
+spec = importlib.util.spec_from_loader("uu", loader)
+uu = importlib.util.module_from_spec(spec)
+loader.exec_module(uu)
+uu.apt_pkg.init_config()
+uu.apt_pkg.init_system()
+class Options:
+    debug = verbose = dry_run = apt_debug = download_only = minimal_upgrade_steps = False
+cache = uu.UnattendedUpgradesCache(rootdir=sys.argv[1])
+for p in sorted(uu.calculate_upgradable_pkgs(cache, Options()), key=lambda p: p.name):
+    print(p.name, p.candidate.version)
+PY
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  [ "$output" = "$(printf '%s\n' 'libpcre2-16-0 10.49-1+ubuntu24.04.1+deb.sury.org+1' \
+    'libpcre2-8-0 10.49-1+ubuntu24.04.1+deb.sury.org+1' 'php-common 2:103+ubuntu24.04.1+deb.sury.org+1' \
+    'php8.5-fpm 8.5.14-1+ubuntu24.04.1+deb.sury.org+1')" ] || { echo "$output"; return 1; }
 }
 
 @test "the key shipped for packages.sury.org is theirs, by its fingerprint" {
@@ -359,6 +438,25 @@ line_of() {
   fpr="$(gpg --batch --with-colons --show-keys "$APP_DIR/sury.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
   [ "$fpr" = 15058500A0235D97F5D10063B188E2B695BD4743 ]
   [ "$fpr" = "$VA_LARAVEL_SURY_FPR" ]
+}
+
+@test "the key shipped for packages.sury.org and its signing subkeys are good for 90 days more" {
+  command -v gpg >/dev/null 2>&1 || skip "gpg is not installed"
+  local keys limit line n=0
+  keys="$(gpg --batch --with-colons --show-keys "$APP_DIR/sury.asc" 2>/dev/null)"
+  limit=$(($(date +%s) + 90 * 86400))
+  # pub, and every sub that can sign: field 7 is the expiry (empty: none), field 12 the capabilities.
+  while IFS=: read -r -a line; do
+    case "${line[0]}" in
+      pub) ;;
+      sub) [[ "${line[11]}" == *s* ]] || continue ;;
+      *) continue ;;
+    esac
+    n=$((n + 1))
+    [ -z "${line[6]}" ] || [ "${line[6]}" -gt "$limit" ] ||
+      { echo "a key in sury.asc expires on $(date -u -d "@${line[6]}" +%F): ship sury's new key"; return 1; }
+  done <<<"$keys"
+  [ "$n" -ge 1 ]
 }
 
 @test "the PHP line and Node.js major are recorded in the app's .env once, and a newer code's never move a server" {
@@ -371,7 +469,7 @@ line_of() {
   : >"$CALLS"
   app_prepare
   cmp "$DATA/.env" "$BATS_TEST_TMPDIR/env.before"
-  grep -qxF 'Package: php8.5 php8.5-* php-common libpcre2-8-0' "$(p /etc/apt/preferences.d/sury-php)"
+  grep -qxF 'Package: php8.5 php8.5-* php-common libpcre2-*' "$(p /etc/apt/preferences.d/sury-php)"
   grep -qxF 'URIs: https://deb.nodesource.com/node_26.x' "$(p /etc/apt/sources.list.d/nodesource.sources)"
   grep -qF ' install nginx php8.5-fpm ' "$CALLS"
   refute_grep -q 'php8\.6' "$CALLS"
@@ -1130,7 +1228,7 @@ loaded_rules() {
     "$(sed -n '/^app_logs()/,/^}/p' "$APP_DIR/app.sh" | grep -E '(^|[^-])runuser ')" ]
 }
 
-@test "app_self_update upgrades PHP, its two sury packages and Node.js within their line, and restarts the queue on a new PHP" {
+@test "app_self_update upgrades PHP, php-common, PCRE2 and Node.js within their line, and restarts the queue on a new PHP" {
   installed
   app_expose
   tree_sum "$HOME_DIR" >"$BATS_TEST_TMPDIR/home.before"
@@ -1143,7 +1241,7 @@ loaded_rules() {
   run app_self_update
   [[ "$output" == *"PHP 8.5.14 -> 8.5.15"* ]]
   [ "$status" -eq 0 ]
-  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-8-0 nodejs" "$CALLS"
+  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-* nodejs" "$CALLS"
   grep -qxF 'systemctl try-restart laravel-queue.service' "$CALLS"
   tree_sum "$HOME_DIR" | diff - "$BATS_TEST_TMPDIR/home.before"
   refute_grep -qE '^(composer|npm|php artisan) ' "$CALLS"

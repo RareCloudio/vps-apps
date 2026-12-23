@@ -13,12 +13,15 @@
 #
 # PHP: the source /etc/apt/sources.list.d/sury-php.sources, signed by the key shipped here (sury.asc,
 # its fingerprint in VA_LARAVEL_SURY_FPR, checked by the tests) in /etc/apt/keyrings, and a pin in
-# /etc/apt/preferences.d/sury-php that takes from that repository only PHP 8.5's packages and the two
-# packages they need a newer version of than Ubuntu has (php-common and libpcre2-8-0), and nothing
-# else. The PHP line is recorded once, in the app's .env (PHP_VERSION): newer code never moves a
-# server to another line. Unattended upgrades do not cover that origin, so PHP updates come with rc
-# update, as Node.js does. OPcache is on, and checks a changed file every 2 seconds, so a deploy
-# needs no restart.
+# /etc/apt/preferences.d/sury-php that takes from that repository only PHP 8.5's packages and those
+# they need a newer version of than Ubuntu has (php-common, and every PCRE2 library, libpcre2-*, so
+# they stay of one release), and nothing else. A future sury build that needs another library newer
+# than Ubuntu's makes its upgrade fail (rc update) or wait (the automatic updates) until the pin names
+# that library too. The PHP line is recorded once, in the app's .env (PHP_VERSION): newer code never
+# moves a server to another line. /etc/apt/apt.conf.d/52vps-apps-sury-php adds sury's origin
+# (deb.sury.org, its Release file's Origin) to the automatic security updates, so the pinned packages
+# update as Ubuntu's do; the pin keeps them from taking anything else from it. rc update upgrades them
+# too. OPcache is on, and checks a changed file every 2 seconds, so a deploy needs no restart.
 #
 # nginx: Ubuntu's, its default site removed, one site of ours on 0.0.0.0:8000 whose root is
 # /home/laravel/app/public: it serves the files there, never a dotfile, and hands every other request
@@ -142,25 +145,35 @@ laravel_php_packages() {
   printf '%s\n' "${out# }"
 }
 
-# laravel_write_apt <line>: sury's key, its source and the pin to that line's packages. Writing the
-# same content again changes nothing.
+# laravel_write_apt <line>: sury's key, its source, the pin to that line's packages and sury's origin
+# for the automatic updates. Writing the same content again changes nothing.
 laravel_write_apt() {
-  local keyrings sources prefs arch
+  local keyrings sources prefs confd arch
   keyrings="$(p /etc/apt/keyrings)"
   sources="$(p /etc/apt/sources.list.d)"
   prefs="$(p /etc/apt/preferences.d)"
-  mkdir -p "$keyrings" "$sources" "$prefs" || return 1
+  confd="$(p /etc/apt/apt.conf.d)"
+  mkdir -p "$keyrings" "$sources" "$prefs" "$confd" || return 1
   arch="$(dpkg --print-architecture)" || return 1
   write_atomic "$keyrings/sury-php.asc" 0644 <"$VA_APP_DIR/sury.asc" || return 1
   printf 'Types: deb\nURIs: https://packages.sury.org/php/\nSuites: noble\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/sury-php.asc\n' \
     "$arch" | write_atomic "$sources/sury-php.sources" 0644 || return 1
-  # The line's packages, and the two that PHP 8.5 needs newer than Ubuntu's (php-common, and the
-  # PCRE2 library: sury builds PHP against 10.47 or later, Ubuntu 24.04 has 10.42), 600; everything
-  # else in that repository (other PHP lines, its own builds of Ubuntu's libraries) -1, never
-  # installed. A record that names a package wins over the one for every package (tests/app_laravel.bats
-  # asks apt itself).
-  printf 'Package: php%s php%s-* php-common libpcre2-8-0\nPin: origin packages.sury.org\nPin-Priority: 600\n\nPackage: *\nPin: origin packages.sury.org\nPin-Priority: -1\n' \
-    "$1" "$1" | write_atomic "$prefs/sury-php" 0644
+  # The line's packages, and those PHP 8.5 needs newer than Ubuntu's (php-common, and PCRE2: sury
+  # builds PHP against 10.47 or later, Ubuntu 24.04 has 10.42; all of its libraries, so none is left
+  # of another release), 600; everything else in that repository (other PHP lines, its own builds of
+  # Ubuntu's libraries) -1, never installed. A record that names a package wins over the one for every
+  # package (tests/app_laravel.bats asks apt and unattended-upgrade themselves).
+  printf 'Package: php%s php%s-* php-common libpcre2-*\nPin: origin packages.sury.org\nPin-Priority: 600\n\nPackage: *\nPin: origin packages.sury.org\nPin-Priority: -1\n' \
+    "$1" "$1" | write_atomic "$prefs/sury-php" 0644 || return 1
+  # The automatic security updates (base/10-packages.sh) take sury's origin too; the pin above decides
+  # which of its packages.
+  write_atomic "$confd/52vps-apps-sury-php" 0644 <<'EOF'
+// Managed by vps-apps (rc update writes it again): the automatic updates take PHP from
+// packages.sury.org too; /etc/apt/preferences.d/sury-php decides which of its packages.
+Unattended-Upgrade::Origins-Pattern {
+	"origin=deb.sury.org,codename=${distro_codename}";
+};
+EOF
 }
 
 # laravel_php_version <line>: the version of the installed php<line> ("8.5.14"), empty when there is
@@ -700,7 +713,8 @@ app_update_host() {
   host_app_sync
 }
 
-# app_self_update: rc update's update: PHP's packages, php-common, PCRE2 and Node.js to their newest
+# app_self_update: rc update's update: PHP's packages, php-common, PCRE2 (each of its libraries that is
+# installed) and Node.js to their newest
 # versions on the recorded line and major, Composer to VA_LARAVEL_COMPOSER_VERSION, and the queue
 # worker restarted on a new PHP (PHP-FPM's own package restarts it). The app is never touched.
 app_self_update() {
@@ -712,7 +726,7 @@ app_self_update() {
   c_before="$(laravel_composer_version)"
   apt_safe update || return 1
   # shellcheck disable=SC2046 # one word per package
-  apt_safe install --only-upgrade $(laravel_php_packages "$php") php-common libpcre2-8-0 nodejs || return 1
+  apt_safe install --only-upgrade $(laravel_php_packages "$php") php-common 'libpcre2-*' nodejs || return 1
   laravel_check_php "$php" || return 1
   nodesource_check_major laravel "$major" || return 1
   php_after="$(laravel_php_version "$php")"
