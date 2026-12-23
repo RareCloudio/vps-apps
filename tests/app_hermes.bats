@@ -145,6 +145,7 @@ fake_host() {
 #   fingerprint            $F/fingerprint_broken exists
 #   hermesctl.py           logged in $F/order; the Webapp answers once it was asked more times than
 #   webapp-ready           $F/webapp_ready_after says (0: at once)
+#   ps -aq ... hermes      (a container of the agent, stopped ones too) 0123abcd, unless $F/agent_gone
 #   ps ... service=hermes  (the docker CLI, by its compose labels) 0123abcd, unless $F/agent_down
 #   hermesctl.py           logged in $F/order; model-save fails when $F/model_save_fail exists,
 #   model-save and         model-restore says it restored something when $F/model_changed exists, and
@@ -299,6 +300,10 @@ stub_agent() {
       "ps -q --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         [ -e "$F/agent_down" ] || echo 0123abcd
+        ;;
+      "ps -aq --filter label=com.docker.compose.project=vps-apps-hermes --filter label=com.docker.compose.service=hermes")
+        printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
+        [ -e "$F/agent_gone" ] || echo 0123abcd
         ;;
       *" hermes-run backup -k 3")
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
@@ -1628,7 +1633,9 @@ updated() {
   [ "$(cat "$DATA/update-previous")" = "$old
 HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8
 HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want
-HERMES_BACKUP_PENDING=yes" ]
+HERMES_BACKUP_PENDING=yes
+HERMES_ENV_IMAGE=${old#HERMES_IMAGE=}
+HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   [ "$(stat -c %a "$DATA/update-previous")" = 600 ]
   # The .env itself is not written by the hook, and every line but the images stays.
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8' "$DATA/.env"
@@ -1708,7 +1715,9 @@ HERMES_BACKUP_PENDING=yes" ]
   [ "$(cat "$DATA/update-previous")" = "HERMES_IMAGE=$running
 HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.7
 HERMES_IMAGE_NEW=nousresearch/hermes-agent@sha256:$want
-HERMES_BACKUP_PENDING=yes" ]
+HERMES_BACKUP_PENDING=yes
+HERMES_ENV_IMAGE=nousresearch/hermes-agent@sha256:$want
+HERMES_ENV_REF=nousresearch/hermes-agent:v1.0.8" ]
   cp "$DATA/update-previous" "$F/record"
   cp "$DATA/.env" "$F/env-before"
   apply_env_images "$DATA/.env" "$F/out"
@@ -1728,6 +1737,52 @@ HERMES_BACKUP_PENDING=yes" ]
   [ "$status" -eq 0 ]
   [ ! -e "$F/order" ]
   [ ! -e "$DATA/update-previous" ]
+}
+
+@test "the image the agent runs is read from its container even once it stopped; with none at all, the .env's, said in the log" {
+  prepared
+  running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
+  # Stopped (its start guard refused, Docker gave up): still the image it ran.
+  : >"$F/agent_down"
+  hermes_from "$DATA/.env"
+  [ "$HERMES_FROM" = "$running" ]
+  [ "$HERMES_FROM_REF" = nousresearch/hermes-agent:v1.0.7 ]
+  # No container at all: the .env's, and the log says the image the agent runs could not be read.
+  : >"$F/agent_gone"
+  hermes_from "$DATA/.env"
+  [ "$HERMES_FROM" = "$(hermes_env_get "$DATA/.env" HERMES_IMAGE)" ]
+  grep -qF "hermes: no container of the agent to read the image it runs from; the one $DATA/.env names ($(hermes_env_get "$DATA/.env" HERMES_IMAGE_REF)) is taken" "$(p /var/log/vps-apps-install.log)"
+  # The watch still looks only at a running agent.
+  : >"$DATA/exposed"
+  : >"$STUB_TMP/docker.log"
+  run hermes_watch
+  refute_grep -q 'hermesctl.py watch' "$STUB_TMP/docker.log"
+}
+
+@test "rc update that rolls back onto another image or tag than the .env had (set by hand) says so, on screen and in the log" {
+  prepared
+  hub_tags v1.0.8 v1.0.9
+  running="nousresearch/hermes-agent@sha256:$(printf 'a%.0s' $(seq 64))"
+  printf '%s\n' "$running" >"$F/agent_image"
+  echo nousresearch/hermes-agent:v1.0.7 >"$F/agent_ref"
+  hand="nousresearch/hermes-agent@sha256:$(printf 'c%.0s' $(seq 64))"
+  sed -i -e "s#^HERMES_IMAGE=.*#HERMES_IMAGE=$hand#" -e "s#^HERMES_IMAGE_REF=.*#HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.8#" "$DATA/.env"
+  updated v1.0.8 v1.0.9
+  # Its check could not run (not a refusal, so the next update tries it again).
+  : >"$F/check_later"
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  grep -qxF "HERMES_IMAGE=$running" "$DATA/.env"
+  [[ "$output" == *"rc update: $DATA/.env named nousresearch/hermes-agent:v1.0.8, an image the agent does not run; it now names nousresearch/hermes-agent:v1.0.7, the one it runs"* ]]
+  grep -qF "hermes: $DATA/.env named nousresearch/hermes-agent:v1.0.8, an image the agent does not run; it now names nousresearch/hermes-agent:v1.0.7, the one it runs" "$(p /var/log/vps-apps-install.log)"
+  # The .env named what the agent runs: a rollback onto it says nothing more.
+  rm -f "$F/agent_image" "$F/agent_ref"
+  updated v1.0.8 v1.0.9
+  run app_update_config
+  [ "$status" -eq "$VA_UPDATE_KEPT" ]
+  [[ "$output" != *"an image the agent does not run"* ]]
 }
 
 @test "a backup that fails keeps the release that runs and says where its output is; no new image means no backup" {
@@ -2796,6 +2851,9 @@ nous_link() {
   [ "$(tr '\n' ' ' <"$F/order")" = "backup precheck recreate recreate " ]
   # Its start guard refused: back on the image the agent ran, by its own tag, never on v1.0.8.
   [ "${lines[-1]}" = "rc hermes update: nousresearch/hermes-agent:v1.0.8 did not start with this server's settings, so Hermes Agent is back on nousresearch/hermes-agent:v1.0.7" ]
+  # The .env named v1.0.8 before the update; it names v1.0.7 now: said, on screen and in the log.
+  [[ "$output" == *"rc hermes update: $DATA/.env named nousresearch/hermes-agent:v1.0.8, an image the agent does not run; it now names nousresearch/hermes-agent:v1.0.7, the one it runs"* ]]
+  grep -qF "hermes: $DATA/.env named nousresearch/hermes-agent:v1.0.8, an image the agent does not run; it now names nousresearch/hermes-agent:v1.0.7, the one it runs" "$(p /var/log/vps-apps-install.log)"
   grep -qxF "HERMES_IMAGE=$running" "$DATA/.env"
   grep -qxF 'HERMES_IMAGE_REF=nousresearch/hermes-agent:v1.0.7' "$DATA/.env"
   [ "$(tail -n 1 "$F/up_image")" = "$running" ]
@@ -2813,7 +2871,8 @@ nous_link() {
   : >"$STUB_TMP/docker.log"
   run hermes_update_image
   [ "$status" -eq 0 ]
-  [ "$output" = "rc hermes update: Hermes Agent stays on nousresearch/hermes-agent:v1.0.8" ]
+  [ "${lines[0]}" = "rc hermes update: $DATA/.env named another image by nousresearch/hermes-agent:v1.0.8 than the one the agent runs; it now names the one it runs" ]
+  [ "${lines[1]}" = "rc hermes update: Hermes Agent stays on nousresearch/hermes-agent:v1.0.8" ]
   grep -qxF "HERMES_IMAGE=$running" "$DATA/.env"
   refute_grep -qE 'pull|backup| up -d' "$STUB_TMP/docker.log"
 }
