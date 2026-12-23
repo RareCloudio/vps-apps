@@ -91,7 +91,7 @@ PORT = int(os.environ.get("HERMES_PAGE_PORT", "8080"))
 AUTH_SOCKET = os.environ.get("PAGE_AUTH_SOCKET", pagelib.AUTH_SOCKET)
 # The largest status file this page reads.
 MAX_STATUS = 8192
-STATES = ("none", "working", "done", "failed")
+STATES = ("none", "working", "done", "failed", "checking")
 
 HELP = {
     "telegram": (
@@ -283,9 +283,13 @@ def render(session, error=None, section=None, form=None):
         message = "Your change is waiting to be applied. This page reloads by itself."
     elif state == "working":
         message = "Applying your change and restarting the agent. This page reloads by itself."
-    elif status["source"] == "watch" and state in ("failed", "done"):
+    elif status["source"] == "watch" and state in ("failed", "done", "checking"):
         # The server's own check wrote it, not a change of the customer's.
         message = "The server's check: " + status["message"]
+    elif state == "checking":
+        # The change was made and the agent restarted; its start guard had not finished when the
+        # wait ended. Nothing failed: the server's next check says what came of it.
+        message = "Still checking: " + status["message"]
     elif state == "failed":
         message = "The last change failed: " + status["message"]
     elif state in ("none", "done"):

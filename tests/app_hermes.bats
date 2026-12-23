@@ -1456,6 +1456,7 @@ ready_curl() {
   run hermes_handle_request
   [ "$status" -ne 0 ]
   [ "$(wc -l <"$F/guarded")" -eq "$VA_HERMES_START_TRIES" ]
+  [ "$(status_field state)" = checking ]
   [ "$(status_field message)" = "Telegram is set up for 1 allowed user(s). $VA_HERMES_STILL_CHECKING" ]
   [ "$VA_HERMES_STILL_CHECKING" = "The agent restarted, and its start guard is still checking its settings; the page says what came of it after the server's next check, within 15 minutes." ]
   [ -e "$(hermes_agent_down_marker)" ]
@@ -3415,7 +3416,7 @@ nous_link() {
   printf 'checking\n' >"$F/guard"
   run hermes_watch
   [ "$status" -ne 0 ]
-  [ "$(status_field state)" = failed ]
+  [ "$(status_field state)" = checking ]
   [ "$(status_field message)" = "The watch found settings the agent must not run with, so the Webapp is off the internet and the agent was restarted. $VA_HERMES_STILL_CHECKING" ]
   [[ "$(status_field message)" != *"keep running"* ]]
   grep -qF "the agent's start guard is still checking its settings" "$(p /var/log/vps-apps-install.log)"
@@ -3441,6 +3442,26 @@ nous_link() {
   [ "$(status_field state)" = done ]
   [ "$(status_field message)" = "The agent's start guard finished checking its settings, and the agent runs again." ]
   [ ! -e "$(hermes_agent_pending_marker)" ]
+  # Or its container is gone by the next watch: said as the agent not running, once.
+  hermes_status_agent_pending "x."
+  : >"$F/agent_down"
+  run hermes_watch
+  [ "$status" -eq 0 ]
+  [ "$(status_field state)" = failed ]
+  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  [ -e "$(hermes_agent_down_marker)" ]
+  [ ! -e "$(hermes_agent_pending_marker)" ]
+  before="$(cat "$(hermes_status_file)")"
+  run hermes_watch
+  [ "$(cat "$(hermes_status_file)")" = "$before" ]
+  # A page that said it did not start (the down marker alone) is told the same.
+  hermes_status_agent_down "Hermes Agent refuses to start."
+  run hermes_watch
+  [ "$(status_field message)" = "The agent does not run: rc status and rc logs hermes say why. $VA_HERMES_AGENT_DOWN_NOTE" ]
+  # Nothing said at all while no status said the agent was down.
+  hermes_write_status done "Saved."
+  run hermes_watch
+  [ "$(status_field message)" = "Saved." ]
 }
 
 @test "the watch restarts the agent once for a check that cannot run; when that did not cure it, the Webapp stays off, no more restarts, and rc status and the page say so" {

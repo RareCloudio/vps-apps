@@ -256,6 +256,17 @@ class WhatItShows(HermesPageTest):
             self.write_status(st)
             self.assertIn("The last change failed: x", self.page())
 
+    def test_a_change_whose_check_is_still_running_has_its_own_heading_never_a_failed_change(self):
+        msg = "Saved. The agent restarted, and its start guard is still checking its settings."
+        self.write_status({"state": "checking", "message": msg})
+        self.login()
+        page = self.page()
+        self.assertIn("Still checking: " + msg, page)
+        self.assertNotIn("The last change failed", page)
+        self.assertNotIn('http-equiv="refresh"', page)
+        self.write_status({"state": "checking", "source": "watch", "message": "The agent was restarted."})
+        self.assertIn("The server&#x27;s check: The agent was restarted.", self.page())
+
     def test_a_waiting_or_working_change_reloads_the_page(self):
         self.write_status({"state": "working", "message": ""})
         self.login()

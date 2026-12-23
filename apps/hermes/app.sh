@@ -311,9 +311,9 @@ hermes_write_status() {
   # While the watch cannot check the running agent, every outcome says so: a later change does not
   # hide that the Webapp is off (hermes_watch_unchecked).
   case "$state" in
-    done | failed)
+    done | failed | checking)
       if [ -e "$(hermes_watch_unchecked_marker)" ] && [[ "$message" != *"$VA_HERMES_WATCH_UNCHECKED_NOTE"* ]]; then
-        state=failed
+        [ "$state" = checking ] || state=failed
         message="${message:+$message }$VA_HERMES_WATCH_UNCHECKED_NOTE"
       fi
       ;;
@@ -1947,6 +1947,12 @@ hermes_watch() {
   id="$(hermes_agent_id)"
   if [ -z "$id" ]; then
     hermes_sync_route page || true
+    # A page that says the agent restarted and is being checked, or does not start, while no
+    # container of it runs: it says the agent does not run, once.
+    if { [ -e "$(hermes_agent_pending_marker)" ] || [ -e "$(hermes_agent_down_marker)" ]; } &&
+      [[ "$(jq -r '.message // ""' "$(hermes_status_file)" 2>/dev/null)" != "$VA_HERMES_AGENT_GONE"* ]]; then
+      hermes_status_agent_down "$VA_HERMES_AGENT_GONE"
+    fi
     return 0
   fi
   rec="$(hermes_watch_record)"
@@ -2137,6 +2143,7 @@ hermes_agent_down_marker() {
 # marker for the watch. The agent's start guard tries again on its own, and rc restart over SSH
 # answers at once whether the start passes; the page says the agent runs again at the watch's next
 # turn, within fifteen minutes.
+VA_HERMES_AGENT_GONE="The agent does not run: rc status and rc logs hermes say why."
 VA_HERMES_AGENT_DOWN_NOTE="Fix the cause, then run rc restart over SSH, or wait: the server checks again within 15 minutes."
 hermes_status_agent_down() {
   local msg="$1"
@@ -2151,12 +2158,13 @@ hermes_agent_pending_marker() {
   printf '%s/status/agent-pending\n' "$(app_data_dir)"
 }
 
-# hermes_status_agent_pending <message> [<settings>]: the page's status, failed (nothing says the
-# agent runs yet), after a restart whose start guard had not finished at the end of the wait. Both
-# markers: the watch says it runs again once its guard passed, or that it refuses once it refused.
+# hermes_status_agent_pending <message> [<settings>]: the page's status, checking (a state of its own:
+# nothing failed, and nothing says the agent runs yet), after a restart whose start guard had not
+# finished at the end of the wait. Both markers: the watch says it runs again once its guard passed,
+# that it refuses once it refused, or that it does not run once its container is gone.
 VA_HERMES_STILL_CHECKING="The agent restarted, and its start guard is still checking its settings; the page says what came of it after the server's next check, within 15 minutes."
 hermes_status_agent_pending() {
-  hermes_write_status failed "$@"
+  hermes_write_status checking "$@"
   mkdir -p "$(dirname "$(hermes_agent_down_marker)")" &&
     : >"$(hermes_agent_down_marker)" && : >"$(hermes_agent_pending_marker)"
 }
