@@ -273,6 +273,8 @@ stub_agent() {
         printf '%s\n' "$*" >>"$STUB_TMP/docker.log"
         echo watch >>"$F/order"
         [ ! -e "$F/check_broken" ] || return 1
+        # Killed (137, the OOM killer) or any other exit, with no outcome printed.
+        [ ! -e "$F/watch_exit" ] || return "$(cat "$F/watch_exit")"
         local wg
         wg="$(cat "$F/watch_guard" 2>/dev/null || echo passed)"
         if [ -e "$F/check_later" ] && [ "$wg" = passed ]; then
@@ -3647,7 +3649,7 @@ nous_link() {
   [ -e "$F/route_up" ]
 }
 
-@test "the watch: one docker exec and one Python process while all is well; the route follows the Webapp; a check that cannot run changes nothing" {
+@test "the watch: one docker exec and one Python process while all is well; the route follows the Webapp; a check that ends with no outcome takes the Webapp off and counts toward a restart" {
   prepared
   : >"$DATA/exposed"
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
@@ -3669,17 +3671,38 @@ nous_link() {
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"off","enabled":false}}' >"$F/describe.json"
   hermes_watch
   [ ! -e "$F/route_up" ]
-  # A check that cannot run (1): nothing changes.
+  # A check that ends with another exit (1, or 137 when the kernel killed it) and no outcome: taken as
+  # a check that could not run this time (75). The Webapp goes off the internet, the agent keeps
+  # running, and it counts toward the one restart.
   echo '{"provider":{},"platforms":{},"webapp":{"mode":"public","enabled":true,"signin":["nous"]}}' >"$F/describe.json"
   : >"$F/route_up"
   : >"$F/check_broken"
   : >"$STUB_TMP/docker.log"
   run hermes_watch
   [ "$status" -ne 0 ]
-  [ -e "$F/route_up" ]
-  refute_grep -q 'restart hermes\|rm -f 9a8b7c6d\|network disconnect' "$STUB_TMP/docker.log"
-  grep -qF "hermes: the watch could not run the start guard's check (exit 1); nothing changed" "$(p /var/log/vps-apps-install.log)"
+  [ ! -e "$F/route_up" ]
+  grep -q 'network disconnect' "$STUB_TMP/docker.log"
+  refute_grep -q 'restart hermes' "$STUB_TMP/docker.log"
+  grep -qF "hermes: the watch's check ended with exit 1 and said nothing of the settings; taken as a check that could not run this time" "$(p /var/log/vps-apps-install.log)"
+  [ -e "$(hermes_watch_unchecked_marker)" ]
+  [ "$(cat "$(hermes_watch_later_record)")" = 1 ]
+  [[ "$(status_field message)" == *"$VA_HERMES_WATCH_UNCHECKED_NOTE"* ]]
   rm -f "$F/check_broken"
+  echo 137 >"$F/watch_exit"
+  run hermes_watch
+  [ "$status" -ne 0 ]
+  grep -qF "hermes: the watch's check ended with exit 137 and said nothing of the settings" "$(p /var/log/vps-apps-install.log)"
+  [ "$(cat "$(hermes_watch_later_record)")" = 2 ]
+  run hermes_watch
+  grep -qF "the watch could not check the running agent's settings 3 times in a row" "$(p /var/log/vps-apps-install.log)"
+  [ -e "$(hermes_watch_later_restart_record)" ]
+  # A check that passes puts everything back.
+  rm -f "$F/watch_exit"
+  hermes_watch
+  [ -e "$F/route_up" ]
+  [ ! -e "$(hermes_watch_unchecked_marker)" ]
+  [ ! -e "$(hermes_watch_later_record)" ]
+  [ ! -e "$(hermes_watch_later_restart_record)" ]
   # The agent down: no check, the route follows (the page keeps the root).
   : >"$F/agent_down"
   : >"$STUB_TMP/docker.log"

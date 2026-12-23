@@ -1965,7 +1965,8 @@ hermes_from() {
 #   - The check passes: the route is put where it belongs (after a reboot, a new proxy container),
 #     and a page that still says the agent does not start (hermes_agent_down_marker: its guard
 #     refused, then passed at its own next try) says it runs again.
-#   - A check that could not run for another reason (no JSON, any other exit) changes nothing.
+#   - A check that ends any other way (no JSON, any other exit: 137 when the kernel killed it, 1) is
+#     taken as one that could not run this time (75): nothing says the settings are fine.
 # It catches settings that drifted, not an agent that turned hostile: it runs in the agent's container.
 hermes_watch() {
   local id out rc=0 guard why rec fp want r_fp r_id r_at r_want later restarted n=0 down=no pending=no
@@ -1999,8 +2000,11 @@ hermes_watch() {
     /opt/hermes/.venv/bin/python -I /opt/vps-apps/hermesctl.py watch </dev/null 2>/dev/null)" || rc=$?
   if { [ "$rc" -ne 0 ] && [ "$rc" -ne 78 ] && [ "$rc" -ne 70 ] && [ "$rc" -ne 75 ]; } ||
     ! guard="$(jq -er '.guard | strings' <<<"$out" 2>/dev/null)"; then
-    log "hermes: the watch could not run the start guard's check (exit $rc); nothing changed"
-    return 1
+    # Killed (137, the OOM killer), a traceback (1), or no outcome at all: nothing says the
+    # settings are fine, so the Webapp does not stay on. Taken as a check that could not run this
+    # time (75): off the internet, the agent left running, counted toward the one restart.
+    log "hermes: the watch's check ended with exit $rc and said nothing of the settings; taken as a check that could not run this time"
+    rc=75 guard=passed out='{}'
   fi
   later="$(hermes_watch_later_record)"
   restarted="$(hermes_watch_later_restart_record)"
