@@ -388,9 +388,7 @@ class Hermes:
         behaviour as Hermes resolves it, and its POLICY_KEYS. Raises when Hermes cannot load them."""
         _registry_entry = self.n("gateway.authz_mixin._registry_entry")
         relay_url = self.n("gateway.relay.relay_url")
-        for key, value in self.env().items():
-            if isinstance(value, str):
-                os.environ[key] = value
+        publish_env(self)
         cfg = self.n("gateway.config.load_gateway_config")(strict=True)
         platforms = {}
         for platform, conf in cfg.platforms.items():
@@ -661,6 +659,16 @@ def harden_profiles():
     return rc
 
 
+def publish_env(b):
+    """Load the agent's .env into this process's environment (as Hermes does, override=True), without
+    its launch-only keys (Hermes.env). The gateway loads its .env before it reads config.yaml, and a
+    key there can change how config.yaml is read (HERMES_IGNORE_USER_CONFIG=1 makes Hermes ignore
+    it), so check publishes it before its first read of the settings: it reads what the gateway reads."""
+    for key, value in b.env().items():
+        if isinstance(value, str):
+            os.environ[key] = value
+
+
 def merged_env(b, environ):
     """The environment Hermes runs with: the container's, then its .env over it (override=True)."""
     env = {k: v for k, v in environ.items() if isinstance(v, str)}
@@ -891,6 +899,10 @@ def env_reasons(env, where=""):
         elif key == "HERMES_REDACT_SECRETS" and not redact_on(value):
             # Hermes reads it before security.redact_secrets (agent/redact.py), so harden cannot win.
             reasons.append(f"secrets are not redacted (HERMES_REDACT_SECRETS{where} is not true); remove it")
+        elif key == "HERMES_IGNORE_USER_CONFIG" and truthy(value):
+            # hermes_cli/config_backend.py (user_config_ignored) takes "1"; every truthy spelling is refused.
+            reasons.append(f"config.yaml is ignored (HERMES_IGNORE_USER_CONFIG{where}): Hermes would run on its "
+                           "defaults, with updates and plugin updates on; remove it")
         elif key == "GATEWAY_RELAY_URL" and value.strip():
             reasons.append(f"the gateway relay is set (GATEWAY_RELAY_URL{where}): its users are let in without an allow-list")
         elif key == "API_SERVER_HOST" and value.strip() and not LOOPBACK.fullmatch(value.strip()):
@@ -1068,6 +1080,7 @@ def check(b, environ):
         return reasons
     try:
         env = merged_env(b, environ)
+        publish_env(b)
     except Unchecked:
         raise
     except (Exception, SystemExit) as e:  # noqa: BLE001 - a .env Hermes cannot load is a refusal

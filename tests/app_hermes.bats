@@ -3841,6 +3841,10 @@ py_class() {
   py_class test_hermes.LaunchOnly
 }
 
+@test "hermesctl.py: HERMES_IGNORE_USER_CONFIG in the agent's .env is refused, and the check reads config as the gateway does" {
+  py_class test_hermes.IgnoredConfig
+}
+
 @test "hermesctl.py: the Webapp public behind the proxy with Nous or OIDC only, private with any sign-in, or off" {
   py_class test_hermes.Webapp
 }

@@ -33,6 +33,21 @@ SLACK_APP = "xa" + "pp-" + "1-A1B2-" + "b" * 24
 OR_KEY = "sk-" + "or-v1-" + "c" * 40
 
 
+class EnvRestoring(unittest.TestCase):
+    """Each test gets the process environment back as it found it. check loads the agent's .env into
+    os.environ before it reads the settings (publish_env), as every real run does in a process of
+    its own; here many runs share one process, so what one test's .env published must not reach the
+    next."""
+
+    def run(self, result=None):
+        saved = dict(os.environ)
+        try:
+            return super().run(result)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
 class Fake:
     """Hermes's settings as hermesctl sees them: config.yaml as written (raw), the merged view
     (defaults under it) and the .env. set and unset behave as hermes_cli.config's do: a value is
@@ -142,7 +157,7 @@ def hardened(**env):
     return f
 
 
-class Rules(unittest.TestCase):
+class Rules(EnvRestoring):
     def test_a_provider_request(self):
         req, err = rules.from_form("provider", {"provider": "openrouter", "model": " anthropic/claude-sonnet-4 ",
                                                 "base_url": "https://ignored.example", "api_key": OR_KEY})
@@ -242,7 +257,7 @@ class Rules(unittest.TestCase):
             self.assertIsNotNone(rules.check(bad)[1], bad)
 
 
-class WebappRules(unittest.TestCase):
+class WebappRules(EnvRestoring):
     def test_the_webapp_mode_is_one_of_three(self):
         for mode in ("public", "private", "off"):
             self.assertEqual(rules.from_form("webapp", {"mode": mode}), ({"section": "webapp", "mode": mode}, None))
@@ -305,7 +320,7 @@ class WebappRules(unittest.TestCase):
         self.assertIsNotNone(rules.from_form("signin_remove", {"provider": "basic"})[1])
 
 
-class Harden(unittest.TestCase):
+class Harden(EnvRestoring):
     def test_harden_writes_every_lock_down_key_into_config_yaml(self):
         f = hardened()
         raw = f.raw()
@@ -392,7 +407,7 @@ class Harden(unittest.TestCase):
             self.assertEqual(ctl.harden_profiles(), 0)
 
 
-class Check(unittest.TestCase):
+class Check(EnvRestoring):
     """The start guard: the agent does not start while any of these holds."""
 
     def reasons(self, env=None, environ=None, **raw):
@@ -534,7 +549,7 @@ class Check(unittest.TestCase):
             self.assertEqual(self.reasons(env=env), [], env)
 
 
-class Resolved(unittest.TestCase):
+class Resolved(EnvRestoring):
     """The second layer: the settings as Hermes's own gateway loader resolves them (load_gateway_config),
     which sees every spelling the raw check may not know."""
 
@@ -671,7 +686,7 @@ def webapp(environ, reg=None, env=None, **raw):
     return f
 
 
-class LaunchOnly(unittest.TestCase):
+class LaunchOnly(EnvRestoring):
     """The agent writes its .env. Hermes's own loaders never take a launch-only key from it
     (hermes_constants.is_launch_only_env_key, v1.0.8: HERMES_HOME, HERMES_MANAGED_DIR and a few more),
     so neither does the check: a HERMES_HOME= written there would point Hermes's loaders inside the
@@ -726,7 +741,53 @@ class LaunchOnly(unittest.TestCase):
         self.assertIn("is_launch_only_env_key", ctl.UPSTREAM["hermes_constants"])
 
 
-class Webapp(unittest.TestCase):
+class IgnoredConfig(EnvRestoring):
+    """HERMES_IGNORE_USER_CONFIG=1, in the agent's .env, makes Hermes ignore config.yaml
+    (hermes_cli/config_backend.py, user_config_ignored, v1.0.8): the gateway runs on upstream's
+    defaults (updates.check, plugins.auto_apply and plugins.auto_update_check_hours back on). The
+    check publishes the .env before it reads any setting, as the gateway loads it before its
+    config, so it reads what the gateway reads, and refuses the key itself in any truthy spelling."""
+
+    class IgnoringFake(Fake):
+        def merged(self):
+            if os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1":
+                return json.loads(json.dumps(self.DEFAULTS))
+            return super().merged()
+
+    def reasons(self, env=None, environ=None, flags=None):
+        f = self.IgnoringFake(env=dict(env or {}))
+        ctl.harden(f)
+        with unittest.mock.patch.dict(os.environ, flags or {}):
+            os.environ.pop("HERMES_IGNORE_USER_CONFIG", None)
+            return ctl.check(f, environ or {})
+
+    def test_the_check_reads_config_as_the_gateway_does_once_the_env_is_loaded(self):
+        reasons = self.reasons(env={"HERMES_IGNORE_USER_CONFIG": "1"})
+        self.assertTrue([r for r in reasons if "updates.check" in r], reasons)
+        self.assertTrue([r for r in reasons if "plugins.auto_apply" in r], reasons)
+
+    def test_the_key_is_refused_in_any_truthy_spelling_in_the_env_and_the_environment(self):
+        for value in ("1", "true", "yes", "on", " 1", "TRUE", "On "):
+            for where in ("env", "environ"):
+                reasons = self.reasons(**{where: {"HERMES_IGNORE_USER_CONFIG": value}})
+                self.assertTrue([r for r in reasons if r.startswith("config.yaml is ignored (HERMES_IGNORE_USER_CONFIG")],
+                                (value, where, reasons))
+        for value in ("0", "false", "no", ""):
+            self.assertEqual(self.reasons(env={"HERMES_IGNORE_USER_CONFIG": value}), [], value)
+
+    def test_the_precheck_refuses_it_too_though_it_leaves_the_lock_down_keys_out(self):
+        reasons = self.reasons(env={"HERMES_IGNORE_USER_CONFIG": "1"}, flags={ctl.BEFORE_HARDEN: "1"})
+        self.assertTrue([r for r in reasons if r.startswith("config.yaml is ignored")], reasons)
+
+    def test_bridged_from_config_yaml_as_hermes_reads_it_it_is_refused(self):
+        f = hardened()
+        f.resolved_cfg = {"env": {"HERMES_IGNORE_USER_CONFIG": "1"}, "platforms": {}}
+        reasons = ctl.check(f, {})
+        self.assertIn("config.yaml is ignored (HERMES_IGNORE_USER_CONFIG as Hermes reads its settings): "
+                      "Hermes would run on its defaults, with updates and plugin updates on; remove it", reasons)
+
+
+class Webapp(EnvRestoring):
     """The Webapp (port 9120) behind the server's proxy: public with Nous Portal or the customer's own
     OIDC provider, private (an SSH tunnel) with any sign-in, or off."""
 
@@ -856,7 +917,7 @@ class Webapp(unittest.TestCase):
         self.assertTrue(ctl.check(f, dict(PUBLIC, HERMES_DASHBOARD="1")))
 
 
-class ApiServer(unittest.TestCase):
+class ApiServer(EnvRestoring):
     """The API server (8642): off unless turned on over SSH, then on loopback with a long key only."""
 
     def reasons(self, env=None, environ=None, **raw):
@@ -874,7 +935,7 @@ class ApiServer(unittest.TestCase):
             self.assertTrue(any("API server" in r for r in self.reasons(**kwargs)), kwargs)
 
 
-class Apply(unittest.TestCase):
+class Apply(EnvRestoring):
     def apply(self, f, req):
         return ctl.apply(f, req)
 
@@ -990,7 +1051,7 @@ class Apply(unittest.TestCase):
         self.assertNotIn(TG_TOKEN, out.getvalue() + msg)
 
 
-class Describe(unittest.TestCase):
+class Describe(EnvRestoring):
     def test_describe_says_what_is_set_and_never_a_secret(self):
         f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345,67890",
                      SLACK_BOT_TOKEN=SLACK_BOT, OPENROUTER_API_KEY=OR_KEY)
@@ -1018,7 +1079,7 @@ class Describe(unittest.TestCase):
 OIDC_SECRET = "GOCSPX-" + "s" * 28
 
 
-class SignIn(unittest.TestCase):
+class SignIn(EnvRestoring):
     """The Webapp's sign-in from the page: the customer's own OIDC provider, a password in private
     mode only, and taking one away. Nous Portal's registration runs on the host (app.sh)."""
 
@@ -1150,7 +1211,7 @@ def gateway(start="1797904000.5", **platforms):
     return out
 
 
-class Connections(unittest.TestCase):
+class Connections(EnvRestoring):
     def setUp(self):
         self.f = hardened(TELEGRAM_BOT_TOKEN=TG_TOKEN, TELEGRAM_ALLOWED_USERS="12345",
                           DISCORD_BOT_TOKEN=DC_TOKEN, DISCORD_ALLOWED_USERS="12345",
@@ -1197,7 +1258,7 @@ class Connections(unittest.TestCase):
         self.assertEqual(sorted(ctl.describe(f)["connections"]), ["telegram"])
 
 
-class Main(unittest.TestCase):
+class Main(EnvRestoring):
     def setUp(self):
         self.backend = ctl.backend
 
@@ -1250,7 +1311,8 @@ class Main(unittest.TestCase):
         f = hardened(GATEWAY_ALLOW_ALL_USERS="true")
         ctl.backend = lambda: f
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
+        # Each run is a process of its own: what this one's .env published is gone for the next.
+        with contextlib.redirect_stderr(err), unittest.mock.patch.dict(os.environ):
             rc = ctl.main(["check"])
         self.assertEqual(rc, 78)
         self.assertIn("GATEWAY_ALLOW_ALL_USERS", err.getvalue())
@@ -2503,7 +2565,7 @@ class Main(unittest.TestCase):
 
 
 
-class WebappReady(unittest.TestCase):
+class WebappReady(EnvRestoring):
     """hermesctl.py webapp-ready: the page says done once the Webapp answers (app.sh, hermes_webapp_note)."""
 
     def serve(self, status, location=""):
@@ -2561,7 +2623,7 @@ class WebappReady(unittest.TestCase):
             self.assertEqual(ctl.main(["webapp-ready"]), 1)
 
 
-class ModelSnapshot(unittest.TestCase):
+class ModelSnapshot(EnvRestoring):
     """The agent's AI provider kept before a Nous Portal sign-in for the Webapp and put back after it
     (app.sh, hermes_nous_signin): the Webapp's sign-in never changes who answers the chat platforms."""
 
