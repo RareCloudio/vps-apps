@@ -127,7 +127,8 @@ return Application::configure(basePath: dirname(__DIR__))
 #   npm                           logs; run build makes public/build/manifest.json (exits with
 #                                 $STUB_TMP/npm_rc)
 #   php, php8.5                   PHP_VERSION from $STUB_TMP/php_version (8.5.14); artisan logs, exits
-#                                 with $STUB_TMP/artisan_rc; composer.phar runs the fixture
+#                                 with $STUB_TMP/artisan_rc (optimize alone fails while
+#                                 $STUB_TMP/artisan_fail_on exists); composer.phar runs the fixture
 #   node                          --version from $STUB_TMP/node_version (v26.15.1)
 #   tail -F                       prints what it was given and the file, once
 #   journalctl, systemd-tmpfiles  log their argv
@@ -225,7 +226,9 @@ SH
 printf '%s %s (in %s)\n' "\${0##*/}" "\$*" "\$PWD" >>"$STUB_TMP/calls.log"
 case "\$1" in
   -r) cat "$STUB_TMP/php_version" 2>/dev/null || printf 8.5.14 ;;
-  artisan) [ ! -f "$STUB_TMP/artisan_rc" ] || exit "\$(cat "$STUB_TMP/artisan_rc")" ;;
+  artisan)
+    [ ! -f "$STUB_TMP/artisan_rc" ] || exit "\$(cat "$STUB_TMP/artisan_rc")"
+    [ ! -f "$STUB_TMP/artisan_fail_on" ] || [ "\$2" != optimize ] || exit 1 ;;
   composer.phar) shift; exec ./composer.phar "\$@" ;;
 esac
 exit 0
@@ -471,6 +474,13 @@ line_of() {
   grep -qxF '        fastcgi_pass unix:/run/php/php8.5-fpm-laravel.sock;' <<<"$body"
   grep -qxF '        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;' <<<"$body"
   grep -qxF '    location ~ /\.(?!well-known/) {' <<<"$body"
+  # The only peer on 8000 is the proxy (the firewall), so nginx logs the visitor's address from it.
+  grep -qxF '    set_real_ip_from 0.0.0.0/0;' <<<"$body"
+  grep -qxF '    real_ip_header X-Forwarded-For;' <<<"$body"
+  # The proxy passes a client's own X-Forwarded-Port and X-Forwarded-Prefix through, and the app
+  # trusts every X-Forwarded-* header: nginx drops those two.
+  grep -qxF '        fastcgi_param HTTP_X_FORWARDED_PORT "" if_not_empty;' <<<"$body"
+  grep -qxF '        fastcgi_param HTTP_X_FORWARDED_PREFIX "" if_not_empty;' <<<"$body"
   grep -qxF '    location ~ \.php$ {' <<<"$body"
   [ "$(grep -c 'return 404;' <<<"$body")" = 2 ]
   refute_grep -qE 'autoindex on|listen .*:(80|443)\b|alias ' <<<"$body"
@@ -651,9 +661,14 @@ line_of() {
 
 # --- the starter --------------------------------------------------------------------------------
 
+@test "the starter is one exact release of Laravel's skeleton, bumped on purpose" {
+  [[ "$VA_LARAVEL_SKELETON" =~ ^laravel/laravel:13\.[0-9]+\.[0-9]+$ ]]
+  [ "$(grep -c '^VA_LARAVEL_SKELETON=' "$APP_DIR/app.sh")" = 1 ]
+}
+
 @test "the starter is Laravel's skeleton, made by laravel with composer create-project in ~/.app-starter, then moved to ~/app" {
   installed
-  grep -qE "^composer create-project --no-interaction --no-progress --prefer-dist laravel/laravel:\\^13 \\.app-starter \\(in $HOME_DIR\\) HOME=/home/laravel\$" "$CALLS"
+  grep -qE "^composer create-project --no-interaction --no-progress --prefer-dist ${VA_LARAVEL_SKELETON//./\\.} \\.app-starter \\(in $HOME_DIR\\) HOME=/home/laravel\$" "$CALLS"
   [ -f "$HOME_DIR/app/public/index.php" ]
   [ ! -e "$HOME_DIR/.app-starter" ]
   refute_grep -q '^chown' "$CALLS"
@@ -670,16 +685,21 @@ line_of() {
   grep -qxF 'APP_URL=https://lv.example.com' "$env"
   grep -qxF 'DB_CONNECTION=sqlite' "$env"
   grep -qE '^APP_KEY=base64:' "$env"
+  # The session cookie only over HTTPS, which is how the proxy serves the app.
+  [ "$(grep -c '^SESSION_SECURE_COOKIE=' "$env")" = 1 ]
+  grep -qxF 'SESSION_SECURE_COOKIE=true' "$env"
 }
 
-@test "the starter trusts the proxy's network for its X-Forwarded-* headers, in bootstrap/app.php" {
+@test "the starter trusts the proxy, its only peer, for its X-Forwarded-* headers, in bootstrap/app.php" {
   installed
   local app="$HOME_DIR/app/bootstrap/app.php"
-  grep -qxF "        \$middleware->trustProxies(at: ['172.18.0.0/16']);" "$app"
+  grep -qxF "        \$middleware->trustProxies(at: '*');" "$app"
   [ "$(grep -c trustProxies "$app")" = 1 ]
   # The rest of the skeleton's file is as it was: the two lines in place of its // are all that changed.
-  diff <(sed -e '/(vps-apps)/d' -e "s|^        \$middleware->trustProxies(at: \['172.18.0.0/16'\]);\$|        //|" "$app") \
+  diff <(sed -e '/(vps-apps)/d' -e "s|^        \$middleware->trustProxies(at: '\*');\$|        //|" "$app") \
     <(printf '%s\n' "$SKELETON_APP")
+  # Nothing of the web network's address is in the app, so nothing there goes stale.
+  refute_grep -qF '172.18.' "$app"
 }
 
 @test "a bootstrap/app.php that is not the skeleton's leaves no app, and says why" {
@@ -691,17 +711,33 @@ line_of() {
   [ ! -e "$HOME_DIR/app" ]
 }
 
-@test "the starter's assets are built, then the migrations and caches run in ~/app, after the move" {
+@test "the starter's assets are built and its migrations run before the move; its caches are made in ~/app" {
   installed
   grep -qxF "npm install --no-audit --no-fund (in $HOME_DIR/.app-starter)" "$CALLS"
   grep -qxF "npm run build (in $HOME_DIR/.app-starter)" "$CALLS"
   [ -f "$HOME_DIR/app/public/build/manifest.json" ]
-  grep -qxF "php artisan migrate --force (in $HOME_DIR/app)" "$CALLS"
+  grep -qxF "php artisan migrate --force (in $HOME_DIR/.app-starter)" "$CALLS"
   grep -qxF "php artisan optimize (in $HOME_DIR/app)" "$CALLS"
   [ "$(line_of 'npm run build')" -lt "$(line_of 'artisan migrate')" ]
   [ "$(line_of 'artisan migrate')" -lt "$(line_of 'artisan optimize')" ]
   # The caches are made in ~/app, where they stay (Laravel's cached config holds absolute paths).
   refute_grep -qF "artisan optimize (in $HOME_DIR/.app-starter)" "$CALLS"
+  [ "$(grep -c '^php artisan' "$CALLS")" = 2 ]
+}
+
+@test "a starter whose caches cannot be made goes back out of ~/app, and the next run makes it again" {
+  app_prepare
+  printf 'artisan_optimize_fails\n' >"$STUB_TMP/artisan_fail_on"
+  run app_up_setup
+  [ "$status" -ne 0 ]
+  [ ! -e "$HOME_DIR/app" ]
+  refute_grep -qxF 'start laravel-queue.service laravel-schedule.service' "$STUB_TMP/systemctl.log"
+  rm "$STUB_TMP/artisan_fail_on"
+  : >"$CALLS"
+  app_up_setup
+  [ -f "$HOME_DIR/app/public/index.php" ]
+  grep -qF 'composer create-project' "$CALLS"
+  grep -qxF "php artisan optimize (in $HOME_DIR/app)" "$CALLS"
 }
 
 @test "a failed composer create-project leaves no app and fails app_up_setup, and the next run starts again" {
@@ -728,6 +764,7 @@ line_of() {
   echo 1 >"$STUB_TMP/artisan_rc"
   run app_up_setup
   [ "$status" -ne 0 ]
+  [ ! -e "$HOME_DIR/app" ]
 }
 
 @test "an existing ~/app is the customer's: no composer, npm or artisan runs on it" {
@@ -901,19 +938,21 @@ guide_has() {
   guide_has "$BATS_TEST_TMPDIR/readme"
 }
 
-@test "the login message carries the same guide, with the proxy's network for trustProxies from the host app's record" {
-  mkdir -p "$ETC"
+@test "the login message carries the same guide, the trustProxies line and the server's recorded PHP line" {
+  mkdir -p "$ETC" "$DATA"
   printf 'APP=laravel\nMODE=\nVA_HOST=lv.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"
-  printf 'PORT=8000\nBRIDGE=br-0123456789ab\nSUBNET=172.18.0.0/16\nGATEWAY=172.18.0.1\n' >"$ETC/host-app"
+  printf 'PHP_VERSION=8.6\nNODE_MAJOR=26\n' >"$DATA/.env"
   "$ROOT_DIR/base/files/99-vps-apps-motd" >"$BATS_TEST_TMPDIR/motd"
   guide_has "$BATS_TEST_TMPDIR/motd"
-  grep -qF "\$middleware->trustProxies(at: ['172.18.0.0/16']);" "$BATS_TEST_TMPDIR/motd"
+  grep -qF "\$middleware->trustProxies(at: '*');" "$BATS_TEST_TMPDIR/motd"
+  grep -qF 'PHP-FPM runs PHP 8.6' "$BATS_TEST_TMPDIR/motd"
+  refute_grep -qF 'PHP 8.5' "$BATS_TEST_TMPDIR/motd"
   refute_grep -q 'password you set' "$BATS_TEST_TMPDIR/motd"
-  # A record that holds anything but a subnet prints no line of it.
-  printf 'SUBNET=$(id)\n' >"$ETC/host-app"
+  # A recorded value that is not a PHP line is not printed.
+  printf 'PHP_VERSION=$(id)\n' >"$DATA/.env"
   "$ROOT_DIR/base/files/99-vps-apps-motd" >"$BATS_TEST_TMPDIR/motd"
   refute_grep -qF '$(id)' "$BATS_TEST_TMPDIR/motd"
-  refute_grep -qF "trustProxies(at: ['" "$BATS_TEST_TMPDIR/motd"
+  grep -qF 'PHP-FPM runs PHP,' "$BATS_TEST_TMPDIR/motd"
 }
 
 @test "the smoke test runs the guide's own commands as laravel, with its own repository" {

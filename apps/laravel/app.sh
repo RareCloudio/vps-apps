@@ -40,11 +40,13 @@
 # Node.js: from NodeSource (lib/nodesource.sh) on VA_LARAVEL_NODE_MAJOR, the nodejs app's major,
 # recorded once in the app's .env (NODE_MAJOR); only for npm ci and npm run build.
 #
-# The starter: composer create-project laravel/laravel, run by laravel in its home, with SQLite, an
-# APP_KEY, APP_ENV=production, APP_DEBUG=false, APP_URL on the server's name, the proxy trusted for
-# its X-Forwarded-* headers (bootstrap/app.php), the migrations run, the assets built and the caches
-# made (php artisan optimize): Laravel's own welcome page. Made only when /home/laravel/app is not
-# there: from then on it is the customer's, and rc update never touches it.
+# The starter: composer create-project laravel/laravel at VA_LARAVEL_SKELETON, run by laravel in its
+# home, with SQLite, an APP_KEY, APP_ENV=production, APP_DEBUG=false, APP_URL on the server's name,
+# the session cookie sent over HTTPS only, the proxy trusted for its X-Forwarded-* headers
+# (bootstrap/app.php: trustProxies(at: '*'), as the proxy is the only peer that can reach port 8000),
+# the assets built, the migrations run and the caches made (php artisan optimize): Laravel's own
+# welcome page. Made only when /home/laravel/app is not there: from then on it is the customer's, and
+# rc update never touches it.
 #
 # laravel-queue.service runs php artisan queue:work as laravel, restarted when it stops (queue:work
 # stops by itself every hour, and on php artisan queue:restart, so a deploy reaches it);
@@ -89,8 +91,9 @@ VA_LARAVEL_NODE_MAJOR=26
 VA_LARAVEL_COMPOSER_VERSION=2.11.4
 VA_LARAVEL_COMPOSER_SHA256=564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de
 VA_LARAVEL_COMPOSER_URL=https://getcomposer.org/download
-# The Laravel starter: the skeleton's current major.
-VA_LARAVEL_SKELETON='laravel/laravel:^13'
+# The Laravel starter: one exact release of the skeleton, bumped on purpose (laravel_make_starter's
+# edit of bootstrap/app.php expects its file).
+VA_LARAVEL_SKELETON='laravel/laravel:13.11.0'
 # The port nginx listens on, every address; the proxy and the firewall rule use it.
 VA_LARAVEL_PORT=8000
 
@@ -281,6 +284,11 @@ server {
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Content-Type-Options "nosniff" always;
 
+    # The firewall lets only the proxy's network reach this port, so every peer is the proxy, which
+    # sets X-Forwarded-For itself: the access log shows the visitor's address.
+    set_real_ip_from 0.0.0.0/0;
+    real_ip_header X-Forwarded-For;
+
     location / {
         try_files \$uri \$uri/ /index.php?\$query_string;
     }
@@ -294,6 +302,10 @@ server {
         fastcgi_pass unix:/run/php/php$1-fpm-laravel.sock;
         fastcgi_param SCRIPT_FILENAME \$realpath_root\$fastcgi_script_name;
         include fastcgi_params;
+        # The proxy sets X-Forwarded-For, -Proto and -Host itself, but passes a client's own
+        # X-Forwarded-Port and X-Forwarded-Prefix on, and the app trusts the proxy's headers: dropped.
+        fastcgi_param HTTP_X_FORWARDED_PORT "" if_not_empty;
+        fastcgi_param HTTP_X_FORWARDED_PREFIX "" if_not_empty;
         fastcgi_hide_header X-Powered-By;
     }
 
@@ -420,9 +432,9 @@ laravel_web_reads_public() {
   (cd / && setsid -w runuser -u www-data -- test -r "$(p /home/laravel/app/public/index.php)" </dev/null 9>&-)
 }
 
-# The edit laravel makes to the starter's bootstrap/app.php: the proxy's network (the argument)
-# trusted for the X-Forwarded-* headers, in the skeleton's empty withMiddleware block, which must be
-# there exactly once. Run by laravel, as awk's program text.
+# The edit laravel makes to the starter's bootstrap/app.php: the proxy trusted for the X-Forwarded-*
+# headers, as any peer (only the proxy can reach port 8000), in the skeleton's empty withMiddleware
+# block, which must be there exactly once. Run by laravel, as awk's program text.
 LARAVEL_TRUST_AWK="$(
   cat <<'AWK'
 { lines[n++] = $0 }
@@ -435,36 +447,37 @@ END {
   for (i = 0; i < n; i++) {
     if (i == at + 1) {
       print "        // The HTTPS proxy in front of this server (vps-apps): its X-Forwarded-* headers are trusted."
-      print "        $middleware->trustProxies(at: ['" subnet "']);"
+      print "        $middleware->trustProxies(at: '*');"
     } else print lines[i]
   }
 }
 AWK
 )"
 
-# laravel_make_starter <subnet>: the starter (see the top of this file), made by laravel in
-# ~/.app-starter and moved to ~/app once it is complete, so a failure leaves no half app. Nothing when
-# ~/app is there. Composer, npm and artisan run as laravel with laravel's own environment only.
+# laravel_make_starter: the starter (see the top of this file), made by laravel in ~/.app-starter:
+# the assets built and the migrations run there, then moved to ~/app and its caches made there
+# (Laravel's cached config holds absolute paths). When the caches cannot be made it goes back out of
+# ~/app, so a failure leaves no half app and the next run starts again. Nothing when ~/app is there.
+# Composer, npm and artisan run as laravel with laravel's own environment only.
 laravel_make_starter() {
   # shellcheck disable=SC2016 # expanded by laravel's shell
   host_user_as laravel /bin/sh -c 'cd "$1" || exit 1
     if [ -e app ] || [ -L app ]; then exit 0; fi
     rm -rf .app-starter || exit 1
-    composer create-project --no-interaction --no-progress --prefer-dist "$4" .app-starter || exit 1
+    composer create-project --no-interaction --no-progress --prefer-dist "$3" .app-starter || exit 1
     cd .app-starter || exit 1
-    sed -i -e "s|^APP_ENV=.*|APP_ENV=production|" -e "s|^APP_DEBUG=.*|APP_DEBUG=false|" -e "s|^APP_URL=.*|APP_URL=https://$2|" .env || exit 1
+    sed -i -e "s|^APP_ENV=.*|APP_ENV=production|" -e "s|^APP_DEBUG=.*|APP_DEBUG=false|" -e "s|^APP_URL=.*|APP_URL=https://$2|" \
+      -e "/^SESSION_SECURE_COOKIE=/d" .env && printf "SESSION_SECURE_COOKIE=true\n" >>.env || exit 1
     t="$(mktemp bootstrap/.app.php.XXXXXX)" || exit 1
-    if ! awk -v subnet="$3" "$5" bootstrap/app.php >"$t" || ! mv -f "$t" bootstrap/app.php; then
+    if ! awk "$4" bootstrap/app.php >"$t" || ! mv -f "$t" bootstrap/app.php; then
       rm -f "$t"; echo "bootstrap/app.php is not the skeleton this code knows: the proxy is not trusted" >&2; exit 1
     fi
     npm install --no-audit --no-fund && npm run build || exit 1
-    cd .. && mv -T .app-starter app' sh "$(p /home/laravel)" "$VA_HOST" "$1" "$VA_LARAVEL_SKELETON" "$LARAVEL_TRUST_AWK" </dev/null
-}
-
-# laravel_artisan <args...>: php artisan in ~/app, as laravel.
-laravel_artisan() {
-  # shellcheck disable=SC2016 # expanded by laravel's shell
-  host_user_as laravel /bin/sh -c 'cd "$1" || exit 1; shift; exec php artisan "$@"' sh "$(p /home/laravel/app)" "$@" </dev/null
+    php artisan migrate --force || exit 1
+    cd .. && mv -T .app-starter app || exit 1
+    if ! (cd app && php artisan optimize); then
+      mv -T app .app-starter; echo "php artisan optimize failed: the starter is not in place" >&2; exit 1
+    fi' sh "$(p /home/laravel)" "$VA_HOST" "$VA_LARAVEL_SKELETON" "$LARAVEL_TRUST_AWK" </dev/null
 }
 
 # laravel_answers_loopback: the app answers on its port on this server (Laravel's health route).
@@ -498,24 +511,15 @@ app_prepare() {
   laravel_acl_home
 }
 
-# app_up_setup: the starter made by laravel (when ~/app is not there), nginx's grants, the migrations
-# and caches; then the units, the polkit rule, PHP-FPM and nginx on their new settings, the queue and
+# app_up_setup: the starter made by laravel (when ~/app is not there) and nginx's grants; then the units, the polkit rule, PHP-FPM and nginx on their new settings, the queue and
 # the scheduler started, the app answering on loopback within VA_LARAVEL_WAIT seconds (120). Then the
 # unit that keeps the host app on the web network.
 app_up_setup() {
-  local php net subnet deadline
+  local php deadline
   php="$(laravel_php)" || return 1
-  net="$(host_app_web_net)" || return 1
-  read -r _ subnet _ <<<"$net"
-  if [ ! -d "$(p /home/laravel/app)" ]; then
-    if ! laravel_make_starter "$subnet"; then
-      log "laravel: the starter app could not be made in /home/laravel/app"
-      return 1
-    fi
-    if ! laravel_artisan migrate --force || ! laravel_artisan optimize; then
-      log "laravel: php artisan migrate or optimize failed in /home/laravel/app"
-      return 1
-    fi
+  if [ ! -d "$(p /home/laravel/app)" ] && ! laravel_make_starter; then
+    log "laravel: the starter app could not be made in /home/laravel/app"
+    return 1
   fi
   laravel_acl_web || return 1
   laravel_write_units "$php" || return 1
