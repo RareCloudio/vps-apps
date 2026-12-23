@@ -2768,5 +2768,20 @@ class ModelSnapshot(EnvRestoring):
         self.assertEqual(out.getvalue(), "hermesctl: restored the model settings\n")
 
 
+class ProfileLinkAdvice(EnvRestoring):
+    """Hermes's gateway serves a profile within seconds and builds a removed one again while it runs
+    (live test 7, and checked on the real v1.0.8 image): `hermes profile delete` does not take a link.
+    So the advice for a link is to remove it while the agent is stopped, then start it again."""
+
+    def test_the_link_reasons_say_how_a_removal_stays(self):
+        for reason in (ctl.PROFILE_LINK, ctl.PROFILES_LINK):
+            self.assertIn("remove the link while the agent is stopped", reason)
+            self.assertIn("docker stop vps-apps-hermes-hermes-1", reason)
+            self.assertIn("rc restart", reason)
+            self.assertIn("put a real folder there", reason)
+            # With "in the profile <name>: " before it, it still fits a line the page shows whole.
+            self.assertLessEqual(len("in the profile " + "x" * 32 + ": " + reason), 300, reason)
+
+
 if __name__ == "__main__":
     unittest.main()

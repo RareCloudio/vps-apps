@@ -1151,15 +1151,18 @@ def read_regular(path, limit=None):
 
 
 # The reason a profiles folder that is a link is refused: every profile in what it points to is one
-# Hermes's gateway serves, and neither the check nor harden goes through it.
-PROFILES_LINK = ("profiles is a link to another folder, not a folder of its own: Hermes would serve the "
-                 "profiles there, and their lock-down is never written through a link; remove the link or "
-                 "put a real folder there")
+# Hermes's gateway serves, and neither the check nor harden goes through it. The way out works with
+# Hermes v1.0.8's gateway, which builds a profile removed while it runs again within seconds, and
+# whose `hermes profile delete` does not take a link (checked on the real image): the link removed
+# while the agent is stopped, then the agent started again.
+PROFILES_LINK = ("profiles is a link to another folder: Hermes serves the profiles there, and their "
+                 "lock-down is never written through a link; remove the link while the agent is stopped "
+                 "(docker stop vps-apps-hermes-hermes-1, then rc restart), or put a real folder there")
 # The reason a profile that is a link is refused: Hermes's gateway serves what it points to, and
-# harden never writes through it.
-PROFILE_LINK = ("the profile is a link to another folder, not a folder of its own: Hermes would serve "
-                "what it points to, and its lock-down is never written through a link; remove the link "
-                "or put a real folder there")
+# harden never writes through it. The way out as for PROFILES_LINK.
+PROFILE_LINK = ("the profile is a link to another folder: Hermes serves what it points to, and its "
+                "lock-down is never written through a link; remove the link while the agent is stopped "
+                "(docker stop vps-apps-hermes-hermes-1, then rc restart), or put a real folder there")
 
 
 def file_reasons():
