@@ -10,7 +10,7 @@
 # internet.
 #
 # Node.js: the source /etc/apt/sources.list.d/nodesource.sources on node_<major>.x, signed by the key
-# shipped here (nodesource.asc, its fingerprint in VA_NODEJS_SIGNER_FPR, checked by the tests) in
+# shipped in lib/nodesource.asc (its fingerprint in VA_NODESOURCE_SIGNER_FPR, checked by the tests) in
 # /etc/apt/keyrings, and a pin in /etc/apt/preferences.d/nodesource that installs only versions of
 # that major (never Ubuntu's own nodejs) and nothing else from NodeSource's repository. The major is
 # recorded once, in the app's .env (NODE_MAJOR): rc update upgrades within it, and newer code with a
@@ -50,20 +50,20 @@
 
 VA_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # What this app calls that bin/rc does not load: apt_safe (lib/apt.sh), for rc update, the host
-# app's plumbing, and the SSH key sync of lib/host-user.sh. install.sh loads lib/apt.sh too; loading it again changes nothing.
+# app's plumbing, the SSH key sync of lib/host-user.sh and NodeSource's apt source (lib/nodesource.sh).
+# install.sh loads lib/apt.sh too; loading it again changes nothing.
 # shellcheck source=lib/apt.sh
 . "$VA_APP_DIR/../../lib/apt.sh"
 # shellcheck source=lib/host-app.sh
 . "$VA_APP_DIR/../../lib/host-app.sh"
 # shellcheck source=lib/host-user.sh
 . "$VA_APP_DIR/../../lib/host-user.sh"
+# shellcheck source=lib/nodesource.sh
+. "$VA_APP_DIR/../../lib/nodesource.sh"
 # The Node.js major version a new server gets: the Active LTS line (nodejs.org, December 2026).
 VA_NODEJS_MAJOR=26
 # PM2, at this exact version.
 VA_NODEJS_PM2_VERSION=7.1.4
-# NodeSource's signing key (nodesource.asc): tests/app_nodejs.bats checks the file against it.
-# shellcheck disable=SC2034 # read by the tests
-VA_NODEJS_SIGNER_FPR=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
 # The port the app listens on, every address; the proxy and the firewall rule use it.
 VA_NODEJS_PORT=3000
 # What PM2 and the commands it runs find on PATH.
@@ -95,34 +95,15 @@ nodejs_major() {
   printf '%s\n' "$value"
 }
 
-# nodejs_write_apt <major>: NodeSource's key, its source on <major> and the pin to that major. Writing
-# the same content again changes nothing.
+# nodejs_write_apt <major>: NodeSource's key, its source on <major> and the pin to that major
+# (lib/nodesource.sh).
 nodejs_write_apt() {
-  local major="$1" keyrings sources prefs arch
-  keyrings="$(p /etc/apt/keyrings)"
-  sources="$(p /etc/apt/sources.list.d)"
-  prefs="$(p /etc/apt/preferences.d)"
-  mkdir -p "$keyrings" "$sources" "$prefs" || return 1
-  arch="$(dpkg --print-architecture)" || return 1
-  write_atomic "$keyrings/nodesource.asc" 0644 <"$VA_APP_DIR/nodesource.asc" || return 1
-  printf 'Types: deb\nURIs: https://deb.nodesource.com/node_%s.x\nSuites: nodistro\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/nodesource.asc\n' \
-    "$major" "$arch" | write_atomic "$sources/nodesource.sources" 0644 || return 1
-  # For nodejs the first of its own records that matches a version gives the priority: the major's
-  # versions 600, every other nodejs (another major, Ubuntu's own) -1, never installed. A record
-  # for one package wins over the one for every package, which keeps anything else in NodeSource's
-  # repository from ever being installed (tests/app_nodejs.bats asks apt itself).
-  printf 'Package: nodejs\nPin: version %s.*\nPin-Priority: 600\n\nPackage: nodejs\nPin: version *\nPin-Priority: -1\n\nPackage: *\nPin: origin deb.nodesource.com\nPin-Priority: -1\n' \
-    "$major" | write_atomic "$prefs/nodesource" 0644
+  nodesource_write_apt "$1"
 }
 
 # nodejs_check_major <major>: node is installed, of that major.
 nodejs_check_major() {
-  local version=""
-  version="$(node --version 2>/dev/null)" || version=""
-  if ! [[ "$version" =~ ^v$1\.[0-9]+\.[0-9]+$ ]]; then
-    echo "nodejs: node is '${version:-missing}', not a version of the major $1" >&2
-    return 1
-  fi
+  nodesource_check_major nodejs "$1"
 }
 
 # nodejs_pm2_version: the version of the global PM2, empty when there is none.

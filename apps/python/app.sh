@@ -176,20 +176,6 @@ python_venv_version() {
   [ -z "${info:-$version}" ] || printf '%s\n' "${info:-$version}"
 }
 
-# python_journal_persistent: the journal kept on disk, as Ubuntu's own systemd package sets it up, so
-# journald writes the app's output to python's own journal file (it splits the journal by user only
-# on disk, once it has flushed to it, which it marks in /run/systemd/journal/flushed). Nothing when
-# /var/log/journal is there and journald has flushed to it; else the directory is set up and
-# journald told to flush.
-python_journal_persistent() {
-  if [ -d "$(p /var/log/journal)" ] && [ -e "$(p /run/systemd/journal/flushed)" ]; then
-    return 0
-  fi
-  mkdir -p "$(p /var/log/journal)" || return 1
-  systemd-tmpfiles --create --prefix /var/log/journal || return 1
-  journalctl --flush || true
-}
-
 # python_write_unit: app.service, the customer's app as python (see the top of this file).
 python_write_unit() {
   mkdir -p "$(p /etc/systemd/system)" || return 1
@@ -262,7 +248,7 @@ app_prepare() {
   apt_safe install git polkitd || return 1
   python_install_uv || return 1
   python_write_uv_config || return 1
-  python_journal_persistent || return 1
+  host_user_journal_persistent || return 1
   host_user_make python Python-apps || return 1
   host_user_safe python || return 1
   host_user_keys_setup python || return 1
