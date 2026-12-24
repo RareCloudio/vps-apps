@@ -62,30 +62,38 @@ run_smoke() {
   [[ "$output" == *"codeload answers"* ]]
 }
 
-@test "vps-smoke takes check numbers up to 28 and refuses 29" {
-  run_smoke --app python --checks 28
+@test "vps-smoke takes check numbers up to 29 and refuses 30" {
+  run_smoke --app laravel --checks 29
   [ "$status" -eq 2 ]
   [[ "$output" == *"codeload answers"* ]]
-  run_smoke --app python --checks 29
+  run_smoke --app laravel --checks 30
   [ "$status" -eq 2 ]
-  [[ "$output" == *"--checks takes numbers from 1 to 28"* ]]
+  [[ "$output" == *"--checks takes numbers from 1 to 29"* ]]
+}
+
+@test "vps-smoke takes --app laravel and runs its own check 29 by default" {
+  run_smoke --app laravel
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"checks: 1,2,3,29,7,8,9,10,11,12,13"* ]]
+  [[ "$output" == *"codeload answers"* ]]
 }
 
 @test "vps-smoke names postgresql, mariadb, valkey, nodejs and coolify in its usage and its --app error" {
   run_smoke --app nosuchapp
   [ "$status" -eq 2 ]
-  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify"* ]]
-  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>"* ]]
+  [[ "$output" == *"openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner, glrunner or coolify"* ]]
+  [[ "$output" == *"|qdrant|postgresql|mariadb|valkey|nodejs|python|laravel|ghrunner|glrunner|coolify>"* ]]
   [[ "$output" == *"23 postgresql"* ]]
   [[ "$output" == *"24 coolify"* ]]
   [[ "$output" == *"25 mariadb"* ]]
   [[ "$output" == *"26 valkey"* ]]
   [[ "$output" == *"27 nodejs"* ]]
   [[ "$output" == *"28 python"* ]]
+  [[ "$output" == *"29 laravel"* ]]
 }
 
 @test "check 27 runs in the order after the other apps' checks, under its name and function" {
-  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 ' "$SMOKE"
+  grep -qE '^ORDER=\(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 ' "$SMOKE"
   grep -qE '27\) echo nodejs ;;' "$SMOKE"
   grep -qE '27\) echo check_27_nodejs ;;' "$SMOKE"
   grep -qE '^check_27_nodejs\(\) \{' "$SMOKE"
@@ -170,7 +178,7 @@ run_smoke() {
 }
 
 @test "check 28 runs after check 27, under its name and function" {
-  grep -qE '^ORDER=\(.* 27 28 7 ' "$SMOKE"
+  grep -qE '^ORDER=\(.* 27 28 29 7 ' "$SMOKE"
   grep -qE '28\) echo python ;;' "$SMOKE"
   grep -qE '28\) echo check_28_python ;;' "$SMOKE"
   grep -qE '^check_28_python\(\) \{' "$SMOKE"
@@ -501,4 +509,110 @@ logs_of vps-apps-qdrant page'
   # Both places that open the dashboard after a login use it.
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^cl_login_works() {/,/^}/p' "$SMOKE")"
+}
+
+@test "check 29 runs after check 28, under its name and function" {
+  grep -qE '^ORDER=\(.* 27 28 29 7 ' "$SMOKE"
+  grep -qE '29\) echo laravel ;;' "$SMOKE"
+  grep -qE '29\) echo check_29_laravel ;;' "$SMOKE"
+  grep -qE '^check_29_laravel\(\) \{' "$SMOKE"
+}
+
+@test "check 29 proves 8000 closed after every step, nginx kept out of laravel's files, and runs the deploy flow as laravel" {
+  local body served scripts
+  # The check carries PHP with a line starting '});', so the function ends at a line that is only '}'.
+  body="$(sed -n '/^check_29_laravel() {/,/^}$/p' "$SMOKE")"
+  served="$(sed -n '/^lv_served() {/,/^}/p' "$SMOKE")"
+  scripts="$(sed -n '/lscript <<.EOF/,/^EOF$/p' <<<"$body")"
+  [ -n "$body" ] && [ -n "$served" ] && [ -n "$scripts" ]
+  grep -qF 'detect_targets' <<<"$body"
+  grep -qxF '  unreachable 8000' <<<"$served"
+  # The page and the closed port at the start, after the deploy, the update, rc restart, rc update, a
+  # Docker restart and a reboot.
+  [ "$(grep -c 'lv_served ' <<<"$body")" -ge 8 ]
+  grep -qF -- '--network bridge' <<<"$body"
+  grep -qF -- '--network web' <<<"$body"
+  grep -qF '"laravel@$IP" "bash -l -s' "$SMOKE"
+  # What www-data may read, and may not.
+  grep -qF 'runuser -u www-data -- test -r /home/laravel/app/public/index.php' <<<"$body"
+  grep -qF '/home/laravel/app/.env /home/laravel/app/database/database.sqlite' <<<"$body"
+  # The guide, word for word, its chains checked.
+  grep -qF 'git init -q --bare -b main ~/e2e.git' <<<"$scripts"
+  [ "$(grep -c '&& php artisan queue:restart ||' <<<"$scripts")" -eq 2 ]
+  grep -qF 'rsync -a --delete --exclude /.env --exclude /database/database.sqlite ~/new/ ~/app/' <<<"$scripts"
+  # The proxy trusted, the worker and the scheduler running, nginx serving public after the deploy.
+  grep -qF '"scheme":"https"' <<<"$body"
+  grep -qF 'e2e-queue-ran' <<<"$body"
+  grep -qF 'e2e-schedule-ran' <<<"$body"
+  grep -qF '/build/manifest.json' <<<"$body"
+  grep -qF 'systemctl restart laravel-queue' <<<"$scripts"
+  grep -qF 'systemctl restart cron.service' <<<"$scripts"
+  grep -qF "'rc update'" <<<"$body"
+  grep -qF 'lv_app_sum' <<<"$body"
+  grep -qF 'reboot_vps' <<<"$body"
+  refute_grep -qE '(^|[;&|] *)(\.|source) +/etc/vps-apps/host-app' <<<"$body"
+  # The scheduler service, PHP-FPM's drop-in, sury in the automatic updates, the helper run by laravel.
+  grep -qF 'laravel-schedule.service' <<<"$body"
+  refute_grep -qF 'laravel-schedule.timer' <<<"$body"
+  grep -qF 'PrivateTmp=no' <<<"$body"
+  grep -qF 'systemctl show -p "${p%%=*}" --value "php$php-fpm.service"' <<<"$body"
+  grep -qF 'apt-config dump' <<<"$body"
+  grep -qxF 'laravel-nginx-access || { echo "laravel-nginx-access failed as laravel"; exit 1; }' <<<"$scripts"
+  # The proxy trusted as any peer, and what a visitor sends in X-Forwarded-* taken for nothing.
+  grep -qF "trustProxies(at: '*')" <<<"$body"
+  refute_grep -qF "trustProxies(at: ['" <<<"$body"
+  grep -qF "X-Forwarded-Port: 8443" <<<"$body"
+  grep -qF "X-Forwarded-Prefix: /e2e-prefix" <<<"$body"
+  grep -qF '"https://$HOST/x"' <<<"$body"
+  # Ctrl-C on rc logs leaves no tail of laravel's.
+  grep -qF 'timeout -s INT 5 rc logs' <<<"$body"
+  grep -qF 'pgrep -u laravel -x tail' <<<"$body"
+  # /tmp and /var/tmp writable for the worker and the scheduler, in their own view and for a job.
+  grep -qF 'nsenter -t "$upid" -m touch "$t/vps-smoke-probe-$u"' <<<"$body"
+  grep -qF "foreach ([sys_get_temp_dir(), '/var/tmp'] as \$dir) {" <<<"$scripts"
+  # PHP-FPM's drop-in in force, its sessions kept.
+  grep -qF 'NoNewPrivileges=yes ProtectSystem=full ProtectHome=tmpfs' <<<"$body"
+  grep -qF 'nsenter -t "$fpid" -m ls -A /home' <<<"$body"
+  grep -qF '/e2e-session' <<<"$body"
+  grep -qF 'php-session-ok' <<<"$body"
+  # The customer's own upload limit passes nginx -t; a broken setting makes rc restart refuse.
+  grep -qF 'client_max_body_size 512m;' <<<"$body"
+  grep -qF 'nothing was restarted' <<<"$body"
+}
+
+@test "checks 27 and 29 wait for the server's automatic upgrade run before rc update, so they test the update and not the race" {
+  local helper f body wait upd
+  helper="$(sed -n '/^apt_idle_once() {/,/^}$/p; /^wait_apt_idle() {/,/^}$/p' "$SMOKE")"
+  [ -n "$helper" ]
+  grep -qF 'fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock' <<<"$helper"
+  grep -qF 'systemctl is-active --quiet apt-daily-upgrade.service' <<<"$helper"
+  grep -qF 'systemctl is-active --quiet apt-daily.service' <<<"$helper"
+  grep -qE 'retry 900 15 apt_idle_once' <<<"$helper"
+  grep -qF 'first automatic upgrade' <<<"$helper"
+  # After 15 minutes the check stops the run and waits for apt's locks once more; the PASS line says so.
+  # systemctl stop alone leaves unattended-upgrade running (KillMode=process); its shutdown helper is spared.
+  grep -qF 'pkill -TERM -f "^/usr/bin/python3 /usr/bin/unattended-upgrade( |' <<<"$helper"
+  ! grep -qE 'pkill[^|]*-x unattended-upgr' <<<"$helper"
+  grep -qE 'retry 600 15 apt_idle_once \|\| return 1' <<<"$helper"
+  grep -qF 'APT_WAIT_NOTE="the automatic upgrade run was stopped' <<<"$helper"
+  for f in check_27_nodejs check_29_laravel; do
+    body="$(sed -n "/^$f() {/,/^}\$/p" "$SMOKE")"
+    wait="$(grep -n 'wait_apt_idle ' <<<"$body" | cut -d: -f1)"
+    upd="$(grep -n "vcmd_t 1800 'rc update'" <<<"$body" | cut -d: -f1)"
+    [ -n "$wait" ] && [ -n "$upd" ] && [ "$wait" -lt "$upd" ] || { echo "$f: wait at '$wait', rc update at '$upd'"; return 1; }
+    # Nothing else in between that could start apt.
+    [ "$((upd - wait))" -le 4 ] || { echo "$f: the wait is $((upd - wait)) lines before rc update"; return 1; }
+    grep -qF '${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}' <<<"$body" || { echo "$f: its PASS line does not say when the run was stopped"; return 1; }
+  done
+}
+
+@test "check 29's row in the e2e README and its usage text describe it" {
+  local usage row s
+  usage="$(sed -n '/^  29 laravel /,/^Default checks:/p' "$SMOKE" | tr -s ' \n' '  ')"
+  row="$(grep '^| 29 | laravel |' "$BATS_TEST_DIRNAME/e2e/README.md")"
+  [ -n "$usage" ] && [ -n "$row" ]
+  for s in 'packages.sury.org' 'www-data' 'queue:restart' 'rsync' 'laravel-queue' 'laravel-schedule' 'laravel-nginx-access'; do
+    grep -qF -- "$s" <<<"$usage" || { echo "usage lacks $s"; return 1; }
+    grep -qF -- "$s" <<<"$row" || { echo "README row lacks $s"; return 1; }
+  done
 }

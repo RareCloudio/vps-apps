@@ -188,7 +188,7 @@ tree_sum() {
   src="$(p /etc/apt/sources.list.d/nodesource.sources)"
   keyring="$(p /etc/apt/keyrings/nodesource.asc)"
   pin="$(p /etc/apt/preferences.d/nodesource)"
-  cmp "$keyring" "$APP_DIR/nodesource.asc"
+  cmp "$keyring" "$ROOT_DIR/lib/nodesource.asc"
   [ "$(stat -c %a "$keyring")" = 644 ]
   [ "$(cat "$src")" = "$(printf '%s\n' 'Types: deb' 'URIs: https://deb.nodesource.com/node_26.x' 'Suites: nodistro' \
     'Components: main' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/nodesource.asc')" ]
@@ -234,9 +234,9 @@ tree_sum() {
 @test "the key shipped for NodeSource is theirs, by its fingerprint" {
   command -v gpg >/dev/null 2>&1 || skip "gpg is not installed"
   local fpr
-  fpr="$(gpg --batch --with-colons --show-keys "$APP_DIR/nodesource.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
+  fpr="$(gpg --batch --with-colons --show-keys "$ROOT_DIR/lib/nodesource.asc" 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
   [ "$fpr" = 6F71F525282841EEDAF851B42F59B5F99B1BE0B4 ]
-  [ "$fpr" = "$VA_NODEJS_SIGNER_FPR" ]
+  [ "$fpr" = "$VA_NODESOURCE_SIGNER_FPR" ]
 }
 
 @test "the major is recorded in the app's .env once, and a newer code's major never moves a server" {

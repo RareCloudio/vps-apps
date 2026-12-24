@@ -69,6 +69,12 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # the apps saved with pm2 save, as a reboot does, and it is how Node.js picks up a patched C library.
 # app.service, the python app's own app run as the user python, is restarted as usual too: it comes
 # back in about a second, and it is how the app picks up a patched Python or C library.
+# laravel-queue.service, the laravel app's queue worker run as the user laravel, is restarted as
+# usual too: it starts again at once, and it is how the worker picks up a patched PHP or C library.
+# laravel-schedule.service, the laravel app's scheduler (php artisan schedule:work), is restarted as
+# usual too: it lets the tasks already running finish, starts none on its start but at the next
+# minute (only a restart within a minute's first second could start that minute's again), and it is
+# how it picks up a patched PHP or C library.
 CONF
 }
 
@@ -102,10 +108,11 @@ UNITS=(
   "vps-apps-ipv6-onlink.service 1"
   # The host app's sync (lib/host-app.sh): a oneshot of the same kind, on a timer.
   "vps-apps-host-app.service 1"
-  # Root's SSH keys synced to the nodejs and python apps' users (lib/host-user.sh): oneshots of the
+  # Root's SSH keys synced to the nodejs, python and laravel apps' users (lib/host-user.sh): oneshots of the
   # same kind, started by a path unit.
   "vps-apps-node-keys.service 1"
   "vps-apps-python-keys.service 1"
+  "vps-apps-laravel-keys.service 1"
   # PM2 for the nodejs app's user node: restarted as usual, as a reboot would. It brings back the
   # apps saved with pm2 save, which the guide ends every deploy with, and a restart is how Node.js
   # picks up a patched C library.
@@ -113,6 +120,11 @@ UNITS=(
   # The python app's own app, run as the user python: restarted as usual, as a reboot would. It
   # comes back in about a second, and a restart is how it picks up a patched Python or C library.
   "app.service 1"
+  # The laravel app's queue worker, run as the user laravel: restarted as usual, as a reboot would.
+  "laravel-queue.service 1"
+  # The laravel app's scheduler (php artisan schedule:work): restarted as usual, as a reboot would.
+  # It lets the running tasks finish, and starts none before the next minute.
+  "laravel-schedule.service 1"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart
@@ -235,7 +247,7 @@ recipe_copy_ok() {
   local entry known="" found
   for entry in "${UNITS[@]}"; do known+="${entry% *}"$'\n'; done
   # vps-apps-$app-register.service is written for both runner apps, vps-apps-$user-keys.service for
-  # the users node and python.
+  # the users node, python and laravel.
   # The unit files shipped in base/files count too, so a unit installed only through a loop over
   # those files (base/50-firewall.sh) cannot be missed. A unit of another name counts by the path the
   # code writes it to (pm2-node.service).
@@ -245,7 +257,7 @@ recipe_copy_ok() {
     for f in base/files/vps-apps-*.service; do basename "$f"; done
   } |
     sed -e 's/^vps-apps-\$app-register\.service$/vps-apps-ghrunner-register.service\nvps-apps-glrunner-register.service/' \
-      -e 's/^vps-apps-\$user-keys\.service$/vps-apps-node-keys.service\nvps-apps-python-keys.service/' |
+      -e 's/^vps-apps-\$user-keys\.service$/vps-apps-node-keys.service\nvps-apps-python-keys.service\nvps-apps-laravel-keys.service/' |
     sort -u)"
   [ "$found" = "$(printf '%s' "$known" | sort -u)" ]
 }

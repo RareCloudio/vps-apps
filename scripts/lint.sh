@@ -25,7 +25,8 @@ done
 files=()
 while IFS= read -r f; do files+=("$f"); done < <(
   find . -type f \( -name '*.sh' -o -path './bin/*' -o -path './base/files/*-motd' \
-    -o -path './base/files/vps-apps-ipv6-onlink' -o -path './recipe/*.tmpl' -o -path './tests/stubs/*' \) \
+    -o -path './base/files/vps-apps-ipv6-onlink' -o -path './recipe/*.tmpl' -o -path './tests/stubs/*' \
+    -o -path './apps/laravel/laravel-nginx-access' \) \
     -not -name '.gitkeep' -not -path './.git/*' -not -path './.superpowers/*' | sort
 )
 if [ "${#files[@]}" -eq 0 ]; then

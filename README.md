@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml/badge.svg)](https://github.com/RareCloudio/vps-apps/actions/workflows/ci.yml)
 
-vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js or Python server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
+vps-apps installs one app on a fresh Ubuntu 24.04 server and sets up the server around it, with HTTPS and an admin account, in a few minutes. The app is a Docker server, a Node.js, Python or Laravel server for your own app, or n8n, Nextcloud, Forgejo, WordPress, Uptime Kuma, Grafana, Open WebUI, Qdrant, PostgreSQL, MariaDB, Valkey or Coolify, or a self-hosted runner for GitHub Actions or GitLab CI.
 
 It is made for the stock Ubuntu 24.04 image on a server whose public IPv4 address is on its own network card, as on most VPS and cloud servers. The installer installs Docker and everything else it needs by itself.
 
@@ -54,6 +54,7 @@ Running `install.sh` again on a server where an app is ready installs nothing, e
 | [`valkey`](#valkey) | Valkey 9, for queues, caches and sessions, open on port 6379 over TLS only | User `app` with a password generated on the server, shown on the server page |
 | [`nodejs`](#nodejs) | Node.js 26 (the LTS line) and PM2, for your own app, deployed with `git pull` and served over HTTPS | No app login: SSH as `node`, with root's key |
 | [`python`](#python) | Python 3.15 (the current stable line) with uv, for your own app (FastAPI, Flask, Django or any other that serves HTTP), deployed with `git pull` and served over HTTPS | No app login: SSH as `python`, with root's key |
+| [`laravel`](#laravel) | PHP 8.5 with nginx, Composer and Node.js, for your own Laravel app, its queue worker and scheduler running, deployed with `git pull` and served over HTTPS | No app login: SSH as `laravel`, with root's key |
 | [`ghrunner`](#ghrunner) | A GitHub Actions self-hosted runner | The server page, where you register the runner |
 | [`glrunner`](#glrunner) | GitLab Runner with the Docker executor | The server page, where you register the runner |
 | [`coolify`](#coolify) | Coolify 4, a self-hosted platform that deploys your apps, databases and services from Git or Docker images | Your `--admin-email` and your password |
@@ -86,10 +87,10 @@ Arguments:
 
 | Argument | Meaning |
 | --- | --- |
-| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `python`, `ghrunner`, `glrunner` or `coolify` |
+| `--app` | `docker`, `n8n`, `nextcloud`, `forgejo`, `wordpress`, `uptimekuma`, `grafana`, `openwebui`, `qdrant`, `postgresql`, `mariadb`, `valkey`, `nodejs`, `python`, `laravel`, `ghrunner`, `glrunner` or `coolify` |
 | `--host` | A domain name for this server, in lowercase. Point its A record at the server. The installer waits up to five minutes for the name to resolve before it asks for a certificate. |
 | `--ip` | The server's public IPv4 address |
-| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker, Node.js and Python apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
+| `--password-file` | Required for every app. A file with the admin password, for the app's first login: the n8n owner, the Open WebUI admin and the Coolify root user (all your `--admin-email`), the user `admin` in Nextcloud, WordPress, Uptime Kuma and Grafana, and the user `gitadmin` in Forgejo. The runner apps, Qdrant, PostgreSQL, MariaDB and Valkey have a [server page](#the-server-page) whose login is the server's root password; they keep this password's hash only for a server whose root account has no password. The Docker, Node.js, Python and Laravel apps do not use it, and Qdrant's API key and the PostgreSQL, MariaDB and Valkey passwords are always generated on the server. Delete it once the install is ready. |
 | `--mode` | n8n only: `starter` (default) or `pro` |
 | `--admin-email` | Optional. The n8n owner login, the Open WebUI admin login, the Coolify login, and the WordPress and Nextcloud admin's email. Without it, or when it is not a plain address, it is `admin@<your host>`. |
 
@@ -658,6 +659,63 @@ uv comes from Astral's release on GitHub, at a version this code pins and checke
 ```sh
 uv python upgrade 3.15 && cd ~/app && uv sync --frozen && systemctl restart app
 ```
+
+### laravel
+
+A PHP server for your own Laravel app, run the way Laravel apps are run in production: PHP 8.5 with PHP-FPM behind nginx, [Composer](https://getcomposer.org/), Node.js for your Vite assets, your app's queue worker and scheduler kept running by systemd, and `git pull` to update. The proxy serves your app over HTTPS on the server's name and on every domain you add. A server with 1 vCPU, 2 GB of memory and 25 GB of disk is enough to start.
+
+Your app runs as the user `laravel`, from `/home/laravel/app`. Until you deploy, a fresh Laravel app answers on your name with Laravel's welcome page: in production mode with debug off, its session cookie sent over HTTPS only, on SQLite (`database/database.sqlite`), with its own `APP_KEY` in `~/app/.env`. nginx serves the files in `~/app/public` and sends every other request to `public/index.php`, the only PHP file that runs; it cannot read anything else in `/home/laravel`, `.env` included. `laravel` has no password and no sudo. Root's SSH keys are kept in a marked block of `~laravel/.ssh/authorized_keys`, updated each time root's `/root/.ssh/authorized_keys` changes, so `ssh laravel@<your host>` works with every key root logs in with, and root can `su - laravel`. Add keys of your own outside that block. To stop the sync, run `systemctl mask --now vps-apps-laravel-keys.path` as root.
+
+As `laravel`, the first deploy copies your repository over the starter, keeping `~/app/.env` and the SQLite database, then installs and builds it:
+
+```sh
+cd && rm -rf ~/new && git clone <your repository> ~/new && rsync -a --delete --exclude /.env --exclude /database/database.sqlite ~/new/ ~/app/ && rm -rf ~/new
+cd ~/app && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart
+```
+
+Put your app's own settings in `~/app/.env` before the second line. Through the proxy, your app sees https and the visitor's IP address once it trusts the proxy: the starter's `bootstrap/app.php` does, with `$middleware->trustProxies(at: '*');` in its `withMiddleware` block, and your repository needs the same line, which the login message shows too. Trusting any address is safe here because the proxy is the only peer that can reach nginx; the proxy sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` itself, and nginx drops a visitor's own `X-Forwarded-Port` and `X-Forwarded-Prefix`. Every update is:
+
+```sh
+cd ~/app && git pull && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart
+```
+
+Deploys that switch a `current` symlink between release directories (as Deployer or Envoyer do) are not supported: nginx, PHP-FPM and the two services use `/home/laravel/app` itself. Copy over `~/app` as above rather than deleting it: nginx's access is set on `~/app`, `~/app/public` and `~/app/storage/app/public`, and a new `~/app` has none of it. Your PHP pages still answer, but nginx serves none of the files in `public`, so they come without their CSS, JavaScript and images, until you run `laravel-nginx-access` as `laravel` (`rc update` runs it too). `rc status` says when that is needed.
+
+OPcache sees a changed PHP file within two seconds, so an update needs no restart; `php artisan queue:restart` makes the queue worker start again on the new code. Your app's log is `~/app/storage/logs/laravel.log`, which `rc logs` shows root. The queue worker and the scheduler log to the journal: `journalctl -u laravel-queue -u laravel-schedule -f` as `laravel`, `rc logs queue` as root. `laravel` may start, stop and restart its queue worker, and no other service, without sudo (a polkit rule in `/etc/polkit-1/rules.d/50-vps-apps-laravel.rules`). For a private repository, run `ssh-keygen -t ed25519` as `laravel` and add `~/.ssh/id_ed25519.pub` to the repository as a read-only deploy key.
+
+The queue worker is the service `laravel-queue` (`php artisan queue:work --sleep=3 --tries=3 --max-time=3600`) and the scheduler the service `laravel-schedule` (`php artisan schedule:work`, which starts your scheduled tasks every minute without waiting for the last minute's, as cron does, and picks up a deploy at the next minute). Both are started again whenever they stop, and run as `laravel`, locked down as the Python server's service is: no way to gain privileges, the whole file system read-only except `/home/laravel`, `/tmp` and `/var/tmp`, the other homes and `/root` hidden. They share the system's `/tmp` with PHP-FPM, which runs with `/usr` and `/etc` read-only and the other homes and `/root` hidden too. A restart of the scheduler, by `rc update` or after an automatic update of PHP, waits for the tasks already running to finish, up to systemd's stop timeout (90 seconds), and stops the ones that run longer. Settings of your own for them go in a drop-in (`systemctl edit laravel-queue` as root), which `rc update` leaves alone.
+
+Port 8000, where nginx listens, is never open to the internet: the firewall lets in only the proxy's Docker network. nginx settings of your own (a larger upload limit, a redirect) go in a file in `/etc/nginx/vps-apps-laravel.d/` ending in `.conf`, as root; the site includes them inside its `server` block, where `client_max_body_size 512m;` replaces the 64 MB limit, and `rc update` never writes there. A larger upload also needs PHP's own limits: put `upload_max_filesize = 512M` and `post_max_size = 512M` in `/etc/php/8.5/fpm/conf.d/99-local.ini`, as root, a file PHP reads after ours and `rc update` never writes. `rc restart` puts both in force; while nginx's settings fail `nginx -t` it restarts nothing and says what nginx found, so nginx keeps running. `rc domain add <domain>` serves your app on one more name, with a certificate of its own.
+
+To use a database or Valkey made with this project (the [postgresql](#postgresql), [mariadb](#mariadb) and [valkey](#valkey) apps) over TLS, with the certificate checked against the system's CA certificates, put these lines in `~/app/.env`, with the host and the password from that server's page. MariaDB:
+
+```sh
+DB_CONNECTION=mariadb
+DB_HOST=<database host>
+DB_PORT=3306
+DB_DATABASE=app
+DB_USERNAME=admin
+DB_PASSWORD=<password>
+MYSQL_ATTR_SSL_CA=/etc/ssl/certs/ca-certificates.crt
+```
+
+PostgreSQL (the URL's `sslmode=verify-full` and `sslrootcert=system` reach PHP's PostgreSQL client, which checks the certificate and the name; `DB_SSLMODE=verify-full` alone is not enough, as that client then looks for a CA file in `~/.postgresql`):
+
+```sh
+DB_CONNECTION=pgsql
+DB_URL="postgresql://admin:<password>@<database host>:5432/app?sslmode=verify-full&sslrootcert=system"
+```
+
+Valkey, for Laravel's cache:
+
+```sh
+VALKEY_PASSWORD=<password>
+REDIS_CLIENT=phpredis
+REDIS_URL=tls://app:${VALKEY_PASSWORD}@<valkey host>:6379
+CACHE_STORE=redis
+```
+
+PHP comes from the [packages.sury.org](https://packages.sury.org/php/) repository, signed with its key, which this code ships; apt takes only PHP 8.5's packages from it and those PHP needs newer than Ubuntu has, `php-common` and the PCRE2 libraries (`libpcre2-*`). If a future PHP build there needs another library newer than Ubuntu's, its upgrade waits until this code's pin names that library too. Composer comes from getcomposer.org at a version this code pins, checked against the checksum pinned beside it, and Node.js from NodeSource, on the Node.js server's major. `rc status` shows the versions of PHP, Laravel, Composer and Node.js and the state of PHP-FPM, nginx, the queue worker and the scheduler, and `rc restart` restarts PHP-FPM, nginx and the queue worker. The automatic security updates cover Ubuntu's packages and the ones apt takes from packages.sury.org, but not Node.js: `rc update` moves PHP, PCRE2 and Node.js to the newest release of their line and Composer to the version this code pins. It never touches `/home/laravel/app`.
 
 ### ghrunner
 

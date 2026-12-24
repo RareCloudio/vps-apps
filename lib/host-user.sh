@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The unprivileged user an app on the server itself runs as (apps/python: the user python; apps/nodejs:
-# the user node, for its SSH keys). Sourced by such an app's app.sh after lib/common.sh, and run as a
-# program by the unit that keeps the user's SSH keys in step with root's:
-#   bash lib/host-user.sh sync-keys <node|python>
+# The unprivileged user an app on the server itself runs as (apps/python: the user python;
+# apps/laravel: the user laravel; apps/nodejs: the user node, for its SSH keys). Sourced by such an
+# app's app.sh after lib/common.sh, and run as a program by the unit that keeps the user's SSH keys in
+# step with root's:
+#   bash lib/host-user.sh sync-keys <node|python|laravel>
 #
 # Root never writes in that user's home: the user controls it, so a link the user planted there would
 # turn a write of root's into one anywhere on the server. Everything that goes there is written by
@@ -31,6 +32,20 @@ host_user_as() {
     cd / && setsid -w runuser -u "$user" -- env -i HOME="/home/$user" USER="$user" LOGNAME="$user" PATH="$HOST_USER_PATH" \
       LC_ALL=C "$@" 9>&-
   )
+}
+
+# host_user_journal_persistent: the journal kept on disk, as Ubuntu's own systemd package sets it up,
+# so journald writes the output of the user's services to the user's own journal file, which it may
+# read with journalctl (journald splits the journal by user only on disk, once it has flushed to it,
+# which it marks in /run/systemd/journal/flushed). Nothing when /var/log/journal is there and
+# journald has flushed to it; else the directory is set up and journald told to flush.
+host_user_journal_persistent() {
+  if [ -d "$(p /var/log/journal)" ] && [ -e "$(p /run/systemd/journal/flushed)" ]; then
+    return 0
+  fi
+  mkdir -p "$(p /var/log/journal)" || return 1
+  systemd-tmpfiles --create --prefix /var/log/journal || return 1
+  journalctl --flush || true
 }
 
 # host_user_make <user> <comment>: a regular user (useradd without --system, so a uid from 1000 up)
@@ -336,9 +351,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   # shellcheck source=lib/common.sh
   . "$VA_HOST_USER_ROOT/lib/common.sh"
   case "${1:-} ${2:-}" in
-    "sync-keys node" | "sync-keys python") ;;
+    "sync-keys node" | "sync-keys python" | "sync-keys laravel") ;;
     *)
-      echo "usage: host-user.sh sync-keys <node|python>" >&2
+      echo "usage: host-user.sh sync-keys <node|python|laravel>" >&2
       exit 2
       ;;
   esac

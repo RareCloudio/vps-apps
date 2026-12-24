@@ -172,6 +172,15 @@ PAUSED=/var/lib/vps-apps/apt-paused
   [ "$status" -ne 0 ]
   [ ! -s "$CALLS" ]
   grep -q 'apt: another process still holds the dpkg lock' "$(p /var/log/vps-apps-install.log)"
+  # Said on stderr too, where rc update's customer reads it, not only in the install log.
+  [[ "$output" == *"the automatic updates (or another apt run) still hold apt's lock after 1 seconds; run the command again in a few minutes"* ]]
+}
+
+@test "a dpkg lock that is free again in time says nothing on the screen" {
+  echo 2 >"$BATS_TEST_TMPDIR/fuser_held"
+  VA_APT_LOCK_INTERVAL=0 run apt_safe install foo
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
 
 @test "packages are installed, auto-upgrades enabled and NTP switched on" {

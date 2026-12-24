@@ -76,7 +76,7 @@ valid_ipv4() {
 }
 
 # host_app_file: the path of the host app's record. A host app runs on the server itself, not in a
-# container (nodejs, python), and lib/host-app.sh writes this file: the app's port and the web network the
+# container (nodejs, python, laravel), and lib/host-app.sh writes this file: the app's port and the web network the
 # proxy reaches it from. base/50-firewall.sh renders its one firewall rule from it, base/60-proxy.sh
 # its site block.
 host_app_file() {

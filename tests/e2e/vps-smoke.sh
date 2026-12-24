@@ -4,7 +4,7 @@
 #
 # Usage:
 #   tests/e2e/vps-smoke.sh --ssh-key <path> --ip <ipv4>
-#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify> [--mode starter|pro] \
+#     --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|laravel|ghrunner|glrunner|coolify> [--mode starter|pro] \
 #     --version <sha40> --password-file <file> [--root-password-file <file>] [--checks 1,2,3]
 #     [--expect-pw-auth yes|no|auto]
 #   For ghrunner, glrunner, qdrant, postgresql, mariadb and valkey, --root-password-file is the test server's
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() {
   cat >&2 <<'USAGE'
 usage: vps-smoke.sh --ssh-key <path> --ip <ipv4>
-                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|ghrunner|glrunner|coolify>
+                    --app <docker|n8n|nextcloud|forgejo|wordpress|uptimekuma|grafana|openwebui|qdrant|postgresql|mariadb|valkey|nodejs|python|laravel|ghrunner|glrunner|coolify>
                     [--mode starter|pro]
                     --version <sha40> --password-file <file> [--root-password-file <file>]
                     [--checks 1,2,3,...] [--expect-pw-auth yes|no|auto] [--probe-host <ipv4>]
@@ -91,8 +91,9 @@ checks:
                    npm run build, pm2 startOrReload ~/ecosystem.config.cjs, pm2 save, then git pull,
                    npm ci, pm2 reload ~/ecosystem.config.cjs), rc status, rc logs, rc restart; PM2
                    started by node outside its unit, rc status reporting it and leaving it,
-                   rc restart moving it into its unit; rc update (the app untouched), then a Docker
-                   restart and a reboot with the app still served (nodejs only)
+                   rc restart moving it into its unit; rc update, once apt is idle (up to 30 min),
+                   with the app untouched, then a Docker restart and a reboot with the app still
+                   served (nodejs only)
   28 python         the starter over HTTPS, 8000 closed from the internet and from Docker's default
                    network and open to the web network only, uv at its pinned version, the app's
                    Python on the starter's line, app.service hardened and run by python, the user
@@ -106,11 +107,35 @@ checks:
                    journalctl -u app as python, a restart of another unit refused; rc status, rc
                    logs, rc restart, rc update (the app untouched), then a Docker restart and a
                    reboot with the app still served (python only)
+  29 laravel        Laravel's welcome page and /up over HTTPS, /.env, vendor and artisan 404, 8000
+                   closed from the internet and from Docker's default network and open to the web
+                   network only, PHP on its line from packages.sury.org, Composer at its pinned
+                   version, Node.js on its major, the user laravel locked and without sudo, root's
+                   keys copied, nginx (www-data) reading public and not .env, the database, the code
+                   or laravel's home, the FPM pool and its socket, PHP-FPM hardened by its drop-in
+                   (other homes hidden, /etc read-only), laravel-queue and laravel-schedule hardened
+                   and run by laravel on the system's /tmp, writable for both as /var/tmp is, sury's
+                   origin in the automatic updates, laravel-nginx-access and nginx's
+                   own settings directory root's, the starter trusting the proxy; the deploy guide as
+                   laravel over SSH (git clone, rsync over ~/app keeping .env, composer install, php
+                   artisan migrate and optimize, npm ci, npm run build, php artisan queue:restart,
+                   then git pull and the same), each step checked, laravel-nginx-access run by
+                   laravel, with routes of its own that see https, the visitor's address and the
+                   site's own URL whatever X-Forwarded-* a visitor sends, Laravel's session and
+                   PHP's own kept, a queued job that writes temporary files in /tmp and /var/tmp run
+                   by the worker and a scheduled one that writes in /tmp run by the scheduler;
+                   journalctl -u laravel-queue as laravel,
+                   systemctl restart laravel-queue as laravel, a restart of another unit refused; rc
+                   status, rc logs queue, rc logs stopped by Ctrl-C with no tail left, rc restart,
+                   with client_max_body_size in vps-apps-laravel.d too, and refused (nothing
+                   restarted, nginx serving) while a file there is broken, rc update, once apt is
+                   idle (up to 30 min), with the app untouched, then a Docker restart and a reboot
+                   with the app still served (laravel only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
-forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner
-and coolify 1 2 3, their own check (14 to 28), then 7 8 9 10 11 12 13. Check 6 is never a default (it
+forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner,
+glrunner and coolify 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
 installs by itself, so it cannot follow check 1). Selected checks run in this order: 1 6 2 3 4 5 14
-15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 8 10 12 13 9 11.
+15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 8 10 12 13 9 11.
 Checks 19, 20, 22, 23, 25 and 26 log in to the server page with the server's root password, from
 --root-password-file. Checks 19 and 20 register the runner for real only when E2E_RUNNER_URL (the
 repository, organization or GitLab address) and E2E_RUNNER_TOKEN_FILE (a file with the registration
@@ -151,10 +176,10 @@ done
 octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
 [[ "$IP" =~ ^${octet}(\.${octet}){3}$ ]] || { echo "vps-smoke: --ip must be an IPv4 address" >&2; usage; }
 case "$APP" in
-  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | ghrunner | glrunner | coolify) ;;
+  docker | n8n | nextcloud | forgejo | wordpress | uptimekuma | grafana | openwebui | qdrant | postgresql | mariadb | valkey | nodejs | python | laravel | ghrunner | glrunner | coolify) ;;
   *)
     echo "vps-smoke: --app must be docker, n8n, nextcloud, forgejo, wordpress, uptimekuma, grafana, openwebui," \
-      "qdrant, postgresql, mariadb, valkey, nodejs, python, ghrunner, glrunner or coolify" >&2
+      "qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner, glrunner or coolify" >&2
     usage
     ;;
 esac
@@ -173,7 +198,7 @@ if [ -n "$PROBE" ]; then
 fi
 case "$EXPECT_PW" in yes | no | auto) ;; *) echo "vps-smoke: --expect-pw-auth must be yes, no or auto" >&2; usage ;; esac
 
-ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 7 8 10 12 13 9 11)
+ORDER=(1 6 2 3 4 5 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 7 8 10 12 13 9 11)
 if [ -z "$CHECKS" ]; then
   case "$APP" in
     docker) CHECKS="1,2,3,5,7,8,9,10,11,12,13" ;;
@@ -190,6 +215,7 @@ if [ -z "$CHECKS" ]; then
     valkey) CHECKS="1,2,3,26,7,8,9,10,11,12,13" ;;
     nodejs) CHECKS="1,2,3,27,7,8,9,10,11,12,13" ;;
     python) CHECKS="1,2,3,28,7,8,9,10,11,12,13" ;;
+    laravel) CHECKS="1,2,3,29,7,8,9,10,11,12,13" ;;
     ghrunner) CHECKS="1,2,3,19,7,8,9,10,11,12,13" ;;
     glrunner) CHECKS="1,2,3,20,7,8,9,10,11,12,13" ;;
     coolify) CHECKS="1,2,3,24,7,8,9,10,11,12,13" ;;
@@ -198,7 +224,7 @@ fi
 SELECTED=" "
 IFS=',' read -r -a _picked <<<"$CHECKS"
 for n in "${_picked[@]}"; do
-  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-8])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 28" >&2; usage; }
+  [[ "$n" =~ ^([1-9]|1[0-9]|2[0-9])$ ]] || { echo "vps-smoke: --checks takes numbers from 1 to 29" >&2; usage; }
   SELECTED="$SELECTED$n "
 done
 if [[ "$SELECTED" == *" 1 "* && "$SELECTED" == *" 6 "* ]]; then
@@ -280,6 +306,7 @@ fi
 READY=unknown # unknown | yes | no
 REASON=""
 NOTE=""
+APT_WAIT_NOTE=""
 
 exec 9>&2 # curl_t logs its retries here, even where a caller sends stderr to /dev/null
 say() { printf '[%4ss] %s\n' "$SECONDS" "$*" >&2; }
@@ -448,6 +475,7 @@ app_health_path() {
     postgresql | mariadb | valkey) echo /_server/healthz ;;
     coolify) echo /api/health ;;
     nodejs | python) echo / ;;
+    laravel) echo /up ;;
   esac
 }
 
@@ -473,6 +501,7 @@ app_health_ok() {
     coolify) [ "$out" = OK ] ;;
     nodejs) grep -q 'Your Node.js server is ready' <<<"$out" ;;
     python) grep -q 'Your Python server is ready' <<<"$out" ;;
+    laravel) grep -q 'Application up' <<<"$out" ;;
     *) false ;;
   esac >/dev/null 2>&1
 }
@@ -704,6 +733,38 @@ retry() {
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep "$interval"
   done
+}
+
+# apt_idle_once: 0 when the server runs no automatic apt unit and no process holds apt's locks.
+apt_idle_once() {
+  vcmd '! systemctl is-active --quiet apt-daily.service && ! systemctl is-active --quiet apt-daily-upgrade.service &&
+    ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1' >/dev/null 2>&1
+}
+
+# wait_apt_idle <app>: wait until apt_idle_once passes. Once the app is ready, the install starts an
+# automatic upgrade run in the background, and an rc update started in the middle gives up after ten
+# minutes. On one vCPU that first run held dpkg's lock for 13, 37 and more than 67 minutes in three
+# release runs (unattended-upgrades installs in minimal steps), so the wait is 15 minutes, then the
+# check stops the run and waits up to 10 more minutes for apt's locks. A check that runs rc update for
+# an app that upgrades packages waits first, so it tests the update, not the race. Sets APT_WAIT_NOTE
+# for the check's PASS line.
+# Stopping: apt-daily-upgrade.service has KillMode=process, so systemctl stop leaves unattended-upgrade
+# running; SIGTERM to that process makes it stop between its steps (76 s on a test VPS, dpkg --audit
+# clean). The pattern names /usr/bin/unattended-upgrade only, not unattended-upgrade-shutdown, which
+# keeps a reboot from cutting an upgrade in half and must stay.
+wait_apt_idle() {
+  local start=$SECONDS
+  APT_WAIT_NOTE=""
+  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 15 minutes"
+  if retry 900 15 apt_idle_once; then
+    say "$1: apt is idle after $((SECONDS - start)) s"
+    return 0
+  fi
+  say "$1: the automatic upgrade run still holds apt after 15 minutes: stopping it"
+  vcmd_t 120 'systemctl stop apt-daily.service; pkill -TERM -f "^/usr/bin/python3 /usr/bin/unattended-upgrade( |\$)"' >/dev/null 2>&1 || true
+  retry 600 15 apt_idle_once || return 1
+  APT_WAIT_NOTE="the automatic upgrade run was stopped after 15 minutes so rc update could run"
+  say "$1: apt is idle after $((SECONDS - start)) s ($APT_WAIT_NOTE)"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1312,7 +1373,7 @@ check_7_domain() {
     NOTE="refusal as designed"
     return 0
   fi
-  if [ "$APP" = nodejs ] || [ "$APP" = python ]; then
+  if [ "$APP" = nodejs ] || [ "$APP" = python ] || [ "$APP" = laravel ]; then
     # No container carries the site: the base Caddyfile's block names the server's name and every
     # added domain (base/60-proxy.sh).
     vcmd_t 900 "rc domain add $domain" >&2 2>&1 || { fail "rc domain add $domain failed"; return 1; }
@@ -3599,6 +3660,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"
+  wait_apt_idle nodejs || { fail "apt is still busy after 15 minutes and after stopping the automatic upgrade run, rc update not run"; return 1; }
   before="$(nj_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(nj_app_sum)"
@@ -3612,7 +3674,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
   vcmd '[ "$(ps -o user= -p "$(cat /home/node/.pm2/pm2.pid)" | tr -d " ")" = node ]' >/dev/null 2>&1 ||
     { fail "after the reboot the PM2 daemon does not run as node"; return 1; }
-  NOTE="$(grep -m1 '^Node.js ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and reloaded as node"
+  NOTE="$(grep -m1 '^Node.js ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and reloaded as node${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}"
 }
 
 # --- python ------------------------------------------------------------------------------------
@@ -3857,6 +3919,315 @@ EOF
   NOTE="$(grep -m1 '^Python ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and restarted as python"
 }
 
+# --- laravel -----------------------------------------------------------------------------------
+
+# lscript: the script on stdin, run by bash as laravel in a login shell (as the customer's own SSH
+# session), over SSH with the same key as root: the install copied root's keys to laravel.
+lscript() { timeout 1200 "$SSH_BIN" "${SSH_OPTS[@]}" "laravel@$IP" "bash -l -s"; }
+
+# lv_app_sum: a checksum of every file under /home/laravel/app but what runs and builds change
+# (vendor, node_modules, storage, the caches, git's own files and the SQLite database), and of .env,
+# from the server.
+lv_app_sum() {
+  vcmd 'cd /home/laravel/app && find . \( -path ./vendor -o -path ./node_modules -o -path ./storage -o -path ./bootstrap/cache -o -path ./.git -o -path ./database/database.sqlite \) -prune -o -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum' |
+    tr -d '\r\n'
+}
+
+# lv_served <path> <text>: https://$HOST<path> shows the text over a valid certificate, and 8000 stays
+# closed to every target.
+lv_served() {
+  retry 300 5 https_has "https://$HOST$1" "$2" || { REASON="https://$HOST$1 does not show '$2'"; return 1; }
+  unreachable 8000
+}
+
+check_29_laravel() {
+  local r out php composer major before after fw client subnet code jar
+  [ "$APP" = laravel ] || { fail "needs --app laravel"; return 1; }
+  ensure_ready || return 1
+  detect_targets || { fail "$REASON"; return 1; }
+  php="$(sed -n 's/^VA_LARAVEL_PHP=//p' "$ROOT/apps/laravel/app.sh")"
+  composer="$(sed -n 's/^VA_LARAVEL_COMPOSER_VERSION=//p' "$ROOT/apps/laravel/app.sh")"
+  major="$(sed -n 's/^VA_LARAVEL_NODE_MAJOR=//p' "$ROOT/apps/laravel/app.sh")"
+  say "laravel: Laravel's welcome page over HTTPS, 8000 closed from outside"
+  lv_served / '<title>Laravel</title>' || { fail "$REASON"; return 1; }
+  lv_served /up 'Application up' || { fail "$REASON"; return 1; }
+  for r in /.env /index.php/../.env /vendor/autoload.php /artisan /composer.json /storage/logs/laravel.log; do
+    code="$(curl_t -sS -o /dev/null -w '%{http_code}' --max-time 15 "https://$HOST$r" 2>/dev/null || true)"
+    [ "$code" = 404 ] || [ "$code" = 400 ] || { fail "https://$HOST$r answers $code, not 404"; return 1; }
+  done
+
+  say "laravel: PHP $php from sury, Composer $composer, Node.js $major, the user laravel, nginx's access, the units, the polkit rule, the journal and the firewall rule on the server"
+  r="$(vscript "$php" "$composer" "$major" <<'EOF' 2>&1
+php="$1" composer="$2" major="$3"
+v="$("php$php" -r 'echo PHP_VERSION;')"
+[[ "$v" == "$php."* ]] || { echo "php$php is $v"; exit 1; }
+apt-cache policy "php$php-fpm" | grep -A1 '^ \*\*\*' | grep -q 'packages.sury.org' || { echo "php$php-fpm is not from packages.sury.org"; exit 1; }
+apt-cache policy nginx | grep -A1 '^ \*\*\*' | grep -q 'packages.sury.org' && { echo "nginx comes from packages.sury.org"; exit 1; }
+[ "$("php$php" -r 'echo ini_get("opcache.enable_cli") === "" ? "x" : "y";')" = y ] || { echo "OPcache is not in php$php"; exit 1; }
+[ "$(COMPOSER_ALLOW_SUPERUSER=1 composer --no-interaction --version 2>/dev/null | cut -d' ' -f3)" = "$composer" ] || { echo "composer is not $composer"; exit 1; }
+[ "$(stat -c '%a %U' /usr/local/bin/composer)" = "755 root" ] || { echo "composer is $(stat -c '%a %U' /usr/local/bin/composer)"; exit 1; }
+[[ "$(node --version)" == "v$major."* ]] || { echo "node is $(node --version)"; exit 1; }
+uid="$(id -u laravel)"
+[ "$uid" -ge 1000 ] || { echo "laravel has the system uid $uid"; exit 1; }
+[ "$(passwd -S laravel | awk '{print $2}')" = L ] || { echo "the user laravel's password is not locked"; exit 1; }
+for g in $(id -nG laravel); do case "$g" in root | sudo | admin | wheel | docker | lxd | incus-admin | shadow | disk | adm | kvm | libvirt | systemd-journal | www-data) echo "laravel is in $g"; exit 1 ;; esac; done
+[ "$(awk -F: '$1 == "laravel" {print $2}' /etc/passwd)" = x ] || { echo "laravel has a password field in /etc/passwd"; exit 1; }
+h="$(stat -c '%u %a' /home/laravel)"
+[ "${h%% *}" = "$uid" ] && [ ! -L /home/laravel ] && (((8#${h#* } & 8#022) == 0)) || { echo "/home/laravel is $h, not laravel's own"; exit 1; }
+LC_ALL=C sudo -n -l -U laravel 2>&1 | grep -q 'is not allowed to run sudo' || { echo "laravel may run sudo"; exit 1; }
+k=/home/laravel/.ssh/authorized_keys
+b="$(sed -n '/^# BEGIN vps-apps: root keys$/,/^# END vps-apps: root keys$/p' "$k" | grep -vE '^[[:space:]]*(#|$)')"; r="$(grep -vE '^[[:space:]]*(#|$)' /root/.ssh/authorized_keys)"; { [ -n "$r" ] && [ "$b" = "$r" ]; } || { echo "laravel's managed block is not root's keys"; exit 1; }
+o="$(find /home/laravel -xdev ! -user laravel -printf '%p ' 2>/dev/null)"
+[ -z "$o" ] || { echo "not laravel's in /home/laravel: $o"; exit 1; }
+# What nginx (www-data) may read: public, and nothing else of laravel's.
+runuser -u www-data -- test -r /home/laravel/app/public/index.php || { echo "www-data cannot read public/index.php"; exit 1; }
+runuser -u www-data -- test -r /home/laravel/app/public/build/manifest.json || { echo "www-data cannot read public/build/manifest.json"; exit 1; }
+for f in /home/laravel/app/.env /home/laravel/app/database/database.sqlite /home/laravel/app/composer.json /home/laravel/app/vendor/autoload.php /home/laravel/.ssh/authorized_keys; do
+  if runuser -u www-data -- cat "$f" >/dev/null 2>&1; then echo "www-data can read $f"; exit 1; fi
+done
+if runuser -u www-data -- ls /home/laravel >/dev/null 2>&1; then echo "www-data can list /home/laravel"; exit 1; fi
+grep -qxF 'user = laravel' /etc/php/"$php"/fpm/pool.d/laravel.conf || { echo "the FPM pool does not run as laravel"; exit 1; }
+[ ! -e /etc/php/"$php"/fpm/pool.d/www.conf ] || { echo "Ubuntu's www pool is still there"; exit 1; }
+[ ! -e /etc/nginx/sites-enabled/default ] || { echo "nginx's default site is still enabled"; exit 1; }
+w="$(pgrep -u laravel -f "php-fpm: pool laravel" | head -n 1)"
+[ -n "$w" ] || { echo "no PHP-FPM worker runs as laravel"; exit 1; }
+[ "$(stat -c '%U %G %a' "/run/php/php$php-fpm-laravel.sock")" = "www-data www-data 660" ] || { echo "the FPM socket is $(stat -c '%U %G %a' "/run/php/php$php-fpm-laravel.sock")"; exit 1; }
+for u in "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.service vps-apps-host-app.timer; do
+  systemctl is-active --quiet "$u" || { echo "$u is not active"; exit 1; }
+  systemctl is-enabled --quiet "$u" || { echo "$u is not enabled"; exit 1; }
+done
+for u in laravel-queue.service laravel-schedule.service; do
+  for p in User=laravel NoNewPrivileges=yes PrivateTmp=no ProtectSystem=strict ProtectHome=tmpfs LimitNOFILE=65536 LimitCORE=0 RestrictSUIDSGID=yes Restart=always; do
+    [ "$(systemctl show -p "${p%%=*}" --value "$u")" = "${p#*=}" ] || { echo "$u runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value "$u")"; exit 1; }
+  done
+done
+[ "$(ps -o user= -p "$(systemctl show -p MainPID --value laravel-schedule.service)" | tr -d ' ')" = laravel ] || { echo "the scheduler does not run as laravel"; exit 1; }
+for p in NoNewPrivileges=yes ProtectSystem=full ProtectHome=tmpfs ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes RestrictSUIDSGID=yes LockPersonality=yes RestrictRealtime=yes; do
+  [ "$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")" = "${p#*=}" ] || { echo "php$php-fpm.service runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")"; exit 1; }
+done
+fpid="$(systemctl show -p MainPID --value "php$php-fpm.service")"
+[ "$(nsenter -t "$fpid" -m ls -A /home)" = laravel ] || { echo "PHP-FPM sees other homes: $(nsenter -t "$fpid" -m ls -A /home | tr '\n' ' ')"; exit 1; }
+if nsenter -t "$fpid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/vps-smoke-probe; echo "/etc is writable in PHP-FPM's view"; exit 1; fi
+apt-config dump | grep -qF '"origin=deb.sury.org,codename=${distro_codename}"' || { echo "the automatic updates do not take sury's origin"; exit 1; }
+pid="$(systemctl show -p MainPID --value laravel-queue.service)"
+[ "$(ps -o user= -p "$pid" | tr -d ' ')" = laravel ] || { echo "the queue worker does not run as laravel"; exit 1; }
+[ "$(nsenter -t "$pid" -m ls -A /home)" = laravel ] || { echo "the queue worker sees other homes"; exit 1; }
+if nsenter -t "$pid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/vps-smoke-probe; echo "/etc is writable in the worker's view"; exit 1; fi
+# The system's /tmp and /var/tmp, writable for both: ProtectSystem=strict leaves them read-only
+# unless the units name them.
+for u in laravel-queue.service laravel-schedule.service; do
+  upid="$(systemctl show -p MainPID --value "$u")"
+  for t in /tmp /var/tmp; do
+    nsenter -t "$upid" -m touch "$t/vps-smoke-probe-$u" 2>/dev/null || { echo "$t is not writable in $u's view"; exit 1; }
+    rm -f "$t/vps-smoke-probe-$u"
+  done
+done
+rule=/etc/polkit-1/rules.d/50-vps-apps-laravel.rules
+[ "$(stat -c '%a %U' "$rule")" = "644 root" ] || { echo "$rule is $(stat -c '%a %U' "$rule" 2>&1)"; exit 1; }
+for f in /etc/nginx/conf.d/vps-apps-laravel.conf "/etc/php/$php/fpm/pool.d/laravel.conf" "/etc/php/$php/fpm/conf.d/90-vps-apps.ini" \
+  "/etc/systemd/system/php$php-fpm.service.d/vps-apps.conf" /etc/apt/apt.conf.d/52vps-apps-sury-php; do
+  [ "$(stat -c '%a %U' "$f")" = "644 root" ] || { echo "$f is $(stat -c '%a %U' "$f")"; exit 1; }
+done
+for f in /usr/local/bin/laravel-nginx-access /etc/nginx/vps-apps-laravel.d; do
+  [ "$(stat -c '%a %U' "$f")" = "755 root" ] || { echo "$f is $(stat -c '%a %U' "$f" 2>&1)"; exit 1; }
+done
+ls /var/log/journal/*/"user-$uid.journal" >/dev/null 2>&1 || { echo "journald keeps no journal file for laravel"; exit 1; }
+curl -fsS -o /dev/null --max-time 10 http://127.0.0.1:8000/up || { echo "nothing answers on 127.0.0.1:8000"; exit 1; }
+l="$(nft list chain inet vps_apps input | grep 'dport' | grep -w 8000)"
+[ "$(printf '%s\n' "$l" | grep -c .)" = 1 ] || { echo "the input chain has $(printf '%s\n' "$l" | grep -c .) rules on 8000"; exit 1; }
+# The record, read as data: never run.
+BRIDGE="$(sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app)"
+SUBNET="$(sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app)"
+GATEWAY="$(sed -n 's/^GATEWAY=//p' /etc/vps-apps/host-app)"
+printf '%s\n' "$l" | grep -qF "iifname \"$BRIDGE\" ip saddr $SUBNET tcp dport 8000 accept" || { echo "the rule on 8000 is: $l"; exit 1; }
+grep -qF "trustProxies(at: '*')" /home/laravel/app/bootstrap/app.php || { echo "the starter does not trust the proxy"; exit 1; }
+img="$(sed -n 's/^CADDY_IMAGE=//p' /opt/vps-apps-data/proxy/.env)"
+docker run --rm --network web --entrypoint wget "$img" -q -T 10 -O /dev/null "http://$GATEWAY:8000/up" ||
+  { echo "a container on the web network cannot reach $GATEWAY:8000"; exit 1; }
+d="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+if docker run --rm --network bridge --entrypoint wget "$img" -q -T 10 -O /dev/null "http://$d:8000/up" 2>/dev/null; then
+  echo "a container on Docker's default network reaches $d:8000"; exit 1
+fi
+echo "ok PHP $v"
+EOF
+  )" || { fail "on the server: $(printf '%s' "$r" | tail -n 2 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  case "$r" in *"ok PHP"*) ;; *) fail "unexpected answer from the server: $r"; return 1 ;; esac
+
+  say "laravel: the deploy guide's first deploy as laravel, word for word, from a repository made of the starter with routes of its own"
+  r="$(lscript <<'EOF' 2>&1
+set -e
+rm -rf ~/e2e-src ~/e2e.git
+git init -q --bare -b main ~/e2e.git
+rsync -a --exclude /vendor --exclude /node_modules ~/app/ ~/e2e-src/
+cd ~/e2e-src
+cat >>routes/web.php <<'PHP'
+
+Route::get('/e2e', fn () => 'e2e-deploy-1');
+Route::get('/forwarded', fn (\Illuminate\Http\Request $request) => ['scheme' => $request->getScheme(), 'client' => $request->ip(), 'url' => url('/x')]);
+Route::get('/e2e-queue', function () {
+    dispatch(function () {
+        foreach ([sys_get_temp_dir(), '/var/tmp'] as $dir) {
+            $tmp = tempnam($dir, 'e2e');
+            if ($tmp === false || dirname($tmp) !== $dir || file_put_contents($tmp, 'x') !== 1) {
+                throw new \RuntimeException("no temporary file in $dir");
+            }
+            unlink($tmp);
+        }
+        file_put_contents(storage_path('app/e2e-queue'), 'e2e-queue-ran');
+    });
+
+    return 'queued';
+});
+Route::get('/e2e-session', function () {
+    session()->put('n', session('n', 0) + 1);
+
+    return ['n' => session('n')];
+});
+Route::get('/e2e-php-session', function () {
+    session_start();
+    $_SESSION['e2e'] = 1;
+    session_write_close();
+    $dir = session_save_path() ?: sys_get_temp_dir();
+
+    return is_file("$dir/sess_".session_id()) ? 'php-session-ok' : "no session file in $dir";
+});
+PHP
+cat >>routes/console.php <<'PHP'
+
+\Illuminate\Support\Facades\Schedule::call(function () {
+    $tmp = tempnam(sys_get_temp_dir(), 'e2e');
+    if ($tmp === false || dirname($tmp) !== sys_get_temp_dir()) {
+        throw new \RuntimeException('no temporary file');
+    }
+    unlink($tmp);
+    file_put_contents(storage_path('app/e2e-schedule'), 'e2e-schedule-ran');
+})->everyMinute();
+PHP
+git init -q -b main
+git config user.email e2e@example.com
+git config user.name e2e
+git add -A
+git commit -qm one
+git push -q ~/e2e.git main
+git -C ~/e2e.git rev-parse -q --verify HEAD >/dev/null || { echo "~/e2e.git has no branch at HEAD"; exit 1; }
+# set -e does not stop inside an && chain: the chain's own status is checked, then what it made.
+cd && rm -rf ~/new && git clone ~/e2e.git ~/new && rsync -a --delete --exclude /.env --exclude /database/database.sqlite ~/new/ ~/app/ && rm -rf ~/new && cd ~/app && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart ||
+  { echo "the guide's first deploy failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-1 ~/app/routes/web.php || { echo "~/app is not the pushed commit"; exit 1; }
+[ "$(git -C ~/app rev-parse HEAD)" = "$(git -C ~/e2e.git rev-parse main)" ] || { echo "~/app is not a checkout of the pushed commit"; exit 1; }
+grep -q '^APP_ENV=production$' ~/app/.env || { echo "~/app/.env is not the starter's"; exit 1; }
+laravel-nginx-access || { echo "laravel-nginx-access failed as laravel"; exit 1; }
+echo deployed
+EOF
+  )" || { fail "the first deploy as laravel failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  lv_served /e2e e2e-deploy-1 || { fail "after the first deploy: $REASON"; return 1; }
+  # nginx still reads public after the deploy: a built asset is served as a file.
+  out="$(curl_t -fsS --max-time 15 "https://$HOST/build/manifest.json" 2>/dev/null)" || out=""
+  jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1 || { fail "https://$HOST/build/manifest.json is not served after the deploy"; return 1; }
+
+  say "laravel: through the proxy the app sees https, the visitor's address and its own URL, whatever X-Forwarded-* the visitor sends"
+  fw="$(curl_t -fsS --max-time 15 -H 'X-Forwarded-For: 192.0.2.66' -H 'X-Forwarded-Port: 8443' -H 'X-Forwarded-Prefix: /e2e-prefix' \
+    -H 'X-Forwarded-Proto: http' "https://$HOST/forwarded" 2>/dev/null | tr -d ' ')" || fw=""
+  grep -qF '"scheme":"https"' <<<"$fw" || { fail "the app sees the scheme of $fw, not https"; return 1; }
+  client="$(sed -n 's/.*"client":"\([0-9a-fA-F:.]*\)".*/\1/p' <<<"$fw")"
+  [ -n "$client" ] || { fail "the app sees no client address: $fw"; return 1; }
+  [ "$client" != 192.0.2.66 ] || { fail "the app takes the visitor's own X-Forwarded-For"; return 1; }
+  [ "$(jq -r .url <<<"$fw" 2>/dev/null)" = "https://$HOST/x" ] || { fail "the app makes its URLs as $(jq -r .url <<<"$fw" 2>/dev/null), not https://$HOST/x"; return 1; }
+  subnet="$(vcmd "sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app" 2>/dev/null | tr -d '\r')"
+  vcmd "python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]))' $client $subnet" >/dev/null 2>&1 ||
+    { fail "the app sees the proxy's address $client (in $subnet), not the visitor's"; return 1; }
+
+  say "laravel: PHP-FPM keeps sessions under its hardening, Laravel's and PHP's own"
+  jar="$(mktemp)"
+  out="$(curl_t -fsS --max-time 15 -c "$jar" -b "$jar" "https://$HOST/e2e-session" 2>/dev/null)" || out=""
+  out="$(curl_t -fsS --max-time 15 -c "$jar" -b "$jar" "https://$HOST/e2e-session" 2>/dev/null)" || out=""
+  rm -f "$jar"
+  [ "$(jq -r .n <<<"$out" 2>/dev/null)" = 2 ] || { fail "Laravel's session does not last from one request to the next: $out"; return 1; }
+  out="$(curl_t -fsS --max-time 15 "https://$HOST/e2e-php-session" 2>/dev/null)" || out=""
+  [ "$out" = php-session-ok ] || { fail "PHP's own session was not saved: $out"; return 1; }
+
+  say "laravel: a queued job that writes a temporary file runs in the queue worker, and the scheduler runs within a minute"
+  out="$(curl_t -fsS --max-time 15 "https://$HOST/e2e-queue" 2>/dev/null)" || out=""
+  [ "$out" = queued ] || { fail "https://$HOST/e2e-queue answers '$out'"; return 1; }
+  retry 60 5 vcmd 'grep -qx e2e-queue-ran /home/laravel/app/storage/app/e2e-queue' >/dev/null 2>&1 ||
+    { fail "the queue worker did not run the job"; return 1; }
+  retry 150 5 vcmd 'grep -qx e2e-schedule-ran /home/laravel/app/storage/app/e2e-schedule' >/dev/null 2>&1 ||
+    { fail "the scheduler did not run within two minutes"; return 1; }
+
+  say "laravel: the deploy guide's update as laravel, word for word"
+  r="$(lscript <<'EOF' 2>&1
+set -e
+cd ~/e2e-src
+sed -i 's/e2e-deploy-1/e2e-deploy-2/' routes/web.php
+git commit -qam two
+git push -q ~/e2e.git main
+cd ~/app && git pull && composer install --no-dev --optimize-autoloader && php artisan migrate --force && php artisan optimize && npm ci && npm run build && php artisan queue:restart ||
+  { echo "the guide's update failed (exit $?)"; exit 1; }
+grep -q e2e-deploy-2 ~/app/routes/web.php || { echo "~/app did not pull the new commit"; exit 1; }
+echo updated
+EOF
+  )" || { fail "the update as laravel failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after the update: $REASON"; return 1; }
+
+  say "laravel: the units' logs as laravel, its queue worker restarted by laravel, and a restart of another unit refused"
+  r="$(lscript <<'EOF' 2>&1
+journalctl -u laravel-queue --no-pager -n 200 | grep -q 'Processing\|DONE\|RUNNING' && echo logs-ok
+before="$(systemctl show -p ActiveEnterTimestampMonotonic --value laravel-queue.service)"
+systemctl restart laravel-queue </dev/null && [ "$(systemctl show -p ActiveEnterTimestampMonotonic --value laravel-queue.service)" != "$before" ] && echo queue-restarted
+before="$(systemctl show -p ActiveEnterTimestampMonotonic --value cron.service)"
+if systemctl restart cron.service </dev/null 2>/dev/null; then echo cron-restarted; fi
+[ "$(systemctl show -p ActiveEnterTimestampMonotonic --value cron.service)" = "$before" ] && echo cron-untouched
+if systemctl restart nginx.service </dev/null 2>/dev/null; then echo nginx-restarted; fi
+if systemctl kill laravel-queue.service </dev/null 2>/dev/null; then echo queue-killed; fi
+EOF
+  )"
+  case "$r" in *logs-ok*) ;; *) fail "laravel cannot read its queue worker's logs with journalctl -u laravel-queue: $(tail -n 2 <<<"$r" | tr -d '\r')"; return 1 ;; esac
+  case "$r" in *queue-restarted*) ;; *) fail "laravel cannot restart laravel-queue: $(tail -n 2 <<<"$r" | tr -d '\r')"; return 1 ;; esac
+  case "$r" in *cron-restarted* | *nginx-restarted* | *queue-killed*) fail "laravel restarted cron or nginx, or killed its worker: the polkit rule lets too much through"; return 1 ;; esac
+  case "$r" in *cron-untouched*) ;; *) fail "cron.service changed while laravel's restart of it was to be refused"; return 1 ;; esac
+
+  say "laravel: rc status, rc logs, rc restart"
+  out="$(vcmd 'rc status' 2>&1 | tr -d '\r')" || { fail "rc status failed: $out"; return 1; }
+  { grep -q "^PHP $php\.[0-9]*, Laravel [0-9.]*, Composer $composer, Node.js v$major\." <<<"$out" && grep -q 'active (running)' <<<"$out"; } ||
+    { fail "rc status does not show PHP, Laravel, Composer, Node.js and the units running"; return 1; }
+  grep -q 'nginx cannot read' <<<"$out" && { fail "rc status says nginx cannot read public"; return 1; }
+  out="$(vcmd 'timeout 20 rc logs queue </dev/null' 2>&1 | tr -d '\r' || true)"
+  grep -q 'laravel-\(queue\|schedule\)' <<<"$out" || { fail "rc logs queue does not show the units' journal"; return 1; }
+  vcmd 'timeout -s INT 5 rc logs </dev/null >/dev/null 2>&1; sleep 2; ! pgrep -u laravel -x tail' >/dev/null 2>&1 ||
+    { fail "a tail of laravel's is left after Ctrl-C on rc logs"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
+
+  say "laravel: an nginx setting of the customer's own sets the upload limit again; a broken one makes rc restart refuse, and nginx keeps serving"
+  out="$(vcmd 'printf "client_max_body_size 512m;\n" >/etc/nginx/vps-apps-laravel.d/e2e-uploads.conf && nginx -t -q && echo own-ok' 2>&1 | tr -d '\r')"
+  grep -qx own-ok <<<"$out" || { fail "nginx -t fails with client_max_body_size in vps-apps-laravel.d: $(tail -n 2 <<<"$out")"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed with the customer's own upload limit: $(tail -n 3 <<<"$out")"; return 1; }
+  out="$(vcmd_t 600 'printf "e2e_no_such_directive on;\n" >/etc/nginx/vps-apps-laravel.d/e2e-broken.conf && rc restart' 2>&1 | tr -d '\r')" &&
+    { fail "rc restart restarted with a broken nginx setting"; return 1; }
+  grep -q 'nothing was restarted' <<<"$out" || { fail "rc restart did not say it refused: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd 'systemctl is-active --quiet nginx.service' >/dev/null 2>&1 || { fail "nginx is down after the refused rc restart"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after the refused rc restart: $REASON"; return 1; }
+  vcmd 'rm -f /etc/nginx/vps-apps-laravel.d/e2e-uploads.conf /etc/nginx/vps-apps-laravel.d/e2e-broken.conf && nginx -t -q && systemctl reload nginx.service' >/dev/null 2>&1 ||
+    { fail "nginx did not take its settings back after the test files were removed"; return 1; }
+
+  say "laravel: rc update leaves /home/laravel/app as it is"
+  wait_apt_idle laravel || { fail "apt is still busy after 15 minutes and after stopping the automatic upgrade run, rc update not run"; return 1; }
+  before="$(lv_app_sum)"
+  out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
+  after="$(lv_app_sum)"
+  { [ -n "$before" ] && [ "$before" = "$after" ]; } || { fail "rc update changed /home/laravel/app"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after rc update: $REASON"; return 1; }
+
+  say "laravel: a Docker restart, then a reboot: the app still served, 8000 still closed"
+  vcmd_t 300 'systemctl restart docker' >/dev/null 2>&1 || { fail "systemctl restart docker failed"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after a Docker restart: $REASON"; return 1; }
+  reboot_vps || { fail "${REASON:-the VPS did not come back after the reboot}"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
+  vcmd 'systemctl is-active --quiet laravel-queue.service && [ "$(ps -o user= -p "$(systemctl show -p MainPID --value laravel-queue.service)" | tr -d " ")" = laravel ]' >/dev/null 2>&1 ||
+    { fail "after the reboot laravel-queue.service does not run as laravel"; return 1; }
+  NOTE="$(grep -m1 '^PHP ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and updated as laravel${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}"
+}
+
 name_of() {
   case "$1" in
     1) echo install ;; 2) echo status ;; 3) echo https ;; 4) echo n8n ;; 5) echo docker ;;
@@ -3864,7 +4235,7 @@ name_of() {
     11) echo nft-reboot ;; 12) echo rc-port ;; 13) echo ssh ;; 14) echo nextcloud ;; 15) echo forgejo ;;
     16) echo wordpress ;; 17) echo uptimekuma ;; 18) echo grafana ;; 19) echo ghrunner ;; 20) echo glrunner ;;
     21) echo openwebui ;; 22) echo qdrant ;; 23) echo postgresql ;; 24) echo coolify ;;
-    25) echo mariadb ;; 26) echo valkey ;; 27) echo nodejs ;; 28) echo python ;;
+    25) echo mariadb ;; 26) echo valkey ;; 27) echo nodejs ;; 28) echo python ;; 29) echo laravel ;;
   esac
 }
 func_of() {
@@ -3877,7 +4248,7 @@ func_of() {
     18) echo check_18_grafana ;; 19) echo check_19_ghrunner ;; 20) echo check_20_glrunner ;;
     21) echo check_21_openwebui ;; 22) echo check_22_qdrant ;; 23) echo check_23_postgresql ;;
     24) echo check_24_coolify ;; 25) echo check_25_mariadb ;; 26) echo check_26_valkey ;;
-    27) echo check_27_nodejs ;; 28) echo check_28_python ;;
+    27) echo check_27_nodejs ;; 28) echo check_28_python ;; 29) echo check_29_laravel ;;
   esac
 }
 
