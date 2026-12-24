@@ -3,6 +3,9 @@
 
 base_packages() {
   apt_safe update
+  # The updates the image lacks, before any package of ours, so everything installs on an
+  # up-to-date system. A failure is a warning and the install goes on (lib/apt.sh).
+  apt_upgrade_pending || true
   apt_safe install unattended-upgrades fail2ban nftables bind9-dnsutils jq curl ca-certificates
 
   local f

@@ -102,3 +102,34 @@ apt_safe() {
   DEBIAN_FRONTEND=noninteractive dpkg --configure -a
   DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 -y "$@"
 }
+
+# apt_upgrade_pending: the updates the image lacks, installed now in one apt run, so the customer's
+# first hour is not spent behind them. Left to the automatic upgrades, a server made from an image
+# months old spent 13 to more than 67 minutes in its first unattended-upgrade run on one vCPU (it
+# upgrades in small steps), with apt locked and the vCPU busy all that time. One apt-get run does
+# the same work at once. --with-new-pkgs takes the packages an upgrade needs that are new, such as a
+# newer kernel. Phased updates stay phased (apt's default), a config file the server changed is kept
+# (--force-confold; --force-confdef takes the package's choice where it has one), and nothing reboots:
+# Ubuntu's own notice says when a reboot is needed. Through apt_safe, so a run killed in the middle is
+# repaired and completed by the next. Never fatal to the install: a mirror down or a package that
+# fails is a warning in the log, and the automatic upgrades bring the security updates later.
+# Returns 1 after that warning, 0 otherwise.
+apt_upgrade_pending() {
+  local sim n start
+  if ! sim="$(apt-get -s --with-new-pkgs upgrade 2>&1)"; then
+    log "apt: WARNING: cannot list the pending updates; they are left to the automatic upgrades"
+    return 1
+  fi
+  n="$(grep -c '^Inst ' <<<"$sim" || true)"
+  if [ "$n" -eq 0 ]; then
+    log "apt: no pending updates"
+    return 0
+  fi
+  log "apt: installing $n pending updates in one run"
+  start=$SECONDS
+  if ! apt_safe --with-new-pkgs -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; then
+    log "apt: WARNING: the pending updates did not install; the install goes on and the automatic upgrades bring them later"
+    return 1
+  fi
+  log "apt: $n pending updates installed in $((SECONDS - start)) seconds"
+}
