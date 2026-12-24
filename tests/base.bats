@@ -181,6 +181,85 @@ PAUSED=/var/lib/vps-apps/apt-paused
   grep -qxF "timedatectl set-ntp true" "$CALLS"
 }
 
+# --- the updates the image lacks, installed during the install in one apt run -------------------
+
+UPGRADE='apt-get -o DPkg::Lock::Timeout=600 -y --with-new-pkgs -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade'
+SIMULATE='apt-get -s --with-new-pkgs upgrade'
+
+# pending <n>: apt-get -s lists n packages to install, as on a server made from an older image.
+pending() {
+  local i
+  : >"$BATS_TEST_TMPDIR/apt-get_simulate"
+  for ((i = 1; i <= $1; i++)); do
+    printf 'Inst pkg%s [1.0] (1.1 Ubuntu:24.04/noble-updates [amd64])\n' "$i" >>"$BATS_TEST_TMPDIR/apt-get_simulate"
+  done
+}
+
+@test "the pending updates install in one apt run, after the package lists and before any package" {
+  pending 3
+  base_packages
+  [ "$(grep '^apt-get ' "$CALLS")" = "$(printf '%s\n' \
+    'apt-get -o DPkg::Lock::Timeout=600 -y update' \
+    "$SIMULATE" \
+    "$UPGRADE" \
+    'apt-get -o DPkg::Lock::Timeout=600 -y install unattended-upgrades fail2ban nftables bind9-dnsutils jq curl ca-certificates')" ]
+  # Through apt_safe: an interrupted dpkg (an install killed in the middle of the upgrade) is
+  # repaired first, so a second run picks up where the first stopped.
+  [ "$(grep -B1 -xF "$UPGRADE" "$CALLS" | head -1)" = "dpkg --configure -a" ]
+  grep -q 'apt: installing 3 pending updates in one run' "$(p /var/log/vps-apps-install.log)"
+  grep -qE 'apt: 3 pending updates installed in [0-9]+ seconds' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "the upgrade runs as every installer apt run: noninteractive, needrestart suspended, the lock waited for" {
+  pending 1
+  apt-get() {
+    [ "${1:-}" != -s ] || { cat "$BATS_TEST_TMPDIR/apt-get_simulate"; return 0; }
+    printf '%s|%s|%s\n' "${DEBIAN_FRONTEND:-}" "${NEEDRESTART_SUSPEND:-}" "$*" >>"$BATS_TEST_TMPDIR/env.log"
+  }
+  echo 1 >"$BATS_TEST_TMPDIR/fuser_held"
+  VA_APT_LOCK_INTERVAL=0 apt_upgrade_pending
+  grep -qxF "noninteractive|1|${UPGRADE#apt-get }" "$BATS_TEST_TMPDIR/env.log"
+  [ "$(wc -l <"$BATS_TEST_TMPDIR/fuser.log")" -eq 2 ]
+}
+
+@test "the upgrade keeps phased updates phased, keeps changed config files and never reboots" {
+  pending 2
+  base_packages
+  refute_grep -qi 'phased' "$CALLS"
+  refute_grep -qE '^(reboot|shutdown|systemctl (reboot|kexec))' "$CALLS"
+  grep -qxF "$UPGRADE" "$CALLS"
+}
+
+@test "a failed upgrade does not fail the install: a warning, and the base packages still install" {
+  pending 2
+  printf '%s' '-y --with-new-pkgs' >"$BATS_TEST_TMPDIR/apt-get_fail"
+  run bash -c 'set -e; . "$1/../lib/common.sh"; . "$1/../lib/apt.sh"; . "$1/../base/10-packages.sh"
+    timedatectl() { :; }; base_packages' _ "$BATS_TEST_DIRNAME"
+  [ "$status" -eq 0 ]
+  grep -qxF "$UPGRADE" "$CALLS"
+  grep -qF 'install unattended-upgrades fail2ban' "$CALLS"
+  grep -q 'apt: WARNING: the pending updates did not install' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "a simulation that fails is a warning too, and no upgrade runs" {
+  pending 2
+  printf '%s' '-s --with-new-pkgs' >"$BATS_TEST_TMPDIR/apt-get_fail"
+  run bash -c 'set -e; . "$1/../lib/common.sh"; . "$1/../lib/apt.sh"; . "$1/../base/10-packages.sh"
+    timedatectl() { :; }; base_packages' _ "$BATS_TEST_DIRNAME"
+  [ "$status" -eq 0 ]
+  refute_grep -qxF "$UPGRADE" "$CALLS"
+  grep -qF 'install unattended-upgrades fail2ban' "$CALLS"
+  grep -q 'apt: WARNING: cannot list the pending updates' "$(p /var/log/vps-apps-install.log)"
+}
+
+@test "with nothing pending (a second run, or an up-to-date image) no upgrade runs" {
+  base_packages
+  pending 0
+  base_packages
+  refute_grep -qxF "$UPGRADE" "$CALLS"
+  [ "$(grep -c 'apt: no pending updates' "$(p /var/log/vps-apps-install.log)")" -eq 2 ]
+}
+
 @test "the swap size follows RAM" {
   local pair kb want
   for pair in 1:1 2:2 4:2 8:4; do

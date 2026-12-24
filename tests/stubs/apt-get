@@ -1,3 +1,13 @@
 #!/usr/bin/env bash
 # Test stub: logs "apt-get <argv>" to the shared calls log.
+# A simulation (-s) prints $STUB_TMP/apt-get_simulate when that file exists, as apt-get -s prints
+# one "Inst" line per package it would install. A call whose argv contains the text in
+# $STUB_TMP/apt-get_fail fails with exit 100, as apt-get does.
 printf '%s\n' "apt-get $*" >>"${STUB_TMP:?}/calls.log"
+if [ -f "$STUB_TMP/apt-get_fail" ]; then
+  case "$*" in *"$(cat "$STUB_TMP/apt-get_fail")"*) exit 100 ;; esac
+fi
+if [ "${1:-}" = -s ] && [ -f "$STUB_TMP/apt-get_simulate" ]; then
+  cat "$STUB_TMP/apt-get_simulate"
+fi
+exit 0

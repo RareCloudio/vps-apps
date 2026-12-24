@@ -502,3 +502,17 @@ logs_of vps-apps-qdrant page'
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^check_24_coolify() {/,/^}/p' "$SMOKE")"
   grep -qF 'cl_dashboard_opens ||' <<<"$(sed -n '/^cl_login_works() {/,/^}/p' "$SMOKE")"
 }
+
+@test "check 2 finds the pending updates step in the install log and reports its line" {
+  local body
+  body="$(sed -n '/^check_2_status() {/,/^}/p' "$SMOKE")"
+  [ -n "$body" ]
+  grep -qF '/var/log/vps-apps-install.log' <<<"$body"
+  # The three outcomes of apt_upgrade_pending (lib/apt.sh); a warning passes, since the install
+  # goes on without the updates, but the line is in the PASS note.
+  grep -qF 'no pending updates' <<<"$body"
+  grep -qF 'pending updates installed in' <<<"$body"
+  grep -qF 'WARNING' <<<"$body"
+  grep -qF 'fail "the install log has no line from the pending updates step"' <<<"$body"
+  grep -qF 'updates=' <<<"$body"
+}
