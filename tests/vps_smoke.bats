@@ -587,7 +587,7 @@ logs_of vps-apps-qdrant page'
   grep -qF 'fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock' <<<"$helper"
   grep -qF 'systemctl is-active --quiet apt-daily-upgrade.service' <<<"$helper"
   grep -qF 'systemctl is-active --quiet apt-daily.service' <<<"$helper"
-  grep -qE 'retry 1800 ' <<<"$helper"
+  grep -qE 'retry 3600 ' <<<"$helper"
   grep -qF 'first automatic upgrade' <<<"$helper"
   for f in check_27_nodejs check_29_laravel; do
     body="$(sed -n "/^$f() {/,/^}\$/p" "$SMOKE")"

@@ -740,14 +740,15 @@ apt_idle_once() {
     ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1' >/dev/null 2>&1
 }
 
-# wait_apt_idle <app>: wait, up to 30 minutes, until apt_idle_once passes. Once the app is ready, the
-# install starts an automatic upgrade run in the background; on one vCPU it can hold dpkg's lock for a
-# quarter of an hour, and an rc update started in the middle gives up after ten minutes. A check that
+# wait_apt_idle <app>: wait, up to 60 minutes, until apt_idle_once passes. Once the app is ready, the
+# install starts an automatic upgrade run in the background; on one vCPU it held dpkg's lock for 13
+# and for 37 minutes in two release runs, and an rc update started in the middle gives up after ten
+# minutes. A check that
 # runs rc update for an app that upgrades packages waits first, so it tests the update, not the race.
 wait_apt_idle() {
   local start=$SECONDS
-  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 30 minutes"
-  retry 1800 15 apt_idle_once || return 1
+  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 60 minutes"
+  retry 3600 15 apt_idle_once || return 1
   say "$1: apt is idle after $((SECONDS - start)) s"
 }
 
@@ -3644,7 +3645,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"
-  wait_apt_idle nodejs || { fail "apt is still busy after 30 minutes, rc update not run"; return 1; }
+  wait_apt_idle nodejs || { fail "apt is still busy after 60 minutes, rc update not run"; return 1; }
   before="$(nj_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(nj_app_sum)"
@@ -4195,7 +4196,7 @@ EOF
     { fail "nginx did not take its settings back after the test files were removed"; return 1; }
 
   say "laravel: rc update leaves /home/laravel/app as it is"
-  wait_apt_idle laravel || { fail "apt is still busy after 30 minutes, rc update not run"; return 1; }
+  wait_apt_idle laravel || { fail "apt is still busy after 60 minutes, rc update not run"; return 1; }
   before="$(lv_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(lv_app_sum)"
