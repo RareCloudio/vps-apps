@@ -551,6 +551,22 @@ logs_of vps-apps-qdrant page'
   grep -qF 'lv_app_sum' <<<"$body"
   grep -qF 'reboot_vps' <<<"$body"
   refute_grep -qE '(^|[;&|] *)(\.|source) +/etc/vps-apps/host-app' <<<"$body"
+  # The scheduler service, PHP-FPM's drop-in, sury in the automatic updates, the helper run by laravel.
+  grep -qF 'laravel-schedule.service' <<<"$body"
+  refute_grep -qF 'laravel-schedule.timer' <<<"$body"
+  grep -qF 'PrivateTmp=no' <<<"$body"
+  grep -qF 'systemctl show -p "${p%%=*}" --value "php$php-fpm.service"' <<<"$body"
+  grep -qF 'apt-config dump' <<<"$body"
+  grep -qxF 'laravel-nginx-access || { echo "laravel-nginx-access failed as laravel"; exit 1; }' <<<"$scripts"
+  # The proxy trusted as any peer, and what a visitor sends in X-Forwarded-* taken for nothing.
+  grep -qF "trustProxies(at: '*')" <<<"$body"
+  refute_grep -qF "trustProxies(at: ['" <<<"$body"
+  grep -qF "X-Forwarded-Port: 8443" <<<"$body"
+  grep -qF "X-Forwarded-Prefix: /e2e-prefix" <<<"$body"
+  grep -qF '"https://$HOST/x"' <<<"$body"
+  # Ctrl-C on rc logs leaves no tail of laravel's.
+  grep -qF 'timeout -s INT 5 rc logs' <<<"$body"
+  grep -qF 'pgrep -u laravel -x tail' <<<"$body"
 }
 
 @test "check 29's row in the e2e README and its usage text describe it" {
@@ -558,7 +574,7 @@ logs_of vps-apps-qdrant page'
   usage="$(sed -n '/^  29 laravel /,/^Default checks:/p' "$SMOKE" | tr -s ' \n' '  ')"
   row="$(grep '^| 29 | laravel |' "$BATS_TEST_DIRNAME/e2e/README.md")"
   [ -n "$usage" ] && [ -n "$row" ]
-  for s in 'packages.sury.org' 'www-data' 'queue:restart' 'rsync' 'laravel-queue'; do
+  for s in 'packages.sury.org' 'www-data' 'queue:restart' 'rsync' 'laravel-queue' 'laravel-schedule' 'laravel-nginx-access'; do
     grep -qF -- "$s" <<<"$usage" || { echo "usage lacks $s"; return 1; }
     grep -qF -- "$s" <<<"$row" || { echo "README row lacks $s"; return 1; }
   done

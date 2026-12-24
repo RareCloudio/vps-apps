@@ -1092,6 +1092,12 @@ guide_has() {
   guide_has "$BATS_TEST_TMPDIR/readme"
 }
 
+@test "the README says deploys that switch a current link between releases are not supported" {
+  sed -n '/^### laravel$/,/^### /p' "$ROOT_DIR/README.md" >"$BATS_TEST_TMPDIR/readme"
+  grep -qF 'a `current` symlink' "$BATS_TEST_TMPDIR/readme"
+  grep -qF 'are not supported' "$BATS_TEST_TMPDIR/readme"
+}
+
 @test "the login message carries the same guide, the trustProxies line and the server's recorded PHP line" {
   mkdir -p "$ETC" "$DATA"
   printf 'APP=laravel\nMODE=\nVA_HOST=lv.example.com\nVA_IP=203.0.113.7\n' >"$ETC/app.env"

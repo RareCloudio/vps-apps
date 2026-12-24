@@ -111,16 +111,20 @@ checks:
                    network only, PHP on its line from packages.sury.org, Composer at its pinned
                    version, Node.js on its major, the user laravel locked and without sudo, root's
                    keys copied, nginx (www-data) reading public and not .env, the database, the code
-                   or laravel's home, the FPM pool and its socket, laravel-queue hardened and run by
-                   laravel, the scheduler timer, the starter trusting the web network; the deploy
-                   guide as laravel over SSH (git clone, rsync over ~/app keeping .env, composer
-                   install, php artisan migrate and optimize, npm ci, npm run build, php artisan
-                   queue:restart, then git pull and the same), each step checked, with routes of its
-                   own that see https and the visitor's address, a queued job run by the worker and
-                   the scheduler running; journalctl -u laravel-queue as laravel, systemctl restart
-                   laravel-queue as laravel, a restart of another unit refused; rc status, rc logs
-                   queue, rc restart, rc update (the app untouched), then a Docker restart and a
-                   reboot with the app still served (laravel only)
+                   or laravel's home, the FPM pool and its socket, PHP-FPM hardened by its drop-in,
+                   laravel-queue and laravel-schedule hardened and run by laravel on the system's
+                   /tmp, sury's origin in the automatic updates, laravel-nginx-access and nginx's
+                   own settings directory root's, the starter trusting the proxy; the deploy guide as
+                   laravel over SSH (git clone, rsync over ~/app keeping .env, composer install, php
+                   artisan migrate and optimize, npm ci, npm run build, php artisan queue:restart,
+                   then git pull and the same), each step checked, laravel-nginx-access run by
+                   laravel, with routes of its own that see https, the visitor's address and the
+                   site's own URL whatever X-Forwarded-* a visitor sends, a queued job run by the
+                   worker and the scheduler running; journalctl -u laravel-queue as laravel,
+                   systemctl restart laravel-queue as laravel, a restart of another unit refused; rc
+                   status, rc logs queue, rc logs stopped by Ctrl-C with no tail left, rc restart, rc
+                   update (the app untouched), then a Docker restart and a reboot with the app still
+                   served (laravel only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner,
 glrunner and coolify 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -3948,21 +3952,32 @@ grep -qxF 'user = laravel' /etc/php/"$php"/fpm/pool.d/laravel.conf || { echo "th
 w="$(pgrep -u laravel -f "php-fpm: pool laravel" | head -n 1)"
 [ -n "$w" ] || { echo "no PHP-FPM worker runs as laravel"; exit 1; }
 [ "$(stat -c '%U %G %a' "/run/php/php$php-fpm-laravel.sock")" = "www-data www-data 660" ] || { echo "the FPM socket is $(stat -c '%U %G %a' "/run/php/php$php-fpm-laravel.sock")"; exit 1; }
-for u in "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.timer vps-apps-host-app.timer; do
+for u in "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.service vps-apps-host-app.timer; do
   systemctl is-active --quiet "$u" || { echo "$u is not active"; exit 1; }
   systemctl is-enabled --quiet "$u" || { echo "$u is not enabled"; exit 1; }
 done
-for p in User=laravel NoNewPrivileges=yes PrivateTmp=yes ProtectSystem=strict ProtectHome=tmpfs LimitNOFILE=65536 LimitCORE=0 RestrictSUIDSGID=yes Restart=always; do
-  [ "$(systemctl show -p "${p%%=*}" --value laravel-queue.service)" = "${p#*=}" ] || { echo "laravel-queue.service runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value laravel-queue.service)"; exit 1; }
+for u in laravel-queue.service laravel-schedule.service; do
+  for p in User=laravel NoNewPrivileges=yes PrivateTmp=no ProtectSystem=strict ProtectHome=tmpfs LimitNOFILE=65536 LimitCORE=0 RestrictSUIDSGID=yes Restart=always; do
+    [ "$(systemctl show -p "${p%%=*}" --value "$u")" = "${p#*=}" ] || { echo "$u runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value "$u")"; exit 1; }
+  done
 done
+[ "$(ps -o user= -p "$(systemctl show -p MainPID --value laravel-schedule.service)" | tr -d ' ')" = laravel ] || { echo "the scheduler does not run as laravel"; exit 1; }
+for p in NoNewPrivileges=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes RestrictSUIDSGID=yes LockPersonality=yes RestrictRealtime=yes; do
+  [ "$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")" = "${p#*=}" ] || { echo "php$php-fpm.service runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")"; exit 1; }
+done
+apt-config dump | grep -qF '"origin=deb.sury.org,codename=${distro_codename}"' || { echo "the automatic updates do not take sury's origin"; exit 1; }
 pid="$(systemctl show -p MainPID --value laravel-queue.service)"
 [ "$(ps -o user= -p "$pid" | tr -d ' ')" = laravel ] || { echo "the queue worker does not run as laravel"; exit 1; }
 [ "$(nsenter -t "$pid" -m ls -A /home)" = laravel ] || { echo "the queue worker sees other homes"; exit 1; }
 if nsenter -t "$pid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/vps-smoke-probe; echo "/etc is writable in the worker's view"; exit 1; fi
 rule=/etc/polkit-1/rules.d/50-vps-apps-laravel.rules
 [ "$(stat -c '%a %U' "$rule")" = "644 root" ] || { echo "$rule is $(stat -c '%a %U' "$rule" 2>&1)"; exit 1; }
-for f in /etc/nginx/conf.d/vps-apps-laravel.conf "/etc/php/$php/fpm/pool.d/laravel.conf" "/etc/php/$php/fpm/conf.d/90-vps-apps.ini"; do
+for f in /etc/nginx/conf.d/vps-apps-laravel.conf "/etc/php/$php/fpm/pool.d/laravel.conf" "/etc/php/$php/fpm/conf.d/90-vps-apps.ini" \
+  "/etc/systemd/system/php$php-fpm.service.d/vps-apps.conf" /etc/apt/apt.conf.d/52vps-apps-sury-php; do
   [ "$(stat -c '%a %U' "$f")" = "644 root" ] || { echo "$f is $(stat -c '%a %U' "$f")"; exit 1; }
+done
+for f in /usr/local/bin/laravel-nginx-access /etc/nginx/vps-apps-laravel.d; do
+  [ "$(stat -c '%a %U' "$f")" = "755 root" ] || { echo "$f is $(stat -c '%a %U' "$f" 2>&1)"; exit 1; }
 done
 ls /var/log/journal/*/"user-$uid.journal" >/dev/null 2>&1 || { echo "journald keeps no journal file for laravel"; exit 1; }
 curl -fsS -o /dev/null --max-time 10 http://127.0.0.1:8000/up || { echo "nothing answers on 127.0.0.1:8000"; exit 1; }
@@ -3973,7 +3988,7 @@ BRIDGE="$(sed -n 's/^BRIDGE=//p' /etc/vps-apps/host-app)"
 SUBNET="$(sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app)"
 GATEWAY="$(sed -n 's/^GATEWAY=//p' /etc/vps-apps/host-app)"
 printf '%s\n' "$l" | grep -qF "iifname \"$BRIDGE\" ip saddr $SUBNET tcp dport 8000 accept" || { echo "the rule on 8000 is: $l"; exit 1; }
-grep -qF "trustProxies(at: ['$SUBNET'])" /home/laravel/app/bootstrap/app.php || { echo "the starter does not trust $SUBNET"; exit 1; }
+grep -qF "trustProxies(at: '*')" /home/laravel/app/bootstrap/app.php || { echo "the starter does not trust the proxy"; exit 1; }
 img="$(sed -n 's/^CADDY_IMAGE=//p' /opt/vps-apps-data/proxy/.env)"
 docker run --rm --network web --entrypoint wget "$img" -q -T 10 -O /dev/null "http://$GATEWAY:8000/up" ||
   { echo "a container on the web network cannot reach $GATEWAY:8000"; exit 1; }
@@ -3996,7 +4011,7 @@ cd ~/e2e-src
 cat >>routes/web.php <<'PHP'
 
 Route::get('/e2e', fn () => 'e2e-deploy-1');
-Route::get('/forwarded', fn (\Illuminate\Http\Request $request) => ['scheme' => $request->getScheme(), 'client' => $request->ip()]);
+Route::get('/forwarded', fn (\Illuminate\Http\Request $request) => ['scheme' => $request->getScheme(), 'client' => $request->ip(), 'url' => url('/x')]);
 Route::get('/e2e-queue', function () {
     dispatch(function () {
         file_put_contents(storage_path('app/e2e-queue'), 'e2e-queue-ran');
@@ -4022,6 +4037,7 @@ cd && rm -rf ~/new && git clone ~/e2e.git ~/new && rsync -a --delete --exclude /
 grep -q e2e-deploy-1 ~/app/routes/web.php || { echo "~/app is not the pushed commit"; exit 1; }
 [ "$(git -C ~/app rev-parse HEAD)" = "$(git -C ~/e2e.git rev-parse main)" ] || { echo "~/app is not a checkout of the pushed commit"; exit 1; }
 grep -q '^APP_ENV=production$' ~/app/.env || { echo "~/app/.env is not the starter's"; exit 1; }
+laravel-nginx-access || { echo "laravel-nginx-access failed as laravel"; exit 1; }
 echo deployed
 EOF
   )" || { fail "the first deploy as laravel failed: $(printf '%s' "$r" | tail -n 3 | tr -d '\r' | tr '\n' ' ')"; return 1; }
@@ -4030,11 +4046,14 @@ EOF
   out="$(curl_t -fsS --max-time 15 "https://$HOST/build/manifest.json" 2>/dev/null)" || out=""
   jq -e 'type == "object"' <<<"$out" >/dev/null 2>&1 || { fail "https://$HOST/build/manifest.json is not served after the deploy"; return 1; }
 
-  say "laravel: through the proxy the app sees https and the visitor's address, not the proxy's"
-  fw="$(curl_t -fsS --max-time 15 "https://$HOST/forwarded" 2>/dev/null | tr -d ' ')" || fw=""
+  say "laravel: through the proxy the app sees https, the visitor's address and its own URL, whatever X-Forwarded-* the visitor sends"
+  fw="$(curl_t -fsS --max-time 15 -H 'X-Forwarded-For: 192.0.2.66' -H 'X-Forwarded-Port: 8443' -H 'X-Forwarded-Prefix: /e2e-prefix' \
+    -H 'X-Forwarded-Proto: http' "https://$HOST/forwarded" 2>/dev/null | tr -d ' ')" || fw=""
   grep -qF '"scheme":"https"' <<<"$fw" || { fail "the app sees the scheme of $fw, not https"; return 1; }
   client="$(sed -n 's/.*"client":"\([0-9a-fA-F:.]*\)".*/\1/p' <<<"$fw")"
   [ -n "$client" ] || { fail "the app sees no client address: $fw"; return 1; }
+  [ "$client" != 192.0.2.66 ] || { fail "the app takes the visitor's own X-Forwarded-For"; return 1; }
+  [ "$(jq -r .url <<<"$fw" 2>/dev/null)" = "https://$HOST/x" ] || { fail "the app makes its URLs as $(jq -r .url <<<"$fw" 2>/dev/null), not https://$HOST/x"; return 1; }
   subnet="$(vcmd "sed -n 's/^SUBNET=//p' /etc/vps-apps/host-app" 2>/dev/null | tr -d '\r')"
   vcmd "python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]))' $client $subnet" >/dev/null 2>&1 ||
     { fail "the app sees the proxy's address $client (in $subnet), not the visitor's"; return 1; }
@@ -4086,6 +4105,8 @@ EOF
   grep -q 'nginx cannot read' <<<"$out" && { fail "rc status says nginx cannot read public"; return 1; }
   out="$(vcmd 'timeout 20 rc logs queue </dev/null' 2>&1 | tr -d '\r' || true)"
   grep -q 'laravel-\(queue\|schedule\)' <<<"$out" || { fail "rc logs queue does not show the units' journal"; return 1; }
+  vcmd 'timeout -s INT 5 rc logs </dev/null >/dev/null 2>&1; sleep 2; ! pgrep -u laravel -x tail' >/dev/null 2>&1 ||
+    { fail "a tail of laravel's is left after Ctrl-C on rc logs"; return 1; }
   out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
   lv_served /e2e e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
 
