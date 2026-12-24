@@ -36,7 +36,6 @@ setup() {
   CALLS="$STUB_TMP/calls.log"
   QUEUE="$(p /etc/systemd/system/laravel-queue.service)"
   SCHED="$(p /etc/systemd/system/laravel-schedule.service)"
-  TIMER="$(p /etc/systemd/system/laravel-schedule.timer)"
   RULE="$(p /etc/polkit-1/rules.d/50-vps-apps-laravel.rules)"
   SITE="$(p /etc/nginx/conf.d/vps-apps-laravel.conf)"
   POOL="$(p /etc/php/8.5/fpm/pool.d/laravel.conf)"
@@ -130,7 +129,9 @@ return Application::configure(basePath: dirname(__DIR__))
 #                                 with $STUB_TMP/artisan_rc (optimize alone fails while
 #                                 $STUB_TMP/artisan_fail_on exists); composer.phar runs the fixture
 #   node                          --version from $STUB_TMP/node_version (v26.15.1)
-#   tail -F                       prints what it was given and the file, once
+#   tail -F                       prints what it was given and the file, once; while
+#                                 $STUB_TMP/tail_follow exists it then keeps running (its pid in
+#                                 $STUB_TMP/tail_pid)
 #   journalctl, systemd-tmpfiles  log their argv
 stubs() {
   local root="$VPS_APPS_ROOT"
@@ -241,7 +242,10 @@ SH
   cat >"$BIN/tail" <<SH
 #!/usr/bin/env bash
 case " \$* " in
-  *" -F "*) printf 'tail %s\n' "\$*" >>"$STUB_TMP/calls.log"; cat "\${!#}"; exit 0 ;;
+  *" -F "*)
+    printf 'tail %s\n' "\$*" >>"$STUB_TMP/calls.log"; cat "\${!#}"
+    [ -e "$STUB_TMP/tail_follow" ] || exit 0
+    echo "\$\$" >"$STUB_TMP/tail_pid"; exec sleep 600 ;;
 esac
 exec /usr/bin/tail "\$@"
 SH
@@ -891,7 +895,7 @@ PY
   run app_up_setup
   [ "$status" -ne 0 ]
   [ ! -e "$HOME_DIR/app" ]
-  refute_grep -qxF 'start laravel-queue.service laravel-schedule.timer' "$STUB_TMP/systemctl.log"
+  refute_grep -qxF 'start laravel-queue.service laravel-schedule.service' "$STUB_TMP/systemctl.log"
   mkdir -p "$HOME_DIR/.app-starter/half"
   rm "$STUB_TMP/composer_rc"
   app_up_setup
@@ -951,7 +955,7 @@ PY
   [ "$(stat -c %a "$QUEUE")" = 644 ]
   for d in 'Type=exec' 'User=laravel' 'Group=laravel' 'WorkingDirectory=/home/laravel/app' \
     'ExecStart=/usr/bin/php8.5 artisan queue:work --sleep=3 --tries=3 --max-time=3600' 'Restart=always' 'RestartSec=5' \
-    'NoNewPrivileges=yes' 'PrivateTmp=yes' 'ProtectSystem=strict' 'ReadWritePaths=/home/laravel' \
+    'NoNewPrivileges=yes' 'ProtectSystem=strict' 'ReadWritePaths=/home/laravel' \
     'ProtectHome=tmpfs' 'BindPaths=/home/laravel' 'ProtectKernelTunables=yes' 'ProtectKernelModules=yes' \
     'ProtectControlGroups=yes' 'RestrictSUIDSGID=yes' 'LockPersonality=yes' 'RestrictRealtime=yes' \
     'LimitCORE=0' 'LimitNOFILE=65536' 'StartLimitIntervalSec=0' 'WantedBy=multi-user.target'; do
@@ -959,27 +963,32 @@ PY
   done
   refute_grep -qE '^(EnvironmentFile|StandardOutput|StandardError|LogsDirectory)=' "$QUEUE"
   refute_grep -qE '^User=root|^PermissionsStartOnly|^ExecStart=[+!]' "$QUEUE"
+  # The system's /tmp, shared with PHP-FPM: a file the web side leaves there is the worker's to read.
+  refute_grep -q 'PrivateTmp' "$QUEUE"
 }
 
-@test "laravel-schedule.timer runs schedule:run as laravel every minute, hardened the same way" {
+@test "laravel-schedule.service runs schedule:work as laravel, restarted when it stops, hardened as the worker is" {
   installed
   local d
-  for d in 'Type=oneshot' 'User=laravel' 'Group=laravel' 'WorkingDirectory=/home/laravel/app' \
-    'ExecStart=/usr/bin/php8.5 artisan schedule:run' 'NoNewPrivileges=yes' 'ProtectSystem=strict' \
-    'ReadWritePaths=/home/laravel' 'ProtectHome=tmpfs' 'BindPaths=/home/laravel' 'RestrictSUIDSGID=yes'; do
+  [ "$(stat -c %a "$SCHED")" = 644 ]
+  for d in 'Type=exec' 'User=laravel' 'Group=laravel' 'WorkingDirectory=/home/laravel/app' \
+    'ExecStart=/usr/bin/php8.5 artisan schedule:work' 'Restart=always' 'RestartSec=5' 'StartLimitIntervalSec=0' \
+    'KillMode=mixed' 'WantedBy=multi-user.target'; do
     grep -qxF "$d" "$SCHED" || { echo "missing: $d"; return 1; }
   done
-  refute_grep -q '^\[Install\]' "$SCHED"
-  grep -qxF 'OnCalendar=*-*-* *:*:00' "$TIMER"
-  grep -qxF 'AccuracySec=1s' "$TIMER"
-  grep -qxF 'WantedBy=timers.target' "$TIMER"
+  # The same hardening as the queue worker's, line for line.
+  diff <(sed -n '/^NoNewPrivileges=/,/^LimitNOFILE=/p' "$SCHED") <(sed -n '/^NoNewPrivileges=/,/^LimitNOFILE=/p' "$QUEUE")
+  [ "$(sed -n '/^NoNewPrivileges=/,/^LimitNOFILE=/p' "$SCHED" | wc -l)" -ge 12 ]
+  refute_grep -q 'PrivateTmp' "$SCHED"
+  refute_grep -qE '^Type=oneshot|^ExecStart=.*schedule:run' "$SCHED"
+  [ ! -e "$(p /etc/systemd/system/laravel-schedule.timer)" ]
 }
 
-@test "app_up_setup enables PHP-FPM, nginx, the queue and the timer, restarts FPM and nginx on their settings, and waits for /up" {
+@test "app_up_setup enables PHP-FPM, nginx, the queue and the scheduler, restarts FPM and nginx on their settings, and waits for /up" {
   installed
-  grep -qxF 'enable php8.5-fpm.service nginx.service laravel-queue.service laravel-schedule.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'enable php8.5-fpm.service nginx.service laravel-queue.service laravel-schedule.service' "$STUB_TMP/systemctl.log"
   grep -qxF 'restart php8.5-fpm.service nginx.service' "$STUB_TMP/systemctl.log"
-  grep -qxF 'start laravel-queue.service laravel-schedule.timer' "$STUB_TMP/systemctl.log"
+  grep -qxF 'start laravel-queue.service laravel-schedule.service' "$STUB_TMP/systemctl.log"
   grep -qF 'http://127.0.0.1:8000/up' "$STUB_TMP/curl.log"
   [ "$(line_of 'artisan optimize')" -lt "$(line_of 'systemctl restart php8.5-fpm.service')" ]
   [ -f "$(p /etc/systemd/system/vps-apps-host-app.timer)" ]
@@ -1221,7 +1230,7 @@ loaded_rules() {
   : >"$CALLS"
   run app_logs
   [ "$status" -eq 0 ]
-  grep -qE "^runuser -u laravel -- env -i .* tail -n 200 -F $HOME_DIR/app/storage/logs/laravel.log\$" "$CALLS"
+  grep -qE "^setsid runuser -u laravel -- env -i .* tail -n 200 -F $HOME_DIR/app/storage/logs/laravel.log\$" "$CALLS"
   [[ "$output" == *"line one"* ]] && [[ "$output" == *"line two"* ]]
   [[ "$output" != *$'\e'* ]] && [[ "$output" != *$'\a'* ]] && [[ "$output" != *$'\r'* ]]
   : >"$CALLS"
@@ -1233,7 +1242,7 @@ loaded_rules() {
   [ "$status" -eq 2 ]
 }
 
-@test "app_status shows PHP's, Laravel's, Composer's and Node.js's versions and the four units, reading the app as laravel" {
+@test "app_status shows PHP's, Laravel's, Composer's and Node.js's versions and the four services, reading the app as laravel" {
   installed
   : >"$CALLS"
   run app_status
@@ -1241,7 +1250,7 @@ loaded_rules() {
   [[ "$output" == *"PHP 8.5.14, Laravel 13.49.0, Composer $VA_LARAVEL_COMPOSER_VERSION, Node.js v26.15.1"* ]]
   grep -qE '^runuser -u laravel -- env -i .*Application\.php' "$CALLS"
   refute_grep -q "php artisan" "$CALLS"
-  grep -qxF 'systemctl --no-pager --lines=0 status php8.5-fpm.service nginx.service laravel-queue.service laravel-schedule.timer' "$CALLS"
+  grep -qxF 'systemctl --no-pager --lines=0 status php8.5-fpm.service nginx.service laravel-queue.service laravel-schedule.service' "$CALLS"
   [[ "$output" != *"nginx cannot read"* ]]
   # A version that is not digits and dots is not printed.
   printf "<?php\n    const VERSION = '13.1.0\e]0;x\a';\n" >"$HOME_DIR/app/vendor/laravel/framework/src/Illuminate/Foundation/Application.php"
@@ -1258,24 +1267,37 @@ loaded_rules() {
   [[ "$output" == *"nginx cannot read /home/laravel/app/public: run laravel-nginx-access as laravel"* ]]
 }
 
-@test "every command laravel runs for root is in a session of its own (setsid -w), but the log follow that Ctrl-C must stop" {
+@test "every command laravel runs for root is in a session of its own, the log follow too" {
   root_keys 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample customer@laptop'
   installed
   app_status >/dev/null
+  printf 'a line\n' >"$HOME_DIR/app/storage/logs/laravel.log"
+  app_logs >/dev/null
   local runs sessions
   runs="$(grep -c '^runuser -u laravel ' "$CALLS")"
-  sessions="$(grep -c '^setsid -w runuser -u laravel ' "$CALLS")"
-  [ "$runs" -ge 5 ]
+  sessions="$(grep -cE '^setsid (-w )?runuser -u laravel ' "$CALLS")"
+  [ "$runs" -ge 6 ]
   [ "$runs" = "$sessions" ] || { echo "runuser $runs, under setsid $sessions"; return 1; }
-  # In the code: one runuser without setsid -w, app_logs' tail, whose input is /dev/null and whose
-  # output and errors go to root's pipe, never to root's terminal.
-  [ "$(grep -v '^[[:space:]]*#' "$APP_DIR/app.sh" | grep -E '(^|[^-])runuser ' | grep -vcE 'setsid -w runuser ')" = 1 ]
-  sed -n '/^app_logs()/,/^}/p' "$APP_DIR/app.sh" | tr -d '\\\n' | grep -qE 'runuser -u laravel -- env -i .* tail -n 200 -F .*</dev/null 2>&1 9>&-\) \|'
-  [ "$(grep -v '^[[:space:]]*#' "$APP_DIR/app.sh" | grep -E '(^|[^-])runuser ' | grep -vE 'setsid -w runuser ')" = \
-    "$(sed -n '/^app_logs()/,/^}/p' "$APP_DIR/app.sh" | grep -E '(^|[^-])runuser ')" ]
+  # In the code, every runuser is under setsid: none ever gets root's terminal.
+  [ "$(grep -v '^[[:space:]]*#' "$APP_DIR/app.sh" | grep -E '(^|[^-])runuser ' | grep -vcE 'setsid (-w )?runuser ')" = 0 ]
 }
 
-@test "app_self_update upgrades PHP, php-common, PCRE2 and Node.js within their line, and restarts the queue on a new PHP" {
+@test "Ctrl-C on rc logs stops laravel's tail, which runs in a session of its own" {
+  installed
+  printf 'a line\n' >"$HOME_DIR/app/storage/logs/laravel.log"
+  # The tail keeps following, as the real one does, and says its process id.
+  : >"$STUB_TMP/tail_follow"
+  # Ctrl-C: SIGINT to the process group of the terminal's job, which laravel's tail, in its own
+  # session, is not in.
+  run timeout -s INT 3 bash -c '. "$1"; . "$2"; app_logs' sh "$ROOT_DIR/lib/common.sh" "$APP_DIR/app.sh"
+  [ -s "$STUB_TMP/tail_pid" ] || { echo "the tail never ran: $output"; return 1; }
+  local pid i
+  pid="$(cat "$STUB_TMP/tail_pid")"
+  for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then kill "$pid"; echo "the tail outlived Ctrl-C"; return 1; fi
+}
+
+@test "app_self_update upgrades PHP, php-common, PCRE2 and Node.js within their line, and restarts the worker and scheduler on a new PHP" {
   installed
   app_expose
   tree_sum "$HOME_DIR" >"$BATS_TEST_TMPDIR/home.before"
@@ -1289,7 +1311,7 @@ loaded_rules() {
   [[ "$output" == *"PHP 8.5.14 -> 8.5.15"* ]]
   [ "$status" -eq 0 ]
   grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-* nodejs" "$CALLS"
-  grep -qxF 'systemctl try-restart laravel-queue.service' "$CALLS"
+  grep -qxF 'systemctl try-restart laravel-queue.service laravel-schedule.service' "$CALLS"
   tree_sum "$HOME_DIR" | diff - "$BATS_TEST_TMPDIR/home.before"
   refute_grep -qE '^(composer|npm|php artisan) ' "$CALLS"
 }
@@ -1320,12 +1342,12 @@ loaded_rules() {
   installed
   app_expose
   tree_sum "$HOME_DIR" >"$BATS_TEST_TMPDIR/home.before"
-  rm "$RULE" "$TIMER" "$(p /etc/apt/preferences.d/sury-php)" "$(p /etc/apt/preferences.d/nodesource)"
+  rm "$RULE" "$(p /etc/apt/preferences.d/sury-php)" "$(p /etc/apt/preferences.d/nodesource)" "$(p /usr/local/bin/laravel-nginx-access)"
   : >"$CALLS"
   : >"$STUB_TMP/setfacl.log"
   app_update_host
   cmp "$RULE" "$APP_DIR/50-vps-apps-laravel.rules"
-  [ -f "$TIMER" ] && [ -f "$(p /etc/apt/preferences.d/sury-php)" ] && [ -f "$(p /etc/apt/preferences.d/nodesource)" ]
+  [ -f "$(p /usr/local/bin/laravel-nginx-access)" ] && [ -f "$(p /etc/apt/preferences.d/sury-php)" ] && [ -f "$(p /etc/apt/preferences.d/nodesource)" ]
   grep -qxF 'setfacl -m u:www-data:x .' "$STUB_TMP/setfacl.log"
   grep -q 'network inspect web' "$STUB_TMP/docker.log"
   # The same settings as before: nothing is restarted or reloaded.
@@ -1333,12 +1355,13 @@ loaded_rules() {
   tree_sum "$HOME_DIR" | diff - "$BATS_TEST_TMPDIR/home.before"
 }
 
-@test "app_update_host restarts or reloads what changed: PHP-FPM, nginx, the queue worker" {
+@test "app_update_host restarts or reloads what changed: PHP-FPM, nginx, the queue worker, the scheduler" {
   installed
   app_expose
   sed -i '/^opcache.revalidate_freq/d' "$INI"
   printf 'server {}\n' >"$SITE"
   sed -i '/^LockPersonality=yes$/d' "$QUEUE"
+  sed -i '/^LockPersonality=yes$/d' "$SCHED"
   ln -s /etc/nginx/sites-available/default "$(p /etc/nginx/sites-enabled/default)"
   : >"$CALLS"
   run app_update_host
@@ -1346,6 +1369,7 @@ loaded_rules() {
   grep -qxF 'systemctl try-restart php8.5-fpm.service' "$CALLS"
   grep -qxF 'systemctl try-reload-or-restart nginx.service' "$CALLS"
   grep -qxF 'systemctl try-restart laravel-queue.service' "$CALLS"
+  grep -qxF 'systemctl try-restart laravel-schedule.service' "$CALLS"
   [ ! -L "$(p /etc/nginx/sites-enabled/default)" ]
   [ "$(line_of 'daemon-reload')" -lt "$(line_of 'try-restart laravel-queue.service')" ]
 }

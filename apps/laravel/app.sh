@@ -57,11 +57,14 @@
 #
 # laravel-queue.service runs php artisan queue:work as laravel, restarted when it stops (queue:work
 # stops by itself every hour, and on php artisan queue:restart, so a deploy reaches it);
-# laravel-schedule.timer runs php artisan schedule:run every minute. Both are hardened as the python
-# app's unit is. /etc/polkit-1/rules.d/50-vps-apps-laravel.rules lets laravel start, stop, restart,
-# reload and try-restart laravel-queue.service, and nothing else. laravel is a regular user (uid from
-# 1000), so journald writes both units' output to a journal file it may read: journalctl -u
-# laravel-queue as laravel, rc logs queue as root.
+# laravel-schedule.service runs php artisan schedule:work, which starts php artisan schedule:run every
+# minute without waiting for the last one (as cron does), so a long task never holds up the next
+# minute's, and a deploy reaches it at the next minute. Both are restarted when they stop and
+# hardened as the python app's unit is, but share the system's /tmp with PHP-FPM.
+# /etc/polkit-1/rules.d/50-vps-apps-laravel.rules lets laravel start, stop, restart, reload and
+# try-restart laravel-queue.service, and nothing else. laravel is a regular user (uid from 1000), so
+# journald writes both units' output to a journal file it may read: journalctl -u laravel-queue as
+# laravel, rc logs queue as root.
 #
 # The user laravel: a regular user with its own group, a home in /home/laravel, bash, its password
 # locked, no sudo and no group with rights over the server; app_prepare and app_expose refuse a user
@@ -354,11 +357,11 @@ server {
 EOF
 }
 
-# laravel_unit_hardening: the [Service] settings both units share with the python app's.
+# laravel_unit_hardening: the [Service] settings both units share with the python app's, but
+# PrivateTmp: they share the system's /tmp with PHP-FPM.
 laravel_unit_hardening() {
   cat <<'EOF'
 NoNewPrivileges=yes
-PrivateTmp=yes
 ProtectSystem=strict
 ReadWritePaths=/home/laravel
 ProtectHome=tmpfs
@@ -374,7 +377,7 @@ LimitNOFILE=65536
 EOF
 }
 
-# laravel_write_units <line>: laravel-queue.service, laravel-schedule.service and its timer.
+# laravel_write_units <line>: laravel-queue.service and laravel-schedule.service.
 laravel_write_units() {
   mkdir -p "$(p /etc/systemd/system)" || return 1
   {
@@ -403,32 +406,30 @@ EOF
   {
     cat <<EOF
 # Managed by vps-apps (rc update writes it again): your Laravel app's scheduler, php artisan
-# schedule:run as the user laravel from /home/laravel/app, started every minute by
-# laravel-schedule.timer. Its output goes to the journal: journalctl -u laravel-schedule.
+# schedule:work as the user laravel from /home/laravel/app. It starts php artisan schedule:run every
+# minute without waiting for the last one, so a long task never holds up the next minute's. Its
+# output goes to the journal: journalctl -u laravel-schedule.
 [Unit]
-Description=Your Laravel app's scheduler (php artisan schedule:run in /home/laravel/app)
+Description=Your Laravel app's scheduler (php artisan schedule:work in /home/laravel/app)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-Type=oneshot
+Type=exec
 User=laravel
 Group=laravel
 WorkingDirectory=/home/laravel/app
-ExecStart=/usr/bin/php$1 artisan schedule:run
+ExecStart=/usr/bin/php$1 artisan schedule:work
+Restart=always
+RestartSec=5
+# A stop's SIGTERM goes to schedule:work alone, which waits for the tasks it started to finish (within
+# the stop timeout) before it exits; the default would send it to those tasks too.
+KillMode=mixed
 EOF
     laravel_unit_hardening
-  } | write_atomic "$(p /etc/systemd/system/laravel-schedule.service)" 0644 || return 1
-  write_atomic "$(p /etc/systemd/system/laravel-schedule.timer)" 0644 <<'EOF'
-# Managed by vps-apps (rc update writes it again): runs your Laravel app's scheduler every minute.
-[Unit]
-Description=Your Laravel app's scheduler, every minute
-
-[Timer]
-OnCalendar=*-*-* *:*:00
-AccuracySec=1s
-
-[Install]
-WantedBy=timers.target
-EOF
+    printf '\n[Install]\nWantedBy=multi-user.target\n'
+  } | write_atomic "$(p /etc/systemd/system/laravel-schedule.service)" 0644
 }
 
 # laravel_write_polkit: the rule that lets laravel start, stop and restart laravel-queue.service and
@@ -556,9 +557,9 @@ app_up_setup() {
   laravel_write_units "$php" || return 1
   laravel_write_polkit || return 1
   systemctl daemon-reload || return 1
-  systemctl enable "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.timer || return 1
+  systemctl enable "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.service || return 1
   systemctl restart "php$php-fpm.service" nginx.service || return 1
-  systemctl start laravel-queue.service laravel-schedule.timer || return 1
+  systemctl start laravel-queue.service laravel-schedule.service || return 1
   deadline=$((SECONDS + ${VA_LARAVEL_WAIT:-120}))
   until laravel_answers_loopback; do
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -636,9 +637,12 @@ app_restart() {
 
 # app_logs [queue]: without a name, the last 200 lines of the app's log file
 # (~/app/storage/logs/laravel.log), then followed, read by laravel; with queue, the journal of the
-# queue worker and the scheduler. tail runs as laravel without a session of its own, so Ctrl-C stops
-# it, and with no descriptor of root's terminal: its output and errors go through root's pipe, which
-# drops control characters, so nothing in the file can drive root's terminal.
+# queue worker and the scheduler. tail runs as laravel in a session of its own, with no descriptor of
+# root's terminal: its output and errors go through root's pipe, which drops control characters, so
+# nothing in the file can drive root's terminal. Ctrl-C does not reach that session, so root's
+# subshell stops it: setsid, started in the background of a shell without job control, is no process
+# group leader, so it makes the session without forking and its pid is runuser's (the session's id),
+# which passes a SIGTERM on to tail.
 app_logs() {
   if [ "$#" -gt 1 ]; then
     echo "rc logs: a Laravel server takes at most one name, queue" >&2
@@ -646,9 +650,14 @@ app_logs() {
   fi
   case "${1:-}" in
     "")
-      (cd / && runuser -u laravel -- env -i HOME=/home/laravel USER=laravel LOGNAME=laravel PATH="$HOST_USER_PATH" \
-        LC_ALL=C tail -n 200 -F "$(p /home/laravel/app/storage/logs/laravel.log)" </dev/null 2>&1 9>&-) |
-        LC_ALL=C tr -d '\000-\010\013-\037\177'
+      (
+        cd / || exit 1
+        setsid runuser -u laravel -- env -i HOME=/home/laravel USER=laravel LOGNAME=laravel PATH="$HOST_USER_PATH" \
+          LC_ALL=C tail -n 200 -F "$(p /home/laravel/app/storage/logs/laravel.log)" </dev/null 2>&1 9>&- &
+        pid=$!
+        trap 'kill -TERM "$pid" 2>/dev/null; pkill -TERM -s "$pid" 2>/dev/null' INT TERM HUP EXIT
+        wait "$pid"
+      ) | LC_ALL=C tr -d '\000-\010\013-\037\177'
       ;;
     queue)
       journalctl -u laravel-queue.service -u laravel-schedule.service -n 200 -f
@@ -681,7 +690,7 @@ app_status() {
   if [ -d "$(p /home/laravel/app/public)" ] && ! laravel_web_reads_public; then
     echo "nginx cannot read /home/laravel/app/public: run laravel-nginx-access as laravel (or rc update), which gives it access again"
   fi
-  systemctl --no-pager --lines=0 status "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.timer || true
+  systemctl --no-pager --lines=0 status "php$php-fpm.service" nginx.service laravel-queue.service laravel-schedule.service || true
 }
 
 # laravel_sum <file...>: one checksum of the files (none counts as empty).
@@ -694,10 +703,10 @@ laravel_sum() {
 # pool, settings and drop-in, nginx's site, laravel-nginx-access, the units and the polkit rule, the sync unit and its timer, the
 # units that keep root's SSH keys in laravel's authorized_keys (that block synced, and nginx's grants
 # in ~/app set again, both by laravel: a failure there is reported and the update goes on); then the
-# host app synced with the web network. PHP-FPM, nginx or a running queue worker is reloaded or
-# restarted when its settings changed. Nothing else in laravel's home is touched.
+# host app synced with the web network. PHP-FPM, nginx, a running queue worker or scheduler is reloaded
+# or restarted when its settings changed. Nothing else in laravel's home is touched.
 app_update_host() {
-  local php major fpm nginx units fpm_before nginx_before units_before
+  local php major fpm nginx units fpm_before nginx_before queue_before sched_before
   php="$(laravel_php)" || return 1
   major="$(laravel_node_major)" || return 1
   fpm="$(p "/etc/php/$php/fpm")"
@@ -705,7 +714,8 @@ app_update_host() {
   units="$(p /etc/systemd/system)"
   fpm_before="$(laravel_sum "$fpm/pool.d/www.conf" "$fpm/pool.d/laravel.conf" "$fpm/conf.d/90-vps-apps.ini" "$units/php$php-fpm.service.d/vps-apps.conf")"
   nginx_before="$(laravel_sum "$nginx/sites-enabled/default" "$nginx/conf.d/vps-apps-laravel.conf")"
-  units_before="$(laravel_sum "$units/laravel-queue.service")"
+  queue_before="$(laravel_sum "$units/laravel-queue.service")"
+  sched_before="$(laravel_sum "$units/laravel-schedule.service")"
   laravel_write_apt "$php" || return 1
   nodesource_write_apt "$major" || return 1
   laravel_write_php "$php" || return 1
@@ -722,9 +732,13 @@ app_update_host() {
     echo "nginx has new settings: reloading it on them"
     systemctl try-reload-or-restart nginx.service || return 1
   fi
-  if [ "$units_before" != "$(laravel_sum "$units/laravel-queue.service")" ]; then
+  if [ "$queue_before" != "$(laravel_sum "$units/laravel-queue.service")" ]; then
     echo "laravel-queue.service has new settings: restarting the queue worker on them"
     systemctl try-restart laravel-queue.service || return 1
+  fi
+  if [ "$sched_before" != "$(laravel_sum "$units/laravel-schedule.service")" ]; then
+    echo "laravel-schedule.service has new settings: restarting the scheduler on them"
+    systemctl try-restart laravel-schedule.service || return 1
   fi
   host_user_keys_setup laravel bounded || echo "rc update: root's SSH keys were not synced to laravel (see above); the update goes on" >&2
   laravel_acl_web || echo "rc update: nginx's access to /home/laravel/app/public was not set (see above); the update goes on" >&2
@@ -735,7 +749,8 @@ app_update_host() {
 # app_self_update: rc update's update: PHP's packages, php-common, PCRE2 (each of its libraries that is
 # installed) and Node.js to their newest
 # versions on the recorded line and major, Composer to VA_LARAVEL_COMPOSER_VERSION, and the queue
-# worker restarted on a new PHP (PHP-FPM's own package restarts it). The app is never touched.
+# worker and the scheduler restarted on a new PHP (PHP-FPM's own package restarts it). The app is
+# never touched.
 app_self_update() {
   local php major php_before php_after node_before node_after c_before c_after
   php="$(laravel_php)" || return 1
@@ -760,6 +775,6 @@ app_self_update() {
   [ "$node_before" = "$node_after" ] || echo "Node.js $node_before -> $node_after"
   [ "$c_before" = "$c_after" ] || echo "Composer ${c_before:-none} -> $c_after"
   if [ "$php_before" != "$php_after" ]; then
-    systemctl try-restart laravel-queue.service || return 1
+    systemctl try-restart laravel-queue.service laravel-schedule.service || return 1
   fi
 }

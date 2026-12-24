@@ -127,7 +127,7 @@ elif [ "$app" = laravel ]; then
   fi
   [[ "$php" =~ ^[5-9]\.[0-9]$ ]] && php=" $php" || php=""
   echo "  Your Laravel app runs as the user laravel from /home/laravel/app: nginx serves ~/app/public, PHP-FPM runs PHP$php,"
-  echo "  the queue worker is the service laravel-queue, and laravel-schedule.timer runs the scheduler every minute."
+  echo "  the queue worker is the service laravel-queue, and the scheduler (php artisan schedule:work) the service laravel-schedule."
   echo "  Log in as laravel with root's SSH key (ssh laravel@<this server>), or su - laravel as root. Then:"
   echo "    First deploy (your repository copied over ~/app, keeping ~/app/.env and the SQLite database):"
   echo "      cd && rm -rf ~/new && git clone <your repository> ~/new && rsync -a --delete --exclude /.env --exclude /database/database.sqlite ~/new/ ~/app/ && rm -rf ~/new"

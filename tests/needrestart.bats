@@ -59,9 +59,6 @@ $nrconf{override_rc}->{qr(^vps-apps-valkey-newpass\.service$)} = 0;
 # The check at boot that makes the Valkey password files agree with the password in force: a
 # restart would cut it halfway, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-valkey-recover\.service$)} = 0;
-# The Laravel app's scheduler, a oneshot its timer starts every minute: a restart would run the
-# app's scheduled tasks once more.
-$nrconf{override_rc}->{qr(^laravel-schedule\.service$)} = 0;
 # The weekly Docker prune: a restart only runs it again, and the upgrade waits for it.
 $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # vps-apps-ghrunner.service, the long-running GitHub runner, is restarted as usual: a restart of it
@@ -74,6 +71,10 @@ $nrconf{override_rc}->{qr(^vps-apps-docker-prune\.service$)} = 0;
 # back in about a second, and it is how the app picks up a patched Python or C library.
 # laravel-queue.service, the laravel app's queue worker run as the user laravel, is restarted as
 # usual too: it starts again at once, and it is how the worker picks up a patched PHP or C library.
+# laravel-schedule.service, the laravel app's scheduler (php artisan schedule:work), is restarted as
+# usual too: it lets the tasks already running finish, starts none on its start but at the next
+# minute (only a restart within a minute's first second could start that minute's again), and it is
+# how it picks up a patched PHP or C library.
 CONF
 }
 
@@ -121,9 +122,9 @@ UNITS=(
   "app.service 1"
   # The laravel app's queue worker, run as the user laravel: restarted as usual, as a reboot would.
   "laravel-queue.service 1"
-  # The laravel app's scheduler, a oneshot its timer starts every minute: a restart would run the
-  # scheduled tasks once more.
-  "laravel-schedule.service 0"
+  # The laravel app's scheduler (php artisan schedule:work): restarted as usual, as a reboot would.
+  # It lets the running tasks finish, and starts none before the next minute.
+  "laravel-schedule.service 1"
 )
 
 # nr_decide <conf> <unit...>: "<unit> <0|1>" per unit, decided the way Ubuntu 24.04's needrestart
@@ -231,13 +232,12 @@ recipe_copy_ok() {
     vps-apps-qdrant-newkeyXservice vps-apps-postgresql-certXservice vps-apps-postgresql-newpassXservice
     vps-apps-postgresql-recoverXservice vps-apps-mariadb-certXservice vps-apps-mariadb-newpassXservice
     vps-apps-mariadb-recoverXservice vps-apps-valkey-certXservice vps-apps-valkey-newpassXservice
-    vps-apps-valkey-recoverXservice laravel-scheduleXservice xlaravel-schedule.service)
+    vps-apps-valkey-recoverXservice)
   want+=$'vps-apps-installXservice 1\nxvps-apps-install.service 1\nvps-apps-install.service.bak 1\nvps-apps-ghrunner-registerXservice 1\n'
   want+=$'vps-apps-qdrant-newkeyXservice 1\nvps-apps-postgresql-certXservice 1\nvps-apps-postgresql-newpassXservice 1\n'
   want+=$'vps-apps-postgresql-recoverXservice 1\n'
   want+=$'vps-apps-mariadb-certXservice 1\nvps-apps-mariadb-newpassXservice 1\nvps-apps-mariadb-recoverXservice 1\n'
   want+=$'vps-apps-valkey-certXservice 1\nvps-apps-valkey-newpassXservice 1\nvps-apps-valkey-recoverXservice 1\n'
-  want+=$'laravel-scheduleXservice 1\nxlaravel-schedule.service 1\n'
   run nr_decide "$NR_SRC" "${names[@]}"
   [ "$status" -eq 0 ]
   [ "$output" = "${want%$'\n'}" ]
