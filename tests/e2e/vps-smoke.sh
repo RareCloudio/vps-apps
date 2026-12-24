@@ -745,9 +745,13 @@ apt_idle_once() {
 # automatic upgrade run in the background, and an rc update started in the middle gives up after ten
 # minutes. On one vCPU that first run held dpkg's lock for 13, 37 and more than 67 minutes in three
 # release runs (unattended-upgrades installs in minimal steps), so the wait is 15 minutes, then the
-# check stops the run (systemctl stop: unattended-upgrades ends after the package it is on) and waits
-# up to 10 more minutes for apt's locks. A check that runs rc update for an app that upgrades packages
-# waits first, so it tests the update, not the race. Sets APT_WAIT_NOTE for the check's PASS line.
+# check stops the run and waits up to 10 more minutes for apt's locks. A check that runs rc update for
+# an app that upgrades packages waits first, so it tests the update, not the race. Sets APT_WAIT_NOTE
+# for the check's PASS line.
+# Stopping: apt-daily-upgrade.service has KillMode=process, so systemctl stop leaves unattended-upgrade
+# running; SIGTERM to that process makes it stop between its steps (76 s on a test VPS, dpkg --audit
+# clean). The pattern names /usr/bin/unattended-upgrade only, not unattended-upgrade-shutdown, which
+# keeps a reboot from cutting an upgrade in half and must stay.
 wait_apt_idle() {
   local start=$SECONDS
   APT_WAIT_NOTE=""
@@ -757,7 +761,7 @@ wait_apt_idle() {
     return 0
   fi
   say "$1: the automatic upgrade run still holds apt after 15 minutes: stopping it"
-  vcmd_t 900 'systemctl stop apt-daily-upgrade.service apt-daily.service' >/dev/null 2>&1 || true
+  vcmd_t 120 'systemctl stop apt-daily.service; pkill -TERM -f "^/usr/bin/python3 /usr/bin/unattended-upgrade( |\$)"' >/dev/null 2>&1 || true
   retry 600 15 apt_idle_once || return 1
   APT_WAIT_NOTE="the automatic upgrade run was stopped after 15 minutes so rc update could run"
   say "$1: apt is idle after $((SECONDS - start)) s ($APT_WAIT_NOTE)"

@@ -590,7 +590,9 @@ logs_of vps-apps-qdrant page'
   grep -qE 'retry 900 15 apt_idle_once' <<<"$helper"
   grep -qF 'first automatic upgrade' <<<"$helper"
   # After 15 minutes the check stops the run and waits for apt's locks once more; the PASS line says so.
-  grep -qF "systemctl stop apt-daily-upgrade.service apt-daily.service" <<<"$helper"
+  # systemctl stop alone leaves unattended-upgrade running (KillMode=process); its shutdown helper is spared.
+  grep -qF 'pkill -TERM -f "^/usr/bin/python3 /usr/bin/unattended-upgrade( |' <<<"$helper"
+  ! grep -qE 'pkill[^|]*-x unattended-upgr' <<<"$helper"
   grep -qE 'retry 600 15 apt_idle_once \|\| return 1' <<<"$helper"
   grep -qF 'APT_WAIT_NOTE="the automatic upgrade run was stopped' <<<"$helper"
   for f in check_27_nodejs check_29_laravel; do
