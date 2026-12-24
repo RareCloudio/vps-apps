@@ -580,6 +580,25 @@ logs_of vps-apps-qdrant page'
   grep -qF 'nothing was restarted' <<<"$body"
 }
 
+@test "checks 27 and 29 wait for the server's automatic upgrade run before rc update, so they test the update and not the race" {
+  local helper f body wait upd
+  helper="$(sed -n '/^apt_idle_once() {/,/^}$/p; /^wait_apt_idle() {/,/^}$/p' "$SMOKE")"
+  [ -n "$helper" ]
+  grep -qF 'fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock' <<<"$helper"
+  grep -qF 'systemctl is-active --quiet apt-daily-upgrade.service' <<<"$helper"
+  grep -qF 'systemctl is-active --quiet apt-daily.service' <<<"$helper"
+  grep -qE 'retry 1800 ' <<<"$helper"
+  grep -qF 'first automatic upgrade' <<<"$helper"
+  for f in check_27_nodejs check_29_laravel; do
+    body="$(sed -n "/^$f() {/,/^}\$/p" "$SMOKE")"
+    wait="$(grep -n 'wait_apt_idle ' <<<"$body" | cut -d: -f1)"
+    upd="$(grep -n "vcmd_t 1800 'rc update'" <<<"$body" | cut -d: -f1)"
+    [ -n "$wait" ] && [ -n "$upd" ] && [ "$wait" -lt "$upd" ] || { echo "$f: wait at '$wait', rc update at '$upd'"; return 1; }
+    # Nothing else in between that could start apt.
+    [ "$((upd - wait))" -le 4 ] || { echo "$f: the wait is $((upd - wait)) lines before rc update"; return 1; }
+  done
+}
+
 @test "check 29's row in the e2e README and its usage text describe it" {
   local usage row s
   usage="$(sed -n '/^  29 laravel /,/^Default checks:/p' "$SMOKE" | tr -s ' \n' '  ')"

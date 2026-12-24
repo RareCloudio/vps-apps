@@ -91,8 +91,9 @@ checks:
                    npm run build, pm2 startOrReload ~/ecosystem.config.cjs, pm2 save, then git pull,
                    npm ci, pm2 reload ~/ecosystem.config.cjs), rc status, rc logs, rc restart; PM2
                    started by node outside its unit, rc status reporting it and leaving it,
-                   rc restart moving it into its unit; rc update (the app untouched), then a Docker
-                   restart and a reboot with the app still served (nodejs only)
+                   rc restart moving it into its unit; rc update, once apt is idle (up to 30 min),
+                   with the app untouched, then a Docker restart and a reboot with the app still
+                   served (nodejs only)
   28 python         the starter over HTTPS, 8000 closed from the internet and from Docker's default
                    network and open to the web network only, uv at its pinned version, the app's
                    Python on the starter's line, app.service hardened and run by python, the user
@@ -127,9 +128,9 @@ checks:
                    systemctl restart laravel-queue as laravel, a restart of another unit refused; rc
                    status, rc logs queue, rc logs stopped by Ctrl-C with no tail left, rc restart,
                    with client_max_body_size in vps-apps-laravel.d too, and refused (nothing
-                   restarted, nginx serving) while a file there is broken, rc update (the app
-                   untouched), then a Docker restart and a reboot with the app still served
-                   (laravel only)
+                   restarted, nginx serving) while a file there is broken, rc update, once apt is
+                   idle (up to 30 min), with the app untouched, then a Docker restart and a reboot
+                   with the app still served (laravel only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner,
 glrunner and coolify 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -731,6 +732,23 @@ retry() {
     [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep "$interval"
   done
+}
+
+# apt_idle_once: 0 when the server runs no automatic apt unit and no process holds apt's locks.
+apt_idle_once() {
+  vcmd '! systemctl is-active --quiet apt-daily.service && ! systemctl is-active --quiet apt-daily-upgrade.service &&
+    ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1' >/dev/null 2>&1
+}
+
+# wait_apt_idle <app>: wait, up to 30 minutes, until apt_idle_once passes. Once the app is ready, the
+# install starts an automatic upgrade run in the background; on one vCPU it can hold dpkg's lock for a
+# quarter of an hour, and an rc update started in the middle gives up after ten minutes. A check that
+# runs rc update for an app that upgrades packages waits first, so it tests the update, not the race.
+wait_apt_idle() {
+  local start=$SECONDS
+  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 30 minutes"
+  retry 1800 15 apt_idle_once || return 1
+  say "$1: apt is idle after $((SECONDS - start)) s"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -3626,6 +3644,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"
+  wait_apt_idle nodejs || { fail "apt is still busy after 30 minutes, rc update not run"; return 1; }
   before="$(nj_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(nj_app_sum)"
@@ -4176,6 +4195,7 @@ EOF
     { fail "nginx did not take its settings back after the test files were removed"; return 1; }
 
   say "laravel: rc update leaves /home/laravel/app as it is"
+  wait_apt_idle laravel || { fail "apt is still busy after 30 minutes, rc update not run"; return 1; }
   before="$(lv_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(lv_app_sum)"
