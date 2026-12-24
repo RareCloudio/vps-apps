@@ -306,6 +306,7 @@ fi
 READY=unknown # unknown | yes | no
 REASON=""
 NOTE=""
+APT_WAIT_NOTE=""
 
 exec 9>&2 # curl_t logs its retries here, even where a caller sends stderr to /dev/null
 say() { printf '[%4ss] %s\n' "$SECONDS" "$*" >&2; }
@@ -740,16 +741,26 @@ apt_idle_once() {
     ! fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock >/dev/null 2>&1' >/dev/null 2>&1
 }
 
-# wait_apt_idle <app>: wait, up to 60 minutes, until apt_idle_once passes. Once the app is ready, the
-# install starts an automatic upgrade run in the background; on one vCPU it held dpkg's lock for 13
-# and for 37 minutes in two release runs, and an rc update started in the middle gives up after ten
-# minutes. A check that
-# runs rc update for an app that upgrades packages waits first, so it tests the update, not the race.
+# wait_apt_idle <app>: wait until apt_idle_once passes. Once the app is ready, the install starts an
+# automatic upgrade run in the background, and an rc update started in the middle gives up after ten
+# minutes. On one vCPU that first run held dpkg's lock for 13, 37 and more than 67 minutes in three
+# release runs (unattended-upgrades installs in minimal steps), so the wait is 15 minutes, then the
+# check stops the run (systemctl stop: unattended-upgrades ends after the package it is on) and waits
+# up to 10 more minutes for apt's locks. A check that runs rc update for an app that upgrades packages
+# waits first, so it tests the update, not the race. Sets APT_WAIT_NOTE for the check's PASS line.
 wait_apt_idle() {
   local start=$SECONDS
-  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 60 minutes"
-  retry 3600 15 apt_idle_once || return 1
-  say "$1: apt is idle after $((SECONDS - start)) s"
+  APT_WAIT_NOTE=""
+  say "$1: waiting for the server's first automatic upgrade to finish (apt's locks free), up to 15 minutes"
+  if retry 900 15 apt_idle_once; then
+    say "$1: apt is idle after $((SECONDS - start)) s"
+    return 0
+  fi
+  say "$1: the automatic upgrade run still holds apt after 15 minutes: stopping it"
+  vcmd_t 900 'systemctl stop apt-daily-upgrade.service apt-daily.service' >/dev/null 2>&1 || true
+  retry 600 15 apt_idle_once || return 1
+  APT_WAIT_NOTE="the automatic upgrade run was stopped after 15 minutes so rc update could run"
+  say "$1: apt is idle after $((SECONDS - start)) s ($APT_WAIT_NOTE)"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -3645,7 +3656,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after PM2 moved into its unit: $REASON"; return 1; }
 
   say "nodejs: rc update leaves /home/node/app as it is"
-  wait_apt_idle nodejs || { fail "apt is still busy after 60 minutes, rc update not run"; return 1; }
+  wait_apt_idle nodejs || { fail "apt is still busy after 15 minutes and after stopping the automatic upgrade run, rc update not run"; return 1; }
   before="$(nj_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(nj_app_sum)"
@@ -3659,7 +3670,7 @@ EOF
   nj_served e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
   vcmd '[ "$(ps -o user= -p "$(cat /home/node/.pm2/pm2.pid)" | tr -d " ")" = node ]' >/dev/null 2>&1 ||
     { fail "after the reboot the PM2 daemon does not run as node"; return 1; }
-  NOTE="$(grep -m1 '^Node.js ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and reloaded as node"
+  NOTE="$(grep -m1 '^Node.js ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and reloaded as node${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}"
 }
 
 # --- python ------------------------------------------------------------------------------------
@@ -4196,7 +4207,7 @@ EOF
     { fail "nginx did not take its settings back after the test files were removed"; return 1; }
 
   say "laravel: rc update leaves /home/laravel/app as it is"
-  wait_apt_idle laravel || { fail "apt is still busy after 60 minutes, rc update not run"; return 1; }
+  wait_apt_idle laravel || { fail "apt is still busy after 15 minutes and after stopping the automatic upgrade run, rc update not run"; return 1; }
   before="$(lv_app_sum)"
   out="$(vcmd_t 1800 'rc update' 2>&1 | tr -d '\r')" || { fail "rc update failed: $(tail -n 5 <<<"$out")"; return 1; }
   after="$(lv_app_sum)"
@@ -4210,7 +4221,7 @@ EOF
   lv_served /e2e e2e-deploy-2 || { fail "after the reboot: $REASON"; return 1; }
   vcmd 'systemctl is-active --quiet laravel-queue.service && [ "$(ps -o user= -p "$(systemctl show -p MainPID --value laravel-queue.service)" | tr -d " ")" = laravel ]' >/dev/null 2>&1 ||
     { fail "after the reboot laravel-queue.service does not run as laravel"; return 1; }
-  NOTE="$(grep -m1 '^PHP ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and updated as laravel"
+  NOTE="$(grep -m1 '^PHP ' <<<"$(vcmd 'rc status' 2>&1 | tr -d '\r')"), deployed and updated as laravel${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}"
 }
 
 name_of() {

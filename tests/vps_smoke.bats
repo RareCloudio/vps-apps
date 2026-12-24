@@ -587,8 +587,12 @@ logs_of vps-apps-qdrant page'
   grep -qF 'fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock' <<<"$helper"
   grep -qF 'systemctl is-active --quiet apt-daily-upgrade.service' <<<"$helper"
   grep -qF 'systemctl is-active --quiet apt-daily.service' <<<"$helper"
-  grep -qE 'retry 3600 ' <<<"$helper"
+  grep -qE 'retry 900 15 apt_idle_once' <<<"$helper"
   grep -qF 'first automatic upgrade' <<<"$helper"
+  # After 15 minutes the check stops the run and waits for apt's locks once more; the PASS line says so.
+  grep -qF "systemctl stop apt-daily-upgrade.service apt-daily.service" <<<"$helper"
+  grep -qE 'retry 600 15 apt_idle_once \|\| return 1' <<<"$helper"
+  grep -qF 'APT_WAIT_NOTE="the automatic upgrade run was stopped' <<<"$helper"
   for f in check_27_nodejs check_29_laravel; do
     body="$(sed -n "/^$f() {/,/^}\$/p" "$SMOKE")"
     wait="$(grep -n 'wait_apt_idle ' <<<"$body" | cut -d: -f1)"
@@ -596,6 +600,7 @@ logs_of vps-apps-qdrant page'
     [ -n "$wait" ] && [ -n "$upd" ] && [ "$wait" -lt "$upd" ] || { echo "$f: wait at '$wait', rc update at '$upd'"; return 1; }
     # Nothing else in between that could start apt.
     [ "$((upd - wait))" -le 4 ] || { echo "$f: the wait is $((upd - wait)) lines before rc update"; return 1; }
+    grep -qF '${APT_WAIT_NOTE:+; $APT_WAIT_NOTE}' <<<"$body" || { echo "$f: its PASS line does not say when the run was stopped"; return 1; }
   done
 }
 
