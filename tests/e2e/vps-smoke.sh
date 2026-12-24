@@ -837,12 +837,17 @@ check_1_install() {
 }
 
 check_2_status() {
+  local up
   SAW_INSTALLING=no
   wait_ready || return 1
   [ "$SAW_INSTALLING" = yes ] || { fail "the status never read installing before ready"; return 1; }
   [ "$(curl -s --max-time 5 "http://$IP/.well-known/app-status" 2>/dev/null | tr -d '\r\n' || true)" = ready ] ||
     { fail "/.well-known/app-status does not read ready"; return 1; }
-  NOTE="attempts=$(vcmd 'cat /var/lib/vps-apps/attempts 2>/dev/null || echo unknown' | tr -d '\r\n') failed-seen=${FAILED_SEEN:-none}"
+  # The updates the image lacked, installed by the packages step (apt_upgrade_pending in lib/apt.sh).
+  # A warning passes (the install goes on without them), and the line is in the note either way.
+  up="$(vcmd "grep -oE 'apt: (no pending updates|[0-9]+ pending updates installed in [0-9]+ seconds|WARNING: [^;]*pending updates[^;]*)' /var/log/vps-apps-install.log | tail -1" | tr -d '\r')" || up=""
+  [ -n "$up" ] || { fail "the install log has no line from the pending updates step"; return 1; }
+  NOTE="attempts=$(vcmd 'cat /var/lib/vps-apps/attempts 2>/dev/null || echo unknown' | tr -d '\r\n') failed-seen=${FAILED_SEEN:-none} updates='${up#apt: }'"
 }
 
 check_3_https() {
