@@ -761,11 +761,18 @@ app_update_host() {
   host_app_sync
 }
 
+# laravel_pcre2_installed: the PCRE2 libraries dpkg has installed, one per line. apt-get install
+# --only-upgrade 'libpcre2-*' would name every PCRE2 package the lists know and print a "Skipping ...,
+# it is not installed" line for each one that is not.
+laravel_pcre2_installed() {
+  # shellcheck disable=SC2016 # dpkg-query's own format fields, not the shell's
+  dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'libpcre2-*' 2>/dev/null | awk '$1 == "installed" { print $2 }' | sort -u
+}
+
 # app_self_update: rc update's update: PHP's packages, php-common, PCRE2 (each of its libraries that is
-# installed) and Node.js to their newest
-# versions on the recorded line and major, Composer to VA_LARAVEL_COMPOSER_VERSION, and the queue
-# worker and the scheduler restarted on a new PHP (PHP-FPM's own package restarts it). The app is
-# never touched.
+# installed) and Node.js to their newest versions on the recorded line and major, Composer to
+# VA_LARAVEL_COMPOSER_VERSION, and the queue worker and the scheduler restarted on a new PHP (PHP-FPM's
+# own package restarts it). The app is never touched.
 app_self_update() {
   local php major php_before php_after node_before node_after c_before c_after
   php="$(laravel_php)" || return 1
@@ -775,7 +782,7 @@ app_self_update() {
   c_before="$(laravel_composer_version)"
   apt_safe update || return 1
   # shellcheck disable=SC2046 # one word per package
-  apt_safe install --only-upgrade $(laravel_php_packages "$php") php-common 'libpcre2-*' nodejs || return 1
+  apt_safe install --only-upgrade $(laravel_php_packages "$php") php-common $(laravel_pcre2_installed) nodejs || return 1
   laravel_check_php "$php" || return 1
   nodesource_check_major laravel "$major" || return 1
   php_after="$(laravel_php_version "$php")"

@@ -91,14 +91,19 @@ apt_resume_auto_upgrades() {
 # apt_safe <apt-get args...>
 # Waits for the dpkg lock and repairs an interrupted dpkg first (a retry after a killed install
 # otherwise fails on a half-configured package), then runs apt-get non-interactively and waits up
-# to ten minutes for the dpkg lock (unattended-upgrades often holds it on a fresh VPS).
+# to ten minutes for the dpkg lock (unattended-upgrades often holds it on a fresh VPS). A lock still
+# held after the wait is said on stderr as well as in the install log.
 # NEEDRESTART_SUSPEND makes needrestart's apt hook (/usr/lib/needrestart/apt-pinvoke) skip its run,
 # so our own apt runs restart no service in the middle of the install. The hook leaves its marker
 # in place, and the next apt run without the variable that installs or upgrades a package (for
 # example unattended-upgrades on a day it installs an update) makes those restarts. Until then, a
 # service that uses a library one of our runs upgraded keeps the old copy.
 apt_safe() {
-  apt_wait_lock || return 1
+  if ! apt_wait_lock; then
+    # On the screen too: rc update's customer reads this, not the install log.
+    echo "apt: the automatic updates (or another apt run) still hold apt's lock after ${VA_APT_LOCK_WAIT:-600} seconds; run the command again in a few minutes" >&2
+    return 1
+  fi
   DEBIAN_FRONTEND=noninteractive dpkg --configure -a
   DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 -y "$@"
 }

@@ -235,6 +235,14 @@ esac
 exit 0
 SH
   cp "$BIN/php" "$BIN/php8.5"
+  # dpkg-query: what dpkg knows of the PCRE2 libraries (STUB_TMP/pcre2_status, else only the 8-bit
+  # one installed, as on Ubuntu 24.04 with PHP).
+  cat >"$BIN/dpkg-query" <<SH
+#!/usr/bin/env bash
+printf 'dpkg-query %s\n' "\$*" >>"$STUB_TMP/calls.log"
+if [ -f "$STUB_TMP/pcre2_status" ]; then cat "$STUB_TMP/pcre2_status"; exit 0; fi
+printf '%s\n' 'installed libpcre2-8-0' 'not-installed libpcre2-16-0' 'not-installed libpcre2-32-0' 'config-files libpcre2-posix3' 'not-installed libpcre2-dev'
+SH
   cat >"$BIN/nginx" <<SH
 #!/usr/bin/env bash
 printf 'nginx %s\n' "\$*" >>"$STUB_TMP/calls.log"
@@ -1396,10 +1404,37 @@ loaded_rules() {
   run app_self_update
   [[ "$output" == *"PHP 8.5.14 -> 8.5.15"* ]]
   [ "$status" -eq 0 ]
-  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-* nodejs" "$CALLS"
+  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-8-0 nodejs" "$CALLS"
   grep -qxF 'systemctl try-restart laravel-queue.service laravel-schedule.service' "$CALLS"
   tree_sum "$HOME_DIR" | diff - "$BATS_TEST_TMPDIR/home.before"
   refute_grep -qE '^(composer|npm|php artisan) ' "$CALLS"
+}
+
+@test "app_self_update names only the PCRE2 libraries dpkg has installed, so apt skips none of them aloud" {
+  installed
+  printf '%s\n' 'installed libpcre2-8-0' 'installed libpcre2-posix3' 'config-files libpcre2-16-0' 'not-installed libpcre2-32-0' \
+    'installed libpcre2-8-0' >"$STUB_TMP/pcre2_status"
+  : >"$CALLS"
+  app_self_update >/dev/null
+  grep -qxF "dpkg-query -W -f=\${db:Status-Status} \${Package}\\n libpcre2-*" "$CALLS"
+  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common libpcre2-8-0 libpcre2-posix3 nodejs" "$CALLS"
+  refute_grep -qF 'libpcre2-*' <(grep '^apt-get' "$CALLS")
+  # None installed (dpkg answering nothing): no PCRE2 name at all.
+  : >"$STUB_TMP/pcre2_status"
+  : >"$CALLS"
+  app_self_update >/dev/null
+  grep -qxF "apt-get -o DPkg::Lock::Timeout=600 -y install --only-upgrade $(laravel_php_packages 8.5) php-common nodejs" "$CALLS"
+}
+
+@test "the real dpkg-query lists the installed PCRE2 libraries the way app_self_update reads them, when dpkg is there" {
+  local dq
+  dq="$(real_tool dpkg-query)" || skip "dpkg-query is not installed"
+  rm -f "$BIN/dpkg-query"
+  "$dq" -W -f='${db:Status-Status} ${Package}\n' 'libpcre2-8-0' >/dev/null 2>&1 || skip "dpkg knows no libpcre2-8-0 here"
+  run laravel_pcre2_installed
+  [ "$status" -eq 0 ]
+  [[ "$output" == *libpcre2-8-0* ]]
+  refute_grep -qvE '^libpcre2-[a-z0-9.+-]+$' <<<"$output"
 }
 
 @test "app_self_update with everything current changes nothing and says so" {
