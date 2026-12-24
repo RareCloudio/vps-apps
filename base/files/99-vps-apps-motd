@@ -118,8 +118,8 @@ elif [ "$app" = python ]; then
   echo "    A private repository: ssh-keygen -t ed25519 as python, then add ~/.ssh/id_ed25519.pub as a read-only deploy key."
   echo "    Logs: journalctl -u app -f (as python), rc logs (as root)"
   echo "  Your own domain, as root: rc domain add <domain>"
-# A Laravel server is the same, with the proxy's network for trustProxies read from the host app's
-# record (lib/host-app.sh), printed only when it has a subnet's shape.
+# A Laravel server is the same, with the PHP line read from the app's .env, printed only when it has a
+# PHP line's shape.
 elif [ "$app" = laravel ]; then
   php=""
   if [ -r "$R/opt/vps-apps-data/laravel/.env" ]; then
