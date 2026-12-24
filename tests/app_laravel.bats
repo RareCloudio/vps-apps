@@ -235,6 +235,14 @@ esac
 exit 0
 SH
   cp "$BIN/php" "$BIN/php8.5"
+  cat >"$BIN/nginx" <<SH
+#!/usr/bin/env bash
+printf 'nginx %s\n' "\$*" >>"$STUB_TMP/calls.log"
+[ -e "$STUB_TMP/nginx_t_fail" ] || exit 0
+echo 'nginx: [emerg] "client_max_body_size" directive is duplicate in /etc/nginx/vps-apps-laravel.d/uploads.conf:1' >&2
+echo 'nginx: configuration file /etc/nginx/nginx.conf test failed' >&2
+exit 1
+SH
   cat >"$BIN/node" <<SH
 #!/usr/bin/env bash
 cat "$STUB_TMP/node_version" 2>/dev/null || echo v26.15.1
@@ -567,7 +575,14 @@ PY
   body="$(grep -v '^#' "$SITE")"
   grep -qxF '    listen 0.0.0.0:8000 default_server;' <<<"$body"
   grep -qxF '    root /home/laravel/app/public;' <<<"$body"
-  grep -qxF '    server_tokens off;' <<<"$body"
+  # Three defaults at http level, above the server block, so that a file of the customer's own in
+  # vps-apps-laravel.d sets its own inside the block without nginx calling it a duplicate.
+  local d
+  for d in 'charset utf-8;' 'server_tokens off;' 'client_max_body_size 64m;'; do
+    [ "$(grep -nxF "$d" <<<"$body" | cut -d: -f1)" -lt "$(grep -nxF 'server {' <<<"$body" | cut -d: -f1)" ] ||
+      { echo "not above the server block: $d"; return 1; }
+  done
+  refute_grep -qE '^ +(charset|server_tokens|client_max_body_size) ' <<<"$body"
   grep -qxF '        try_files $uri $uri/ /index.php?$query_string;' <<<"$body"
   # One location hands requests to PHP, for /index.php exactly; every other .php and every dotfile
   # (but .well-known) is a 404.
@@ -605,15 +620,17 @@ PY
   [ "$(ls -A "$own")" = uploads.conf ]
 }
 
-@test "PHP-FPM's service is hardened by a drop-in: no new privileges, the kernel and cgroups read-only, no SUID files" {
+@test "PHP-FPM's service is hardened by a drop-in: no new privileges, the system read-only, the other homes hidden, no SUID files" {
   app_prepare
   local f d
   f="$(p /etc/systemd/system/php8.5-fpm.service.d/vps-apps.conf)"
   [ "$(stat -c %a "$f")" = 644 ]
-  [ "$(grep -v '^#' "$f")" = "$(printf '%s\n' '[Service]' 'NoNewPrivileges=yes' 'ProtectKernelTunables=yes' \
+  [ "$(grep -v '^#' "$f")" = "$(printf '%s\n' '[Service]' 'NoNewPrivileges=yes' 'ProtectSystem=full' 'ProtectHome=tmpfs' \
+    'BindPaths=/home/laravel' 'ProtectKernelTunables=yes' \
     'ProtectKernelModules=yes' 'ProtectControlGroups=yes' 'RestrictSUIDSGID=yes' 'LockPersonality=yes' 'RestrictRealtime=yes')" ]
-  # Its /tmp is the system's, shared with the queue worker and the scheduler.
-  refute_grep -q 'PrivateTmp' "$f"
+  # Its /tmp is the system's, shared with the queue worker and the scheduler. ProtectSystem=full
+  # leaves /var (sessions, logs) and /run (the socket) writable, which ProtectSystem=strict would not.
+  refute_grep -qE 'PrivateTmp|ProtectSystem=strict|ReadWritePaths' "$f"
 }
 
 @test "PHP-FPM runs one pool, as laravel, on a socket only nginx may use, and Ubuntu's www pool is gone" {
@@ -636,7 +653,21 @@ PY
     'upload_max_filesize = 64M' 'post_max_size = 64M'; do
     grep -qxF "$d" "$INI" || { echo "missing: $d"; return 1; }
   done
-  grep -qxF '    client_max_body_size 64m;' "$SITE"
+  grep -qxF 'client_max_body_size 64m;' "$SITE"
+}
+
+@test "a PHP setting of the customer's own goes in conf.d/99-local.ini, which PHP reads after ours and rc update never writes" {
+  app_prepare
+  local conf own
+  conf="$(p /etc/php/8.5/fpm/conf.d)"
+  own="$conf/99-local.ini"
+  [ ! -e "$own" ]
+  printf 'upload_max_filesize = 512M\npost_max_size = 512M\n' >"$own"
+  app_update_host >/dev/null
+  [ "$(cat "$own")" = "$(printf 'upload_max_filesize = 512M\npost_max_size = 512M')" ]
+  # PHP reads conf.d in the order of the names: the customer's file comes after ours.
+  [ "$(cd "$conf" && LC_ALL=C ls | tail -n 1)" = 99-local.ini ]
+  grep -qF '/etc/php/8.5/fpm/conf.d/99-local.ini' "$ROOT_DIR/README.md"
 }
 
 @test "nginx's site passes nginx -t with PHP-FPM's socket, when nginx is installed" {
@@ -647,6 +678,8 @@ PY
   mkdir -p "$d"
   mkdir -p "$d/own"
   printf 'location = /own { return 204; }\n' >"$d/own/extra.conf"
+  # The README's example: the customer's own upload limit, and a default of ours set again.
+  printf 'client_max_body_size 512m;\nserver_tokens on;\n' >"$d/own/uploads.conf"
   sed "s#/home/laravel/app/public#$d#; s#include fastcgi_params;#include /etc/nginx/fastcgi_params;#; s#/etc/nginx/vps-apps-laravel.d/#$d/own/#" \
     "$SITE" >"$d/site.conf"
   printf 'error_log stderr;\npid %s/nginx.pid;\nevents {}\nhttp {\n include %s/site.conf;\n}\n' "$d" "$d" >"$d/nginx.conf"
@@ -757,7 +790,7 @@ PY
   refute_grep -qE 'setfacl .*(\.env|vendor|database|bootstrap|-R .*u:www-data:rX \.)' "$CALLS"
 }
 
-@test "the ACL grants refuse a link in place of ~/app/public, and grant nothing through it" {
+@test "the ACL grants skip a link in place of ~/app/public, grant nothing through it, and still give storage" {
   installed
   mv "$HOME_DIR/app/public" "$HOME_DIR/app/public.real"
   ln -s "$HOME_DIR/app" "$HOME_DIR/app/public"
@@ -765,6 +798,37 @@ PY
   run laravel_acl_web
   [ "$status" -ne 0 ]
   [[ "$output" == *"~/app/public is a link"* ]]
+  refute_grep -qE ' public( |/|$)' "$STUB_TMP/setfacl.log"
+  grep -qxF 'setfacl -R -P -m u:www-data:rX storage/app/public' "$STUB_TMP/setfacl.log"
+  grep -qxF 'setfacl -m u:www-data:x storage storage/app' "$STUB_TMP/setfacl.log"
+}
+
+@test "the ACL grants skip only storage's when a link is in place of storage, and still give public" {
+  installed
+  local d
+  for d in storage storage/app storage/app/public; do
+    mv "$HOME_DIR/app/$d" "$HOME_DIR/app/storage.real"
+    ln -s "$HOME_DIR/app/storage.real" "$HOME_DIR/app/$d"
+    : >"$STUB_TMP/setfacl.log"
+    run laravel_acl_web
+    [ "$status" -ne 0 ] || { echo "$d: no failure"; return 1; }
+    [[ "$output" == *"~/app/$d is a link"* ]] || { echo "$d: $output"; return 1; }
+    refute_grep -q 'storage' "$STUB_TMP/setfacl.log"
+    grep -qxF 'setfacl -R -P -m u:www-data:rX public' "$STUB_TMP/setfacl.log"
+    grep -qxF 'setfacl -m u:www-data:x .' "$STUB_TMP/setfacl.log"
+    rm "$HOME_DIR/app/$d"
+    mv "$HOME_DIR/app/storage.real" "$HOME_DIR/app/$d"
+  done
+}
+
+@test "the ACL grants refuse a link in place of ~/app itself, and grant nothing" {
+  installed
+  mv "$HOME_DIR/app" "$HOME_DIR/app.real"
+  ln -s "$HOME_DIR/app.real" "$HOME_DIR/app"
+  : >"$STUB_TMP/setfacl.log"
+  run laravel_acl_web
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"/app is a link"* ]]
   [ ! -s "$STUB_TMP/setfacl.log" ]
 }
 
@@ -955,7 +1019,7 @@ PY
   [ "$(stat -c %a "$QUEUE")" = 644 ]
   for d in 'Type=exec' 'User=laravel' 'Group=laravel' 'WorkingDirectory=/home/laravel/app' \
     'ExecStart=/usr/bin/php8.5 artisan queue:work --sleep=3 --tries=3 --max-time=3600' 'Restart=always' 'RestartSec=5' \
-    'NoNewPrivileges=yes' 'ProtectSystem=strict' 'ReadWritePaths=/home/laravel' \
+    'NoNewPrivileges=yes' 'ProtectSystem=strict' 'ReadWritePaths=/home/laravel /tmp /var/tmp' \
     'ProtectHome=tmpfs' 'BindPaths=/home/laravel' 'ProtectKernelTunables=yes' 'ProtectKernelModules=yes' \
     'ProtectControlGroups=yes' 'RestrictSUIDSGID=yes' 'LockPersonality=yes' 'RestrictRealtime=yes' \
     'LimitCORE=0' 'LimitNOFILE=65536' 'StartLimitIntervalSec=0' 'WantedBy=multi-user.target'; do
@@ -965,6 +1029,9 @@ PY
   refute_grep -qE '^User=root|^PermissionsStartOnly|^ExecStart=[+!]' "$QUEUE"
   # The system's /tmp, shared with PHP-FPM: a file the web side leaves there is the worker's to read.
   refute_grep -q 'PrivateTmp' "$QUEUE"
+  # ProtectSystem=strict makes every path read-only but those named: /tmp and /var/tmp stay writable,
+  # or a job that writes a temporary file fails.
+  [ "$(grep -c '^ReadWritePaths=' "$QUEUE")" = 1 ]
 }
 
 @test "laravel-schedule.service runs schedule:work as laravel, restarted when it stops, hardened as the worker is" {
@@ -1223,11 +1290,24 @@ loaded_rules() {
   installed
   : >"$CALLS"
   app_restart
-  grep -qxF 'systemctl restart php8.5-fpm.service nginx.service laravel-queue.service' "$CALLS"
+  [ "$(grep -E '^(nginx|systemctl restart) ' "$CALLS")" = "$(printf '%s\n' 'nginx -t -q' \
+    'systemctl restart php8.5-fpm.service nginx.service laravel-queue.service')" ]
   systemctl() { return 1; }
   run app_restart
   [ "$status" -ne 0 ]
   [[ "$output" == *"rc status"* ]]
+}
+
+@test "app_restart restarts nothing while nginx's settings fail nginx -t, and says what nginx found" {
+  installed
+  touch "$STUB_TMP/nginx_t_fail"
+  : >"$CALLS"
+  run app_restart
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'"client_max_body_size" directive is duplicate in /etc/nginx/vps-apps-laravel.d/uploads.conf:1'* ]]
+  [[ "$output" == *"nothing was restarted"* ]]
+  grep -qxF 'nginx -t -q' "$CALLS"
+  refute_grep -q '^systemctl' "$CALLS"
 }
 
 @test "app_logs shows the app's log file as laravel, without what would drive root's terminal; queue shows the units' journal" {

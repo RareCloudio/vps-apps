@@ -6,22 +6,43 @@
 # It lets www-data pass through the app directory, read public/ and storage/app/public (the target of
 # php artisan storage:link), each with a default ACL so a file or directory made there later is
 # readable too, and pass through storage and storage/app. Nothing else in the app: .env, the database
-# and the code stay out of nginx's reach. It refuses a link in place of any of those directories,
-# and it refuses to run as root: the grants are laravel's to set, on laravel's files.
+# and the code stay out of nginx's reach. A link in place of the app directory gets nothing; a link
+# in place of public, or of storage, storage/app or storage/app/public, skips that part's grants
+# (the rest are set) and makes it end with a failure. It refuses to run as root: the grants are
+# laravel's to set, on laravel's files.
 if [ "$(id -u)" = 0 ]; then
   echo "laravel-nginx-access: run it as laravel (su - laravel), not as root" >&2
   exit 1
 fi
-cd "${1:-/home/laravel/app}" 2>/dev/null || exit 0
-for d in . public storage storage/app storage/app/public; do
+app="${1:-/home/laravel/app}"
+if [ -L "${app%/}" ]; then
+  echo "laravel-nginx-access: ${app%/} is a link: nginx gets no access through it" >&2
+  exit 1
+fi
+cd "$app" 2>/dev/null || exit 0
+setfacl -m u:www-data:x . || exit 1
+rc=0
+# grant <dir>: www-data reads the directory, and what is made in it later.
+grant() {
+  setfacl -R -P -m u:www-data:rX "$1" && find "$1" -type d -exec setfacl -m d:u:www-data:rX {} +
+}
+if [ -L public ]; then
+  echo "laravel-nginx-access: ~/app/public is a link: nginx gets no access to it" >&2
+  rc=1
+elif [ -d public ]; then
+  grant public || rc=1
+fi
+link=""
+for d in storage storage/app storage/app/public; do
   if [ -L "$d" ]; then
-    echo "laravel-nginx-access: ~/app/$d is a link: nginx gets no access to it" >&2
-    exit 1
+    link="$d"
+    break
   fi
 done
-setfacl -m u:www-data:x . || exit 1
-for d in public storage/app/public; do
-  [ -d "$d" ] || continue
-  setfacl -R -P -m u:www-data:rX "$d" && find "$d" -type d -exec setfacl -m d:u:www-data:rX {} + || exit 1
-done
-[ ! -d storage/app/public ] || setfacl -m u:www-data:x storage storage/app
+if [ -n "$link" ]; then
+  echo "laravel-nginx-access: ~/app/$link is a link: nginx gets no access to storage/app/public" >&2
+  rc=1
+elif [ -d storage/app/public ]; then
+  { grant storage/app/public && setfacl -m u:www-data:x storage storage/app; } || rc=1
+fi
+exit "$rc"

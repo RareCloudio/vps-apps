@@ -280,11 +280,16 @@ upload_max_filesize = 64M
 post_max_size = 64M
 EOF
   # The python app's unit hardening that PHP-FPM's master (root, which starts the pool as laravel)
-  # works with. Its /tmp stays the system's: the queue worker and the scheduler share it.
+  # works with: /usr, /boot and /etc read-only, the other homes and /root hidden. /var (its sessions
+  # and its log), /run (its socket) and /tmp stay writable, and /tmp the system's: the queue worker
+  # and the scheduler share it.
   write_atomic "$(p "/etc/systemd/system/php$1-fpm.service.d/vps-apps.conf")" 0644 <<'EOF'
 # Managed by vps-apps (rc update writes it again): PHP-FPM's service, hardened.
 [Service]
 NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=tmpfs
+BindPaths=/home/laravel
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
@@ -306,15 +311,17 @@ laravel_write_nginx() {
 # Managed by vps-apps (rc update writes it again): your Laravel app, /home/laravel/app/public, for the
 # HTTPS proxy on port 8000. Files in public are served as they are; a dotfile never is; every other
 # request goes to public/index.php, the only PHP file that runs. Settings of your own go in
-# /etc/nginx/vps-apps-laravel.d/*.conf, which rc update never writes.
+# /etc/nginx/vps-apps-laravel.d/*.conf, which rc update never writes; the site includes them inside
+# its server block, where they may set these three again.
+charset utf-8;
+server_tokens off;
+client_max_body_size 64m;
+
 server {
     listen 0.0.0.0:$VA_LARAVEL_PORT default_server;
     server_name _;
     root /home/laravel/app/public;
     index index.php;
-    charset utf-8;
-    server_tokens off;
-    client_max_body_size 64m;
 
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Content-Type-Options "nosniff" always;
@@ -358,12 +365,13 @@ EOF
 }
 
 # laravel_unit_hardening: the [Service] settings both units share with the python app's, but
-# PrivateTmp: they share the system's /tmp with PHP-FPM.
+# PrivateTmp: they share the system's /tmp with PHP-FPM, writable as /var/tmp is, which
+# ProtectSystem=strict would make read-only.
 laravel_unit_hardening() {
   cat <<'EOF'
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/home/laravel
+ReadWritePaths=/home/laravel /tmp /var/tmp
 ProtectHome=tmpfs
 BindPaths=/home/laravel
 ProtectKernelTunables=yes
@@ -625,10 +633,17 @@ app_domain_added() {
 }
 
 # app_restart: rc restart restarts PHP-FPM (which empties OPcache), nginx and the queue worker; rc then
-# waits for the app's answer.
+# waits for the app's answer. Settings that fail nginx -t (a file of the customer's own in
+# vps-apps-laravel.d) would stop nginx for good on its restart: then nothing is restarted, and nginx
+# keeps serving with the settings it has.
 app_restart() {
-  local php
+  local php out
   php="$(laravel_php)" || return 1
+  if ! out="$(nginx -t -q 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    echo "rc restart: nginx's settings fail nginx -t (above), so nothing was restarted and nginx keeps running as it is; fix the file it names and run rc restart again" >&2
+    return 1
+  fi
   if ! systemctl restart "php$php-fpm.service" nginx.service laravel-queue.service; then
     echo "rc restart: PHP-FPM, nginx or the queue worker did not start again; rc status shows which" >&2
     return 1
