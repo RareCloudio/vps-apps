@@ -111,20 +111,25 @@ checks:
                    network only, PHP on its line from packages.sury.org, Composer at its pinned
                    version, Node.js on its major, the user laravel locked and without sudo, root's
                    keys copied, nginx (www-data) reading public and not .env, the database, the code
-                   or laravel's home, the FPM pool and its socket, PHP-FPM hardened by its drop-in,
-                   laravel-queue and laravel-schedule hardened and run by laravel on the system's
-                   /tmp, sury's origin in the automatic updates, laravel-nginx-access and nginx's
+                   or laravel's home, the FPM pool and its socket, PHP-FPM hardened by its drop-in
+                   (other homes hidden, /etc read-only), laravel-queue and laravel-schedule hardened
+                   and run by laravel on the system's /tmp, writable for both as /var/tmp is, sury's
+                   origin in the automatic updates, laravel-nginx-access and nginx's
                    own settings directory root's, the starter trusting the proxy; the deploy guide as
                    laravel over SSH (git clone, rsync over ~/app keeping .env, composer install, php
                    artisan migrate and optimize, npm ci, npm run build, php artisan queue:restart,
                    then git pull and the same), each step checked, laravel-nginx-access run by
                    laravel, with routes of its own that see https, the visitor's address and the
-                   site's own URL whatever X-Forwarded-* a visitor sends, a queued job run by the
-                   worker and the scheduler running; journalctl -u laravel-queue as laravel,
+                   site's own URL whatever X-Forwarded-* a visitor sends, Laravel's session and
+                   PHP's own kept, a queued job that writes temporary files in /tmp and /var/tmp run
+                   by the worker and a scheduled one that writes in /tmp run by the scheduler;
+                   journalctl -u laravel-queue as laravel,
                    systemctl restart laravel-queue as laravel, a restart of another unit refused; rc
-                   status, rc logs queue, rc logs stopped by Ctrl-C with no tail left, rc restart, rc
-                   update (the app untouched), then a Docker restart and a reboot with the app still
-                   served (laravel only)
+                   status, rc logs queue, rc logs stopped by Ctrl-C with no tail left, rc restart,
+                   with client_max_body_size in vps-apps-laravel.d too, and refused (nothing
+                   restarted, nginx serving) while a file there is broken, rc update (the app
+                   untouched), then a Docker restart and a reboot with the app still served
+                   (laravel only)
 Default checks: docker 1 2 3 5 7 8 9 10 11 12 13; n8n 1 2 3 4 7 8 9 10 11 12 13; nextcloud,
 forgejo, wordpress, uptimekuma, grafana, openwebui, qdrant, postgresql, mariadb, valkey, nodejs, python, laravel, ghrunner,
 glrunner and coolify 1 2 3, their own check (14 to 29), then 7 8 9 10 11 12 13. Check 6 is never a default (it
@@ -3901,7 +3906,7 @@ lv_served() {
 }
 
 check_29_laravel() {
-  local r out php composer major before after fw client subnet code
+  local r out php composer major before after fw client subnet code jar
   [ "$APP" = laravel ] || { fail "needs --app laravel"; return 1; }
   ensure_ready || return 1
   detect_targets || { fail "$REASON"; return 1; }
@@ -3962,14 +3967,26 @@ for u in laravel-queue.service laravel-schedule.service; do
   done
 done
 [ "$(ps -o user= -p "$(systemctl show -p MainPID --value laravel-schedule.service)" | tr -d ' ')" = laravel ] || { echo "the scheduler does not run as laravel"; exit 1; }
-for p in NoNewPrivileges=yes ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes RestrictSUIDSGID=yes LockPersonality=yes RestrictRealtime=yes; do
+for p in NoNewPrivileges=yes ProtectSystem=full ProtectHome=tmpfs ProtectKernelTunables=yes ProtectKernelModules=yes ProtectControlGroups=yes RestrictSUIDSGID=yes LockPersonality=yes RestrictRealtime=yes; do
   [ "$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")" = "${p#*=}" ] || { echo "php$php-fpm.service runs with ${p%%=*}=$(systemctl show -p "${p%%=*}" --value "php$php-fpm.service")"; exit 1; }
 done
+fpid="$(systemctl show -p MainPID --value "php$php-fpm.service")"
+[ "$(nsenter -t "$fpid" -m ls -A /home)" = laravel ] || { echo "PHP-FPM sees other homes: $(nsenter -t "$fpid" -m ls -A /home | tr '\n' ' ')"; exit 1; }
+if nsenter -t "$fpid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/vps-smoke-probe; echo "/etc is writable in PHP-FPM's view"; exit 1; fi
 apt-config dump | grep -qF '"origin=deb.sury.org,codename=${distro_codename}"' || { echo "the automatic updates do not take sury's origin"; exit 1; }
 pid="$(systemctl show -p MainPID --value laravel-queue.service)"
 [ "$(ps -o user= -p "$pid" | tr -d ' ')" = laravel ] || { echo "the queue worker does not run as laravel"; exit 1; }
 [ "$(nsenter -t "$pid" -m ls -A /home)" = laravel ] || { echo "the queue worker sees other homes"; exit 1; }
 if nsenter -t "$pid" -m touch /etc/vps-smoke-probe 2>/dev/null; then rm -f /etc/vps-smoke-probe; echo "/etc is writable in the worker's view"; exit 1; fi
+# The system's /tmp and /var/tmp, writable for both: ProtectSystem=strict leaves them read-only
+# unless the units name them.
+for u in laravel-queue.service laravel-schedule.service; do
+  upid="$(systemctl show -p MainPID --value "$u")"
+  for t in /tmp /var/tmp; do
+    nsenter -t "$upid" -m touch "$t/vps-smoke-probe-$u" 2>/dev/null || { echo "$t is not writable in $u's view"; exit 1; }
+    rm -f "$t/vps-smoke-probe-$u"
+  done
+done
 rule=/etc/polkit-1/rules.d/50-vps-apps-laravel.rules
 [ "$(stat -c '%a %U' "$rule")" = "644 root" ] || { echo "$rule is $(stat -c '%a %U' "$rule" 2>&1)"; exit 1; }
 for f in /etc/nginx/conf.d/vps-apps-laravel.conf "/etc/php/$php/fpm/pool.d/laravel.conf" "/etc/php/$php/fpm/conf.d/90-vps-apps.ini" \
@@ -4014,15 +4031,42 @@ Route::get('/e2e', fn () => 'e2e-deploy-1');
 Route::get('/forwarded', fn (\Illuminate\Http\Request $request) => ['scheme' => $request->getScheme(), 'client' => $request->ip(), 'url' => url('/x')]);
 Route::get('/e2e-queue', function () {
     dispatch(function () {
+        foreach ([sys_get_temp_dir(), '/var/tmp'] as $dir) {
+            $tmp = tempnam($dir, 'e2e');
+            if ($tmp === false || dirname($tmp) !== $dir || file_put_contents($tmp, 'x') !== 1) {
+                throw new \RuntimeException("no temporary file in $dir");
+            }
+            unlink($tmp);
+        }
         file_put_contents(storage_path('app/e2e-queue'), 'e2e-queue-ran');
     });
 
     return 'queued';
 });
+Route::get('/e2e-session', function () {
+    session()->put('n', session('n', 0) + 1);
+
+    return ['n' => session('n')];
+});
+Route::get('/e2e-php-session', function () {
+    session_start();
+    $_SESSION['e2e'] = 1;
+    session_write_close();
+    $dir = session_save_path() ?: sys_get_temp_dir();
+
+    return is_file("$dir/sess_".session_id()) ? 'php-session-ok' : "no session file in $dir";
+});
 PHP
 cat >>routes/console.php <<'PHP'
 
-\Illuminate\Support\Facades\Schedule::call(fn () => file_put_contents(storage_path('app/e2e-schedule'), 'e2e-schedule-ran'))->everyMinute();
+\Illuminate\Support\Facades\Schedule::call(function () {
+    $tmp = tempnam(sys_get_temp_dir(), 'e2e');
+    if ($tmp === false || dirname($tmp) !== sys_get_temp_dir()) {
+        throw new \RuntimeException('no temporary file');
+    }
+    unlink($tmp);
+    file_put_contents(storage_path('app/e2e-schedule'), 'e2e-schedule-ran');
+})->everyMinute();
 PHP
 git init -q -b main
 git config user.email e2e@example.com
@@ -4058,7 +4102,16 @@ EOF
   vcmd "python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]))' $client $subnet" >/dev/null 2>&1 ||
     { fail "the app sees the proxy's address $client (in $subnet), not the visitor's"; return 1; }
 
-  say "laravel: a queued job runs in the queue worker, and the scheduler runs within a minute"
+  say "laravel: PHP-FPM keeps sessions under its hardening, Laravel's and PHP's own"
+  jar="$(mktemp)"
+  out="$(curl_t -fsS --max-time 15 -c "$jar" -b "$jar" "https://$HOST/e2e-session" 2>/dev/null)" || out=""
+  out="$(curl_t -fsS --max-time 15 -c "$jar" -b "$jar" "https://$HOST/e2e-session" 2>/dev/null)" || out=""
+  rm -f "$jar"
+  [ "$(jq -r .n <<<"$out" 2>/dev/null)" = 2 ] || { fail "Laravel's session does not last from one request to the next: $out"; return 1; }
+  out="$(curl_t -fsS --max-time 15 "https://$HOST/e2e-php-session" 2>/dev/null)" || out=""
+  [ "$out" = php-session-ok ] || { fail "PHP's own session was not saved: $out"; return 1; }
+
+  say "laravel: a queued job that writes a temporary file runs in the queue worker, and the scheduler runs within a minute"
   out="$(curl_t -fsS --max-time 15 "https://$HOST/e2e-queue" 2>/dev/null)" || out=""
   [ "$out" = queued ] || { fail "https://$HOST/e2e-queue answers '$out'"; return 1; }
   retry 60 5 vcmd 'grep -qx e2e-queue-ran /home/laravel/app/storage/app/e2e-queue' >/dev/null 2>&1 ||
@@ -4109,6 +4162,18 @@ EOF
     { fail "a tail of laravel's is left after Ctrl-C on rc logs"; return 1; }
   out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed: $(tail -n 3 <<<"$out")"; return 1; }
   lv_served /e2e e2e-deploy-2 || { fail "after rc restart: $REASON"; return 1; }
+
+  say "laravel: an nginx setting of the customer's own sets the upload limit again; a broken one makes rc restart refuse, and nginx keeps serving"
+  out="$(vcmd 'printf "client_max_body_size 512m;\n" >/etc/nginx/vps-apps-laravel.d/e2e-uploads.conf && nginx -t -q && echo own-ok' 2>&1 | tr -d '\r')"
+  grep -qx own-ok <<<"$out" || { fail "nginx -t fails with client_max_body_size in vps-apps-laravel.d: $(tail -n 2 <<<"$out")"; return 1; }
+  out="$(vcmd_t 600 'rc restart' 2>&1 | tr -d '\r')" || { fail "rc restart failed with the customer's own upload limit: $(tail -n 3 <<<"$out")"; return 1; }
+  out="$(vcmd_t 600 'printf "e2e_no_such_directive on;\n" >/etc/nginx/vps-apps-laravel.d/e2e-broken.conf && rc restart' 2>&1 | tr -d '\r')" &&
+    { fail "rc restart restarted with a broken nginx setting"; return 1; }
+  grep -q 'nothing was restarted' <<<"$out" || { fail "rc restart did not say it refused: $(tail -n 3 <<<"$out")"; return 1; }
+  vcmd 'systemctl is-active --quiet nginx.service' >/dev/null 2>&1 || { fail "nginx is down after the refused rc restart"; return 1; }
+  lv_served /e2e e2e-deploy-2 || { fail "after the refused rc restart: $REASON"; return 1; }
+  vcmd 'rm -f /etc/nginx/vps-apps-laravel.d/e2e-uploads.conf /etc/nginx/vps-apps-laravel.d/e2e-broken.conf && nginx -t -q && systemctl reload nginx.service' >/dev/null 2>&1 ||
+    { fail "nginx did not take its settings back after the test files were removed"; return 1; }
 
   say "laravel: rc update leaves /home/laravel/app as it is"
   before="$(lv_app_sum)"

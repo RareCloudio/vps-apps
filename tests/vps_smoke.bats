@@ -567,6 +567,17 @@ logs_of vps-apps-qdrant page'
   # Ctrl-C on rc logs leaves no tail of laravel's.
   grep -qF 'timeout -s INT 5 rc logs' <<<"$body"
   grep -qF 'pgrep -u laravel -x tail' <<<"$body"
+  # /tmp and /var/tmp writable for the worker and the scheduler, in their own view and for a job.
+  grep -qF 'nsenter -t "$upid" -m touch "$t/vps-smoke-probe-$u"' <<<"$body"
+  grep -qF "foreach ([sys_get_temp_dir(), '/var/tmp'] as \$dir) {" <<<"$scripts"
+  # PHP-FPM's drop-in in force, its sessions kept.
+  grep -qF 'NoNewPrivileges=yes ProtectSystem=full ProtectHome=tmpfs' <<<"$body"
+  grep -qF 'nsenter -t "$fpid" -m ls -A /home' <<<"$body"
+  grep -qF '/e2e-session' <<<"$body"
+  grep -qF 'php-session-ok' <<<"$body"
+  # The customer's own upload limit passes nginx -t; a broken setting makes rc restart refuse.
+  grep -qF 'client_max_body_size 512m;' <<<"$body"
+  grep -qF 'nothing was restarted' <<<"$body"
 }
 
 @test "check 29's row in the e2e README and its usage text describe it" {
